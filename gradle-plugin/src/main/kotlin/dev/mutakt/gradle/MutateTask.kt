@@ -69,7 +69,13 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 목록 첫 줄은 머리글임(컴파일러 플러그인의 MutantCatalog 형식).
         val catalogFile = catalog.get().asFile
         val mutantCount = if (catalogFile.exists()) catalogFile.readLines().drop(1).count { it.isNotBlank() } else 0
+        // 이전 실행의 결과를 먼저 지움. 결과 파일에는 판정마다 한 줄씩 덧붙고, 변이 대상이 없어졌을 때 옛 판정이 남으면
+        // 안 됨.
+        val reportFile = report.get().asFile.apply { delete() }
         if (mutantCount == 0) {
+            // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
+            reportFile.parentFile.mkdirs()
+            reportFile.writeText("")
             logger.lifecycle("mutakt: no mutation points found, nothing to test")
             return
         }
@@ -79,8 +85,6 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                     "can make verdicts wrong; see 'Parallel runs' in the mutakt README.",
             )
         }
-        // 결과 파일에는 판정마다 한 줄씩 덧붙으므로 이전 실행의 결과를 먼저 지움.
-        val reportFile = report.get().asFile.apply { delete() }
         // 테스트 JVM은 사용자 테스트 클래스패스에 러너(TestRunMain·JUnit Launcher)를 더해 띄움.
         val classpathFile = File(temporaryDir, "test-classpath.txt").apply {
             writeText((testClasspath.files + runnerClasspath.files).joinToString("\n"))
