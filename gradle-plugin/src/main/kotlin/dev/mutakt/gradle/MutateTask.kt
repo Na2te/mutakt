@@ -52,7 +52,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:OutputFile
     abstract val report: RegularFileProperty
 
-    /** 러너와 테스트를 돌릴 JVM. */
+    /** 러너와 테스트를 돌릴 JVM. 기본값은 `test` 태스크의 JVM이라 툴체인 설정을 따름. */
     @get:Nested
     abstract val javaLauncher: Property<JavaLauncher>
 

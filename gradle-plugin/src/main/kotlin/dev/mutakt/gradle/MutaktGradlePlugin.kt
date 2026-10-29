@@ -3,10 +3,10 @@ package dev.mutakt.gradle
 import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.artifacts.Configuration
+import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.SourceSetContainer
-import org.gradle.jvm.toolchain.JavaLanguageVersion
-import org.gradle.jvm.toolchain.JavaToolchainService
+import org.gradle.api.tasks.testing.Test
 import org.jetbrains.kotlin.gradle.plugin.KotlinBasePlugin
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
@@ -97,9 +97,7 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.runnerClasspath.from(runner)
             task.testClasspath.from(test.runtimeClasspath)
             task.testClassesDirs.from(test.output.classesDirs)
-            // Gradle을 돌리는 JDK.
-            val toolchains = project.extensions.getByType(JavaToolchainService::class.java)
-            task.javaLauncher.convention(toolchains.launcherFor { it.languageVersion.set(JavaLanguageVersion.current()) })
+            task.javaLauncher.convention(project.tasks.named(JavaPlugin.TEST_TASK_NAME, Test::class.java).flatMap { it.javaLauncher })
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
             task.report.set(project.layout.buildDirectory.file("mutakt/report.tsv"))

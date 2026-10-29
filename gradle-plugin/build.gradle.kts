@@ -40,9 +40,17 @@ tasks.processResources {
     filesMatching("mutakt.properties") { expand(coordinates) }
 }
 
+// 툴체인 호환 테스트에 쓸 JDK 17. 이 PC에 없으면 넘기지 않고, 그 테스트는 건너뜀.
+val jdk17 = javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) }
+
 tasks.test {
     useJUnitPlatform()
     // 테스트의 샘플 프로젝트가 빌드 안 저장소에서 mutakt 산출물을 받으므로 먼저 publish함.
     listOf(":runtime", ":compiler-plugin", ":runner").forEach { dependsOn("$it:publishAllPublicationsToLocalRepository") }
     systemProperty("mutakt.repo", rootProject.layout.buildDirectory.dir("repo").get().asFile.path)
+    jvmArgumentProviders.add(
+        CommandLineArgumentProvider {
+            runCatching { listOf("-Dmutakt.jdk17=${jdk17.get().metadata.installationPath.asFile.path}") }.getOrDefault(emptyList())
+        },
+    )
 }
