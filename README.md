@@ -57,7 +57,7 @@ The full report is written to `build/mutakt/report.tsv`.
 |---|---|
 | `NegateComparison` | `a < b` ↔ `a >= b`, `a <= b` ↔ `a > b` |
 | `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
-| `NegateEquality` | `a == b` ↔ `a != b` |
+| `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`) |
 
 ## Modules
 
