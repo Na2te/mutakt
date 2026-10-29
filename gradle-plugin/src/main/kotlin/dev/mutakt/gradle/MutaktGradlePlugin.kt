@@ -5,6 +5,7 @@ import org.gradle.api.Project
 import org.gradle.api.artifacts.Configuration
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.SourceSetContainer
+import org.jetbrains.kotlin.gradle.plugin.KotlinBasePlugin
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
 import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
@@ -17,6 +18,22 @@ private val COORDINATES = Properties().apply {
 }
 private val GROUP = COORDINATES.getProperty("group")
 private val VERSION = COORDINATES.getProperty("version")
+private val BUILT_FOR_KOTLIN = COORDINATES.getProperty("kotlin")
+
+/**
+ * 사용자 프로젝트의 Kotlin 버전이 컴파일러 플러그인을 만든 버전과 같은지 확인함.
+ *
+ * Kotlin 컴파일러 플러그인 API는 안정 API가 아니라 버전이 다르면 컴파일 도중 알아보기 힘든 오류로 깨짐.
+ * 그 전에 어떤 버전을 쓰면 되는지 알려 주고 멈춤.
+ */
+internal fun checkKotlinVersion(projectKotlin: String, builtFor: String = BUILT_FOR_KOTLIN) {
+    if (projectKotlin != builtFor) {
+        throw GradleException(
+            "mutakt $VERSION supports Kotlin $builtFor only, but this project uses Kotlin $projectKotlin. " +
+                "Use Kotlin $builtFor, or run without -Pmutakt=true.",
+        )
+    }
+}
 
 /**
  * `-Pmutakt=true`로 빌드했는지 여부.
@@ -39,9 +56,10 @@ internal fun Project.catalogFile() = catalogDir().map { it.file("mutants.tsv") }
  */
 class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
     override fun apply(target: Project) {
-        target.plugins.withId("org.jetbrains.kotlin.jvm") {
+        target.plugins.withId("org.jetbrains.kotlin.jvm") { kotlinPlugin ->
             // 변이를 넣은 코드가 `isMutantActive`를 부르므로 런타임이 필요함.
             if (target.mutantsEnabled) {
+                checkKotlinVersion((kotlinPlugin as KotlinBasePlugin).pluginVersion)
                 target.dependencies.add("implementation", "$GROUP:mutakt-runtime:$VERSION")
             }
             registerMutateTask(target)

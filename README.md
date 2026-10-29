@@ -42,6 +42,15 @@ mutakt: 2 mutants, 1 survived, score 50%
 Mutants are compiled in only with `-Pmutakt=true`, so regular builds are unaffected.
 The full report is written to `build/mutakt/report.tsv`.
 
+## Compatibility
+
+| | Supported |
+|---|---|
+| Java | 17 or newer (artifacts target Java 17) |
+| Kotlin | 2.4.21 only — compiler plugins are tied to one Kotlin version; other versions stop with a message |
+| JUnit | 5 and 6 (runs on your project's JUnit Platform version) |
+| Gradle | Tested with 9.8.2 |
+
 ## Mutation operators
 
 | Operator | Mutation |

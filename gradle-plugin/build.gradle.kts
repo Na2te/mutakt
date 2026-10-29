@@ -6,6 +6,8 @@ plugins {
 dependencies {
     compileOnly(libs.kotlin.gradle.plugin.api)
 
+    testImplementation(libs.kotlin.gradle.plugin.api)
+
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter)
     testRuntimeOnly(libs.junit.launcher)
@@ -24,9 +26,13 @@ val testKotlinPlugin = configurations.create("testKotlinPlugin")
 dependencies { testKotlinPlugin(libs.kotlin.gradle.plugin) }
 tasks.pluginUnderTestMetadata { pluginClasspath.from(testKotlinPlugin) }
 
-// 플러그인이 런타임·러너·컴파일러 플러그인의 좌표를 알 수 있게 mutakt.properties에 그룹·버전을 넣음.
+// 플러그인이 런타임·러너·컴파일러 플러그인의 좌표와, 컴파일러 플러그인을 만든 Kotlin 버전을 알 수 있게 넣음.
 tasks.processResources {
-    val coordinates = mapOf("group" to project.group.toString(), "version" to project.version.toString())
+    val coordinates = mapOf(
+        "group" to project.group.toString(),
+        "version" to project.version.toString(),
+        "kotlin" to libs.versions.kotlin.get(),
+    )
     inputs.properties(coordinates)
     filesMatching("mutakt.properties") { expand(coordinates) }
 }
