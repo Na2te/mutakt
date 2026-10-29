@@ -13,7 +13,7 @@ import org.jetbrains.kotlin.ir.visitors.transformChildrenVoid
  */
 class MutaktIrGenerationExtension : IrGenerationExtension {
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
-        val operators = listOf(NegateComparison)
+        val operators = listOf(NegateComparison, ConditionalBoundary, NegateEquality)
         moduleFragment.transformChildrenVoid(MutationTransformer(pluginContext, operators))
     }
 }
