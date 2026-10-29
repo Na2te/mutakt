@@ -8,28 +8,35 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
-/** Exit code that asks the caller to start a fresh JVM and resume from the report. */
+/** 러너의 종료 코드. 호출한 쪽에 JVM을 새로 띄워 결과 파일 다음부터 이어 달라는 뜻임. */
 const val EXIT_RESTART = 3
 
 /**
- * Runs [runTests] once per mutant and appends each verdict to [report] as it goes.
+ * 변이체마다 `activeMutant`를 바꿔 [runTests]를 돌리고, 판정을 하나씩 결과 파일에 덧붙임.
  *
- * A mutant that never finishes (an infinite loop, say) leaves a thread that cannot be stopped,
- * so the runner records it as [Status.TIMED_OUT] and returns [EXIT_RESTART]; mutants already
- * in the report are skipped on the next run.
+ * 끝나지 않는 변이체(무한 루프 등)를 돌던 스레드는 자바에서 강제로 멈출 수 없음. 그래서 시간 초과가 나면
+ * 그 변이체를 `TIMED_OUT`으로 적고 [EXIT_RESTART]를 돌려줌. 새 JVM에서 다시 부르면 결과 파일에 있는
+ * 변이체는 건너뜀.
+ *
+ * @param runTests 테스트를 한 번 다 돌리고, 모두 통과하면 `true`.
+ * @param timeoutFloorMillis 시간 제한에 늘 더하는 여유. 기준 실행이 아주 짧을 때 제한이 너무 빡빡해지지 않게 함.
  */
 class MutationRunner(
     private val runTests: () -> Boolean,
     private val timeoutFloorMillis: Long = 5_000,
 ) {
+    /** 남은 변이체를 다 돌리면 0, 시간 초과로 멈추면 [EXIT_RESTART]. */
     fun run(mutants: List<Mutant>, report: File): Int {
         val done = MutationReport.read(report).mapTo(HashSet()) { it.id }
 
+        // 변이체 없이 한 번 돌려 통과하는지 보고, 걸린 시간으로 시간 제한을 정함.
+        // 여기서 실패하는 테스트는 모든 변이체를 잡은 것처럼 보이게 만들어 결과가 무의미해짐.
         activeMutant = NO_MUTANT
         val start = System.nanoTime()
         check(runTests()) { "mutakt: tests fail without any mutant; fix them before mutation testing" }
         val timeoutMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) * 3 + timeoutFloorMillis
 
+        // 테스트를 다른 스레드에서 돌려야 시간 제한을 걸 수 있음. 데몬 스레드라 멈춘 스레드가 JVM 종료를 막지 않음.
         val executor = Executors.newSingleThreadExecutor { Thread(it).apply { isDaemon = true } }
         try {
             for (mutant in mutants.filter { it.id !in done }) {
