@@ -19,9 +19,15 @@ import org.jetbrains.kotlin.name.CallableId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
 
+/** 런타임 모듈의 `dev.mutakt.runtime.isMutantActive`. 변이 지점마다 이 함수를 부르는 코드를 넣음. */
 private val IS_MUTANT_ACTIVE = CallableId(FqName("dev.mutakt.runtime"), Name.identifier("isMutantActive"))
 
-/** Only code the user wrote; members the compiler generates (data class, delegation, …) are left alone. */
+/**
+ * 변이를 넣을 함수의 출처. 사용자가 직접 쓴 함수·지역 함수·람다만 해당함.
+ *
+ * data class의 `equals`·위임 멤버처럼 컴파일러가 만든 함수는 출처가 달라 걸러짐. 그런 코드의 변이체는
+ * 어떤 테스트로도 잡을 수 없어 점수만 깎음.
+ */
 private val MUTABLE_ORIGINS = setOf(
     IrDeclarationOrigin.DEFINED,
     IrDeclarationOrigin.LOCAL_FUNCTION,
@@ -29,8 +35,12 @@ private val MUTABLE_ORIGINS = setOf(
 )
 
 /**
- * Rewrites each target `call` into `if (isMutantActive(id)) mutated else call`,
- * giving every mutant a module-wide unique id in visiting order.
+ * IR 트리를 돌며 변이 대상 호출을 `if (isMutantActive(id)) 바꾼 식 else 원래 식`으로 바꿔 넣음.
+ *
+ * 이렇게 모든 변이체를 한 빌드에 넣어 두는 방식을 mutant schemata라고 함. 변이체마다 다시 컴파일할 필요가
+ * 없고, 실행 중에 `activeMutant`만 바꿔 어떤 변이체를 켤지 고름.
+ *
+ * id는 모듈 안에서 방문 순서대로 0부터 매김. 같은 소스를 다시 컴파일하면 같은 id가 나옴.
  */
 class MutationTransformer(
     private val context: IrPluginContext,
@@ -38,9 +48,12 @@ class MutationTransformer(
 ) : IrElementTransformerVoid() {
     private var nextId = 0
     private lateinit var isMutantActive: IrSimpleFunctionSymbol
+
+    // 지금 방문 중인 함수. 람다 안이면 람다가 맨 위임. 새로 만든 식의 소속 함수로 씀.
     private val functions = ArrayDeque<IrFunction>()
 
     override fun visitFile(declaration: IrFile): IrFile {
+        // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구).
         isMutantActive = context.finderForSource(declaration).findFunctions(IS_MUTANT_ACTIVE).singleOrNull()
             ?: error("mutakt: dev.mutakt:runtime must be on the compile classpath")
         return super.visitFile(declaration)
@@ -57,12 +70,16 @@ class MutationTransformer(
     }
 
     override fun visitCall(expression: IrCall): IrExpression {
+        // 안쪽 호출부터 바꿈. `f(a < b)`라면 `a < b`가 먼저 바뀌고, 그 결과가 `f` 호출의 인자가 됨.
         expression.transformChildrenVoid()
+        // 함수 밖(최상위 프로퍼티 초기값 등)이나 걸러진 함수 안이면 건드리지 않음.
         val function = functions.lastOrNull() ?: return expression
+        // 소스 위치가 없는 호출은 컴파일러가 만든 것이라 건드리지 않음.
         if (expression.startOffset == UNDEFINED_OFFSET) return expression
 
         val builder = DeclarationIrBuilder(context, function.symbol, expression.startOffset, expression.endOffset)
         val copy = { e: IrExpression -> e.deepCopyWithSymbols(function) }
+        // 연산자 여럿이 같은 호출을 바꾸면 `if`가 겹겹이 쌓임. 바깥 `if`일수록 나중 연산자이고 id가 큼.
         return operators.fold<MutationOperator, IrExpression>(expression) { current, operator ->
             val mutated = with(operator) { builder.mutate(expression, copy) } ?: return@fold current
             builder.irIfThenElse(

@@ -4,8 +4,17 @@ import org.jetbrains.kotlin.ir.builders.IrBuilderWithScope
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 
-/** Produces the mutated replacement of a call, or `null` when the call is not a target. */
+/**
+ * 변이 연산자 하나. 호출 하나를 보고, 대상이면 그 호출을 바꾼 식을 만들어 줌.
+ *
+ * 연산자는 원래 식을 고치지 않고 바꾼 식만 만듦. 둘을 `if`로 묶는 일은 [MutationTransformer]가 맡음.
+ */
 interface MutationOperator {
-    /** Builds the replacement from copies of [call]'s parts; [call] itself stays in the original branch. */
+    /**
+     * [call]을 바꾼 식을 만들어 돌려줌. 대상이 아닌 호출이면 `null`.
+     *
+     * 바꾼 식에 [call]의 인자를 넣을 때는 반드시 [copy]를 거침. IR 노드 하나는 트리의 한 자리에만 있을 수
+     * 있는데, [call] 자체는 원래 식 쪽 가지에 그대로 남기 때문임.
+     */
     fun IrBuilderWithScope.mutate(call: IrCall, copy: (IrExpression) -> IrExpression): IrExpression?
 }
