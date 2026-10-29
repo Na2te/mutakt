@@ -5,8 +5,13 @@ import dev.mutakt.runtime.NO_MUTANT
 import java.io.File
 import java.lang.ProcessBuilder.Redirect
 import java.nio.charset.Charset
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 테스트를 실행마다 새 JVM에서 돌림.
@@ -15,8 +20,8 @@ import java.util.concurrent.TimeUnit
  * 끝나지 않는 변이체는 그 JVM만 끝내면 됨. 대신 실행마다 JVM을 띄우는 시간이 듦.
  *
  * [run]은 여러 스레드에서 동시에 불러도 됨. 동시에 도는 JVM마다 1부터 [maxParallelForks]까지의 번호를 하나씩
- * 주고, 결과 파일과 임시 디렉터리(`java.io.tmpdir`)를 번호마다 따로 둠. 프로젝트 디렉터리나 고정 포트처럼
- * 테스트가 직접 고른 자원은 나누지 못함.
+ * 주고 결과 파일을 번호마다 따로 둠. 임시 디렉터리(`java.io.tmpdir`)는 실행마다 새로 줌. 프로젝트 디렉터리나
+ * 고정 포트처럼 테스트가 직접 고른 자원은 나누지 못함.
  *
  * @param java 테스트를 돌릴 `java` 실행 파일.
  * @param classpath 대상 모듈·테스트·테스트 엔진과 러너(`TestRunMain`·JUnit Launcher).
@@ -41,6 +46,7 @@ class ForkedTests(
         writeText("-cp \"$paths\"", Charset.forName(System.getProperty("native.encoding")))
     }
     private val freeWorkers = LinkedBlockingQueue((1..maxParallelForks).toList())
+    private val runs = AtomicLong()
 
     /** 기준 실행의 출력. 기준 실행이 실패했을 때 원인을 볼 수 있게 남김. */
     val baselineLog = File(workDir, "baseline.log")
@@ -56,11 +62,8 @@ class ForkedTests(
 
     private fun runAs(worker: Int, mutant: Long, timeoutMillis: Long?): RunResult {
         val result = File(workDir, "result-$worker.txt").apply { delete() }
-        // 앞 실행이 남긴 임시 파일이 다음 실행에 보이지 않게 실행마다 비움.
-        val tmpDir = File(workDir, "tmp-$worker").also {
-            it.deleteRecursively()
-            it.mkdirs()
-        }
+        // 실행마다 새 임시 디렉터리를 줌. 앞 실행이 남긴 파일이 보이지 않고, 지우지 못한 파일이 있어도 다음 실행과 무관함.
+        val tmpDir = File(workDir, "tmp-$worker-${runs.incrementAndGet()}").apply { mkdirs() }
         val process = ProcessBuilder(
             java.path, "@${argFile.path}",
             "-D$MUTANT_PROPERTY=$mutant",
@@ -85,6 +88,25 @@ class ForkedTests(
         } finally {
             // 시간 초과이거나 기다리던 스레드가 중단돼 나온 경우에도 테스트 JVM을 남기지 않음.
             if (process.isAlive) process.destroyForcibly().waitFor()
+            deleteWithoutFollowingLinks(tmpDir.toPath())
         }
     }
+}
+
+/**
+ * [path]와 그 안을 지움. 링크(심볼릭 링크·Windows junction)는 따라 들어가지 않고 링크 자체만 지움. 지우지 못한
+ * 파일은 남겨 둠.
+ *
+ * `File.deleteRecursively`는 링크를 따라 들어가서, 테스트가 임시 디렉터리에 남긴 링크가 가리키는 바깥 파일까지 지움.
+ */
+internal fun deleteWithoutFollowingLinks(path: Path) {
+    val attributes = runCatching {
+        Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    }.getOrNull() ?: return
+    // JDK는 Windows junction을 심볼릭 링크가 아니라 디렉터리이면서 isOther(재분석 지점)인 것으로 봄.
+    if (attributes.isDirectory && !attributes.isSymbolicLink && !attributes.isOther) {
+        runCatching { Files.newDirectoryStream(path).use { it.toList() } }.getOrDefault(emptyList())
+            .forEach(::deleteWithoutFollowingLinks)
+    }
+    runCatching { Files.delete(path) }
 }
