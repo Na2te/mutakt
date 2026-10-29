@@ -6,7 +6,7 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 
-class NegateComparisonTest {
+class ComparisonOperatorTest {
     @AfterEach
     fun reset() {
         activeMutant = NO_MUTANT
@@ -27,7 +27,7 @@ class NegateComparisonTest {
         assertEquals(true, loader.call("inRange", 5L))
         activeMutant = 0
         assertEquals(false, loader.call("inRange", 5L))
-        activeMutant = 1
+        activeMutant = 2
         assertEquals(false, loader.call("inRange", 5L))
         assertEquals(true, loader.call("inRange", 11L))
     }
@@ -37,5 +37,28 @@ class NegateComparisonTest {
         val loader = compile("fun before(a: String, b: String) = a < b")
         activeMutant = 0
         assertEquals(false, loader.call("before", "a", "b"))
+    }
+
+    @Test
+    fun `boundary mutant moves the edge by one`() {
+        val loader = compile("fun isAdult(age: Int) = age >= 18")
+        assertEquals(true, loader.call("isAdult", 18))
+        activeMutant = 1
+        assertEquals(false, loader.call("isAdult", 18))
+        assertEquals(true, loader.call("isAdult", 19))
+    }
+
+    @Test
+    fun `equality and inequality are negated`() {
+        val loader = compile(
+            """
+            fun same(a: String?, b: String?) = a == b
+            fun differ(a: Int, b: Int) = a != b
+            """,
+        )
+        activeMutant = 0
+        assertEquals(false, loader.call("same", "x", "x"))
+        activeMutant = 1
+        assertEquals(false, loader.call("differ", 1, 2))
     }
 }
