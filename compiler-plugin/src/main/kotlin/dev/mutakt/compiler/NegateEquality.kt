@@ -5,7 +5,11 @@ import org.jetbrains.kotlin.ir.builders.irCall
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 
-/** `a == b` → `!(a == b)`; `!=` is `!(a == b)` in IR, so it turns into `==`. */
+/**
+ * 같음 비교를 뒤집음. `a == b` → `!(a == b)`.
+ *
+ * IR에는 `!=`가 따로 없고 `!(a == b)`로 들어 있음. 그래서 안쪽 `==`만 바꿔도 `!=`는 `==`로 바뀜.
+ */
 data object NegateEquality : MutationOperator {
     override fun IrBuilderWithScope.mutate(call: IrCall, copy: (IrExpression) -> IrExpression): IrExpression? {
         if (call.symbol != context.irBuiltIns.eqeqSymbol) return null
