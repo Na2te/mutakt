@@ -37,6 +37,33 @@ class MutateTaskTest {
     }
 
     @Test
+    fun `state left by an earlier run does not hide a mutant`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // lazy 값은 처음 읽을 때 한 번만 계산됨. 실행끼리 클래스를 같이 쓰면 기준 실행 때 원래 코드로 계산된 값이
+        // 남아, 변이체를 켜도 테스트가 바뀐 동작을 보지 못함.
+        sample.source(
+            "src/main/kotlin/Limit.kt",
+            """val limit: Int by lazy { if (System.getProperty("none") == null) 18 else 0 }""",
+        )
+        sample.source(
+            "src/test/kotlin/LimitTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+
+            class LimitTest {
+                @Test fun limit() = assertEquals(18, limit)
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
+        assertEquals(listOf("KILLED"), statuses)
+    }
+
+    @Test
     fun `refuses to run on code compiled without mutants`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")

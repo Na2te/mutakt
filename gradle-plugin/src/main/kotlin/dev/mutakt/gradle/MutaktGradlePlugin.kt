@@ -81,7 +81,8 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         project.dependencies.add(runner.name, "$GROUP:mutakt-runner:$VERSION")
         val test = project.extensions.getByType(SourceSetContainer::class.java).getByName("test")
         val testRuntime = project.configurations.getByName(test.runtimeClasspathConfigurationName)
-        // 러너와 사용자 테스트가 한 클래스패스에 놓이므로 겹치는 의존성(kotlin-stdlib 등)은 같은 버전으로 맞춤.
+        // 겹치는 의존성(kotlin-stdlib·JUnit Platform 등)은 러너 쪽 클래스로더가 먼저 찾아 그쪽 것이 쓰임.
+        // 사용자 테스트가 기대한 버전과 같아야 하므로 같은 버전으로 맞춤.
         runner.shouldResolveConsistentlyWith(testRuntime)
         runner.withDependencies { dependencies ->
             dependencies.add(project.dependencies.create("org.junit.platform:junit-platform-launcher:${junitPlatformVersion(testRuntime)}"))
@@ -90,7 +91,8 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         project.tasks.register("mutate", MutateTask::class.java) { task ->
             task.group = "verification"
             task.description = "Runs the tests against every mutant (needs -Pmutakt=true)"
-            task.classpath.from(test.runtimeClasspath, runner)
+            task.runnerClasspath.from(runner)
+            task.testClasspath.from(test.runtimeClasspath)
             task.testClassesDirs.from(test.output.classesDirs)
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())

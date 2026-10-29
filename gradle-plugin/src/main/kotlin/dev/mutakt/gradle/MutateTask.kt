@@ -28,9 +28,13 @@ private const val EXIT_RESTART = 3
  */
 @DisableCachingByDefault(because = "Runs the whole test suite once per mutant; caching the report is rarely a win")
 abstract class MutateTask @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
-    /** 테스트 런타임 클래스패스와 러너. 러너 JVM의 클래스패스가 됨. */
+    /** 러너 JVM의 클래스패스. 러너·JUnit Launcher·변이체 스위치만 들어감. */
     @get:Classpath
-    abstract val classpath: ConfigurableFileCollection
+    abstract val runnerClasspath: ConfigurableFileCollection
+
+    /** 대상 모듈·테스트·테스트 엔진. 러너가 실행마다 새 클래스로더로 읽음. */
+    @get:Classpath
+    abstract val testClasspath: ConfigurableFileCollection
 
     @get:InputFiles
     @get:PathSensitive(PathSensitivity.RELATIVE)
@@ -50,14 +54,16 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
         // 이전 실행의 결과가 남아 있으면 러너가 이어 하기로 알고 건너뛰므로 먼저 지움.
         val reportFile = report.get().asFile.apply { delete() }
+        val classpathFile = File(temporaryDir, "test-classpath.txt").apply { writeText(testClasspath.files.joinToString("\n")) }
         do {
             val result = exec.javaexec {
-                it.classpath = classpath
+                it.classpath = runnerClasspath
                 it.mainClass.set("dev.mutakt.runner.MainKt")
                 it.args(
                     "--catalog", catalog.get().asFile.path,
                     "--report", reportFile.path,
                     "--test-classes", testClassesDirs.files.filter(File::exists).joinToString(File.pathSeparator),
+                    "--classpath-file", classpathFile.path,
                 )
                 it.isIgnoreExitValue = true
             }
