@@ -35,13 +35,13 @@ fun main(args: Array<String>) {
 }
 
 /**
- * [classpath]를 새 클래스로더로 읽어 [testRoots]의 테스트를 한 번 돌림. 모두 통과하면 `true`.
+ * [classpath]를 새 클래스로더로 읽어 [testRoots]의 테스트를 한 번 돌림.
  *
  * 실행마다 사용자 코드와 테스트를 새로 읽어, 앞 실행에서 초기화된 static 필드·`lazy`·`object`가 다음 실행에
  * 남지 않게 함. 변이체 스위치는 부모 클래스로더(러너 쪽)가 먼저 찾아서, 러너가 켠 변이체를 사용자 코드도 봄.
  * 시스템 프로퍼티·파일·사용자가 띄운 스레드처럼 JVM 전체에 걸친 상태는 격리하지 못함.
  */
-private fun runIsolated(classpath: List<URL>, testRoots: Set<Path>): Boolean {
+private fun runIsolated(classpath: List<URL>, testRoots: Set<Path>): TestRun {
     val thread = Thread.currentThread()
     val previous = thread.contextClassLoader
     return URLClassLoader(classpath.toTypedArray(), MutationRunner::class.java.classLoader).use { loader ->
@@ -51,8 +51,8 @@ private fun runIsolated(classpath: List<URL>, testRoots: Set<Path>): Boolean {
             val request = LauncherDiscoveryRequestBuilder.request().selectors(selectClasspathRoots(testRoots)).build()
             val listener = SummaryGeneratingListener()
             LauncherFactory.create().execute(request, listener)
-            // 테스트가 하나도 없으면 통과로 치지 않음.
-            listener.summary.testsFoundCount > 0 && listener.summary.totalFailureCount == 0L
+            // 실패 수에는 테스트 클래스 초기화(@BeforeAll 등) 실패도 들어감.
+            TestRun(listener.summary.testsSucceededCount, listener.summary.totalFailureCount)
         } finally {
             thread.contextClassLoader = previous
         }

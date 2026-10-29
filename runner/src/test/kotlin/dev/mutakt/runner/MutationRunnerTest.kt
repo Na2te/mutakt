@@ -3,17 +3,21 @@ package dev.mutakt.runner
 import dev.mutakt.compiler.Mutant
 import dev.mutakt.runtime.activeMutant
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 
 class MutationRunnerTest {
     private val mutants = (0..3).map { Mutant(it.toLong(), "NegateComparison", "A.kt", it + 1) }
+    private val passing = TestRun(succeeded = 2, failed = 0)
+    private val failing = TestRun(succeeded = 1, failed = 1)
 
     @Test
     fun `tests that fail under a mutant kill it`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
-        val exit = MutationRunner(runTests = { activeMutant != 1L }).run(mutants, report)
+        val exit = MutationRunner(runTests = { if (activeMutant == 1L) failing else passing }).run(mutants, report)
 
         assertEquals(0, exit)
         assertEquals(
@@ -27,7 +31,7 @@ class MutationRunnerTest {
         val report = File(dir, "report.tsv")
         val runTests = {
             if (activeMutant == 2L) Thread.sleep(Long.MAX_VALUE)
-            activeMutant != 0L
+            if (activeMutant == 0L) failing else passing
         }
 
         assertEquals(EXIT_RESTART, MutationRunner(runTests, timeoutFloorMillis = 200).run(mutants, report))
@@ -36,5 +40,14 @@ class MutationRunnerTest {
             listOf(Status.KILLED, Status.SURVIVED, Status.TIMED_OUT, Status.SURVIVED),
             MutationReport.read(report).map { it.status },
         )
+    }
+
+    @Test
+    fun `a suite where no test passes stops before judging mutants`(@TempDir dir: File) {
+        val skippedOnly = MutationRunner(runTests = { TestRun(succeeded = 0, failed = 0) })
+
+        val error = assertThrows<IllegalStateException> { skippedOnly.run(mutants, File(dir, "report.tsv")) }
+
+        assertTrue("no test passed" in error.message!!, error.message)
     }
 }

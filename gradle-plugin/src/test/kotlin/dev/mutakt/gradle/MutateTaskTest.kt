@@ -64,6 +64,28 @@ class MutateTaskTest {
     }
 
     @Test
+    fun `stops when no test passes without mutants`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Disabled
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Disabled @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+
+        assertTrue("no test passed" in output, output)
+    }
+
+    @Test
     fun `refuses to run on code compiled without mutants`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
