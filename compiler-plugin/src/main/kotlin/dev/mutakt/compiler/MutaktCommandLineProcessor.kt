@@ -1,0 +1,34 @@
+package dev.mutakt.compiler
+
+import org.jetbrains.kotlin.compiler.plugin.AbstractCliOption
+import org.jetbrains.kotlin.compiler.plugin.CliOption
+import org.jetbrains.kotlin.compiler.plugin.CommandLineProcessor
+import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.config.CompilerConfigurationKey
+
+/** 컴파일러가 플러그인 옵션을 구분하는 ID. `-P plugin:dev.mutakt:<옵션>=<값>` 꼴로 쓰임. */
+const val PLUGIN_ID = "dev.mutakt"
+
+/** `enabled` 옵션 값. `true`일 때만 변이체를 넣음. */
+val ENABLED_KEY = CompilerConfigurationKey<Boolean>("mutakt enabled")
+
+/**
+ * 컴파일러 명령줄의 플러그인 옵션을 읽어 [CompilerConfiguration]에 옮김.
+ *
+ * 컴파일러는 `META-INF/services`에 적힌 이 클래스를 찾아 만듦. 여기서 넣은 값은
+ * [MutaktCompilerPluginRegistrar]가 꺼내 씀.
+ */
+class MutaktCommandLineProcessor : CommandLineProcessor {
+    override val pluginId = PLUGIN_ID
+
+    override val pluginOptions = listOf(
+        CliOption("enabled", "true|false", "Insert mutants into the compiled code", required = false),
+    )
+
+    override fun processOption(option: AbstractCliOption, value: String, configuration: CompilerConfiguration) {
+        when (option.optionName) {
+            "enabled" -> configuration.put(ENABLED_KEY, value.toBooleanStrict())
+            else -> error("Unknown mutakt option: ${option.optionName}")
+        }
+    }
+}

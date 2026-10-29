@@ -1,0 +1,22 @@
+package dev.mutakt.compiler
+
+import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
+import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
+import org.jetbrains.kotlin.config.CompilerConfiguration
+
+/**
+ * 컴파일러 플러그인의 진입점. 컴파일러가 `META-INF/services`에서 찾아 만듦.
+ *
+ * `enabled=true`일 때만 IR 확장을 등록함. 등록하지 않으면 플러그인을 걸어도 컴파일 결과가 그대로임.
+ */
+class MutaktCompilerPluginRegistrar : CompilerPluginRegistrar() {
+    override val pluginId = PLUGIN_ID
+
+    // K2(새 컴파일러 프런트엔드)에서 돌 수 있다고 알림. false면 K2 컴파일러가 이 플러그인을 거부함.
+    override val supportsK2 = true
+
+    override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
+        if (configuration.get(ENABLED_KEY) != true) return
+        IrGenerationExtension.registerExtension(MutaktIrGenerationExtension())
+    }
+}
