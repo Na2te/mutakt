@@ -5,6 +5,9 @@ plugins {
 
 dependencies {
     compileOnly(libs.kotlin.gradle.plugin.api)
+    // 증분 컴파일 끄기(AbstractKotlinCompile.incremental)가 공개 API에 없어 본체에 의존함. Kotlin 버전을 하나로
+    // 고정하고 있어(checkKotlinVersion) 호환 범위는 늘지 않음.
+    compileOnly(libs.kotlin.gradle.plugin)
 
     testImplementation(libs.kotlin.gradle.plugin.api)
 
