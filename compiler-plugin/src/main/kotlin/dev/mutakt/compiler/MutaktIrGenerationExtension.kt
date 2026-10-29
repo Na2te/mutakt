@@ -4,6 +4,7 @@ import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.visitors.transformChildrenVoid
+import java.io.File
 
 /**
  * 모듈 하나의 IR이 만들어진 직후 불려 변이체를 넣는 자리.
@@ -11,9 +12,11 @@ import org.jetbrains.kotlin.ir.visitors.transformChildrenVoid
  * IR은 컴파일러가 소스를 바이트코드로 바꾸기 전의 중간 트리임. 이 시점에는 아직 사용자가 쓴 코드만 있고
  * 널 검사·코루틴 상태 기계 같은 컴파일러 생성 코드가 붙기 전이라, 쓸모없는 변이체가 생기지 않음.
  */
-class MutaktIrGenerationExtension : IrGenerationExtension {
+class MutaktIrGenerationExtension(private val catalog: File?) : IrGenerationExtension {
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
         val operators = listOf(NegateComparison, ConditionalBoundary, NegateEquality)
-        moduleFragment.transformChildrenVoid(MutationTransformer(pluginContext, operators))
+        val transformer = MutationTransformer(pluginContext, operators)
+        moduleFragment.transformChildrenVoid(transformer)
+        catalog?.let { MutantCatalog.write(it, transformer.mutants) }
     }
 }

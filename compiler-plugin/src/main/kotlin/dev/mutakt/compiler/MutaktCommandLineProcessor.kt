@@ -11,6 +11,7 @@ const val PLUGIN_ID = "dev.mutakt"
 
 /** `enabled` 옵션 값. `true`일 때만 변이체를 넣음. */
 val ENABLED_KEY = CompilerConfigurationKey<Boolean>("mutakt enabled")
+val CATALOG_KEY = CompilerConfigurationKey<String>("mutakt catalog path")
 
 /**
  * 컴파일러 명령줄의 플러그인 옵션을 읽어 [CompilerConfiguration]에 옮김.
@@ -23,11 +24,13 @@ class MutaktCommandLineProcessor : CommandLineProcessor {
 
     override val pluginOptions = listOf(
         CliOption("enabled", "true|false", "Insert mutants into the compiled code", required = false),
+        CliOption("catalog", "<path>", "File that lists every inserted mutant", required = false),
     )
 
     override fun processOption(option: AbstractCliOption, value: String, configuration: CompilerConfiguration) {
         when (option.optionName) {
             "enabled" -> configuration.put(ENABLED_KEY, value.toBooleanStrict())
+            "catalog" -> configuration.put(CATALOG_KEY, value)
             else -> error("Unknown mutakt option: ${option.optionName}")
         }
     }

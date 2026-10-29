@@ -3,6 +3,7 @@ package dev.mutakt.compiler
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import java.io.File
 
 /**
  * 컴파일러 플러그인의 진입점. 컴파일러가 `META-INF/services`에서 찾아 만듦.
@@ -17,6 +18,6 @@ class MutaktCompilerPluginRegistrar : CompilerPluginRegistrar() {
 
     override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
         if (configuration.get(ENABLED_KEY) != true) return
-        IrGenerationExtension.registerExtension(MutaktIrGenerationExtension())
+        IrGenerationExtension.registerExtension(MutaktIrGenerationExtension(configuration.get(CATALOG_KEY)?.let(::File)))
     }
 }
