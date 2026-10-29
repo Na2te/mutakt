@@ -145,6 +145,7 @@ class MutateTaskTest {
         val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
 
         assertFalse("no mutation points found" in output, output)
+        assertTrue("System.exit" in output, output)
     }
 
     @Test

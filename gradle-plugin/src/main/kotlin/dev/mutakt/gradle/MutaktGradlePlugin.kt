@@ -5,6 +5,8 @@ import org.gradle.api.Project
 import org.gradle.api.artifacts.Configuration
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.SourceSetContainer
+import org.gradle.jvm.toolchain.JavaLanguageVersion
+import org.gradle.jvm.toolchain.JavaToolchainService
 import org.jetbrains.kotlin.gradle.plugin.KotlinBasePlugin
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
@@ -82,8 +84,8 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         project.dependencies.add(runner.name, "$GROUP:mutakt-runner:$VERSION")
         val test = project.extensions.getByType(SourceSetContainer::class.java).getByName("test")
         val testRuntime = project.configurations.getByName(test.runtimeClasspathConfigurationName)
-        // 겹치는 의존성(kotlin-stdlib·JUnit Platform 등)은 러너 쪽 클래스로더가 먼저 찾아 그쪽 것이 쓰임.
-        // 사용자 테스트가 기대한 버전과 같아야 하므로 같은 버전으로 맞춤.
+        // 테스트 JVM에서는 러너와 사용자 테스트가 한 클래스패스에 놓이므로 겹치는 의존성(kotlin-stdlib·JUnit Platform 등)은
+        // 같은 버전으로 맞춤.
         runner.shouldResolveConsistentlyWith(testRuntime)
         runner.withDependencies { dependencies ->
             dependencies.add(project.dependencies.create("org.junit.platform:junit-platform-launcher:${junitPlatformVersion(testRuntime)}"))
@@ -95,6 +97,9 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.runnerClasspath.from(runner)
             task.testClasspath.from(test.runtimeClasspath)
             task.testClassesDirs.from(test.output.classesDirs)
+            // Gradle을 돌리는 JDK.
+            val toolchains = project.extensions.getByType(JavaToolchainService::class.java)
+            task.javaLauncher.convention(toolchains.launcherFor { it.languageVersion.set(JavaLanguageVersion.current()) })
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
             task.report.set(project.layout.buildDirectory.file("mutakt/report.tsv"))

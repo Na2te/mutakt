@@ -33,8 +33,7 @@
 2. **테스트 반복** (`gradle-plugin` → `runner`)
    `mutate` 태스크가 별도 JVM에서 러너를 띄움. 러너는
    - 변이체 없이 한 번 돌려 테스트가 통과하는지와 걸린 시간을 확인하고
-   - 변이체마다 `activeMutant`를 바꾸고 같은 테스트를 다시 돌려 판정을 결과 파일에 한 줄씩 적음
-   - 실행마다 사용자 코드와 테스트를 새 클래스로더로 다시 읽음
+   - 변이체마다 테스트 JVM을 새로 띄워(`-Dmutakt.mutant=<번호>`) 같은 테스트를 돌리고 판정을 결과 파일에 한 줄씩 적음
 
 3. **요약** (`gradle-plugin`)
    결과 파일을 읽어 점수와 놓친 변이체의 위치를 출력함.
@@ -45,8 +44,7 @@
 |---|---|
 | 바이트코드가 아니라 IR에서 변이 | 기존 도구(PIT)는 바이트코드를 바꿔서, Kotlin 컴파일러가 만든 널 검사·data class 멤버·코루틴 코드까지 변이함. 그런 변이체는 테스트로 잡을 수 없어 결과를 흐림. IR 단계에는 아직 사용자가 쓴 코드만 있음 |
 | 모든 변이체를 한 번에 컴파일 (mutant schemata) | 변이체마다 다시 컴파일하면 너무 느림. 한 번 컴파일하고 실행 중에 스위치만 바꿈. 같은 APK로 기기 테스트도 돌릴 수 있게 됨 |
-| 러너를 별도 JVM으로 | 무한 루프에 빠진 변이체의 스레드는 멈출 수 없음. JVM을 버리고 새로 띄워 이어 감 |
-| 실행마다 새 클래스로더 | 한 번 계산된 `lazy`·static 값이 다음 실행에 남으면, 변이체를 켜도 테스트가 바뀐 동작을 못 봄. 클래스로더만 새로 만들면 JVM을 새로 띄우는 것보다 빠름. 시스템 프로퍼티·파일처럼 JVM 전체에 걸린 상태는 격리하지 못함 |
+| 테스트 실행마다 새 JVM | 한 번 계산된 `lazy`·static 값, JDBC 드라이버 등록처럼 JVM에 남는 상태가 다음 실행에 이어지면 판정이 틀림. 클래스로더만 새로 만드는 방식은 JVM을 나눠 쓰다 `kotlin-reflect`·JDBC를 깨뜨렸음. 끝나지 않는 변이체는 그 JVM만 끝내면 됨. 대신 실행마다 JVM을 띄우는 시간(약 1초)이 듦 |
 | `-Pmutakt=true`일 때만 변이 | 평소 빌드와 배포 산출물에 변이체가 섞이지 않게 함 |
 
 ## 모듈
@@ -55,7 +53,7 @@
 |---|---|---|
 | `runtime` | 변이체 스위치(`activeMutant`, `isMutantActive`). 사용자 앱에 함께 들어감 | `MutantSwitch.kt` |
 | `compiler-plugin` | IR을 돌며 변이체를 넣고 목록 파일을 씀 | `MutationTransformer.kt` → `ComparisonOperator.kt` |
-| `runner` | 변이체마다 테스트를 돌려 판정 | `MutationRunner.kt` |
+| `runner` | 변이체마다 테스트 JVM을 띄워 판정 | `MutationRunner.kt` → `ForkedTests.kt` |
 | `gradle-plugin` | 위 셋을 사용자 빌드에 연결하고 `mutate` 태스크를 제공 | `MutaktGradlePlugin.kt` → `MutateTask.kt` |
 
 ## 파일 두 개
