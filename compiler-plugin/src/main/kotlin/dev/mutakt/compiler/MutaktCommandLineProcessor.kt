@@ -11,6 +11,7 @@ const val PLUGIN_ID = "dev.mutakt"
 
 /** `enabled` 옵션 값. `true`일 때만 변이체를 넣음. */
 val ENABLED_KEY = CompilerConfigurationKey<Boolean>("mutakt enabled")
+/** `catalog` 옵션 값. 변이체 목록을 쓸 파일 경로이고, 없으면 목록을 쓰지 않음. */
 val CATALOG_KEY = CompilerConfigurationKey<String>("mutakt catalog path")
 
 /**

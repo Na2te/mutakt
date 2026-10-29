@@ -11,6 +11,8 @@ import java.io.File
  *
  * IR은 컴파일러가 소스를 바이트코드로 바꾸기 전의 중간 트리임. 이 시점에는 아직 사용자가 쓴 코드만 있고
  * 널 검사·코루틴 상태 기계 같은 컴파일러 생성 코드가 붙기 전이라, 쓸모없는 변이체가 생기지 않음.
+ *
+ * @param catalog 변이체 목록을 쓸 파일. `null`이면 쓰지 않음.
  */
 class MutaktIrGenerationExtension(private val catalog: File?) : IrGenerationExtension {
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
