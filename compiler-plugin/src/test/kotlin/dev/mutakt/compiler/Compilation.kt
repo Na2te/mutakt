@@ -8,7 +8,12 @@ import java.io.PrintStream
 import java.net.URLClassLoader
 import java.nio.file.Files
 
-/** Compiles [source] with the mutakt plugin loaded from the test classpath. */
+/**
+ * [source]를 mutakt 플러그인을 건 Kotlin 컴파일러로 컴파일하고, 결과 클래스를 읽는 클래스로더를 돌려줌.
+ *
+ * 플러그인은 jar가 아니라 테스트 클래스패스에 있는 `compiler-plugin`의 `main` 출력 디렉터리에서 읽음.
+ * 클래스로더의 부모가 테스트 클래스로더라서, 테스트가 바꾼 `activeMutant`를 컴파일된 코드도 그대로 봄.
+ */
 fun compile(source: String): ClassLoader {
     val work = Files.createTempDirectory("mutakt").toFile()
     val src = File(work, "Source.kt").apply { writeText(source) }
@@ -21,6 +26,7 @@ fun compile(source: String): ClassLoader {
         PrintStream(log),
         src.path,
         "-d", out.path,
+        // 표준 라이브러리는 테스트 클래스패스에 이미 있어서 컴파일러가 따로 찾지 않게 함.
         "-no-stdlib", "-no-reflect",
         "-classpath", classpath.joinToString(File.pathSeparator),
         "-Xplugin=${pluginDirs.joinToString(",")}",
@@ -30,6 +36,6 @@ fun compile(source: String): ClassLoader {
     return URLClassLoader(arrayOf(out.toURI().toURL()), Thread.currentThread().contextClassLoader)
 }
 
-/** Calls the top-level function [name] declared in `Source.kt`. */
+/** `Source.kt`의 최상위 함수 [name]을 부름. 최상위 함수는 `SourceKt` 클래스의 static 메서드로 컴파일됨. */
 fun ClassLoader.call(name: String, vararg args: Any?): Any? =
     loadClass("SourceKt").methods.single { it.name == name }.invoke(null, *args)

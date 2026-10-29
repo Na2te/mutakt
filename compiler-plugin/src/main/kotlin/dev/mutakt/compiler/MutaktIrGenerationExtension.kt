@@ -4,8 +4,14 @@ import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 
+/**
+ * 모듈 하나의 IR이 만들어진 직후 불려 변이체를 넣는 자리.
+ *
+ * IR은 컴파일러가 소스를 바이트코드로 바꾸기 전의 중간 트리임. 이 시점에는 아직 사용자가 쓴 코드만 있고
+ * 널 검사·코루틴 상태 기계 같은 컴파일러 생성 코드가 붙기 전이라, 쓸모없는 변이체가 생기지 않음.
+ */
 class MutaktIrGenerationExtension : IrGenerationExtension {
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
-        // Mutation operators are added in follow-up changes.
+        // 변이 연산자는 뒤따르는 PR에서 넣음.
     }
 }
