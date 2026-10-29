@@ -9,11 +9,12 @@ import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
 import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
 import java.util.Properties
 
-/** 이 플러그인의 버전. 런타임·컴파일러 플러그인도 같은 버전을 받아 씀. 값은 빌드가 `mutakt.properties`에 넣어 줌. */
-private val VERSION = Properties().run {
+/** 빌드가 `mutakt.properties`에 넣어 준 이 플러그인의 그룹·버전. 런타임·러너·컴파일러 플러그인도 같은 좌표로 받음. */
+private val COORDINATES = Properties().apply {
     MutaktGradlePlugin::class.java.getResourceAsStream("/mutakt.properties")!!.use(::load)
-    getProperty("version")
 }
+private val GROUP = COORDINATES.getProperty("group")
+private val VERSION = COORDINATES.getProperty("version")
 
 /**
  * `-Pmutakt=true`로 빌드했는지 여부.
@@ -39,7 +40,7 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         target.plugins.withId("org.jetbrains.kotlin.jvm") {
             // 변이를 넣은 코드가 `isMutantActive`를 부르므로 런타임이 필요함.
             if (target.mutantsEnabled) {
-                target.dependencies.add("implementation", "dev.mutakt:mutakt-runtime:$VERSION")
+                target.dependencies.add("implementation", "$GROUP:mutakt-runtime:$VERSION")
             }
             registerMutateTask(target)
         }
@@ -48,7 +49,7 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
     /** `mutate` 태스크를 등록함. 러너는 `mutaktRunner` 구성으로 받아 테스트 클래스패스에 덧붙임. */
     private fun registerMutateTask(project: Project) {
         val runner = project.configurations.create("mutaktRunner")
-        project.dependencies.add(runner.name, "dev.mutakt:mutakt-runner:$VERSION")
+        project.dependencies.add(runner.name, "$GROUP:mutakt-runner:$VERSION")
         val test = project.extensions.getByType(SourceSetContainer::class.java).getByName("test")
 
         project.tasks.register("mutate", MutateTask::class.java) { task ->
@@ -68,7 +69,7 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
 
     override fun getCompilerPluginId() = "dev.mutakt"
 
-    override fun getPluginArtifact() = SubpluginArtifact("dev.mutakt", "mutakt-compiler-plugin", VERSION)
+    override fun getPluginArtifact() = SubpluginArtifact(GROUP, "mutakt-compiler-plugin", VERSION)
 
     override fun applyToCompilation(kotlinCompilation: KotlinCompilation<*>): Provider<List<SubpluginOption>> {
         val project = kotlinCompilation.target.project

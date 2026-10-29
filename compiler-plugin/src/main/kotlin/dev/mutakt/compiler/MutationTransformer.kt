@@ -59,7 +59,7 @@ class MutationTransformer(
         file = declaration
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구).
         isMutantActive = context.finderForSource(declaration).findFunctions(IS_MUTANT_ACTIVE).singleOrNull()
-            ?: error("mutakt: dev.mutakt:runtime must be on the compile classpath")
+            ?: error("mutakt: mutakt-runtime must be on the compile classpath")
         return super.visitFile(declaration)
     }
 

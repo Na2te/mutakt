@@ -17,7 +17,7 @@ dependencies {
 
 gradlePlugin {
     plugins.create("mutakt") {
-        id = "dev.mutakt"
+        id = "io.github.na2te.mutakt"
         implementationClass = "dev.mutakt.gradle.MutaktGradlePlugin"
     }
 }
@@ -28,11 +28,11 @@ val testKotlinPlugin = configurations.create("testKotlinPlugin")
 dependencies { testKotlinPlugin(libs.kotlin.gradle.plugin) }
 tasks.pluginUnderTestMetadata { pluginClasspath.from(testKotlinPlugin) }
 
-// 플러그인이 런타임·컴파일러 플러그인의 버전을 알 수 있게 mutakt.properties에 버전을 넣음.
+// 플러그인이 런타임·러너·컴파일러 플러그인의 좌표를 알 수 있게 mutakt.properties에 그룹·버전을 넣음.
 tasks.processResources {
-    val version = project.version.toString()
-    inputs.property("version", version)
-    filesMatching("mutakt.properties") { expand("version" to version) }
+    val coordinates = mapOf("group" to project.group.toString(), "version" to project.version.toString())
+    inputs.properties(coordinates)
+    filesMatching("mutakt.properties") { expand(coordinates) }
 }
 
 tasks.test {

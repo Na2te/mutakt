@@ -26,7 +26,7 @@ work; Android (unit and on-device tests) is next.
 ```kotlin
 plugins {
     kotlin("jvm") version "2.4.21"
-    id("dev.mutakt")
+    id("io.github.na2te.mutakt")
 }
 ```
 

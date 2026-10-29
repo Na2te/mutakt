@@ -21,7 +21,7 @@ class SampleProject(val dir: File) {
             """
             plugins {
                 kotlin("jvm")
-                id("dev.mutakt")
+                id("io.github.na2te.mutakt")
             }
             dependencies {
                 testImplementation(kotlin("test"))
