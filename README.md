@@ -52,6 +52,8 @@ The full report is written to `build/mutakt/report.tsv`.
 
 ## Modules
 
+How the pieces fit together (Korean): [docs/ARCHITECTURE.ko.md](docs/ARCHITECTURE.ko.md)
+
 | Module | Purpose |
 |---|---|
 | `runtime` | The switch instrumented code reads at each mutation point |
