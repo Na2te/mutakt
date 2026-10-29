@@ -3,7 +3,7 @@ package dev.mutakt.gradle
 import org.gradle.testkit.runner.GradleRunner
 import java.io.File
 
-/** A throwaway Kotlin/JVM build that applies mutakt and resolves it from the in-build repository. */
+/** 테스트용 Kotlin/JVM 프로젝트. mutakt를 적용하고 빌드 안 저장소에서 산출물을 받음. */
 class SampleProject(val dir: File) {
     init {
         val repo = System.getProperty("mutakt.repo").replace('\\', '/')

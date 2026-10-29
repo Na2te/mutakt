@@ -22,12 +22,13 @@ gradlePlugin {
     }
 }
 
-// TestKit loads the plugin under test in its own class loader; the Kotlin plugin has to
-// live there too, or the sample's Kotlin plugin and ours see different API classes.
+// TestKit은 테스트 대상 플러그인을 따로 클래스로더에 올림. Kotlin Gradle 플러그인도 같은 클래스로더에 넣어야
+// 샘플 프로젝트의 Kotlin 플러그인과 이 플러그인이 같은 API 클래스를 봄. 아니면 클래스가 서로 달라 적용이 실패함.
 val testKotlinPlugin = configurations.create("testKotlinPlugin")
 dependencies { testKotlinPlugin(libs.kotlin.gradle.plugin) }
 tasks.pluginUnderTestMetadata { pluginClasspath.from(testKotlinPlugin) }
 
+// 플러그인이 런타임·컴파일러 플러그인의 버전을 알 수 있게 mutakt.properties에 버전을 넣음.
 tasks.processResources {
     val version = project.version.toString()
     inputs.property("version", version)
@@ -36,6 +37,7 @@ tasks.processResources {
 
 tasks.test {
     useJUnitPlatform()
+    // 테스트의 샘플 프로젝트가 빌드 안 저장소에서 mutakt 산출물을 받으므로 먼저 publish함.
     listOf(":runtime", ":compiler-plugin", ":runner").forEach { dependsOn("$it:publishAllPublicationsToLocalRepository") }
     systemProperty("mutakt.repo", rootProject.layout.buildDirectory.dir("repo").get().asFile.path)
 }

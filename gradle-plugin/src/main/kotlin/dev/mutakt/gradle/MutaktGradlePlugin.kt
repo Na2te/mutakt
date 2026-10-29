@@ -8,28 +8,42 @@ import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
 import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
 import java.util.Properties
 
+/** 이 플러그인의 버전. 런타임·컴파일러 플러그인도 같은 버전을 받아 씀. 값은 빌드가 `mutakt.properties`에 넣어 줌. */
 private val VERSION = Properties().run {
     MutaktGradlePlugin::class.java.getResourceAsStream("/mutakt.properties")!!.use(::load)
     getProperty("version")
 }
 
-/** Mutants are compiled in only when the build runs with `-Pmutakt=true`; normal builds stay untouched. */
+/**
+ * `-Pmutakt=true`로 빌드했는지 여부.
+ *
+ * 이 값이 `true`일 때만 변이체를 넣어 컴파일함. 평소 빌드와 배포 산출물에 변이체가 섞이지 않게 하려는 것임.
+ */
 private val Project.mutantsEnabled: Boolean
     get() = providers.gradleProperty("mutakt").orNull == "true"
 
+/** 변이체 목록이 들어가는 디렉터리. */
 internal fun Project.catalogDir() = layout.buildDirectory.dir("mutakt/catalog")
 
 internal fun Project.catalogFile() = catalogDir().map { it.file("mutants.tsv") }
 
+/**
+ * mutakt Gradle 플러그인.
+ *
+ * Kotlin Gradle 플러그인이 제공하는 [KotlinCompilerPluginSupportPlugin]을 구현해, Kotlin 컴파일 태스크에
+ * 컴파일러 플러그인 jar와 옵션을 넘김. 지금은 Kotlin/JVM 모듈의 `main` 소스만 변이함.
+ */
 class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
     override fun apply(target: Project) {
         target.plugins.withId("org.jetbrains.kotlin.jvm") {
+            // 변이를 넣은 코드가 `isMutantActive`를 부르므로 런타임이 필요함.
             if (target.mutantsEnabled) {
                 target.dependencies.add("implementation", "dev.mutakt:mutakt-runtime:$VERSION")
             }
         }
     }
 
+    /** 컴파일마다 불림. `test` 소스는 변이하지 않음. */
     override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean =
         kotlinCompilation.name == "main" && kotlinCompilation.target.project.mutantsEnabled
 
@@ -39,8 +53,9 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
 
     override fun applyToCompilation(kotlinCompilation: KotlinCompilation<*>): Provider<List<SubpluginOption>> {
         val project = kotlinCompilation.target.project
-        // Declared as an output so a build-cache hit restores the catalog along with the classes.
-        // A directory, not the file: Kotlin compile tasks recreate every output as a directory.
+        // 목록을 컴파일 태스크의 출력으로 선언함. 그래야 빌드 캐시에서 클래스를 꺼낼 때 목록도 함께 복원됨.
+        // 파일이 아니라 디렉터리로 선언함. Kotlin 컴파일 태스크는 비증분 빌드 때 출력을 모두 지우고 디렉터리로 다시
+        // 만들어서, 파일로 선언하면 그 경로에 빈 디렉터리가 생겨 컴파일러가 목록을 쓰지 못함.
         kotlinCompilation.compileTaskProvider.configure { it.outputs.dir(project.catalogDir()) }
         return project.catalogFile().map {
             listOf(SubpluginOption("enabled", "true"), SubpluginOption("catalog", it.asFile.path))
