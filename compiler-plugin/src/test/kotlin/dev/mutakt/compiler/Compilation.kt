@@ -13,8 +13,10 @@ import java.nio.file.Files
  *
  * 플러그인은 jar가 아니라 테스트 클래스패스에 있는 `compiler-plugin`의 `main` 출력 디렉터리에서 읽음.
  * 클래스로더의 부모가 테스트 클래스로더라서, 테스트가 바꾼 `activeMutant`를 컴파일된 코드도 그대로 봄.
+ *
+ * @param catalog 주면 이 파일에 변이체 목록을 씀.
  */
-fun compile(source: String): ClassLoader {
+fun compile(source: String, catalog: File? = null): ClassLoader {
     val work = Files.createTempDirectory("mutakt").toFile()
     val src = File(work, "Source.kt").apply { writeText(source) }
     val out = File(work, "out")
@@ -31,6 +33,7 @@ fun compile(source: String): ClassLoader {
         "-classpath", classpath.joinToString(File.pathSeparator),
         "-Xplugin=${pluginDirs.joinToString(",")}",
         "-P", "plugin:$PLUGIN_ID:enabled=true",
+        *catalog?.let { arrayOf("-P", "plugin:$PLUGIN_ID:catalog=${it.path}") }.orEmpty(),
     )
     check(exit == ExitCode.OK) { "Compilation failed:\n$log" }
     return URLClassLoader(arrayOf(out.toURI().toURL()), Thread.currentThread().contextClassLoader)

@@ -47,12 +47,16 @@ class MutationTransformer(
     private val operators: List<MutationOperator>,
 ) : IrElementTransformerVoid() {
     private var nextId = 0
+    private lateinit var file: IrFile
     private lateinit var isMutantActive: IrSimpleFunctionSymbol
+    /** 지금까지 넣은 변이체. 변환이 끝나면 목록 파일로 씀. */
+    val mutants = mutableListOf<Mutant>()
 
     // 지금 방문 중인 함수. 람다 안이면 람다가 맨 위임. 새로 만든 식의 소속 함수로 씀.
     private val functions = ArrayDeque<IrFunction>()
 
     override fun visitFile(declaration: IrFile): IrFile {
+        file = declaration
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구).
         isMutantActive = context.finderForSource(declaration).findFunctions(IS_MUTANT_ACTIVE).singleOrNull()
             ?: error("mutakt: dev.mutakt:runtime must be on the compile classpath")
@@ -82,6 +86,9 @@ class MutationTransformer(
         // 연산자 여럿이 같은 호출을 바꾸면 `if`가 겹겹이 쌓임. 바깥 `if`일수록 나중 연산자이고 id가 큼.
         return operators.fold<MutationOperator, IrExpression>(expression) { current, operator ->
             val mutated = with(operator) { builder.mutate(expression, copy) } ?: return@fold current
+            // getLineNumber는 0부터 셈.
+            val line = file.fileEntry.getLineNumber(expression.startOffset) + 1
+            mutants += Mutant(nextId, operator.toString(), file.fileEntry.name, line)
             builder.irIfThenElse(
                 expression.type,
                 builder.irCall(isMutantActive).apply { arguments[0] = builder.irInt(nextId++) },
