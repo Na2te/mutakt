@@ -11,7 +11,7 @@ class MutateTaskTest {
     fun `reports which mutants the tests kill`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
-        // Never checks the edge at 18, so the boundary mutant survives.
+        // 경계값 18을 확인하지 않아 경계 변이체가 살아남음.
         sample.source(
             "src/test/kotlin/AgeTest.kt",
             """

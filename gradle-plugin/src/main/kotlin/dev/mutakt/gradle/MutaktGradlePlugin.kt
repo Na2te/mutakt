@@ -45,6 +45,7 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         }
     }
 
+    /** `mutate` 태스크를 등록함. 러너는 `mutaktRunner` 구성으로 받아 테스트 클래스패스에 덧붙임. */
     private fun registerMutateTask(project: Project) {
         val runner = project.configurations.create("mutaktRunner")
         project.dependencies.add(runner.name, "dev.mutakt:mutakt-runner:$VERSION")
@@ -55,7 +56,7 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.description = "Runs the tests against every mutant (needs -Pmutakt=true)"
             task.classpath.from(test.runtimeClasspath, runner)
             task.testClassesDirs.from(test.output.classesDirs)
-            // Left unset without -Pmutakt=true; the task then fails with a hint instead of testing unmutated code.
+            // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
             task.report.set(project.layout.buildDirectory.file("mutakt/report.tsv"))
         }

@@ -17,11 +17,18 @@ import org.gradle.work.DisableCachingByDefault
 import java.io.File
 import javax.inject.Inject
 
-/** Exit code of the runner asking for a fresh JVM after a mutant timed out. */
+/** 러너의 `EXIT_RESTART`와 같은 값. 시간 초과 뒤 JVM을 새로 띄워 이어 달라는 뜻임. */
 private const val EXIT_RESTART = 3
 
+/**
+ * `mutate` 태스크. 변이를 넣어 컴파일한 코드에 러너를 돌리고 결과를 요약해 출력함.
+ *
+ * 러너는 Gradle과 다른 JVM에서 돎. 끝나지 않는 변이체 때문에 JVM을 버려야 할 때 Gradle까지 멈추지 않게
+ * 하려는 것임. 러너가 [EXIT_RESTART]로 끝나면 새 JVM으로 다시 띄워 남은 변이체를 이어 감.
+ */
 @DisableCachingByDefault(because = "Runs the whole test suite once per mutant; caching the report is rarely a win")
 abstract class MutateTask @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
+    /** 테스트 런타임 클래스패스와 러너. 러너 JVM의 클래스패스가 됨. */
     @get:Classpath
     abstract val classpath: ConfigurableFileCollection
 
@@ -29,6 +36,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val testClassesDirs: ConfigurableFileCollection
 
+    /** 변이체 목록 파일. `-Pmutakt=true`가 없으면 비어 있고, 그때 태스크는 안내와 함께 실패함. */
     @get:Optional
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
@@ -40,6 +48,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @TaskAction
     fun mutate() {
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
+        // 이전 실행의 결과가 남아 있으면 러너가 이어 하기로 알고 건너뛰므로 먼저 지움.
         val reportFile = report.get().asFile.apply { delete() }
         do {
             val result = exec.javaexec {
@@ -60,7 +69,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     }
 
     private fun summarize(reportFile: File) {
-        // id, operator, file, line, status — written by dev.mutakt.runner.MutationReport.
+        // 결과 파일의 열은 id·연산자·파일·줄·판정 순임(러너의 MutationReport 형식).
+        // 시간 초과도 잡은 것으로 셈.
         val rows = reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') }
         val survivors = rows.filter { it[4] == "SURVIVED" }
         val score = if (rows.isEmpty()) 100 else (rows.size - survivors.size) * 100 / rows.size
