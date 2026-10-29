@@ -40,9 +40,14 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val testClassesDirs: ConfigurableFileCollection
 
-    /** 변이체 목록 파일. `-Pmutakt=true`가 없으면 비어 있고, 그때 태스크는 안내와 함께 실패함. */
+    /**
+     * 변이체 목록 파일. `-Pmutakt=true`가 없으면 비어 있고, 그때 태스크는 안내와 함께 실패함.
+     *
+     * `main` 소스가 없는 모듈은 컴파일이 생략되어 파일이 없음. 없는 파일을 허용하려고 `@InputFile`이 아니라
+     * `@InputFiles`임.
+     */
     @get:Optional
-    @get:InputFile
+    @get:InputFiles
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val catalog: RegularFileProperty
 
@@ -52,6 +57,13 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @TaskAction
     fun mutate() {
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
+        // 목록 첫 줄은 머리글임(컴파일러 플러그인의 MutantCatalog 형식).
+        val catalogFile = catalog.get().asFile
+        val mutantCount = if (catalogFile.exists()) catalogFile.readLines().drop(1).count { it.isNotBlank() } else 0
+        if (mutantCount == 0) {
+            logger.lifecycle("mutakt: no mutation points found, nothing to test")
+            return
+        }
         // 이전 실행의 결과가 남아 있으면 러너가 이어 하기로 알고 건너뛰므로 먼저 지움.
         val reportFile = report.get().asFile.apply { delete() }
         val classpathFile = File(temporaryDir, "test-classpath.txt").apply { writeText(testClasspath.files.joinToString("\n")) }
@@ -71,16 +83,17 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 throw GradleException("mutakt runner failed with exit code ${result.exitValue}")
             }
         } while (result.exitValue == EXIT_RESTART)
-        summarize(reportFile)
+        summarize(reportFile, mutantCount)
     }
 
-    private fun summarize(reportFile: File) {
+    private fun summarize(reportFile: File, mutantCount: Int) {
         // 결과 파일의 열은 id·연산자·파일·줄·판정 순임(러너의 MutationReport 형식).
-        // 러너는 판정한 변이체가 있을 때만 결과 파일을 만듦. 없으면 변이 대상이 없는 모듈임.
         val rows = if (reportFile.exists()) reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
-        if (rows.isEmpty()) {
-            logger.lifecycle("mutakt: no mutation points found, nothing to test")
-            return
+        // 러너가 정상 종료 코드로 끝났는데 판정이 모자라면, 테스트가 System.exit으로 러너 JVM을 끝낸 경우 등임.
+        if (rows.size != mutantCount) {
+            throw GradleException(
+                "mutakt: the runner judged ${rows.size} of $mutantCount mutants and stopped; a test may have called System.exit",
+            )
         }
         // 시간 초과도 잡은 것으로 셈.
         val survivors = rows.filter { it[4] == "SURVIVED" }
