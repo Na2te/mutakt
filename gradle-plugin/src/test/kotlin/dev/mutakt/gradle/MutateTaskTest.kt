@@ -4,20 +4,23 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 
 class MutateTaskTest {
-    @Test
-    fun `reports which mutants the tests kill`(@TempDir dir: File) {
-        val sample = SampleProject(dir)
+    @ParameterizedTest
+    @ValueSource(strings = ["5.14.4", "6.1.3"])
+    fun `reports which mutants the tests kill`(junit: String, @TempDir dir: File) {
+        val sample = SampleProject(dir, junit)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         // 경계값 18을 확인하지 않아 경계 변이체가 살아남음.
         sample.source(
             "src/test/kotlin/AgeTest.kt",
             """
-            import kotlin.test.Test
-            import kotlin.test.assertTrue
-            import kotlin.test.assertFalse
+            import org.junit.jupiter.api.Assertions.assertFalse
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
 
             class AgeTest {
                 @Test fun adult() = assertTrue(isAdult(30))

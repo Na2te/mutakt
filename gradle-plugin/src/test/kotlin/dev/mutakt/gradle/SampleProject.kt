@@ -3,8 +3,12 @@ package dev.mutakt.gradle
 import org.gradle.testkit.runner.GradleRunner
 import java.io.File
 
-/** 테스트용 Kotlin/JVM 프로젝트. mutakt를 적용하고 빌드 안 저장소에서 산출물을 받음. */
-class SampleProject(val dir: File) {
+/**
+ * 테스트용 Kotlin/JVM 프로젝트. mutakt를 적용하고 빌드 안 저장소에서 산출물을 받음.
+ *
+ * @param junit 샘플이 쓰는 JUnit 버전. Launcher는 일부러 선언하지 않음(mutakt가 붙여야 함).
+ */
+class SampleProject(val dir: File, junit: String = "6.1.3") {
     init {
         val repo = System.getProperty("mutakt.repo").replace('\\', '/')
         File(dir, "settings.gradle.kts").writeText(
@@ -24,7 +28,8 @@ class SampleProject(val dir: File) {
                 id("io.github.na2te.mutakt")
             }
             dependencies {
-                testImplementation(kotlin("test"))
+                testImplementation(platform("org.junit:junit-bom:$junit"))
+                testImplementation("org.junit.jupiter:junit-jupiter")
             }
             tasks.test { useJUnitPlatform() }
             """.trimIndent(),

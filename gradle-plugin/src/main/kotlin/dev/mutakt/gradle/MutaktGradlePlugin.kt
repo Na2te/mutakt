@@ -1,6 +1,8 @@
 package dev.mutakt.gradle
 
+import org.gradle.api.GradleException
 import org.gradle.api.Project
+import org.gradle.api.artifacts.Configuration
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.SourceSetContainer
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
@@ -51,6 +53,12 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         val runner = project.configurations.create("mutaktRunner")
         project.dependencies.add(runner.name, "$GROUP:mutakt-runner:$VERSION")
         val test = project.extensions.getByType(SourceSetContainer::class.java).getByName("test")
+        val testRuntime = project.configurations.getByName(test.runtimeClasspathConfigurationName)
+        // 러너와 사용자 테스트가 한 클래스패스에 놓이므로 겹치는 의존성(kotlin-stdlib 등)은 같은 버전으로 맞춤.
+        runner.shouldResolveConsistentlyWith(testRuntime)
+        runner.withDependencies { dependencies ->
+            dependencies.add(project.dependencies.create("org.junit.platform:junit-platform-launcher:${junitPlatformVersion(testRuntime)}"))
+        }
 
         project.tasks.register("mutate", MutateTask::class.java) { task ->
             task.group = "verification"
@@ -62,6 +70,19 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.report.set(project.layout.buildDirectory.file("mutakt/report.tsv"))
         }
     }
+
+    /**
+     * 사용자 테스트 클래스패스에 있는 JUnit Platform 버전. JUnit 5면 1.x, JUnit 6이면 6.x임.
+     *
+     * Launcher를 이 버전으로 붙여야 사용자의 테스트 엔진을 띄울 수 있음. Gradle 9부터는 사용자가 Launcher를
+     * 직접 선언하지 않는 경우가 많아, 있는지가 아니라 엔진 버전을 봄.
+     */
+    private fun junitPlatformVersion(testRuntime: Configuration): String =
+        testRuntime.incoming.resolutionResult.allComponents
+            .mapNotNull { it.moduleVersion }
+            .firstOrNull { it.group == "org.junit.platform" && it.name == "junit-platform-engine" }
+            ?.version
+            ?: throw GradleException("mutakt: no JUnit Platform on the test runtime classpath; mutakt runs JUnit 5 or 6 tests")
 
     /** 컴파일마다 불림. `test` 소스는 변이하지 않음. */
     override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean =
