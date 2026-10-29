@@ -2,6 +2,7 @@ package dev.mutakt.gradle
 
 import org.gradle.api.Project
 import org.gradle.api.provider.Provider
+import org.gradle.api.tasks.SourceSetContainer
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
 import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
@@ -40,6 +41,23 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             if (target.mutantsEnabled) {
                 target.dependencies.add("implementation", "dev.mutakt:mutakt-runtime:$VERSION")
             }
+            registerMutateTask(target)
+        }
+    }
+
+    private fun registerMutateTask(project: Project) {
+        val runner = project.configurations.create("mutaktRunner")
+        project.dependencies.add(runner.name, "dev.mutakt:mutakt-runner:$VERSION")
+        val test = project.extensions.getByType(SourceSetContainer::class.java).getByName("test")
+
+        project.tasks.register("mutate", MutateTask::class.java) { task ->
+            task.group = "verification"
+            task.description = "Runs the tests against every mutant (needs -Pmutakt=true)"
+            task.classpath.from(test.runtimeClasspath, runner)
+            task.testClassesDirs.from(test.output.classesDirs)
+            // Left unset without -Pmutakt=true; the task then fails with a hint instead of testing unmutated code.
+            if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
+            task.report.set(project.layout.buildDirectory.file("mutakt/report.tsv"))
         }
     }
 
