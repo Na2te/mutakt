@@ -15,3 +15,4 @@ dependencyResolutionManagement {
 
 include(":runtime")
 include(":compiler-plugin")
+include(":runner")
