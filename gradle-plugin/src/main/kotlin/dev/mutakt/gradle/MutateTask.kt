@@ -76,10 +76,15 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
 
     private fun summarize(reportFile: File) {
         // 결과 파일의 열은 id·연산자·파일·줄·판정 순임(러너의 MutationReport 형식).
+        // 러너는 판정한 변이체가 있을 때만 결과 파일을 만듦. 없으면 변이 대상이 없는 모듈임.
+        val rows = if (reportFile.exists()) reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
+        if (rows.isEmpty()) {
+            logger.lifecycle("mutakt: no mutation points found, nothing to test")
+            return
+        }
         // 시간 초과도 잡은 것으로 셈.
-        val rows = reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') }
         val survivors = rows.filter { it[4] == "SURVIVED" }
-        val score = if (rows.isEmpty()) 100 else (rows.size - survivors.size) * 100 / rows.size
+        val score = (rows.size - survivors.size) * 100 / rows.size
         logger.lifecycle("mutakt: ${rows.size} mutants, ${survivors.size} survived, score $score%")
         survivors.forEach { logger.lifecycle("  survived  ${File(it[2]).name}:${it[3]}  ${it[1]}") }
         logger.lifecycle("mutakt: report at ${reportFile.toURI()}")

@@ -3,6 +3,7 @@ package dev.mutakt.runner
 import dev.mutakt.compiler.Mutant
 import dev.mutakt.runtime.activeMutant
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
@@ -49,5 +50,17 @@ class MutationRunnerTest {
         val error = assertThrows<IllegalStateException> { skippedOnly.run(mutants, File(dir, "report.tsv")) }
 
         assertTrue("no test passed" in error.message!!, error.message)
+    }
+
+    @Test
+    fun `no mutants means no test run and no report`(@TempDir dir: File) {
+        var runs = 0
+        val report = File(dir, "report.tsv")
+
+        val exit = MutationRunner(runTests = { runs++; passing }).run(emptyList(), report)
+
+        assertEquals(0, exit)
+        assertEquals(0, runs)
+        assertFalse(report.exists())
     }
 }

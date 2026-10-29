@@ -31,6 +31,9 @@ class MutationRunner(
     /** 남은 변이체를 다 돌리면 0, 시간 초과로 멈추면 [EXIT_RESTART]. */
     fun run(mutants: List<Mutant>, report: File): Int {
         val done = MutationReport.read(report).mapTo(HashSet()) { it.id }
+        val pending = mutants.filter { it.id !in done }
+        // 변이 대상이 없는 모듈이거나, 마지막 변이체가 시간 초과로 끝나 다시 불린 경우임.
+        if (pending.isEmpty()) return 0
 
         // 변이체 없이 한 번 돌려 통과하는지 보고, 걸린 시간으로 시간 제한을 정함.
         // 여기서 실패하는 테스트는 모든 변이체를 잡은 것처럼 보이게 만들어 결과가 무의미해짐. 성공한 테스트가 없으면
@@ -47,7 +50,7 @@ class MutationRunner(
         // 테스트를 다른 스레드에서 돌려야 시간 제한을 걸 수 있음. 데몬 스레드라 멈춘 스레드가 JVM 종료를 막지 않음.
         val executor = Executors.newSingleThreadExecutor { Thread(it).apply { isDaemon = true } }
         try {
-            for (mutant in mutants.filter { it.id !in done }) {
+            for (mutant in pending) {
                 activeMutant = mutant.id
                 val status = try {
                     // 변이체 때문에 테스트가 건너뛰어지기만 하면 실패가 아니므로 놓친 것으로 셈.

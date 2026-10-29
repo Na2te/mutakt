@@ -86,6 +86,27 @@ class MutateTaskTest {
     }
 
     @Test
+    fun `a module without mutation points finishes normally`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Add.kt", "fun add(a: Int, b: Int) = a + b")
+        sample.source(
+            "src/test/kotlin/AddTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+
+            class AddTest {
+                @Test fun add() = assertEquals(3, add(1, 2))
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        assertTrue("no mutation points found" in output, output)
+    }
+
+    @Test
     fun `refuses to run on code compiled without mutants`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
