@@ -40,6 +40,16 @@ class ComparisonOperatorTest {
     }
 
     @Test
+    fun `ids start at the id base`() {
+        val base = 7L shl 32
+        val loader = compile("fun isAdult(age: Int) = age >= 18", idBase = base)
+        activeMutant = 0
+        assertEquals(true, loader.call("isAdult", 20))
+        activeMutant = base
+        assertEquals(false, loader.call("isAdult", 20))
+    }
+
+    @Test
     fun `boundary mutant moves the edge by one`() {
         val loader = compile("fun isAdult(age: Int) = age >= 18")
         assertEquals(true, loader.call("isAdult", 18))

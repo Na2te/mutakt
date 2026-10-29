@@ -6,7 +6,7 @@ import org.jetbrains.kotlin.ir.IrStatement
 import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
 import org.jetbrains.kotlin.ir.builders.irCall
 import org.jetbrains.kotlin.ir.builders.irIfThenElse
-import org.jetbrains.kotlin.ir.builders.irInt
+import org.jetbrains.kotlin.ir.builders.irLong
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
@@ -40,13 +40,15 @@ private val MUTABLE_ORIGINS = setOf(
  * 이렇게 모든 변이체를 한 빌드에 넣어 두는 방식을 mutant schemata라고 함. 변이체마다 다시 컴파일할 필요가
  * 없고, 실행 중에 `activeMutant`만 바꿔 어떤 변이체를 켤지 고름.
  *
- * id는 모듈 안에서 방문 순서대로 0부터 매김. 같은 소스를 다시 컴파일하면 같은 id가 나옴.
+ * id는 [idBase]부터 방문 순서대로 매김. 같은 소스를 다시 컴파일하면 같은 id가 나옴. 테스트 JVM 하나에 여러 모듈의
+ * 변이체가 함께 올라가므로, Gradle 플러그인이 모듈마다 겹치지 않는 [idBase]를 줌.
  */
 class MutationTransformer(
     private val context: IrPluginContext,
     private val operators: List<MutationOperator>,
+    idBase: Long = 0L,
 ) : IrElementTransformerVoid() {
-    private var nextId = 0
+    private var nextId = idBase
     private lateinit var file: IrFile
     private lateinit var isMutantActive: IrSimpleFunctionSymbol
     /** 지금까지 넣은 변이체. 변환이 끝나면 목록 파일로 씀. */
@@ -91,7 +93,7 @@ class MutationTransformer(
             mutants += Mutant(nextId, operator.toString(), file.fileEntry.name, line)
             builder.irIfThenElse(
                 expression.type,
-                builder.irCall(isMutantActive).apply { arguments[0] = builder.irInt(nextId++) },
+                builder.irCall(isMutantActive).apply { arguments[0] = builder.irLong(nextId++) },
                 mutated,
                 current,
             )

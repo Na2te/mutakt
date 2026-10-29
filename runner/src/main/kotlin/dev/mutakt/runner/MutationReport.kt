@@ -32,7 +32,7 @@ object MutationReport {
         if (!report.exists()) return emptyList()
         return report.readLines().filter { it.isNotBlank() }.map { line ->
             val (id, operator, file, number, status) = line.split('\t')
-            MutantResult(Mutant(id.toInt(), operator, file, number.toInt()), Status.valueOf(status))
+            MutantResult(Mutant(id.toLong(), operator, file, number.toInt()), Status.valueOf(status))
         }
     }
 }

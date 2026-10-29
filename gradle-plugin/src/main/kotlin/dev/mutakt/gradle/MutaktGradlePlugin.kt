@@ -43,6 +43,14 @@ internal fun checkKotlinVersion(projectKotlin: String, builtFor: String = BUILT_
 private val Project.mutantsEnabled: Boolean
     get() = providers.gradleProperty("mutakt").orNull == "true"
 
+/**
+ * 이 모듈의 첫 변이체 번호. 위쪽 32비트는 모듈마다 다르고 아래쪽 32비트는 모듈 안 순번임.
+ *
+ * 테스트 JVM 하나에 의존 모듈들의 변이체가 함께 올라가므로, 번호 공간을 나누지 않으면 다른 모듈의 변이체가
+ * 같이 켜짐. 다른 빌드에서 컴파일된 모듈과도 맞아야 해서 순서가 아니라 프로젝트 경로의 해시로 정함.
+ */
+internal fun Project.mutantIdBase(): Long = ("${rootProject.name}$path".hashCode().toLong() and 0xFFFF_FFFFL) shl 32
+
 /** 변이체 목록이 들어가는 디렉터리. */
 internal fun Project.catalogDir() = layout.buildDirectory.dir("mutakt/catalog")
 
@@ -117,7 +125,11 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         // 만들어서, 파일로 선언하면 그 경로에 빈 디렉터리가 생겨 컴파일러가 목록을 쓰지 못함.
         kotlinCompilation.compileTaskProvider.configure { it.outputs.dir(project.catalogDir()) }
         return project.catalogFile().map {
-            listOf(SubpluginOption("enabled", "true"), SubpluginOption("catalog", it.asFile.path))
+            listOf(
+                SubpluginOption("enabled", "true"),
+                SubpluginOption("catalog", it.asFile.path),
+                SubpluginOption("idBase", project.mutantIdBase().toString()),
+            )
         }
     }
 }
