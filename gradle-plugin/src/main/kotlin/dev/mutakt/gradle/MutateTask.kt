@@ -6,6 +6,7 @@ import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Classpath
+import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Nested
 import org.gradle.api.tasks.Optional
@@ -56,15 +57,27 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Nested
     abstract val javaLauncher: Property<JavaLauncher>
 
+    /** 테스트 JVM을 동시에 몇 개까지 띄울지. 기본값은 [MutaktExtension.maxParallelForks]를 따름. */
+    @get:Input
+    abstract val maxParallelForks: Property<Int>
+
     @TaskAction
     fun mutate() {
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
+        val parallel = maxParallelForks.get()
+        if (parallel < 1) throw GradleException("mutakt: maxParallelForks must be at least 1, but was $parallel")
         // 목록 첫 줄은 머리글임(컴파일러 플러그인의 MutantCatalog 형식).
         val catalogFile = catalog.get().asFile
         val mutantCount = if (catalogFile.exists()) catalogFile.readLines().drop(1).count { it.isNotBlank() } else 0
         if (mutantCount == 0) {
             logger.lifecycle("mutakt: no mutation points found, nothing to test")
             return
+        }
+        if (parallel > 1) {
+            logger.warn(
+                "mutakt: running up to $parallel test JVMs at once. Tests that share files, ports or databases " +
+                    "can make verdicts wrong; see 'Parallel runs' in the mutakt README.",
+            )
         }
         // 결과 파일에는 판정마다 한 줄씩 덧붙으므로 이전 실행의 결과를 먼저 지움.
         val reportFile = report.get().asFile.apply { delete() }
@@ -84,6 +97,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--classpath-file", classpathFile.path,
                 "--java", java.path,
                 "--work-dir", temporaryDir.path,
+                "--max-parallel-forks", parallel.toString(),
             )
             it.isIgnoreExitValue = true
         }
