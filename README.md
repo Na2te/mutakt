@@ -18,10 +18,43 @@ recompilation per mutant — and the same APK can be used for on-device tests.
 
 ## Status
 
-Early development. Not published yet.
+Early development. Not published yet. Kotlin/JVM modules with JUnit Platform tests
+work; Android (unit and on-device tests) is next.
+
+## Usage
+
+```kotlin
+plugins {
+    kotlin("jvm") version "2.4.21"
+    id("dev.mutakt")
+}
+```
+
+```
+./gradlew mutate -Pmutakt=true
+```
+
+```
+mutakt: 2 mutants, 1 survived, score 50%
+  survived  Age.kt:1  ConditionalBoundary
+```
+
+Mutants are compiled in only with `-Pmutakt=true`, so regular builds are unaffected.
+The full report is written to `build/mutakt/report.tsv`.
+
+## Mutation operators
+
+| Operator | Mutation |
+|---|---|
+| `NegateComparison` | `a < b` ↔ `a >= b`, `a <= b` ↔ `a > b` |
+| `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
+| `NegateEquality` | `a == b` ↔ `a != b` |
 
 ## Modules
 
 | Module | Purpose |
 |---|---|
 | `runtime` | The switch instrumented code reads at each mutation point |
+| `compiler-plugin` | Inserts mutants into the IR and writes the mutant catalog |
+| `runner` | Runs the tests once per mutant and records each verdict |
+| `gradle-plugin` | Wires the compiler plugin into builds and adds the `mutate` task |
