@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 class MutationRunnerTest {
     private val mutants = (0..3).map { Mutant(it.toLong(), "NegateComparison", "A.kt", it + 1) }
@@ -78,5 +79,44 @@ class MutationRunnerTest {
 
         assertEquals(0, runs)
         assertFalse(report.exists())
+    }
+
+    @Test
+    fun `parallel runs overlap but the report keeps the catalog order`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        val running = AtomicInteger()
+        val mostAtOnce = AtomicInteger()
+        val runTests = { mutant: Long, _: Long? ->
+            mostAtOnce.accumulateAndGet(running.incrementAndGet(), ::maxOf)
+            // 앞 변이체일수록 오래 걸려 뒤 변이체가 먼저 끝남.
+            Thread.sleep(if (mutant == NO_MUTANT) 0 else 200 - mutant * 50)
+            running.decrementAndGet()
+            if (mutant == 1L) failing else passing
+        }
+
+        MutationRunner(runTests, maxParallelForks = 2).run(mutants, report)
+
+        assertEquals(listOf(0L, 1L, 2L, 3L), MutationReport.read(report).map { it.id })
+        assertEquals(
+            listOf(Status.SURVIVED, Status.KILLED, Status.SURVIVED, Status.SURVIVED),
+            MutationReport.read(report).map { it.status },
+        )
+        assertEquals(2, mostAtOnce.get())
+    }
+
+    @Test
+    fun `the time limit grows with the number of parallel runs`() {
+        val runTests = { _: Long, _: Long? -> passing }
+
+        assertEquals(4_000L, MutationRunner(runTests, timeoutFloorMillis = 1_000).timeoutFor(baselineMillis = 1_000))
+        assertEquals(
+            13_000L,
+            MutationRunner(runTests, timeoutFloorMillis = 1_000, maxParallelForks = 4).timeoutFor(baselineMillis = 1_000),
+        )
+    }
+
+    @Test
+    fun `fewer than one parallel run is rejected`() {
+        assertThrows<IllegalArgumentException> { MutationRunner({ _, _ -> passing }, maxParallelForks = 0) }
     }
 }

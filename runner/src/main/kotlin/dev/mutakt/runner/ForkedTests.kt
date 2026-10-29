@@ -5,6 +5,7 @@ import dev.mutakt.runtime.NO_MUTANT
 import java.io.File
 import java.lang.ProcessBuilder.Redirect
 import java.nio.charset.Charset
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /**
@@ -13,17 +14,23 @@ import java.util.concurrent.TimeUnit
  * static·`lazy` 값, JDBC 드라이버 등록, 시스템 프로퍼티처럼 JVM 하나에 남는 상태가 다음 실행에 이어지지 않음.
  * 끝나지 않는 변이체는 그 JVM만 끝내면 됨. 대신 실행마다 JVM을 띄우는 시간이 듦.
  *
+ * [run]은 여러 스레드에서 동시에 불러도 됨. 동시에 도는 JVM마다 1부터 [maxParallelForks]까지의 번호를 하나씩
+ * 주고, 결과 파일과 임시 디렉터리(`java.io.tmpdir`)를 번호마다 따로 둠. 프로젝트 디렉터리나 고정 포트처럼
+ * 테스트가 직접 고른 자원은 나누지 못함.
+ *
  * @param java 테스트를 돌릴 `java` 실행 파일.
  * @param classpath 대상 모듈·테스트·테스트 엔진과 러너(`TestRunMain`·JUnit Launcher).
  * @param testClasses 테스트 클래스 디렉터리를 경로 구분자로 이은 것.
- * @param workDir 인자 파일·결과 파일·기준 실행 로그를 두는 디렉터리.
+ * @param workDir 인자 파일·결과 파일·임시 디렉터리·기준 실행 로그를 두는 디렉터리.
+ * @param maxParallelForks 동시에 띄울 수 있는 테스트 JVM 수.
  * @param mainClass 테스트 JVM의 진입점. 테스트에서 가짜 진입점을 넣을 때만 바꿈.
  */
 class ForkedTests(
     private val java: File,
     classpath: List<File>,
     private val testClasses: String,
-    workDir: File,
+    private val workDir: File,
+    maxParallelForks: Int = 1,
     private val mainClass: String = "dev.mutakt.runner.TestRunMain",
 ) {
     // 클래스패스는 인자 파일로 넘김. 명령줄로 넘기면 Windows의 명령줄 길이 제한에 걸릴 수 있음.
@@ -33,30 +40,51 @@ class ForkedTests(
         val paths = classpath.joinToString(File.pathSeparator) { it.path.replace("\\", "\\\\").replace("\"", "\\\"") }
         writeText("-cp \"$paths\"", Charset.forName(System.getProperty("native.encoding")))
     }
-    private val result = File(workDir, "result.txt")
+    private val freeWorkers = LinkedBlockingQueue((1..maxParallelForks).toList())
 
     /** 기준 실행의 출력. 기준 실행이 실패했을 때 원인을 볼 수 있게 남김. */
     val baselineLog = File(workDir, "baseline.log")
 
     fun run(mutant: Long, timeoutMillis: Long?): RunResult {
-        result.delete()
+        val worker = freeWorkers.take()
+        try {
+            return runAs(worker, mutant, timeoutMillis)
+        } finally {
+            freeWorkers.put(worker)
+        }
+    }
+
+    private fun runAs(worker: Int, mutant: Long, timeoutMillis: Long?): RunResult {
+        val result = File(workDir, "result-$worker.txt").apply { delete() }
+        // 앞 실행이 남긴 임시 파일이 다음 실행에 보이지 않게 실행마다 비움.
+        val tmpDir = File(workDir, "tmp-$worker").also {
+            it.deleteRecursively()
+            it.mkdirs()
+        }
         val process = ProcessBuilder(
-            java.path, "@${argFile.path}", "-D$MUTANT_PROPERTY=$mutant", mainClass,
-            "--test-classes", testClasses, "--result", result.path,
+            java.path, "@${argFile.path}",
+            "-D$MUTANT_PROPERTY=$mutant",
+            // 동시에 도는 JVM끼리 겹치지 않는 번호. Gradle의 test 태스크도 org.gradle.test.worker를 줘서, 이 번호로
+            // 포트나 경로를 나누는 테스트는 그대로 돎.
+            "-Dmutakt.worker=$worker", "-Dorg.gradle.test.worker=$worker",
+            "-Djava.io.tmpdir=${tmpDir.path}",
+            mainClass, "--test-classes", testClasses, "--result", result.path,
         )
             .redirectErrorStream(true)
             .redirectOutput(if (mutant == NO_MUTANT) Redirect.to(baselineLog) else Redirect.DISCARD)
             .start()
-        val finished = when (timeoutMillis) {
-            null -> process.waitFor().let { true }
-            else -> process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)
+        try {
+            val finished = when (timeoutMillis) {
+                null -> process.waitFor().let { true }
+                else -> process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)
+            }
+            if (!finished) return RunResult.TimedOut
+            if (!result.exists()) return RunResult.Crashed(process.exitValue())
+            val (succeeded, failed) = result.readText().split(' ').map(String::toLong)
+            return RunResult.Finished(succeeded, failed)
+        } finally {
+            // 시간 초과이거나 기다리던 스레드가 중단돼 나온 경우에도 테스트 JVM을 남기지 않음.
+            if (process.isAlive) process.destroyForcibly().waitFor()
         }
-        if (!finished) {
-            process.destroyForcibly().waitFor()
-            return RunResult.TimedOut
-        }
-        if (!result.exists()) return RunResult.Crashed(process.exitValue())
-        val (succeeded, failed) = result.readText().split(' ').map(String::toLong)
-        return RunResult.Finished(succeeded, failed)
     }
 }
