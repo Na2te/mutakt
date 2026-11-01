@@ -10,7 +10,7 @@ import java.io.File
  * @property file 소스 파일의 절대 경로.
  * @property line 1부터 세는 줄 번호.
  */
-data class Mutant(val id: Int, val operator: String, val file: String, val line: Int)
+data class Mutant(val id: Long, val operator: String, val file: String, val line: Int)
 
 /**
  * 변이체 목록 파일. 컴파일러 플러그인이 쓰고 러너가 읽음.
@@ -29,6 +29,6 @@ object MutantCatalog {
 
     fun read(source: File): List<Mutant> = source.readLines().drop(1).filter { it.isNotBlank() }.map { line ->
         val (id, operator, file, number) = line.split('\t')
-        Mutant(id.toInt(), operator, file, number.toInt())
+        Mutant(id.toLong(), operator, file, number.toInt())
     }
 }

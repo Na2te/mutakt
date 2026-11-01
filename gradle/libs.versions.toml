@@ -1,6 +1,6 @@
 [versions]
 kotlin = "2.4.21"
-junit = "5.13.3"
+junit = "6.1.3"
 
 [libraries]
 kotlin-compiler = { module = "org.jetbrains.kotlin:kotlin-compiler-embeddable", version.ref = "kotlin" }

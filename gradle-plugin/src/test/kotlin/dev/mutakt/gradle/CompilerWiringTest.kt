@@ -19,4 +19,20 @@ class CompilerWiringTest {
         sample.gradle("compileKotlin", "-Pmutakt=true").build()
         assertEquals(3, catalog.readLines().size, catalog.readText())
     }
+
+    @Test
+    fun `changing one file keeps every file's mutants with distinct ids`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/A.kt", "fun a(x: Int) = x > 0")
+        sample.source("src/main/kotlin/B.kt", "fun b(x: Int) = x < 10")
+        val catalog = File(dir, "build/mutakt/catalog/mutants.tsv")
+        sample.gradle("compileKotlin", "-Pmutakt=true").build()
+
+        sample.source("src/main/kotlin/B.kt", "fun b(x: Int) = x < 20")
+        sample.gradle("compileKotlin", "-Pmutakt=true").build()
+
+        val rows = catalog.readLines().drop(1).map { it.split('\t') }
+        assertEquals(listOf("A.kt", "A.kt", "B.kt", "B.kt"), rows.map { File(it[2]).name }.sorted())
+        assertEquals(4, rows.map { it[0] }.toSet().size, catalog.readText())
+    }
 }

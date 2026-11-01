@@ -40,6 +40,16 @@ class ComparisonOperatorTest {
     }
 
     @Test
+    fun `ids start at the id base`() {
+        val base = 7L shl 32
+        val loader = compile("fun isAdult(age: Int) = age >= 18", idBase = base)
+        activeMutant = 0
+        assertEquals(true, loader.call("isAdult", 20))
+        activeMutant = base
+        assertEquals(false, loader.call("isAdult", 20))
+    }
+
+    @Test
     fun `boundary mutant moves the edge by one`() {
         val loader = compile("fun isAdult(age: Int) = age >= 18")
         assertEquals(true, loader.call("isAdult", 18))
@@ -60,5 +70,22 @@ class ComparisonOperatorTest {
         assertEquals(false, loader.call("same", "x", "x"))
         activeMutant = 1
         assertEquals(false, loader.call("differ", 1, 2))
+    }
+
+    @Test
+    fun `floating point equality is negated too`() {
+        val loader = compile(
+            """
+            fun same(a: Double, b: Double) = a == b
+            fun sameOrNull(a: Double?, b: Double?) = a == b
+            fun differ(a: Float, b: Float) = a != b
+            """,
+        )
+        activeMutant = 0
+        assertEquals(false, loader.call("same", 1.0, 1.0))
+        activeMutant = 1
+        assertEquals(false, loader.call("sameOrNull", 1.0, 1.0))
+        activeMutant = 2
+        assertEquals(false, loader.call("differ", 1f, 2f))
     }
 }
