@@ -1,5 +1,22 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
+
 plugins {
     alias(libs.plugins.kotlin.jvm) apply false
+}
+
+// mutakt는 사용자의 Gradle·컴파일러·앱·테스트 JVM에서 돎. Java 17 이상이면 어디서든 돌도록 결과물을 17용으로 냄.
+// 빌드하는 JDK는 17 이상이면 무엇이든 됨. `-Xjdk-release`·`release`는 17에 없는 JDK API를 쓰면 컴파일 오류를 냄.
+subprojects {
+    plugins.withId("org.jetbrains.kotlin.jvm") {
+        extensions.configure<KotlinJvmProjectExtension> {
+            compilerOptions {
+                jvmTarget.set(JvmTarget.JVM_17)
+                freeCompilerArgs.add("-Xjdk-release=17")
+            }
+        }
+        tasks.withType<JavaCompile>().configureEach { options.release.set(17) }
+    }
 }
 
 /** 빌드 디렉터리 안의 Maven 저장소. Gradle 플러그인 테스트가 여기서 mutakt 산출물을 받아 씀. */
