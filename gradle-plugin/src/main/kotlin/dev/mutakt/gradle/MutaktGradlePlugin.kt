@@ -3,13 +3,16 @@ package dev.mutakt.gradle
 import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.artifacts.Configuration
+import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.SourceSetContainer
+import org.gradle.api.tasks.testing.Test
 import org.jetbrains.kotlin.gradle.plugin.KotlinBasePlugin
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
 import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
 import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
+import org.jetbrains.kotlin.gradle.tasks.AbstractKotlinCompile
 import java.util.Properties
 
 /** 빌드가 `mutakt.properties`에 넣어 준 이 플러그인의 그룹·버전. 런타임·러너·컴파일러 플러그인도 같은 좌표로 받음. */
@@ -43,6 +46,15 @@ internal fun checkKotlinVersion(projectKotlin: String, builtFor: String = BUILT_
 private val Project.mutantsEnabled: Boolean
     get() = providers.gradleProperty("mutakt").orNull == "true"
 
+/**
+ * 이 모듈의 첫 변이체 번호. 위쪽 32비트는 모듈마다 다르고 아래쪽 32비트는 모듈 안 순번임.
+ *
+ * 테스트 JVM 하나에 의존 모듈들의 변이체가 함께 올라가므로, 번호 공간을 나누지 않으면 다른 모듈의 변이체가
+ * 같이 켜짐. 순서가 아니라 [Project.getBuildTreePath]의 해시로 정함. 이 경로는 `includeBuild`로 묶인 빌드까지
+ * 프로젝트마다 다름. `rootProject.name`과 `path`의 조합은 이름이 같은 두 빌드에서 겹침.
+ */
+internal fun Project.mutantIdBase(): Long = (buildTreePath.hashCode().toLong() and 0xFFFF_FFFFL) shl 32
+
 /** 변이체 목록이 들어가는 디렉터리. */
 internal fun Project.catalogDir() = layout.buildDirectory.dir("mutakt/catalog")
 
@@ -56,23 +68,26 @@ internal fun Project.catalogFile() = catalogDir().map { it.file("mutants.tsv") }
  */
 class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
     override fun apply(target: Project) {
+        val extension = target.extensions.create("mutakt", MutaktExtension::class.java)
+        extension.maxParallelForks.convention(1)
         target.plugins.withId("org.jetbrains.kotlin.jvm") { kotlinPlugin ->
             // 변이를 넣은 코드가 `isMutantActive`를 부르므로 런타임이 필요함.
             if (target.mutantsEnabled) {
                 checkKotlinVersion((kotlinPlugin as KotlinBasePlugin).pluginVersion)
                 target.dependencies.add("implementation", "$GROUP:mutakt-runtime:$VERSION")
             }
-            registerMutateTask(target)
+            registerMutateTask(target, extension)
         }
     }
 
     /** `mutate` 태스크를 등록함. 러너는 `mutaktRunner` 구성으로 받아 테스트 클래스패스에 덧붙임. */
-    private fun registerMutateTask(project: Project) {
+    private fun registerMutateTask(project: Project, extension: MutaktExtension) {
         val runner = project.configurations.create("mutaktRunner")
         project.dependencies.add(runner.name, "$GROUP:mutakt-runner:$VERSION")
         val test = project.extensions.getByType(SourceSetContainer::class.java).getByName("test")
         val testRuntime = project.configurations.getByName(test.runtimeClasspathConfigurationName)
-        // 러너와 사용자 테스트가 한 클래스패스에 놓이므로 겹치는 의존성(kotlin-stdlib 등)은 같은 버전으로 맞춤.
+        // 테스트 JVM에서는 러너와 사용자 테스트가 한 클래스패스에 놓이므로 겹치는 의존성(kotlin-stdlib·JUnit Platform 등)은
+        // 같은 버전으로 맞춤.
         runner.shouldResolveConsistentlyWith(testRuntime)
         runner.withDependencies { dependencies ->
             dependencies.add(project.dependencies.create("org.junit.platform:junit-platform-launcher:${junitPlatformVersion(testRuntime)}"))
@@ -81,8 +96,11 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         project.tasks.register("mutate", MutateTask::class.java) { task ->
             task.group = "verification"
             task.description = "Runs the tests against every mutant (needs -Pmutakt=true)"
-            task.classpath.from(test.runtimeClasspath, runner)
+            task.runnerClasspath.from(runner)
+            task.testClasspath.from(test.runtimeClasspath)
             task.testClassesDirs.from(test.output.classesDirs)
+            task.javaLauncher.convention(project.tasks.named(JavaPlugin.TEST_TASK_NAME, Test::class.java).flatMap { it.javaLauncher })
+            task.maxParallelForks.convention(extension.maxParallelForks)
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
             task.report.set(project.layout.buildDirectory.file("mutakt/report.tsv"))
@@ -115,9 +133,18 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         // 목록을 컴파일 태스크의 출력으로 선언함. 그래야 빌드 캐시에서 클래스를 꺼낼 때 목록도 함께 복원됨.
         // 파일이 아니라 디렉터리로 선언함. Kotlin 컴파일 태스크는 비증분 빌드 때 출력을 모두 지우고 디렉터리로 다시
         // 만들어서, 파일로 선언하면 그 경로에 빈 디렉터리가 생겨 컴파일러가 목록을 쓰지 못함.
-        kotlinCompilation.compileTaskProvider.configure { it.outputs.dir(project.catalogDir()) }
+        kotlinCompilation.compileTaskProvider.configure { task ->
+            task.outputs.dir(project.catalogDir())
+            // 증분 컴파일은 바뀐 파일만 컴파일러에 넘김. 그러면 목록이 그 파일들의 변이체로 덮이고 번호도 처음부터
+            // 다시 매겨져, 다시 컴파일하지 않은 파일의 변이체와 번호가 겹침. 변이 빌드에서만 끔.
+            (task as? AbstractKotlinCompile<*>)?.incremental = false
+        }
         return project.catalogFile().map {
-            listOf(SubpluginOption("enabled", "true"), SubpluginOption("catalog", it.asFile.path))
+            listOf(
+                SubpluginOption("enabled", "true"),
+                SubpluginOption("catalog", it.asFile.path),
+                SubpluginOption("idBase", project.mutantIdBase().toString()),
+            )
         }
     }
 }
