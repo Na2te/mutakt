@@ -7,6 +7,7 @@ import java.io.File
 import java.io.PrintStream
 import java.net.URLClassLoader
 import java.nio.file.Files
+import java.nio.file.Path
 
 /**
  * [source]를 mutakt 플러그인을 건 Kotlin 컴파일러로 컴파일하고, 결과 클래스를 읽는 클래스로더를 돌려줌.
@@ -14,11 +15,15 @@ import java.nio.file.Files
  * 플러그인은 jar가 아니라 테스트 클래스패스에 있는 `compiler-plugin`의 `main` 출력 디렉터리에서 읽음.
  * 클래스로더의 부모가 테스트 클래스로더라서, 테스트가 바꾼 `activeMutant`를 컴파일된 코드도 그대로 봄.
  *
+ * 결과 클래스는 돌려준 클래스로더가 나중에 읽어서 여기서 지울 수 없음. 시스템 임시 폴더에 쌓이지 않게 `clean`으로
+ * 지워지는 빌드 디렉터리에 둠.
+ *
  * @param catalog 주면 이 파일에 변이체 목록을 씀.
  * @param idBase 주면 변이체 번호를 이 값부터 매김.
  */
 fun compile(source: String, catalog: File? = null, idBase: Long? = null): ClassLoader {
-    val work = Files.createTempDirectory("mutakt").toFile()
+    val root = Files.createDirectories(Path.of("build/tmp/compile").toAbsolutePath())
+    val work = Files.createTempDirectory(root, "source").toFile()
     val src = File(work, "Source.kt").apply { writeText(source) }
     val out = File(work, "out")
     val classpath = System.getProperty("java.class.path").split(File.pathSeparator)

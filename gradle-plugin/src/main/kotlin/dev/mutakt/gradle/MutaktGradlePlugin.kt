@@ -3,10 +3,10 @@ package dev.mutakt.gradle
 import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.artifacts.Configuration
+import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.SourceSetContainer
-import org.gradle.jvm.toolchain.JavaLanguageVersion
-import org.gradle.jvm.toolchain.JavaToolchainService
+import org.gradle.api.tasks.testing.Test
 import org.jetbrains.kotlin.gradle.plugin.KotlinBasePlugin
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
@@ -68,18 +68,20 @@ internal fun Project.catalogFile() = catalogDir().map { it.file("mutants.tsv") }
  */
 class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
     override fun apply(target: Project) {
+        val extension = target.extensions.create("mutakt", MutaktExtension::class.java)
+        extension.maxParallelForks.convention(1)
         target.plugins.withId("org.jetbrains.kotlin.jvm") { kotlinPlugin ->
             // 변이를 넣은 코드가 `isMutantActive`를 부르므로 런타임이 필요함.
             if (target.mutantsEnabled) {
                 checkKotlinVersion((kotlinPlugin as KotlinBasePlugin).pluginVersion)
                 target.dependencies.add("implementation", "$GROUP:mutakt-runtime:$VERSION")
             }
-            registerMutateTask(target)
+            registerMutateTask(target, extension)
         }
     }
 
     /** `mutate` 태스크를 등록함. 러너는 `mutaktRunner` 구성으로 받아 테스트 클래스패스에 덧붙임. */
-    private fun registerMutateTask(project: Project) {
+    private fun registerMutateTask(project: Project, extension: MutaktExtension) {
         val runner = project.configurations.create("mutaktRunner")
         project.dependencies.add(runner.name, "$GROUP:mutakt-runner:$VERSION")
         val test = project.extensions.getByType(SourceSetContainer::class.java).getByName("test")
@@ -97,9 +99,8 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.runnerClasspath.from(runner)
             task.testClasspath.from(test.runtimeClasspath)
             task.testClassesDirs.from(test.output.classesDirs)
-            // Gradle을 돌리는 JDK.
-            val toolchains = project.extensions.getByType(JavaToolchainService::class.java)
-            task.javaLauncher.convention(toolchains.launcherFor { it.languageVersion.set(JavaLanguageVersion.current()) })
+            task.javaLauncher.convention(project.tasks.named(JavaPlugin.TEST_TASK_NAME, Test::class.java).flatMap { it.javaLauncher })
+            task.maxParallelForks.convention(extension.maxParallelForks)
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
             task.report.set(project.layout.buildDirectory.file("mutakt/report.tsv"))

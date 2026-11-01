@@ -6,6 +6,7 @@ import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Classpath
+import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Nested
 import org.gradle.api.tasks.Optional
@@ -52,22 +53,38 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:OutputFile
     abstract val report: RegularFileProperty
 
-    /** 러너와 테스트를 돌릴 JVM. */
+    /** 러너와 테스트를 돌릴 JVM. 기본값은 `test` 태스크의 JVM이라 툴체인 설정을 따름. */
     @get:Nested
     abstract val javaLauncher: Property<JavaLauncher>
+
+    /** 테스트 JVM을 동시에 몇 개까지 띄울지. 기본값은 [MutaktExtension.maxParallelForks]를 따름. */
+    @get:Input
+    abstract val maxParallelForks: Property<Int>
 
     @TaskAction
     fun mutate() {
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
+        val parallel = maxParallelForks.get()
+        if (parallel < 1) throw GradleException("mutakt: maxParallelForks must be at least 1, but was $parallel")
         // 목록 첫 줄은 머리글임(컴파일러 플러그인의 MutantCatalog 형식).
         val catalogFile = catalog.get().asFile
         val mutantCount = if (catalogFile.exists()) catalogFile.readLines().drop(1).count { it.isNotBlank() } else 0
+        // 이전 실행의 결과를 먼저 지움. 결과 파일에는 판정마다 한 줄씩 덧붙고, 변이 대상이 없어졌을 때 옛 판정이 남으면
+        // 안 됨.
+        val reportFile = report.get().asFile.apply { delete() }
         if (mutantCount == 0) {
+            // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
+            reportFile.parentFile.mkdirs()
+            reportFile.writeText("")
             logger.lifecycle("mutakt: no mutation points found, nothing to test")
             return
         }
-        // 결과 파일에는 판정마다 한 줄씩 덧붙으므로 이전 실행의 결과를 먼저 지움.
-        val reportFile = report.get().asFile.apply { delete() }
+        if (parallel > 1) {
+            logger.warn(
+                "mutakt: running up to $parallel test JVMs at once. Tests that share files, ports or databases " +
+                    "can make verdicts wrong; see 'Parallel runs' in the mutakt README.",
+            )
+        }
         // 테스트 JVM은 사용자 테스트 클래스패스에 러너(TestRunMain·JUnit Launcher)를 더해 띄움.
         val classpathFile = File(temporaryDir, "test-classpath.txt").apply {
             writeText((testClasspath.files + runnerClasspath.files).joinToString("\n"))
@@ -84,6 +101,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--classpath-file", classpathFile.path,
                 "--java", java.path,
                 "--work-dir", temporaryDir.path,
+                "--max-parallel-forks", parallel.toString(),
             )
             it.isIgnoreExitValue = true
         }
