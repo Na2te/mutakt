@@ -1,0 +1,16 @@
+package dev.mutakt.gradle
+
+import org.gradle.api.provider.Property
+
+/** 빌드 스크립트의 `mutakt { … }` 설정. */
+abstract class MutaktExtension {
+    /**
+     * 테스트 JVM을 동시에 몇 개까지 띄울지. 기본값은 1(한 번에 하나).
+     *
+     * 2 이상이면 JVM마다 테스트 전체를 서로 다른 변이체로 동시에 돌림. 같은 테스트가 여러 JVM에서 동시에 돌아서,
+     * 고정된 파일·포트·DB를 쓰는 테스트는 서로 부딪쳐 판정이 틀릴 수 있음. Gradle `test`의 `maxParallelForks`는
+     * 테스트 클래스를 나눠 돌려 같은 테스트가 겹치지 않으므로, 거기서 안전해도 여기서는 아닐 수 있음.
+     * 위험과 판단 방법은 README의 「Parallel runs」 절에 있음.
+     */
+    abstract val maxParallelForks: Property<Int>
+}
