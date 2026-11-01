@@ -40,9 +40,21 @@ tasks.processResources {
     filesMatching("mutakt.properties") { expand(coordinates) }
 }
 
+// 툴체인 호환 테스트에 쓸 JDK 17. 이 PC에 없으면 넘기지 않고, 그 테스트는 건너뜀.
+val jdk17 = javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) }
+
 tasks.test {
     useJUnitPlatform()
     // 테스트의 샘플 프로젝트가 빌드 안 저장소에서 mutakt 산출물을 받으므로 먼저 publish함.
-    listOf(":runtime", ":compiler-plugin", ":runner").forEach { dependsOn("$it:publishAllPublicationsToLocalRepository") }
+    // 저장소 경로만 넘기면 Gradle이 산출물 변경을 몰라, 러너만 고쳤을 때 이 테스트를 건너뜀. jar를 입력으로 둠.
+    listOf(":runtime", ":compiler-plugin", ":runner").forEach {
+        dependsOn("$it:publishAllPublicationsToLocalRepository")
+        inputs.files(project(it).tasks.named("jar")).withNormalizer(ClasspathNormalizer::class.java)
+    }
     systemProperty("mutakt.repo", rootProject.layout.buildDirectory.dir("repo").get().asFile.path)
+    jvmArgumentProviders.add(
+        CommandLineArgumentProvider {
+            runCatching { listOf("-Dmutakt.jdk17=${jdk17.get().metadata.installationPath.asFile.path}") }.getOrDefault(emptyList())
+        },
+    )
 }
