@@ -11,15 +11,44 @@ class MultiModuleTest {
         val sample = SampleProject(dir)
         sample.module("core")
         sample.module("app", "core")
-        sample.source("core/src/main/kotlin/Adult.kt", "fun isAdult(age: Int) = age >= 18")
+        writeTicketSources(sample, core = "core/", app = "app/")
+
+        sample.gradle(":app:mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("NegateComparison" to "KILLED", "ConditionalBoundary" to "SURVIVED"), statuses(File(dir, "app")))
+    }
+
+    @Test
+    fun `mutants of an included build with the same name stay off`(@TempDir dir: File) {
+        // 두 빌드 모두 rootProject.name이 common이고 경로도 `:`로 같음.
+        val sample = SampleProject(dir)
+        File(dir, "settings.gradle.kts").appendText("\nrootProject.name = \"common\"\nincludeBuild(\"lib\")\n")
+        File(dir, "build.gradle.kts").appendText("\ndependencies { implementation(\"lib:common\") }\n")
+        val lib = File(dir, "lib").apply { mkdirs() }
+        SampleProject(lib)
+        File(lib, "settings.gradle.kts").appendText("\nrootProject.name = \"common\"\n")
+        File(lib, "build.gradle.kts").appendText("\ngroup = \"lib\"\n")
+        writeTicketSources(sample, core = "lib/", app = "")
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("NegateComparison" to "KILLED", "ConditionalBoundary" to "SURVIVED"), statuses(dir))
+    }
+
+    /**
+     * core 쪽 `isAdult`를 쓰는 app 쪽 `ticket`과 그 테스트를 씀.
+     *
+     * 나이 6을 확인하지 않아 app의 경계 변이체는 살아남아야 함. 18은 확인하므로, 번호가 겹쳐 core의 경계 변이체가
+     * 같이 켜지면 이 변이체가 잡힌 것으로 잘못 나옴.
+     */
+    private fun writeTicketSources(sample: SampleProject, core: String, app: String) {
+        sample.source("${core}src/main/kotlin/Adult.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
-            "app/src/main/kotlin/Ticket.kt",
+            "${app}src/main/kotlin/Ticket.kt",
             """fun ticket(age: Int) = if (isAdult(age)) "adult" else if (age < 6) "free" else "child"""",
         )
-        // 나이 6을 확인하지 않아 app의 경계 변이체는 살아남아야 함. 18은 확인하므로, 번호가 겹쳐 core의 경계
-        // 변이체가 같이 켜지면 이 변이체가 잡힌 것으로 잘못 나옴.
         sample.source(
-            "app/src/test/kotlin/TicketTest.kt",
+            "${app}src/test/kotlin/TicketTest.kt",
             """
             import org.junit.jupiter.api.Assertions.assertEquals
             import org.junit.jupiter.api.Test
@@ -32,10 +61,8 @@ class MultiModuleTest {
             }
             """,
         )
-
-        sample.gradle(":app:mutate", "-Pmutakt=true").build()
-
-        val statuses = File(dir, "app/build/mutakt/report.tsv").readLines().map { it.split('\t').let { row -> row[1] to row[4] } }
-        assertEquals(listOf("NegateComparison" to "KILLED", "ConditionalBoundary" to "SURVIVED"), statuses)
     }
+
+    private fun statuses(projectDir: File) = File(projectDir, "build/mutakt/report.tsv").readLines()
+        .map { it.split('\t').let { row -> row[1] to row[4] } }
 }
