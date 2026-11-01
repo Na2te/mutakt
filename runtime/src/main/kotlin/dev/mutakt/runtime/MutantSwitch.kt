@@ -11,8 +11,9 @@ public const val NO_MUTANT: Long = -1L
 /**
  * 지금 켜진 변이체 번호.
  *
- * 변이를 넣은 코드가 변이 지점마다 이 값을 읽음. 러너는 다시 컴파일하거나 JVM을 새로 띄우지 않고
- * 이 값만 바꿔 다음 변이체로 넘어감. 러너 스레드가 쓰고 테스트 스레드가 읽어서 `@Volatile`임.
+ * 변이를 넣은 코드가 변이 지점마다 이 값을 읽음. 러너는 실행마다 테스트 JVM을 새로 띄우며 [MUTANT_PROPERTY]로
+ * 번호를 넘기고, JVM이 시작할 때 그 번호가 이 값이 됨. 운영 코드는 이 값을 쓰지 않음. 쓰기가 열려 있는 것은 JVM
+ * 하나에서 변이체를 바꿔 가며 확인하는 테스트 때문임.
  */
 @Volatile
 public var activeMutant: Long = System.getProperty(MUTANT_PROPERTY)?.toLongOrNull() ?: NO_MUTANT

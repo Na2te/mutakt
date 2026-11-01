@@ -71,4 +71,21 @@ class ComparisonOperatorTest {
         activeMutant = 1
         assertEquals(false, loader.call("differ", 1, 2))
     }
+
+    @Test
+    fun `floating point equality is negated too`() {
+        val loader = compile(
+            """
+            fun same(a: Double, b: Double) = a == b
+            fun sameOrNull(a: Double?, b: Double?) = a == b
+            fun differ(a: Float, b: Float) = a != b
+            """,
+        )
+        activeMutant = 0
+        assertEquals(false, loader.call("same", 1.0, 1.0))
+        activeMutant = 1
+        assertEquals(false, loader.call("sameOrNull", 1.0, 1.0))
+        activeMutant = 2
+        assertEquals(false, loader.call("differ", 1f, 2f))
+    }
 }
