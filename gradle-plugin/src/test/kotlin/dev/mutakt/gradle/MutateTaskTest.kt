@@ -1,0 +1,189 @@
+package dev.mutakt.gradle
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
+import java.io.File
+
+class MutateTaskTest {
+    @ParameterizedTest
+    @ValueSource(strings = ["5.14.4", "6.1.3"])
+    fun `reports which mutants the tests kill`(junit: String, @TempDir dir: File) {
+        val sample = SampleProject(dir, junit)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        // 경계값 18을 확인하지 않아 경계 변이체가 살아남음.
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertFalse
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+                @Test fun child() = assertFalse(isAdult(10))
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t').let { row -> row[1] to row[4] } }
+        assertEquals(listOf("NegateComparison" to "KILLED", "ConditionalBoundary" to "SURVIVED"), statuses)
+        assertTrue("survived  Age.kt:1  ConditionalBoundary" in output, output)
+    }
+
+    @Test
+    fun `state left by an earlier run does not hide a mutant`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // lazy 값은 처음 읽을 때 한 번만 계산됨. 실행끼리 클래스를 같이 쓰면 기준 실행 때 원래 코드로 계산된 값이
+        // 남아, 변이체를 켜도 테스트가 바뀐 동작을 보지 못함.
+        sample.source(
+            "src/main/kotlin/Limit.kt",
+            """val limit: Int by lazy { if (System.getProperty("none") == null) 18 else 0 }""",
+        )
+        sample.source(
+            "src/test/kotlin/LimitTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+
+            class LimitTest {
+                @Test fun limit() = assertEquals(18, limit)
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
+        assertEquals(listOf("KILLED"), statuses)
+    }
+
+    @Test
+    fun `stops when no test passes without mutants`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Disabled
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Disabled @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+
+        assertTrue("no test passed" in output, output)
+    }
+
+    @Test
+    fun `a module without mutation points finishes normally`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Add.kt", "fun add(a: Int, b: Int) = a + b")
+        sample.source(
+            "src/test/kotlin/AddTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+
+            class AddTest {
+                @Test fun add() = assertEquals(3, add(1, 2))
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        assertTrue("no mutation points found" in output, output)
+    }
+
+    @Test
+    fun `results of mutants that no longer exist are not left behind`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+        val report = File(dir, "build/mutakt/report.tsv")
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals(2, report.readLines().size)
+
+        // 비교 연산자를 없애 변이 대상이 0개가 됨.
+        File(dir, "src/main/kotlin/Age.kt").delete()
+        File(dir, "src/test/kotlin/AgeTest.kt").delete()
+        sample.source("src/main/kotlin/Add.kt", "fun add(a: Int, b: Int) = a + b")
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        assertTrue("no mutation points found" in output, output)
+        assertEquals(emptyList<String>(), report.readLines())
+    }
+
+    @Test
+    fun `a module without main sources finishes normally`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source(
+            "src/test/kotlin/MathTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+
+            class MathTest {
+                @Test fun add() = assertEquals(3, 1 + 2)
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        assertTrue("no mutation points found" in output, output)
+    }
+
+    @Test
+    fun `a test that exits the JVM is not mistaken for a module without mutants`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun exits() { System.exit(0) }
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+
+        assertFalse("no mutation points found" in output, output)
+        assertTrue("System.exit" in output, output)
+    }
+
+    @Test
+    fun `refuses to run on code compiled without mutants`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+
+        val output = sample.gradle("mutate").buildAndFail().output
+
+        assertTrue("-Pmutakt=true" in output, output)
+    }
+}
