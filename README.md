@@ -76,7 +76,8 @@ Each of these can make verdicts wrong. Turn parallel runs on only if your tests 
 
 - The run without mutants always runs alone.
 - The time limit is multiplied by `maxParallelForks`, so a mutant that never finishes is detected that much later.
-- Each test JVM gets its own `java.io.tmpdir`, emptied before every run.
+- Every test run gets a new, empty `java.io.tmpdir`, deleted when the run ends. Links inside it
+  (symbolic links, Windows junctions) are removed without following them, so their targets are never touched.
 - Each JVM running at the same time gets a number from 1 to `maxParallelForks` in the system properties
   `mutakt.worker` and `org.gradle.test.worker`. Gradle's `test` task sets the latter too, so tests that
   already pick ports or paths from it keep working.
