@@ -42,13 +42,69 @@ mutakt: 2 mutants, 1 survived, score 50%
 Mutants are compiled in only with `-Pmutakt=true`, so regular builds are unaffected.
 The full report is written to `build/mutakt/report.tsv`.
 
+Every test run (once without mutants, then once per mutant) starts a fresh JVM on the same JDK
+as your `test` task, so state left by one run never leaks into the next.
+
+## Parallel runs (opt-in)
+
+By default mutakt runs one test JVM at a time. You can let it run several at once:
+
+```kotlin
+mutakt {
+    maxParallelForks = 4
+}
+```
+
+Each test JVM runs your **whole test suite** against a different mutant, so the same test runs
+in several JVMs at the same time. This is not the same as Gradle's `test { maxParallelForks }`,
+which splits test classes across JVMs so that a test never runs alongside itself. Tests that are
+safe there can still collide here.
+
+### Risks
+
+Each of these can make verdicts wrong. Turn parallel runs on only if your tests are free of them.
+
+| Risk | What happens | Wrong verdict |
+|---|---|---|
+| Tests use a fixed file, directory or database (a file under the project directory, a SQLite file, a shared dev database) | Runs overwrite or lock each other | **KILLED** by a failure the mutant did not cause, so the score is too high. Rarely **SURVIVED** because a run read another run's data |
+| Tests open a fixed network port | Only one JVM can bind it | **KILLED** |
+| CPU contention | Runs get slower than the run without mutants, which runs alone. mutakt multiplies the time limit by `maxParallelForks`, but a busy machine can still exceed it | **TIMED_OUT**, which counts as killed |
+| Memory | Up to `maxParallelForks` JVMs run at once. A JVM that runs out of memory ends without results | **KILLED** |
+| Timing-sensitive tests | They fail more often under load | **KILLED** |
+
+### What mutakt does about it
+
+- The run without mutants always runs alone.
+- The time limit is multiplied by `maxParallelForks`, so a mutant that never finishes is detected that much later.
+- Every test run gets a new, empty `java.io.tmpdir`, deleted when the run ends. Links inside it
+  (symbolic links, Windows junctions) are removed without following them, so their targets are never touched.
+- Each JVM running at the same time gets a number from 1 to `maxParallelForks` in the system properties
+  `mutakt.worker` and `org.gradle.test.worker`. Gradle's `test` task sets the latter too, so tests that
+  already pick ports or paths from it keep working.
+- A warning is printed whenever more than one test JVM may run at once.
+
+### How to decide
+
+Run `mutate` once with `maxParallelForks = 1` and once with the value you want, and compare the two
+`build/mutakt/report.tsv` files. If they differ, some tests are affected: keep `1`, or make those tests
+pick their ports and paths from `mutakt.worker`.
+
+## Compatibility
+
+| | Supported |
+|---|---|
+| Java | 17 or newer (artifacts target Java 17) |
+| Kotlin | 2.4.21 only — compiler plugins are tied to one Kotlin version; other versions stop with a message |
+| JUnit | 5 and 6 (runs on your project's JUnit Platform version) |
+| Gradle | Tested with 9.8.2 |
+
 ## Mutation operators
 
 | Operator | Mutation |
 |---|---|
 | `NegateComparison` | `a < b` ↔ `a >= b`, `a <= b` ↔ `a > b` |
 | `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
-| `NegateEquality` | `a == b` ↔ `a != b` |
+| `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`) |
 
 ## Modules
 
