@@ -1,32 +1,32 @@
 package dev.mutakt.runner
 
 import dev.mutakt.compiler.MutantCatalog
-import org.junit.platform.engine.discovery.DiscoverySelectors.selectClasspathRoots
-import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder
-import org.junit.platform.launcher.core.LauncherFactory
-import org.junit.platform.launcher.listeners.SummaryGeneratingListener
 import java.io.File
+import kotlin.system.exitProcess
 
 /**
- * 러너 진입점. Gradle의 `mutate` 태스크가 별도 JVM으로 띄움.
+ * 러너 진입점. Gradle의 `mutate` 태스크가 별도 JVM으로 띄우고, 이 JVM이 테스트 JVM을 실행마다 새로 띄움.
  *
- * 인자는 `--catalog <목록 파일> --report <결과 파일> --test-classes <테스트 클래스 디렉터리>[:<디렉터리>…]`임.
- * 클래스패스에는 변이를 넣어 컴파일한 대상 모듈과 그 테스트, 테스트 엔진(JUnit Jupiter 등)이 있어야 함.
+ * 인자는 `--catalog <목록 파일> --report <결과 파일> --test-classes <디렉터리>[:<디렉터리>…]
+ * --classpath-file <파일> --java <java 실행 파일> --work-dir <작업 디렉터리> [--max-parallel-forks <수>]`임.
+ * 클래스패스 파일에는 테스트 JVM의 클래스패스를 한 줄에 하나씩 적음. 동시 실행 수는 주지 않으면 1임.
  */
 fun main(args: Array<String>) {
     val options = args.toList().chunked(2).associate { (name, value) -> name to value }
-    val catalog = File(options.getValue("--catalog"))
-    val report = File(options.getValue("--report"))
-    val testRoots = options.getValue("--test-classes").split(File.pathSeparator).map { File(it).toPath() }.toSet()
-
-    // 테스트 클래스 디렉터리에서 테스트를 찾아 JUnit Platform으로 돌림. 테스트가 하나도 없으면 통과로 치지 않음.
-    val runTests = {
-        val request = LauncherDiscoveryRequestBuilder.request().selectors(selectClasspathRoots(testRoots)).build()
-        val listener = SummaryGeneratingListener()
-        LauncherFactory.create().execute(request, listener)
-        listener.summary.testsFoundCount > 0 && listener.summary.totalFailureCount == 0L
+    val maxParallelForks = options["--max-parallel-forks"]?.toInt() ?: 1
+    val tests = ForkedTests(
+        java = File(options.getValue("--java")),
+        classpath = File(options.getValue("--classpath-file")).readLines().filter { it.isNotBlank() }.map(::File),
+        testClasses = options.getValue("--test-classes"),
+        workDir = File(options.getValue("--work-dir")),
+        maxParallelForks = maxParallelForks,
+    )
+    val mutants = MutantCatalog.read(File(options.getValue("--catalog")))
+    try {
+        MutationRunner(tests::run, maxParallelForks = maxParallelForks).run(mutants, File(options.getValue("--report")))
+    } catch (e: IllegalStateException) {
+        System.err.println(e.message)
+        System.err.println("mutakt: output of the test run without mutants: ${tests.baselineLog}")
+        exitProcess(1)
     }
-    val exit = MutationRunner(runTests).run(MutantCatalog.read(catalog), report)
-    // exit가 아니라 halt임. 시간 초과 변이체가 직접 띄운 일반 스레드가 남아 있으면 exit는 끝나지 않을 수 있음.
-    Runtime.getRuntime().halt(exit)
 }

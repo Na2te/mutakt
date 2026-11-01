@@ -18,8 +18,7 @@ data class MutantResult(val mutant: Mutant, val status: Status) {
 /**
  * 판정 결과 파일. 러너가 쓰고 Gradle 플러그인이 읽어 요약함.
  *
- * 변이체 하나를 판정할 때마다 탭 구분 한 줄을 덧붙임. 도중에 JVM이 끝나도 앞의 판정이 남아서, 다음 실행이
- * 이 파일을 읽고 남은 변이체부터 이어 감. 열은 id·연산자·파일·줄·판정 순이고 머리글은 없음.
+ * 변이체 하나를 판정할 때마다 탭 구분 한 줄을 덧붙임. 열은 id·연산자·파일·줄·판정 순이고 머리글은 없음.
  */
 object MutationReport {
     fun append(report: File, mutant: Mutant, status: Status) {
@@ -27,12 +26,12 @@ object MutationReport {
         report.appendText("${mutant.id}\t${mutant.operator}\t${mutant.file}\t${mutant.line}\t$status\n")
     }
 
-    /** 파일이 없으면 빈 목록. 처음 실행하는 경우임. */
+    /** 파일이 없으면 빈 목록. */
     fun read(report: File): List<MutantResult> {
         if (!report.exists()) return emptyList()
         return report.readLines().filter { it.isNotBlank() }.map { line ->
             val (id, operator, file, number, status) = line.split('\t')
-            MutantResult(Mutant(id.toInt(), operator, file, number.toInt()), Status.valueOf(status))
+            MutantResult(Mutant(id.toLong(), operator, file, number.toInt()), Status.valueOf(status))
         }
     }
 }
