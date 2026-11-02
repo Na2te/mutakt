@@ -168,6 +168,33 @@ class MutateTaskTest {
     }
 
     @Test
+    fun `mutants of deleted sources are not judged after a plain build`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        // Age.kt를 쓰지 않아 지운 뒤에도 돎. 옛 목록이 남아 있으면 그 변이체를 켜도 통과해 모두 놓친 것으로 나옴.
+        sample.source(
+            "src/test/kotlin/MathTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+
+            class MathTest {
+                @Test fun add() = assertEquals(3, 1 + 2)
+            }
+            """,
+        )
+        sample.gradle("compileKotlin", "-Pmutakt=true").build()
+        sample.gradle("compileKotlin").build()
+
+        // `main` 소스가 하나도 없으면 컴파일이 생략되어 목록을 새로 쓰지 않음.
+        File(dir, "src/main/kotlin/Age.kt").delete()
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        assertTrue("no mutation points found" in output, output)
+        assertEquals(emptyList<String>(), File(dir, "build/mutakt/report.tsv").readLines())
+    }
+
+    @Test
     fun `a module without main sources finishes normally`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source(

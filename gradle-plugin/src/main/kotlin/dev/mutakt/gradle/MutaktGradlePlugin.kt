@@ -138,7 +138,25 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 checkKotlinVersion((kotlinPlugin as KotlinBasePlugin).pluginVersion)
                 target.dependencies.add("implementation", "$GROUP:mutakt-runtime:$VERSION")
             }
+            declareCatalogOutput(target)
             registerMutateTask(target, extension)
+        }
+    }
+
+    /**
+     * 변이체 목록 디렉터리를 `main` 컴파일 태스크의 출력으로 선언함. 그래야 빌드 캐시에서 클래스를 꺼낼 때 목록도 함께 복원됨.
+     *
+     * 변이 빌드에서만 불리는 [applyToCompilation]이 아니라 여기서 모든 빌드에 똑같이 한 번 선언함. 그래야 평소 컴파일이
+     * 이전 변이 빌드의 목록을 지움. 목록이 남으면 `main` 소스를 모두 지운 뒤의 `mutate`가 그 목록을 믿고, 이미 없는
+     * 변이체를 모두 놓친 것으로 판정함. 변이 빌드에서만 선언하면 평소 빌드 뒤에 남은 파일을 Gradle이 누가 만들었는지 몰라,
+     * 다음 변이 컴파일의 빌드 캐시도 끔.
+     *
+     * 파일이 아니라 디렉터리로 선언함. Kotlin 컴파일 태스크는 비증분 빌드 때 출력을 모두 지우고 디렉터리로 다시 만들어서,
+     * 파일로 선언하면 그 경로에 빈 디렉터리가 생겨 컴파일러가 목록을 쓰지 못함.
+     */
+    private fun declareCatalogOutput(project: Project) {
+        project.tasks.named("compileKotlin") { task ->
+            task.outputs.dir(project.catalogDir()).withPropertyName("mutaktCatalog")
         }
     }
 
@@ -208,11 +226,7 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
 
     override fun applyToCompilation(kotlinCompilation: KotlinCompilation<*>): Provider<List<SubpluginOption>> {
         val project = kotlinCompilation.target.project
-        // 목록을 컴파일 태스크의 출력으로 선언함. 그래야 빌드 캐시에서 클래스를 꺼낼 때 목록도 함께 복원됨.
-        // 파일이 아니라 디렉터리로 선언함. Kotlin 컴파일 태스크는 비증분 빌드 때 출력을 모두 지우고 디렉터리로 다시
-        // 만들어서, 파일로 선언하면 그 경로에 빈 디렉터리가 생겨 컴파일러가 목록을 쓰지 못함.
         kotlinCompilation.compileTaskProvider.configure { task ->
-            task.outputs.dir(project.catalogDir())
             // 증분 컴파일은 바뀐 파일만 컴파일러에 넘김. 그러면 목록이 그 파일들의 변이체로 덮이고 번호도 처음부터
             // 다시 매겨져, 다시 컴파일하지 않은 파일의 변이체와 번호가 겹침. 변이 빌드에서만 끔.
             (task as? AbstractKotlinCompile<*>)?.incremental = false
