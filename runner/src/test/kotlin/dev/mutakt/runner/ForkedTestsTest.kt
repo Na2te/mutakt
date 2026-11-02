@@ -1,5 +1,6 @@
 package dev.mutakt.runner
 
+import com.sun.management.HotSpotDiagnosticMXBean
 import dev.mutakt.runtime.MutantSwitch.MUTANT_PROPERTY
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -9,6 +10,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.io.FileInputStream
+import java.lang.management.ManagementFactory
 import java.nio.file.Files
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -21,6 +23,11 @@ object FakeTestRun {
     fun main(args: Array<String>) {
         val result = File(args.toList().chunked(2).associate { (name, value) -> name to value }.getValue("--result"))
         when (System.getProperty(MUTANT_PROPERTY)) {
+            // JIT 컴파일러가 큰 메서드도 컴파일하는지 알려 줌.
+            "jit" -> {
+                val hotspot = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean::class.java)
+                result.writeText(if (hotspot.getVMOption("DontCompileHugeMethods").value == "false") "1 0" else "0 1")
+            }
             "1" -> Thread.sleep(Long.MAX_VALUE)
             "2" -> exitProcess(0)
             "3" -> result.writeText("1 1")
@@ -74,8 +81,9 @@ object FakeRunner {
     }
 }
 
-private fun forkedTests(workDir: File, maxParallelForks: Int = 1) = ForkedTests(
+private fun forkedTests(workDir: File, maxParallelForks: Int = 1, jvmArgs: List<String> = emptyList()) = ForkedTests(
     java = File(ProcessHandle.current().info().command().get()),
+    jvmArgs = jvmArgs,
     classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
     workDir = workDir,
     maxParallelForks = maxParallelForks,
@@ -101,6 +109,15 @@ class ForkedTestsTest {
         assertEquals(RunResult.Crashed(exitCode = 0), tests.run("2", 30_000))
         // 기준 실행의 출력만 남김.
         assertTrue(tests.baselineLog.exists())
+    }
+
+    @Test
+    fun `huge methods are JIT-compiled unless the test task's JVM arguments say otherwise`(@TempDir dir: File) {
+        // 변이를 넣은 메서드는 JIT 컴파일 한도(8000바이트)를 넘기 쉬움. 넘으면 인터프리터로만 돌아 아주 느려짐.
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), forkedTests(dir).run("jit", 30_000))
+
+        val userSetting = forkedTests(File(dir, "user").apply { mkdirs() }, jvmArgs = listOf("-XX:+DontCompileHugeMethods"))
+        assertEquals(RunResult.Finished(succeeded = 0, failed = 1), userSetting.run("jit", 30_000))
     }
 
     @Test
