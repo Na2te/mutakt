@@ -64,6 +64,11 @@ object FakeTestRun {
             }
             // `test` 태스크에서처럼 표준 입력의 `available()`이 0이고 읽으면 바로 입력 끝이 오는지 알려 줌.
             "9" -> result.writeText(if (System.`in`.available() == 0 && System.`in`.read() == -1) "1 0" else "0 1")
+            // 인자 파일의 프로퍼티를 받았는지, 같은 프로퍼티는 그 뒤에 준 값이 이겼는지 알려 줌.
+            "argfile" -> {
+                val fromFile = System.getProperty("from.argfile") == "yes"
+                result.writeText(if (fromFile && System.getProperty("order") == "after") "1 0" else "0 1")
+            }
             else -> result.writeText("2 0")
         }
     }
@@ -183,6 +188,14 @@ class ForkedTestsTest {
     @Test
     fun `a run reading stdin gets end of input at once, as under the test task`(@TempDir dir: File) {
         assertEquals(RunResult.Finished(succeeded = 1, failed = 0), forkedTests(dir).run("9", 30_000))
+    }
+
+    @Test
+    fun `an argument file among the JVM arguments is read in its place, as under the test task`(@TempDir dir: File) {
+        val userArgs = File(dir, "user.args").apply { writeText("-Dfrom.argfile=yes\n-Dorder=file\n") }
+        val tests = forkedTests(dir, jvmArgs = listOf("@$userArgs", "-Dorder=after"))
+
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("argfile", 30_000))
     }
 
     private fun waitForMarker(work: File): File {

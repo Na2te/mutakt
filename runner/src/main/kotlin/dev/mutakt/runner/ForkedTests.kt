@@ -48,11 +48,7 @@ class ForkedTests(
     private val classes = ClassFingerprint(classpath, rootDir)
 
     // 클래스패스와 JVM 인자는 인자 파일로 넘김. 명령줄로 넘기면 Windows의 명령줄 길이 제한에 걸릴 수 있음.
-    // java는 인자 파일을 플랫폼 기본 인코딩으로 읽어서, 한글 경로가 깨지지 않게 같은 인코딩으로 씀.
-    private val argFile = File(workDir, "java.args").apply {
-        val args = listOf("-cp", classpath.joinToString(File.pathSeparator)) + jvmArgs
-        writeText(args.joinToString("\n", transform = ::quoted), nativeCharset)
-    }
+    private val classpathAndJvmArgs = writeArgFiles(listOf("-cp", classpath.joinToString(File.pathSeparator)) + jvmArgs, workDir)
     private val freeWorkers = LinkedBlockingQueue((1..maxParallelForks).toList())
 
     /** 기준 실행의 출력. 기준 실행이 실패했을 때 원인을 볼 수 있게 남김. */
@@ -82,10 +78,9 @@ class ForkedTests(
         val result = runDir.resolve("result.txt").toFile()
         val tmpDir = Files.createDirectory(runDir.resolve("tmp"))
         val process = ProcessBuilder(
-            listOf(
-                // 변이를 넣은 메서드는 HotSpot이 JIT 컴파일하지 않는 크기(8000바이트)를 넘기 쉬움. 넘으면 인터프리터로만 돌아
-                // 열 배 넘게 느려지고 시간 제한이 있는 테스트와 코드의 결과가 바뀜. 인자 파일보다 앞에 둬서 사용자 JVM 인자가 이김.
-                java.path, "-XX:-DontCompileHugeMethods", "@${argFile.path}",
+            // 변이를 넣은 메서드는 HotSpot이 JIT 컴파일하지 않는 크기(8000바이트)를 넘기 쉬움. 넘으면 인터프리터로만 돌아
+            // 열 배 넘게 느려지고 시간 제한이 있는 테스트와 코드의 결과가 바뀜. 인자 파일보다 앞에 둬서 사용자 JVM 인자가 이김.
+            listOf(java.path, "-XX:-DontCompileHugeMethods") + classpathAndJvmArgs + listOf(
                 "-D$MUTANT_PROPERTY=$mutant",
                 // 동시에 도는 JVM끼리 겹치지 않는 번호. Gradle의 test 태스크도 org.gradle.test.worker를 줘서, 이 번호로
                 // 포트나 경로를 나누는 테스트는 그대로 돎.
@@ -135,6 +130,37 @@ internal fun destroyAll(processes: List<ProcessHandle>) {
  */
 internal val nativeCharset: Charset =
     Charset.forName(System.getProperty("native.encoding") ?: System.getProperty("sun.jnu.encoding"))
+
+/**
+ * [args]를 [dir]의 인자 파일에 적고, `java` 명령줄에서 그 파일들을 가리키는 인자를 돌려줌.
+ *
+ * `java`는 명령줄의 `@파일`만 펼침. 인자 파일 안의 `@파일`은 진입점 클래스 이름으로 읽어 테스트 JVM이 뜨지 못함.
+ * 그래서 `@`로 시작하는 인자는 `test` 태스크에서처럼 명령줄의 같은 자리에 두고, 그 앞뒤 인자를 서로 다른 인자
+ * 파일에 적음. 순서가 그대로라 같은 프로퍼티는 뒤에 준 값이 이김.
+ *
+ * `java`는 인자 파일을 플랫폼 기본 인코딩으로 읽어서, 한글 경로가 깨지지 않게 같은 인코딩으로 씀.
+ */
+private fun writeArgFiles(args: List<String>, dir: File): List<String> {
+    val commandLine = mutableListOf<String>()
+    val part = mutableListOf<String>()
+    var files = 0
+    fun writePart() {
+        val file = File(dir, "java-${files++}.args")
+        file.writeText(part.joinToString("\n", transform = ::quoted), nativeCharset)
+        commandLine += "@${file.path}"
+        part.clear()
+    }
+    for (arg in args) {
+        if (arg.startsWith("@")) {
+            writePart()
+            commandLine += arg
+        } else {
+            part += arg
+        }
+    }
+    writePart()
+    return commandLine
+}
 
 /** 인자 파일에 쓸 따옴표 문자열로 바꿈. 따옴표 안에서는 역슬래시가 이스케이프 문자임. */
 private fun quoted(arg: String): String =

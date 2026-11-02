@@ -52,13 +52,14 @@ class TestTaskSettingsTest {
 
             tasks.test {
                 systemProperty("mode", "x")
-                jvmArgs("-Dspaced=a b \"q\"")
+                jvmArgs("-Dspaced=a b \"q\"", "@jvm.args")
                 environment("MODE_ENV", "y")
                 workingDir = file("work")
             }
             """.trimIndent(),
         )
-        sample.source("work/keep.txt", "")
+        // 상대 경로의 인자 파일은 `test`에서처럼 작업 디렉터리에서 찾음.
+        sample.source("work/jvm.args", "-Dfrom.file=z")
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
             "src/test/kotlin/SettingsTest.kt",
@@ -71,6 +72,7 @@ class TestTaskSettingsTest {
             class SettingsTest {
                 @Test fun property() = assertEquals("x", System.getProperty("mode"))
                 @Test fun jvmArgument() = assertEquals("a b \"q\"", System.getProperty("spaced"))
+                @Test fun argumentFile() = assertEquals("z", System.getProperty("from.file"))
                 @Test fun environment() = assertEquals("y", System.getenv("MODE_ENV"))
                 @Test fun workingDirectory() = assertEquals("work", File("").absoluteFile.name)
                 @Test fun adult() = assertTrue(isAdult(30))
