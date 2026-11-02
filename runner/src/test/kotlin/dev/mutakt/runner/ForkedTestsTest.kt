@@ -77,7 +77,6 @@ object FakeRunner {
 private fun forkedTests(workDir: File, maxParallelForks: Int = 1) = ForkedTests(
     java = File(ProcessHandle.current().info().command().get()),
     classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
-    testClasses = "",
     workDir = workDir,
     maxParallelForks = maxParallelForks,
     mainClass = FakeTestRun::class.java.name,

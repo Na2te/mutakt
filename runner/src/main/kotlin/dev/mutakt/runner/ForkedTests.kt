@@ -25,7 +25,6 @@ import java.util.concurrent.TimeUnit
  * @param java 테스트를 돌릴 `java` 실행 파일.
  * @param classpath 대상 모듈·테스트·테스트 엔진과 러너(`TestRunMain`·JUnit Launcher).
  * @param jvmArgs 테스트 JVM에 그대로 넘길 인자. mutakt가 정하는 프로퍼티는 명령줄에서 이 뒤에 놓여 이 값보다 우선함.
- * @param testClasses 테스트 클래스 디렉터리를 경로 구분자로 이은 것.
  * @param testRunArgs 테스트 JVM의 진입점에 그대로 넘길 인자([TEST_SELECTION_OPTIONS]).
  * @param workDir 인자 파일·기준 실행 로그와 실행마다 만드는 디렉터리를 두는 곳.
  * @param maxParallelForks 동시에 띄울 수 있는 테스트 JVM 수.
@@ -35,7 +34,6 @@ class ForkedTests(
     private val java: File,
     classpath: List<File>,
     jvmArgs: List<String> = emptyList(),
-    private val testClasses: String,
     private val testRunArgs: List<String> = emptyList(),
     private val workDir: File,
     maxParallelForks: Int = 1,
@@ -83,7 +81,7 @@ class ForkedTests(
                 // 포트나 경로를 나누는 테스트는 그대로 돎.
                 "-Dmutakt.worker=$worker", "-Dorg.gradle.test.worker=$worker",
                 "-Djava.io.tmpdir=$tmpDir",
-                mainClass, "--test-classes", testClasses, "--result", result.path,
+                mainClass, "--result", result.path,
             ) + testRunArgs,
         )
             .redirectErrorStream(true)

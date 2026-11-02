@@ -123,7 +123,6 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             // `finalizedBy(jacocoTestReport)`까지 따르면 변이 빌드로 커버리지 리포트와 `test`가 돌게 됨.
             task.dependsOn(testTask.flatMap { test -> project.provider { test.taskDependencies } })
             task.testClasspath.from(testTask.flatMap { test -> project.provider { test.classpath } })
-            task.testClassesDirs.from(testTask.flatMap { test -> project.provider { test.testClassesDirs } })
             task.javaLauncher.convention(testTask.flatMap { it.javaLauncher })
             task.testJvmArgs.set(testTask.flatMap { test -> project.provider { test.allJvmArgs } })
             task.testEnvironment.set(testTask.flatMap { test -> project.provider { test.environment } })

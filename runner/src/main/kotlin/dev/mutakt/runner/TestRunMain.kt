@@ -4,7 +4,6 @@ package dev.mutakt.runner
 
 import org.junit.platform.engine.Filter
 import org.junit.platform.engine.discovery.DiscoverySelectors.selectClass
-import org.junit.platform.engine.discovery.DiscoverySelectors.selectClasspathRoots
 import org.junit.platform.launcher.EngineFilter
 import org.junit.platform.launcher.TagFilter
 import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder
@@ -22,7 +21,7 @@ internal val TEST_SELECTION_OPTIONS =
  * 테스트를 한 번 돌리는 JVM의 진입점. [ForkedTests]가 실행마다 새로 띄움.
  *
  * 켤 변이체는 `-Dmutakt.mutant`로 받고, 런타임의 `activeMutant`가 시작할 때 읽음. 인자는
- * `--test-classes <디렉터리>[:<디렉터리>…] --result <결과 파일>`과 [TEST_SELECTION_OPTIONS]이고, 결과 파일에
+ * `--result <결과 파일>`과 [TEST_SELECTION_OPTIONS]이고, 결과 파일에
  * `성공 수 실패 수`를 씀. 결과 파일이 없으면 테스트가 끝나기 전에 JVM이 끝난 것임.
  */
 fun main(args: Array<String>) {
@@ -36,15 +35,12 @@ fun main(args: Array<String>) {
     // 테스트가 `System.exit`으로 끝내는 경우까지 막으려고 shutdown hook으로 둠.
     Runtime.getRuntime().addShutdownHook(Thread(::endHelperProcesses))
     val options = args.toList().chunked(2).associate { (name, value) -> name to value }
-    val testRoots = options.getValue("--test-classes").split(File.pathSeparator)
-        .filter { it.isNotEmpty() }
-        .map { File(it).toPath() }
-        .toSet()
 
-    // 클래스 이름 목록이 있으면 그 클래스만 돌림. `test` 태스크의 include·exclude를 적용한 결과임.
-    val selectors = options["--test-class-names-file"]
-        ?.let { file -> File(file).readLines().filter { it.isNotBlank() }.map { selectClass(it) } }
-        ?: selectClasspathRoots(testRoots)
+    // `mutate`가 `test` 태스크처럼 고른 클래스를 그 순서대로 돌림. 클래스패스 루트로 넘기면 JUnit이 순서를 정하고,
+    // 클래스를 하나씩 받아야 테스트를 찾는 엔진(Kotest 6.0~6.1.7)은 테스트를 찾지 못함.
+    val selectors = File(options.getValue("--test-class-names-file")).readLines()
+        .filter { it.isNotBlank() }
+        .map { selectClass(it) }
     val request = LauncherDiscoveryRequestBuilder.request().selectors(selectors).filters(*filters(options)).build()
     val listener = SummaryGeneratingListener()
     LauncherFactory.create().execute(request, listener)

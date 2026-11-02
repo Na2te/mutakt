@@ -51,10 +51,6 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Classpath
     abstract val testClasspath: ConfigurableFileCollection
 
-    @get:InputFiles
-    @get:PathSensitive(PathSensitivity.RELATIVE)
-    abstract val testClassesDirs: ConfigurableFileCollection
-
     /**
      * 변이체 목록 파일. `-Pmutakt=true`가 없으면 비어 있고, 그때 태스크는 안내와 함께 실패함.
      *
@@ -175,7 +171,6 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             it.args(
                 "--catalog", catalogFile.path,
                 "--report", reportFile.path,
-                "--test-classes", testClassesDirs.files.filter(File::exists).joinToString(File.pathSeparator),
                 "--test-class-names-file", classNamesFile.path,
                 "--classpath-file", classpathFile.path,
                 "--jvm-args-file", jvmArgsFile.path,
