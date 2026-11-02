@@ -109,5 +109,7 @@ class ModuleWithoutTestsTest {
 
         assertEquals(TaskOutcome.FAILED, result.task(":mutate")?.outcome)
         assertTrue("no JUnit Platform" in result.output, result.output)
+        // JUnit 4 테스트는 vintage 엔진만 더하면 돌아 그 방법을 알려 줌.
+        assertTrue("junit-vintage-engine" in result.output, result.output)
     }
 }

@@ -152,7 +152,16 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             return
         }
         if (!junitPlatformVersion.isPresent) {
-            throw GradleException("mutakt: no JUnit Platform on the test runtime classpath; mutakt runs JUnit 5 or 6 tests")
+            // 러너는 JUnit Platform으로 테스트를 돌림. JUnit 4와 TestNG 테스트도 그 엔진만 더하면 돎.
+            // 붙여 넣으면 바로 받도록 버전까지 적음. 이런 모듈에는 버전을 정해 줄 JUnit BOM이 없고, testng-engine은 BOM에도 없음.
+            throw GradleException(
+                """
+                mutakt: no JUnit Platform on the test runtime classpath. Add the JUnit Platform engine for your tests:
+                  JUnit 5 or 6: testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
+                  JUnit 4, or kotlin("test") without useJUnitPlatform(): testRuntimeOnly("org.junit.vintage:junit-vintage-engine:6.1.3")
+                  TestNG: testRuntimeOnly("org.junit.support:testng-engine:1.0.6")
+                """.trimIndent(),
+            )
         }
         if (parallel > 1) {
             logger.warn(
