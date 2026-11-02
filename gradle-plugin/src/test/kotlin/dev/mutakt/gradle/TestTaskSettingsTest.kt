@@ -442,5 +442,50 @@ class TestTaskSettingsTest {
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
     }
 
+    @Test
+    fun `a forkEvery that is not applied is reported`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { forkEvery = 1 }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        assertTrue("forkEvery" in output, output)
+    }
+
+    @Test
+    fun `tests failing without mutants point at doFirst of the test task, which is not run`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // doFirst는 `test`가 돌 때만 실행되어 `mutate`의 테스트 JVM에는 이 프로퍼티가 없음.
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { doFirst { systemProperty(\"db.url\", \"x\") } }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun database() = assertEquals("x", System.getProperty("db.url"))
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+
+        assertTrue("doFirst" in output, output)
+    }
+
     private fun statuses(projectDir: File) = File(projectDir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
 }

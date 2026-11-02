@@ -144,6 +144,7 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.ignoredTestFilterPatterns.set(
                 testTask.flatMap { test -> project.provider { test.filter.includePatterns + test.filter.excludePatterns } },
             )
+            task.testForkEvery.set(testTask.flatMap { test -> project.provider { test.forkEvery } })
             task.testTaskEnabled.set(testTask.flatMap { test -> project.provider { test.enabled } })
             // `test`에 선언한 입력 파일(테스트 데이터 등)이 바뀌면 판정도 바뀔 수 있어 `mutate`의 입력에도 넣음.
             task.inputs.files(testTask.flatMap { test -> project.provider { test.inputs.files } }).withPropertyName("testTaskInputFiles")

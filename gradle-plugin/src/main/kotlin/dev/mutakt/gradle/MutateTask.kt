@@ -116,6 +116,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Internal
     abstract val ignoredTestFilterPatterns: ListProperty<String>
 
+    /** `test` 태스크의 `forkEvery`. 실행마다 모든 테스트 클래스를 JVM 하나에서 돌려 따르지 못함. 0보다 크면 경고함. */
+    @get:Internal
+    abstract val testForkEvery: Property<Long>
+
     /** `test` 태스크가 켜져 있는지. 꺼져 있으면 `test`처럼 테스트를 돌리지 않음. 켜고 끌 때 다시 돌도록 입력으로 둠. */
     @get:Input
     abstract val testTaskEnabled: Property<Boolean>
@@ -159,6 +163,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val ignoredPatterns = ignoredTestFilterPatterns.get()
         if (ignoredPatterns.isNotEmpty()) {
             logger.warn("mutakt: the test filter of the test task is not applied, so tests it leaves out run too: $ignoredPatterns")
+        }
+        if (testForkEvery.get() > 0) {
+            logger.warn("mutakt: forkEvery of the test task is not applied, so all test classes of a run share one JVM")
         }
         val classNamesFile = File(temporaryDir, "test-class-names.txt").apply { writeText(classNames.joinToString("\n")) }
         // 테스트 JVM은 사용자 테스트 클래스패스에 러너(TestRunMain·JUnit Launcher)를 더해 띄움.
