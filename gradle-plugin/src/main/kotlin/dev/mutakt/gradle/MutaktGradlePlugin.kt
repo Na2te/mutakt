@@ -74,18 +74,6 @@ private fun Test.platformFilterArgs(): List<String> {
 private fun Test.junitPlatformVersion(): String? =
     classpath.firstNotNullOfOrNull { JUNIT_ENGINE_JAR.matchEntire(it.name)?.groupValues?.get(1) }
 
-/** include·exclude를 적용하고 남은 테스트 클래스의 이름. 패턴이 없으면 `null`. */
-private fun Test.selectedClassNames(): List<String>? {
-    if (includes.isEmpty() && excludes.isEmpty()) return null
-    val names = mutableListOf<String>()
-    candidateClassFiles.visit { file ->
-        if (!file.isDirectory && file.name.endsWith(".class")) {
-            names += file.relativePath.pathString.removeSuffix(".class").replace('/', '.')
-        }
-    }
-    return names
-}
-
 /**
  * mutakt Gradle 플러그인.
  *
@@ -141,7 +129,9 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.testEnvironment.set(testTask.flatMap { test -> project.provider { test.environment } })
             task.testWorkingDir.set(testTask.flatMap { test -> project.provider { test.workingDir } })
             task.testFilterArgs.set(testTask.flatMap { test -> project.provider { test.platformFilterArgs() } })
-            task.testClassNames.set(testTask.flatMap { test -> project.provider<List<String>> { test.selectedClassNames() } })
+            // 클래스 목록은 `mutate`가 실행될 때 만듦. 구성 단계에서 만들면 구성 캐시에 그 목록이 굳어, 그 뒤에 컴파일한
+            // 테스트 클래스를 놓침.
+            task.candidateClassFiles.from(testTask.flatMap { test -> project.provider { test.candidateClassFiles } })
             task.ignoredTestFilterPatterns.set(
                 testTask.flatMap { test -> project.provider { test.filter.includePatterns + test.filter.excludePatterns } },
             )

@@ -146,6 +146,79 @@ class TestTaskSettingsTest {
     }
 
     @Test
+    fun `with the configuration cache, the test classes compiled in that build run`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { exclude(\"**/*IT*\") }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeIT.kt",
+            """
+            import org.junit.jupiter.api.Assertions.fail
+            import org.junit.jupiter.api.Test
+
+            class AgeIT {
+                @Test fun excluded() { fail<Unit>("excluded by the test task") }
+            }
+            """,
+        )
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        // 구성을 저장하는 빌드는 테스트를 컴파일하기 전에 구성을 마침.
+        sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+
+        // 저장한 구성을 다시 쓰는 빌드에서는 새 테스트 클래스가 경계 변이체를 잡음.
+        sample.source(
+            "src/test/kotlin/AgeEdgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeEdgeTest {
+                @Test fun edge() = assertTrue(isAdult(18))
+            }
+            """,
+        )
+        val output = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build().output
+
+        assertTrue("Reusing configuration cache" in output, output)
+        assertEquals(listOf("KILLED", "KILLED"), statuses(dir))
+    }
+
+    @Test
+    fun `Kotest 6 specs run as they do under the test task`(@TempDir dir: File) {
+        // Kotest 6.0~6.1.7은 클래스를 하나씩 받아야 테스트를 찾음. `test` 태스크는 늘 그렇게 넘김. 이 Kotest는 JUnit 5용임.
+        val sample = SampleProject(dir, "5.14.4")
+        File(dir, "build.gradle.kts").appendText("\ndependencies { testImplementation(\"io.kotest:kotest-runner-junit5:6.0.7\") }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeSpec.kt",
+            """
+            import io.kotest.core.spec.style.StringSpec
+            import io.kotest.matchers.shouldBe
+
+            class AgeSpec : StringSpec({
+                "adult" { isAdult(30) shouldBe true }
+            })
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
     fun `a classpath added to the test task reaches the tests`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         File(dir, "build.gradle.kts").appendText("\ntasks.test { classpath += files(\"extra\") }\n")

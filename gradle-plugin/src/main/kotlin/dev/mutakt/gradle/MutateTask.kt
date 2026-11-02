@@ -26,6 +26,9 @@ import java.security.MessageDigest
 import java.util.HexFormat
 import javax.inject.Inject
 
+/** 익명 클래스의 이름(`Outer$1`). */
+private val ANONYMOUS_CLASS = Regex(""".*\$\d+""")
+
 /**
  * `mutate` 태스크. 변이를 넣어 컴파일한 코드에 러너를 돌리고 결과를 요약해 출력함.
  *
@@ -105,10 +108,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     abstract val testFilterArgs: ListProperty<String>
 
-    /** `test` 태스크의 include·exclude를 적용한 테스트 클래스 이름. 패턴이 없으면 값이 없고, 그때는 테스트 디렉터리 전체를 뒤짐. */
-    @get:Optional
-    @get:Input
-    abstract val testClassNames: ListProperty<String>
+    /** `test` 태스크의 include·exclude를 적용한 테스트 클래스 파일. 돌릴 클래스의 목록은 실행할 때 이 파일로 만듦. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val candidateClassFiles: ConfigurableFileCollection
 
     /** 적용하지 못하는 `test` 태스크의 `filter` 패턴. 있으면 경고함. */
     @get:Internal
@@ -125,7 +128,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 이전 실행의 결과를 먼저 지움. 결과 파일에는 판정마다 한 줄씩 덧붙고, 변이 대상이 없어졌을 때 옛 판정이 남으면
         // 안 됨.
         val reportFile = report.get().asFile.apply { delete() }
-        if (mutantCount == 0 || !hasTestClasses()) {
+        val classNames = testClassNames()
+        if (mutantCount == 0 || classNames.isEmpty()) {
             // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
             reportFile.parentFile.mkdirs()
             reportFile.writeText("")
@@ -150,12 +154,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         if (ignoredPatterns.isNotEmpty()) {
             logger.warn("mutakt: the test filter of the test task is not applied, so tests it leaves out run too: $ignoredPatterns")
         }
-        val classNamesArgs = if (testClassNames.isPresent) {
-            val file = File(temporaryDir, "test-class-names.txt").apply { writeText(testClassNames.get().joinToString("\n")) }
-            listOf("--test-class-names-file", file.path)
-        } else {
-            emptyList()
-        }
+        val classNamesFile = File(temporaryDir, "test-class-names.txt").apply { writeText(classNames.joinToString("\n")) }
         // 테스트 JVM은 사용자 테스트 클래스패스에 러너(TestRunMain·JUnit Launcher)를 더해 띄움.
         val classpathFile = File(temporaryDir, "test-classpath.txt").apply {
             writeText((testClasspath.files + runnerClasspath.files).joinToString("\n"))
@@ -174,26 +173,30 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--catalog", catalogFile.path,
                 "--report", reportFile.path,
                 "--test-classes", testClassesDirs.files.filter(File::exists).joinToString(File.pathSeparator),
+                "--test-class-names-file", classNamesFile.path,
                 "--classpath-file", classpathFile.path,
                 "--jvm-args-file", jvmArgsFile.path,
                 "--java", java.path,
                 "--work-dir", temporaryDir.path,
                 "--max-parallel-forks", parallel.toString(),
             )
-            it.args(testFilterArgs.get() + classNamesArgs)
+            it.args(testFilterArgs.get())
             it.isIgnoreExitValue = true
         }
         if (result.exitValue != 0) throw GradleException("mutakt runner failed with exit code ${result.exitValue}")
         summarize(reportFile, mutantCount)
     }
 
-    /** 돌릴 테스트 클래스가 있는지 여부. `test` 태스크가 건너뛰는 조건(`NO-SOURCE`)과 같음. */
-    private fun hasTestClasses(): Boolean =
-        if (testClassNames.isPresent) {
-            testClassNames.get().isNotEmpty()
-        } else {
-            testClassesDirs.asFileTree.any { it.name.endsWith(".class") }
+    /** 돌릴 테스트 클래스의 이름. 익명 클래스와 `module-info`는 `test` 태스크의 테스트 스캐너처럼 뺌. */
+    private fun testClassNames(): List<String> {
+        val names = mutableListOf<String>()
+        candidateClassFiles.asFileTree.visit { file ->
+            val name = file.relativePath.pathString.removeSuffix(".class").replace('/', '.')
+            val isClass = !file.isDirectory && file.name.endsWith(".class") && file.name != "module-info.class"
+            if (isClass && !ANONYMOUS_CLASS.matches(name)) names += name
         }
+        return names
+    }
 
     private fun summarize(reportFile: File, mutantCount: Int) {
         // 결과 파일의 열은 id·연산자·파일·줄·판정 순임(러너의 MutationReport 형식).
