@@ -29,6 +29,7 @@ fun main(args: Array<String>) {
     // 러너가 먼저 끝나면(빌드 취소 등) 이 JVM도 끝냄. 아니면 주인 없는 테스트 JVM이 남아 계속 돎.
     ProcessHandle.current().parent().ifPresent {
         it.onExit().thenRun {
+            restoreSecurityManager()
             endHelperProcesses()
             Runtime.getRuntime().halt(1)
         }
