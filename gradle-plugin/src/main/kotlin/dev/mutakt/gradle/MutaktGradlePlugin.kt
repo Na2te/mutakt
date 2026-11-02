@@ -2,7 +2,6 @@ package dev.mutakt.gradle
 
 import org.gradle.api.GradleException
 import org.gradle.api.Project
-import org.gradle.api.artifacts.Configuration
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.SourceSetContainer
@@ -52,6 +51,8 @@ internal fun Project.catalogDir() = layout.buildDirectory.dir("mutakt/catalog")
 
 internal fun Project.catalogFile() = catalogDir().map { it.file("mutants.tsv") }
 
+private val JUNIT_ENGINE_JAR = Regex("""junit-platform-engine-(.+)\.jar""")
+
 /** JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮김. */
 private fun Test.platformFilterArgs(): List<String> {
     val platform = options as? JUnitPlatformOptions ?: return emptyList()
@@ -62,6 +63,16 @@ private fun Test.platformFilterArgs(): List<String> {
         "--exclude-engines" to platform.excludeEngines,
     ).filter { (_, values) -> values.isNotEmpty() }.flatMap { (name, values) -> listOf(name, values.joinToString(",")) }
 }
+
+/**
+ * 테스트 클래스패스에 있는 JUnit Platform 버전. JUnit 5면 1.x, JUnit 6이면 6.x이고, 없으면 `null`.
+ *
+ * Launcher를 이 버전으로 붙여야 사용자의 테스트 엔진을 띄울 수 있음. Gradle 9부터는 사용자가 Launcher를 직접
+ * 선언하지 않는 경우가 많아, 있는지가 아니라 엔진 버전을 봄. `test`의 클래스패스는 어느 구성에서 왔는지 알 수 없어
+ * jar 이름으로 읽음.
+ */
+private fun Test.junitPlatformVersion(): String? =
+    classpath.firstNotNullOfOrNull { JUNIT_ENGINE_JAR.matchEntire(it.name)?.groupValues?.get(1) }
 
 /** include·exclude를 적용하고 남은 테스트 클래스의 이름. 패턴이 없으면 `null`. */
 private fun Test.selectedClassNames(): List<String>? {
@@ -107,7 +118,9 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         // 테스트 JVM에서는 러너와 사용자 테스트가 한 클래스패스에 놓이므로 겹치는 의존성(kotlin-stdlib·JUnit Platform 등)은
         // 같은 버전으로 맞춤.
         runner.shouldResolveConsistentlyWith(testRuntime)
-        val junitVersion = project.provider<String> { junitPlatformVersion(testRuntime) }
+        // `test` 태스크의 설정만 읽음. `testTask.map`으로 읽으면 Gradle이 의존 관계로 보고 `test`부터 돌림.
+        val testTask = project.tasks.named(JavaPlugin.TEST_TASK_NAME, Test::class.java)
+        val junitVersion = testTask.flatMap { test -> project.provider<String> { test.junitPlatformVersion() } }
         runner.withDependencies { dependencies ->
             // JUnit이 없어도 여기서 멈추지 않음. 변이체나 테스트가 없는 모듈에는 필요 없고, 필요할 때는 `mutate`가 실행 중에 알려 줌.
             junitVersion.orNull?.let { dependencies.add(project.dependencies.create("org.junit.platform:junit-platform-launcher:$it")) }
@@ -118,10 +131,8 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.description = "Runs the tests against every mutant (needs -Pmutakt=true)"
             task.runnerClasspath.from(runner)
             task.junitPlatformVersion.set(junitVersion)
-            task.testClasspath.from(test.runtimeClasspath)
-            task.testClassesDirs.from(test.output.classesDirs)
-            // `test` 태스크의 설정만 읽음. `testTask.map`으로 읽으면 Gradle이 의존 관계로 보고 `test`부터 돌림.
-            val testTask = project.tasks.named(JavaPlugin.TEST_TASK_NAME, Test::class.java)
+            task.testClasspath.from(testTask.flatMap { test -> project.provider { test.classpath } })
+            task.testClassesDirs.from(testTask.flatMap { test -> project.provider { test.testClassesDirs } })
             task.javaLauncher.convention(testTask.flatMap { it.javaLauncher })
             task.testJvmArgs.set(testTask.flatMap { test -> project.provider { test.allJvmArgs } })
             task.testEnvironment.set(testTask.flatMap { test -> project.provider { test.environment } })
@@ -139,18 +150,6 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.report.set(project.layout.buildDirectory.file("mutakt/report.tsv"))
         }
     }
-
-    /**
-     * 사용자 테스트 클래스패스에 있는 JUnit Platform 버전. JUnit 5면 1.x, JUnit 6이면 6.x임.
-     *
-     * Launcher를 이 버전으로 붙여야 사용자의 테스트 엔진을 띄울 수 있음. Gradle 9부터는 사용자가 Launcher를
-     * 직접 선언하지 않는 경우가 많아, 있는지가 아니라 엔진 버전을 봄. 없으면 `null`.
-     */
-    private fun junitPlatformVersion(testRuntime: Configuration): String? =
-        testRuntime.incoming.resolutionResult.allComponents
-            .mapNotNull { it.moduleVersion }
-            .firstOrNull { it.group == "org.junit.platform" && it.name == "junit-platform-engine" }
-            ?.version
 
     /** 컴파일마다 불림. `test` 소스는 변이하지 않음. */
     override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean =

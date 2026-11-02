@@ -57,6 +57,7 @@ one run never leaks into the next. That JVM uses these settings of your `test` t
 | Working directory | `workingDir = file("work")` |
 | Tags and engines | `useJUnitPlatform { excludeTags("slow") }` |
 | Test class patterns | `exclude("**/*IT*")` |
+| Classpath and test classes | `classpath += files("extra")`, `testClassesDirs = ...` |
 
 `filter { includeTestsMatching(...) }` is not applied. mutakt prints a warning, and the tests the
 filter leaves out run too.

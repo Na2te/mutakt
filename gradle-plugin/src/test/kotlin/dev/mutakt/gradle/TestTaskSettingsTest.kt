@@ -144,6 +144,74 @@ class TestTaskSettingsTest {
     }
 
     @Test
+    fun `a classpath added to the test task reaches the tests`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { classpath += files(\"extra\") }\n")
+        sample.source("extra/marker.txt", "x")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertNotNull
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun resource() { assertNotNull(javaClass.getResource("/marker.txt")) }
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
+    fun `tests come from the classes and classpath the test task points at`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // JUnit도 이 소스 세트에만 있음. `test` 소스 세트만 보면 테스트도 JUnit도 찾지 못함.
+        File(dir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                kotlin("jvm")
+                id("io.github.na2te.mutakt")
+            }
+            val other = sourceSets.create("other") {
+                compileClasspath += sourceSets["main"].output
+                runtimeClasspath += sourceSets["main"].output
+            }
+            dependencies {
+                "otherImplementation"(platform("org.junit:junit-bom:6.1.3"))
+                "otherImplementation"("org.junit.jupiter:junit-jupiter")
+            }
+            tasks.test {
+                useJUnitPlatform()
+                testClassesDirs = other.output.classesDirs
+                classpath = other.runtimeClasspath
+            }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/other/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
     fun `a test filter that is not applied is reported`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         File(dir, "build.gradle.kts").appendText("\ntasks.test { filter { includeTestsMatching(\"*AgeTest\") } }\n")
