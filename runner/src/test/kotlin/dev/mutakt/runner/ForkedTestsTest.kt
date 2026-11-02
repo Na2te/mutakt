@@ -62,6 +62,8 @@ object FakeTestRun {
                 File(result.parentFile.parentFile, "helper.pid").writeText(helper.pid().toString())
                 Thread.sleep(Long.MAX_VALUE)
             }
+            // `test` 태스크에서처럼 표준 입력의 `available()`이 0이고 읽으면 바로 입력 끝이 오는지 알려 줌.
+            "9" -> result.writeText(if (System.`in`.available() == 0 && System.`in`.read() == -1) "1 0" else "0 1")
             else -> result.writeText("2 0")
         }
     }
@@ -176,6 +178,11 @@ class ForkedTestsTest {
         val alive = helper.map { it.isAlive }.orElse(false)
         helper.ifPresent { it.destroyForcibly() }
         assertFalse(alive, "the helper process is still running")
+    }
+
+    @Test
+    fun `a run reading stdin gets end of input at once, as under the test task`(@TempDir dir: File) {
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), forkedTests(dir).run("9", 30_000))
     }
 
     private fun waitForMarker(work: File): File {

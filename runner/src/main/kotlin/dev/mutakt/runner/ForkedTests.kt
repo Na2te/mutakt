@@ -101,6 +101,10 @@ class ForkedTests(
             .apply { environment()[MUTANT_ENV] = mutant }
             .start()
         try {
+            // 테스트 JVM과 그 하위 프로세스가 표준 입력을 읽으면 `test` 태스크에서처럼 바로 입력 끝을 받게 함.
+            // 닫지 않으면 읽기가 끝나지 않음. 시간 제한이 없는 기준 실행은 멈추고 변이체는 시간 초과로 잘못 잡힘.
+            // NUL로 돌리지 않음. Windows의 JDK 17·21에서는 `System.in.available()`이 `test`와 달리 예외를 던짐.
+            process.outputStream.close()
             val finished = when (timeoutMillis) {
                 null -> process.waitFor().let { true }
                 else -> process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)
