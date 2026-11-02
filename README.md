@@ -125,7 +125,7 @@ pick their ports and paths from `mutakt.worker`.
 |---|---|
 | `NegateComparison` | `a < b` ↔ `a >= b`, `a <= b` ↔ `a > b` |
 | `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
-| `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`), and `when` branches on a value such as `when (x) { 1 -> ... }` |
+| `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`), but not the branch checks of `when (x) { 1 -> ... }` |
 
 Where they apply:
 

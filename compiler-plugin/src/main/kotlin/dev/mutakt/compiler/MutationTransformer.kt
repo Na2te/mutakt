@@ -17,10 +17,12 @@ import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
+import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
@@ -74,8 +76,9 @@ class MutationTransformer(
     // 지금 방문 중인 함수·프로퍼티 초기값·`init` 블록. 람다 안이면 람다가 맨 위임. 새로 만든 식과 임시 변수의 소속으로 씀.
     private val owners = ArrayDeque<IrSymbol>()
 
-    // `?.`·`?:`를 풀면서 컴파일러가 만든 널 검사. 소스 위치는 있지만 사용자가 쓴 비교가 아니라 변이하지 않음.
-    private val generatedNullChecks = mutableSetOf<IrExpression>()
+    // 컴파일러가 만든 비교. `?.`·`?:`를 풀며 넣은 널 검사와 `when (x)`의 `x == 값`임. 소스 위치는 있지만 사용자가 쓴
+    // 비교가 아니라 변이하지 않음.
+    private val generatedComparisons = mutableSetOf<IrExpression>()
 
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     override fun visitFile(declaration: IrFile): IrFile {
@@ -118,9 +121,37 @@ class MutationTransformer(
     override fun visitBlock(expression: IrBlock): IrExpression {
         if (expression.origin == IrStatementOrigin.SAFE_CALL || expression.origin == IrStatementOrigin.ELVIS) {
             // 모양은 `{ val tmp = 왼쪽; when { tmp == null -> ...; else -> ... } }`임.
-            (expression.statements.last() as? IrWhen)?.branches?.first()?.let { generatedNullChecks += it.condition }
+            (expression.statements.last() as? IrWhen)?.branches?.first()?.let { generatedComparisons += it.condition }
+        }
+        val subject = expression.statements.firstOrNull() as? IrVariable
+        if (expression.origin == IrStatementOrigin.WHEN && subject != null) {
+            // 모양은 `{ val subject = x; when { subject == 1 -> ...; else -> ... } }`임. 분기가 없으면 `when`이 빠짐.
+            (expression.statements.last() as? IrWhen)?.branches?.forEach { markSubjectEquality(it.condition, subject) }
         }
         return super.visitBlock(expression)
+    }
+
+    /**
+     * `when (x)` 분기 조건 [condition]에서 컴파일러가 만든 `subject == 값`을 [generatedComparisons]에 넣음.
+     *
+     * 이 비교를 변이하면 JVM 백엔드가 `when`을 switch가 아닌 if 사슬로 만듦. 변이체를 켜지 않아도 느려지고 메서드가
+     * JIT 컴파일 한도를 넘기도 함. 널이 든 enum 대상이 NPE 대신 `else`로 가는 등 평소 빌드와 동작도 달라짐.
+     *
+     * `1, 2 ->`는 `||`로, guard가 붙은 `1 if ok ->`는 `&&`로 이어져 있음. guard `ok`와 `else if ok ->`의 `ok`는
+     * 사용자가 쓴 조건이라 고르지 않음. 다만 `when (val y = x)`의 `else if y == 1 ->`은 컴파일러가 만든 비교와 모양이
+     * 같아 함께 빠짐.
+     */
+    private fun markSubjectEquality(condition: IrExpression, subject: IrVariable) {
+        when {
+            condition is IrWhen && condition.origin == IrStatementOrigin.OROR -> condition.branches.forEach {
+                markSubjectEquality(it.condition, subject)
+                markSubjectEquality(it.result, subject)
+            }
+            condition is IrWhen && condition.origin == IrStatementOrigin.ANDAND ->
+                markSubjectEquality(condition.branches.first().condition, subject)
+            condition is IrCall && condition.origin == IrStatementOrigin.EQEQ &&
+                (condition.arguments[0] as? IrGetValue)?.symbol == subject.symbol -> generatedComparisons += condition
+        }
     }
 
     override fun visitCall(expression: IrCall): IrExpression {
@@ -129,7 +160,7 @@ class MutationTransformer(
         // 함수·프로퍼티 초기값·`init` 블록 밖(enum 항목의 인자 등)이나 걸러진 함수 안이면 건드리지 않음.
         val owner = owners.lastOrNull() ?: return expression
         // 소스 위치가 없는 호출은 컴파일러가 만든 것이라 건드리지 않음.
-        if (expression.startOffset == UNDEFINED_OFFSET || expression in generatedNullChecks) return expression
+        if (expression.startOffset == UNDEFINED_OFFSET || expression in generatedComparisons) return expression
         val targeting = operators.filter { it.targets(expression, context.irBuiltIns) }
         if (targeting.isEmpty()) return expression
 
