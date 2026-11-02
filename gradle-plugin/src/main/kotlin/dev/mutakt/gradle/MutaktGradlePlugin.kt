@@ -98,6 +98,23 @@ private fun Test.junitPlatformVersion(): String? =
 internal abstract class MutateLock : BuildService<BuildServiceParameters.None>
 
 /**
+ * mutakt보다 나중에 돌게 하는 컴파일러 플러그인의 ID. IR 단계에서 사용자 코드를 고치거나 새 코드를 만드는 플러그인임.
+ *
+ * 순서를 정하지 않으면 컴파일러는 `plugins {}`에 적은 순서대로 돌림. 이들이 먼저 돌면 복사해 둔 코드에 변이가 빠지거나
+ * 복사본마다 따로 들어감. 그러면 소스를 고친 것과 판정이 달라짐. serialization은 `init` 블록·초기값·기본값을 생성 코드에
+ * 복사함. power-assert는 `||`의 오른쪽 식을 갈래마다 복사함. 대신 변이 빌드의 power-assert 실패 메시지에는 피연산자 값이 없음.
+ *
+ * 불러오지 않은 플러그인을 가리키는 순서는 컴파일러가 말없이 버림. 그래서 이 플러그인이 없는 프로젝트에도 그대로 넘김.
+ */
+private val PLUGINS_AFTER_MUTAKT = listOf(
+    "org.jetbrains.kotlinx.serialization",
+    "org.jetbrains.kotlin.powerassert",
+    "androidx.compose.compiler.plugins.kotlin",
+    "org.jetbrains.kotlinx.atomicfu",
+    "org.jetbrains.kotlin.parcelize",
+)
+
+/**
  * mutakt Gradle 플러그인.
  *
  * Kotlin Gradle 플러그인이 제공하는 [KotlinCompilerPluginSupportPlugin]을 구현해, Kotlin 컴파일 태스크에
@@ -191,6 +208,10 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             // 증분 컴파일은 바뀐 파일만 컴파일러에 넘김. 그러면 목록이 그 파일들의 변이체로 덮이고 번호도 처음부터
             // 다시 매겨져, 다시 컴파일하지 않은 파일의 변이체와 번호가 겹침. 변이 빌드에서만 끔.
             (task as? AbstractKotlinCompile<*>)?.incremental = false
+            // `A>B`는 플러그인 A를 B보다 먼저 돌리라는 뜻임.
+            task.compilerOptions.freeCompilerArgs.addAll(
+                PLUGINS_AFTER_MUTAKT.map { "-Xcompiler-plugin-order=${getCompilerPluginId()}>$it" },
+            )
         }
         return project.catalogFile().map {
             listOf(

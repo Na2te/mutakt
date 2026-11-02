@@ -26,7 +26,12 @@ gradlePlugin {
 // TestKit은 테스트 대상 플러그인을 따로 클래스로더에 올림. Kotlin Gradle 플러그인도 같은 클래스로더에 넣어야
 // 샘플 프로젝트의 Kotlin 플러그인과 이 플러그인이 같은 API 클래스를 봄. 아니면 클래스가 서로 달라 적용이 실패함.
 val testKotlinPlugin = configurations.create("testKotlinPlugin")
-dependencies { testKotlinPlugin(libs.kotlin.gradle.plugin) }
+dependencies {
+    testKotlinPlugin(libs.kotlin.gradle.plugin)
+    // 샘플이 mutakt와 함께 적용하는 Kotlin 컴파일러 플러그인도 같은 이유로 넣음.
+    testKotlinPlugin(libs.kotlin.serialization.gradle.plugin)
+    testKotlinPlugin(libs.kotlin.power.assert.gradle.plugin)
+}
 tasks.pluginUnderTestMetadata { pluginClasspath.from(testKotlinPlugin) }
 
 // 플러그인이 런타임·러너·컴파일러 플러그인의 좌표와, 컴파일러 플러그인을 만든 Kotlin 버전을 알 수 있게 넣음.
