@@ -30,9 +30,9 @@ class MutationRunnerTest {
     @Test
     fun `runs that time out or end without results are judged and the rest still run`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
-        val timeouts = mutableMapOf<String, Long?>()
+        val calls = mutableListOf<Pair<String, Long?>>()
         val runTests = { mutant: String, timeoutMillis: Long? ->
-            timeouts[mutant] = timeoutMillis
+            calls += mutant to timeoutMillis
             when (mutant) {
                 "#1" -> RunResult.TimedOut
                 "#2" -> RunResult.Crashed(exitCode = 0)
@@ -46,9 +46,78 @@ class MutationRunnerTest {
             listOf(Status.SURVIVED, Status.TIMED_OUT, Status.KILLED, Status.SURVIVED),
             MutationReport.read(report).map { it.status },
         )
-        // 기준 실행에는 시간 제한이 없고, 변이체 실행에는 있음.
-        assertEquals(null, timeouts[NO_MUTANT])
-        assertTrue(mutants.all { timeouts[it.id] != null }, timeouts.toString())
+        // 끝까지 돌지 못한 실행 바로 뒤에만 변이체 없이 다시 돌림.
+        assertEquals(listOf(NO_MUTANT, "#0", "#1", NO_MUTANT, "#2", NO_MUTANT, "#3"), calls.map { it.first })
+        // 처음 기준 실행에만 시간 제한이 없음. 다시 돌리는 실행은 남은 상태에 걸려 멈출 수 있어 제한이 있음.
+        assertEquals(null, calls.first().second)
+        assertTrue(calls.drop(1).all { it.second != null }, calls.toString())
+    }
+
+    @Test
+    fun `a stopped run that leaves state behind stops judging instead of killing the next mutant`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        var leftover = false
+        val runTests = { mutant: String, _: Long? ->
+            when {
+                // 강제로 끝나 정리 코드가 돌지 못하고 상태를 남김.
+                mutant == "#1" -> RunResult.TimedOut.also { leftover = true }
+                // 다음 실행은 남은 상태에 걸려 실패하고 정리 코드가 그 상태를 치움. 그래서 끝에 확인하면 놓침.
+                leftover -> failing.also { leftover = false }
+                else -> passing
+            }
+        }
+
+        val error = assertThrows<IllegalStateException> { MutationRunner(runTests).run(mutants, report) }
+
+        assertTrue("mutant #1" in error.message!!, error.message)
+        // 기준 실행은 통과했으니 test 태스크의 설정을 살펴보라는 안내(Main.kt)를 붙이지 않음.
+        assertFalse(error is BaselineFailedException)
+        // 앞서 판정한 변이체는 결과 파일에 남음.
+        assertEquals(listOf("#0"), MutationReport.read(report).map { it.id })
+    }
+
+    @Test
+    fun `a run still going when judging stops has ended before the error is reported`(@TempDir dir: File) {
+        var leftover = false
+        val running = AtomicInteger()
+        val runTests = { mutant: String, _: Long? ->
+            running.incrementAndGet()
+            try {
+                when {
+                    mutant == "#0" -> RunResult.TimedOut.also { leftover = true }
+                    leftover -> failing.also { leftover = false }
+                    mutant == NO_MUTANT -> passing
+                    // 멈출 때 막 시작한 실행. 중단돼도 테스트 JVM을 끝내는 데 시간이 걸림.
+                    else -> try { Thread.sleep(10_000); passing } finally { Thread.sleep(200) }
+                }
+            } finally {
+                running.decrementAndGet()
+            }
+        }
+
+        assertThrows<IllegalStateException> { MutationRunner(runTests).run(mutants, File(dir, "report.tsv")) }
+
+        assertEquals(0, running.get())
+    }
+
+    @Test
+    fun `with parallel runs the extra run without mutants runs alone`(@TempDir dir: File) {
+        val running = mutableListOf<String>()
+        val runningAtStart = mutableListOf<List<String>>()
+        val runTests = { mutant: String, _: Long? ->
+            synchronized(running) {
+                running += mutant
+                runningAtStart += running.toList()
+            }
+            Thread.sleep(100)
+            synchronized(running) { running -= mutant }
+            if (mutant == "#0") RunResult.TimedOut else passing
+        }
+
+        MutationRunner(runTests, maxParallelForks = 2).run(mutants, File(dir, "report.tsv"))
+
+        // 처음 기준 실행과 #0 뒤에 다시 돌린 실행 모두 다른 실행과 겹치지 않음.
+        assertEquals(listOf(listOf(NO_MUTANT), listOf(NO_MUTANT)), runningAtStart.filter { NO_MUTANT in it })
     }
 
     @Test
@@ -58,6 +127,7 @@ class MutationRunnerTest {
         val error = assertThrows<IllegalStateException> { skippedOnly.run(mutants, File(dir, "report.tsv")) }
 
         assertTrue("no test passed" in error.message!!, error.message)
+        assertTrue(error is BaselineFailedException)
     }
 
     @Test

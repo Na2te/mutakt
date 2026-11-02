@@ -3,8 +3,12 @@ package dev.mutakt.runner
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import java.io.File
 import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 /**
  * 변이체마다 테스트를 돌리고 판정을 하나씩 결과 파일에 덧붙임.
@@ -33,23 +37,59 @@ class MutationRunner(
         // (전부 건너뜀·@Disabled·중단) 어떤 변이체도 잡을 수 없어 모두 살아남은 것처럼 보임.
         val start = System.nanoTime()
         val baseline = runTests(NO_MUTANT, null)
-        check(baseline !is RunResult.Crashed) {
+        checkBaseline(baseline !is RunResult.Crashed) {
             "mutakt: the test JVM ended without reporting results even without any mutant; " +
                 "a test may call System.exit, or the JVM could not start"
         }
         check(baseline is RunResult.Finished)
-        check(baseline.failed == 0L) { "mutakt: tests fail without any mutant; fix them before mutation testing" }
-        check(baseline.succeeded > 0L) {
+        checkBaseline(baseline.failed == 0L) { "mutakt: tests fail without any mutant; fix them before mutation testing" }
+        checkBaseline(baseline.succeeded > 0L) {
             "mutakt: no test passed without any mutant (all skipped, disabled or aborted), so no mutant can be killed"
         }
         val timeoutMillis = timeoutFor(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
 
+        // 변이체 실행끼리는 읽기 잠금을 나눠 쥐어 함께 돎. 변이체 없이 다시 돌리는 실행은 쓰기 잠금을 쥐어 혼자 돎.
+        // 공정 모드라 쓰기 잠금을 기다리는 동안 새 변이체 실행이 시작되지 않음.
+        val lock = ReentrantReadWriteLock(true)
         val executor = Executors.newFixedThreadPool(maxParallelForks)
         try {
-            val statuses = mutants.map { mutant -> executor.submit(Callable { judge(runTests(mutant.id, timeoutMillis)) }) }
+            val statuses = mutants.map { mutant ->
+                executor.submit(Callable {
+                    val run = lock.read { runTests(mutant.id, timeoutMillis) }
+                    if (run !is RunResult.Finished) lock.write { checkNothingLeftBehind(mutant, run, timeoutMillis) }
+                    judge(run)
+                })
+            }
             mutants.zip(statuses).forEach { (mutant, status) -> MutationReport.append(report, mutant, status.get()) }
+        } catch (e: ExecutionException) {
+            // 실행 스레드가 던진 예외를 꺼내 던짐. ExecutionException에 싸인 채면 main이 잡지 못해 로그를 보여 주지 않음.
+            throw e.cause ?: e
         } finally {
+            // 중단된 실행이 테스트 JVM을 끝낼 때까지 기다림. 러너가 먼저 끝나면 막 띄운 JVM이 남아 시간 제한 없이 테스트를 돎.
             executor.shutdownNow()
+            executor.awaitTermination(1, TimeUnit.MINUTES)
+        }
+    }
+
+    /**
+     * 끝까지 돌지 못한 [run] 뒤에 변이체 없이 다시 돌려 테스트가 아직 통과하는지 봄.
+     *
+     * 그런 실행은 `@AfterEach`·`finally`·shutdown hook이 돌지 못해 파일이나 DB에 상태를 남길 수 있음. 남은 상태로
+     * 테스트가 실패하면 다음 변이체가 잘못 잡힘. 다음 실행의 정리 코드가 그 상태를 치우기도 함. 그래서 모든 변이체를
+     * 판정한 뒤에 확인하면 놓침.
+     */
+    private fun checkNothingLeftBehind(mutant: Mutant, run: RunResult, timeoutMillis: Long) {
+        // 남은 잠금 파일 같은 상태로 테스트가 끝나지 않을 수 있어 시간 제한을 둠.
+        val again = runTests(NO_MUTANT, timeoutMillis)
+        check(again is RunResult.Finished && again.failed == 0L) {
+            val cause = if (run == RunResult.TimedOut) {
+                "was killed at the time limit, so its @AfterEach methods, finally blocks and shutdown hooks did not run"
+            } else {
+                "ended without results, so its @AfterEach methods and finally blocks may not have run"
+            }
+            "mutakt: tests no longer pass without any mutant after the test JVM of mutant ${mutant.id} $cause. " +
+                "It probably left state behind, such as files or database tables. " +
+                "Make such tests tolerate leftovers or keep their files under @TempDir."
         }
     }
 
@@ -68,4 +108,17 @@ class MutationRunner(
         // 변이 때문에 테스트 JVM이 결과 없이 끝남. 동작이 달라진 것이라 잡은 것으로 셈.
         is RunResult.Crashed -> Status.KILLED
     }
+}
+
+/**
+ * 변이체 없이 처음 돌린 실행(기준 실행)이 통과하지 못해 판정을 멈출 때 던짐.
+ *
+ * 러너는 이때만 `test` 태스크에서 따르지 못하는 설정을 살펴보라고 안내함. 강제로 끝난 실행 뒤의 확인처럼 기준 실행이
+ * 이미 통과한 뒤의 실패에는 맞지 않는 안내임.
+ */
+internal class BaselineFailedException(message: String) : IllegalStateException(message)
+
+/** [check]처럼 조건이 거짓이면 멈추되 [BaselineFailedException]을 던짐. */
+private inline fun checkBaseline(value: Boolean, message: () -> String) {
+    if (!value) throw BaselineFailedException(message())
 }

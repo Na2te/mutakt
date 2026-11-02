@@ -45,8 +45,8 @@ The full report is written to `build/mutakt/report.tsv`.
 Each module judges its mutants with its own tests. A module without test classes is skipped with a warning,
 even if another module's tests exercise its code.
 
-Every test run (once without mutants, then once per mutant) starts a fresh JVM, so state left by
-one run never leaks into the next. That JVM uses these settings of your `test` task:
+Every test run (once without mutants, then once per mutant) starts a fresh JVM, so state in memory never leaks
+from one run into the next, but files and databases on disk do. That JVM uses these settings of your `test` task:
 
 | Setting | Example |
 |---|---|

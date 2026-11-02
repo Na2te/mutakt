@@ -34,7 +34,10 @@ fun main(args: Array<String>) {
             ?.forEach(System.err::println)
         System.err.println("mutakt: full output of the test run without mutants: ${tests.baselineLog}")
         // `test`에서 통과하는 테스트가 여기서만 실패하는 흔한 이유임. 이 설정들은 `mutate`가 따르지 못함.
-        System.err.println("mutakt: if the tests pass under the test task, check its forkEvery, doFirst and doLast; mutate does not apply them")
+        // 기준 실행이 이미 통과한 뒤의 실패(강제로 끝난 실행 뒤의 확인 등)에는 맞지 않아 붙이지 않음.
+        if (e is BaselineFailedException) {
+            System.err.println("mutakt: if the tests pass under the test task, check its forkEvery, doFirst and doLast; mutate does not apply them")
+        }
         exitProcess(1)
     }
 }
