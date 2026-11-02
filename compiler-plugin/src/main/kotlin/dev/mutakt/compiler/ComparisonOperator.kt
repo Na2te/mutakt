@@ -1,5 +1,6 @@
 package dev.mutakt.compiler
 
+import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.builders.IrBuilderWithScope
 import org.jetbrains.kotlin.ir.builders.irCall
 import org.jetbrains.kotlin.ir.expressions.IrCall
@@ -14,22 +15,24 @@ import org.jetbrains.kotlin.ir.expressions.IrExpression
  * @param replace 비교 번호(0 `<`, 1 `<=`, 2 `>`, 3 `>=`)를 바꿀 비교 번호로 옮기는 함수.
  */
 sealed class ComparisonOperator(private val replace: (Int) -> Int) : MutationOperator {
-    override fun IrBuilderWithScope.mutate(call: IrCall, copy: (IrExpression) -> IrExpression): IrExpression? {
-        val builtIns = context.irBuiltIns
-        // 순서가 replace의 번호임. 바꾸면 두 연산자의 뜻이 함께 바뀜.
-        val tables = listOf(
-            builtIns.lessFunByOperandType,
-            builtIns.lessOrEqualFunByOperandType,
-            builtIns.greaterFunByOperandType,
-            builtIns.greaterOrEqualFunByOperandType,
-        )
+    // 순서가 replace의 번호임. 바꾸면 두 연산자의 뜻이 함께 바뀜.
+    private fun tables(builtIns: IrBuiltIns) = listOf(
+        builtIns.lessFunByOperandType,
+        builtIns.lessOrEqualFunByOperandType,
+        builtIns.greaterFunByOperandType,
+        builtIns.greaterOrEqualFunByOperandType,
+    )
+
+    override fun targets(call: IrCall, builtIns: IrBuiltIns): Boolean = tables(builtIns).any { call.symbol in it.values }
+
+    override fun IrBuilderWithScope.mutate(call: IrCall, operand: (Int) -> IrExpression): IrExpression {
+        val tables = tables(context.irBuiltIns)
         val index = tables.indexOfFirst { call.symbol in it.values }
-        if (index < 0) return null
         // 같은 피연산자 타입의 비교 함수를 골라야 타입이 맞음.
         val operandType = tables[index].entries.first { it.value == call.symbol }.key
         return irCall(tables[replace(index)].getValue(operandType)).apply {
-            arguments[0] = copy(call.arguments[0]!!)
-            arguments[1] = copy(call.arguments[1]!!)
+            arguments[0] = operand(0)
+            arguments[1] = operand(1)
         }
     }
 }

@@ -4,14 +4,19 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
 import org.jetbrains.kotlin.ir.IrStatement
 import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
+import org.jetbrains.kotlin.ir.builders.IrStatementsBuilder
+import org.jetbrains.kotlin.ir.builders.irBlock
 import org.jetbrains.kotlin.ir.builders.irCall
+import org.jetbrains.kotlin.ir.builders.irGet
 import org.jetbrains.kotlin.ir.builders.irIfThenElse
 import org.jetbrains.kotlin.ir.builders.irInt
 import org.jetbrains.kotlin.ir.builders.irString
+import org.jetbrains.kotlin.ir.builders.irTemporary
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
@@ -83,24 +88,38 @@ class MutationTransformer(
         val function = functions.lastOrNull() ?: return expression
         // 소스 위치가 없는 호출은 컴파일러가 만든 것이라 건드리지 않음.
         if (expression.startOffset == UNDEFINED_OFFSET) return expression
+        val targeting = operators.filter { it.targets(expression, context.irBuiltIns) }
+        if (targeting.isEmpty()) return expression
 
         val builder = DeclarationIrBuilder(context, function.symbol, expression.startOffset, expression.endOffset)
-        val copy = { e: IrExpression -> e.deepCopyWithSymbols(function) }
-        // 연산자 여럿이 같은 호출을 바꾸면 `if`가 겹겹이 쌓임. 바깥 `if`일수록 나중 연산자이고 id가 큼.
-        return operators.fold<MutationOperator, IrExpression>(expression) { current, operator ->
-            val mutated = with(operator) { builder.mutate(expression, copy) } ?: return@fold current
-            // getLineNumber는 0부터 셈.
-            val line = file.fileEntry.getLineNumber(expression.startOffset) + 1
-            mutants += Mutant("$module#$nextIndex", operator.toString(), file.fileEntry.name, line)
-            builder.irIfThenElse(
-                expression.type,
-                builder.irCall(isMutantActive).apply {
-                    arguments[0] = builder.irString(module)
-                    arguments[1] = builder.irInt(nextIndex++)
-                },
-                mutated,
-                current,
-            )
+        return builder.irBlock(resultType = expression.type) {
+            // 피연산자를 임시 변수에 한 번만 계산하고 비교만 갈래로 나눔. 갈래마다 피연산자를 복사하면 비교가 중첩될 때
+            // 코드가 갈래 수의 거듭제곱으로 불어남.
+            val reads = expression.arguments.map { readOnce(it!!) }
+            reads.forEachIndexed { index, read -> expression.arguments[index] = read() }
+            // 연산자 여럿이 같은 호출을 바꾸면 `if`가 겹겹이 쌓임. 바깥 `if`일수록 나중 연산자이고 순번이 큼.
+            +targeting.fold<MutationOperator, IrExpression>(expression) { current, operator ->
+                val mutated = with(operator) { mutate(expression) { reads[it]() } }
+                // getLineNumber는 0부터 셈.
+                val line = file.fileEntry.getLineNumber(expression.startOffset) + 1
+                mutants += Mutant("$module#$nextIndex", operator.toString(), file.fileEntry.name, line)
+                irIfThenElse(
+                    expression.type,
+                    irCall(isMutantActive).apply {
+                        arguments[0] = irString(module)
+                        arguments[1] = irInt(nextIndex++)
+                    },
+                    mutated,
+                    current,
+                )
+            }
         }
+    }
+
+    /** [value]를 한 번만 계산해 두고, 그 값을 읽는 새 식을 만드는 함수를 돌려줌. 상수는 변수 없이 복사함. */
+    private fun IrStatementsBuilder<*>.readOnce(value: IrExpression): () -> IrExpression {
+        if (value is IrConst) return { value.deepCopyWithSymbols() }
+        val temporary = irTemporary(value)
+        return { irGet(temporary) }
     }
 }
