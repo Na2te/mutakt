@@ -12,13 +12,17 @@ import org.jetbrains.kotlin.ir.builders.irIfThenElse
 import org.jetbrains.kotlin.ir.builders.irInt
 import org.jetbrains.kotlin.ir.builders.irString
 import org.jetbrains.kotlin.ir.builders.irTemporary
+import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
+import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
+import org.jetbrains.kotlin.ir.symbols.IrSymbol
+import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.name.CallableId
@@ -60,8 +64,8 @@ class MutationTransformer(
     /** 지금까지 넣은 변이체. 변환이 끝나면 목록 파일로 씀. */
     val mutants = mutableListOf<Mutant>()
 
-    // 지금 방문 중인 함수. 람다 안이면 람다가 맨 위임. 새로 만든 식의 소속 함수로 씀.
-    private val functions = ArrayDeque<IrFunction>()
+    // 지금 방문 중인 함수·프로퍼티 초기값·`init` 블록. 람다 안이면 람다가 맨 위임. 새로 만든 식과 임시 변수의 소속으로 씀.
+    private val owners = ArrayDeque<IrSymbol>()
 
     override fun visitFile(declaration: IrFile): IrFile {
         file = declaration
@@ -73,25 +77,39 @@ class MutationTransformer(
 
     override fun visitFunction(declaration: IrFunction): IrStatement {
         if (declaration.origin !in MUTABLE_ORIGINS) return declaration
-        functions.addLast(declaration)
+        return inside(declaration.symbol) { super.visitFunction(declaration) }
+    }
+
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    override fun visitField(declaration: IrField): IrStatement {
+        // `const val`의 값은 컴파일할 때 정해져야 해서 실행 중에 고르는 식으로 바꿀 수 없음.
+        if (declaration.correspondingPropertySymbol?.owner?.isConst == true) return declaration
+        return inside(declaration.symbol) { super.visitField(declaration) }
+    }
+
+    override fun visitAnonymousInitializer(declaration: IrAnonymousInitializer): IrStatement =
+        inside(declaration.symbol) { super.visitAnonymousInitializer(declaration) }
+
+    private inline fun <T> inside(owner: IrSymbol, visit: () -> T): T {
+        owners.addLast(owner)
         try {
-            return super.visitFunction(declaration)
+            return visit()
         } finally {
-            functions.removeLast()
+            owners.removeLast()
         }
     }
 
     override fun visitCall(expression: IrCall): IrExpression {
         // 안쪽 호출부터 바꿈. `f(a < b)`라면 `a < b`가 먼저 바뀌고, 그 결과가 `f` 호출의 인자가 됨.
         expression.transformChildrenVoid()
-        // 함수 밖(최상위 프로퍼티 초기값 등)이나 걸러진 함수 안이면 건드리지 않음.
-        val function = functions.lastOrNull() ?: return expression
+        // 함수·프로퍼티 초기값·`init` 블록 밖(enum 항목의 인자 등)이나 걸러진 함수 안이면 건드리지 않음.
+        val owner = owners.lastOrNull() ?: return expression
         // 소스 위치가 없는 호출은 컴파일러가 만든 것이라 건드리지 않음.
         if (expression.startOffset == UNDEFINED_OFFSET) return expression
         val targeting = operators.filter { it.targets(expression, context.irBuiltIns) }
         if (targeting.isEmpty()) return expression
 
-        val builder = DeclarationIrBuilder(context, function.symbol, expression.startOffset, expression.endOffset)
+        val builder = DeclarationIrBuilder(context, owner, expression.startOffset, expression.endOffset)
         return builder.irBlock(resultType = expression.type) {
             // 피연산자를 임시 변수에 한 번만 계산하고 비교만 갈래로 나눔. 갈래마다 피연산자를 복사하면 비교가 중첩될 때
             // 코드가 갈래 수의 거듭제곱으로 불어남.

@@ -119,6 +119,14 @@ pick their ports and paths from `mutakt.worker`.
 | `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
 | `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`) |
 
+Where they apply:
+
+| Mutated | Not mutated |
+|---|---|
+| Functions, lambdas, getters, constructors, default arguments | `const val` |
+| Property initializers, `init` blocks | Enum entry arguments |
+| | Code the compiler generates (data class members, for example) |
+
 ## Modules
 
 How the pieces fit together (Korean): [docs/ARCHITECTURE.ko.md](docs/ARCHITECTURE.ko.md)
