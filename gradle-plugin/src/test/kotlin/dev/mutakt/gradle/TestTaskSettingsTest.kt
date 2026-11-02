@@ -83,6 +83,32 @@ class TestTaskSettingsTest {
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
     }
 
+    @Test
+    fun `without a heap size on the test task, tests get Gradle's default of 512 MB`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        // JVM 기본 힙은 컴퓨터의 메모리에 따라 달라 인자로 확인함.
+        sample.source(
+            "src/test/kotlin/HeapTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.lang.management.ManagementFactory
+
+            class HeapTest {
+                private val heapArgs = ManagementFactory.getRuntimeMXBean().inputArguments.filter { it.startsWith("-Xmx") }
+                @Test fun heap() = assertEquals(listOf("-Xmx512m"), heapArgs)
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
     @ParameterizedTest
     @ValueSource(strings = ["5.14.4", "6.1.3"])
     fun `tests excluded by tag stay out as they do under the test task`(junit: String, @TempDir dir: File) {
@@ -388,6 +414,32 @@ class TestTaskSettingsTest {
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
 
         assertTrue("test filter" in output && "*AgeTest" in output, output)
+    }
+
+    @Test
+    fun `tests of a disabled test task are not run, with a warning`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { enabled = providers.gradleProperty(\"testEnabled\").get().toBoolean() }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true", "-PtestEnabled=false").build().output
+        assertTrue("test task is disabled" in output, output)
+        assertEquals(emptyList<String>(), statuses(dir))
+
+        // 다시 켜면 이전 결과를 재사용하지 않고 판정함.
+        sample.gradle("mutate", "-Pmutakt=true", "-PtestEnabled=true").build()
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
     }
 
     private fun statuses(projectDir: File) = File(projectDir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }

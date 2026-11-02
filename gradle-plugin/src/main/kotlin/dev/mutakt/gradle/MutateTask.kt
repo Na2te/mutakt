@@ -116,6 +116,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Internal
     abstract val ignoredTestFilterPatterns: ListProperty<String>
 
+    /** `test` 태스크가 켜져 있는지. 꺼져 있으면 `test`처럼 테스트를 돌리지 않음. 켜고 끌 때 다시 돌도록 입력으로 둠. */
+    @get:Input
+    abstract val testTaskEnabled: Property<Boolean>
+
     @TaskAction
     fun mutate() {
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
@@ -128,12 +132,15 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 안 됨.
         val reportFile = report.get().asFile.apply { delete() }
         val classNames = testClassNames()
-        if (mutantCount == 0 || classNames.isEmpty()) {
+        if (mutantCount == 0 || classNames.isEmpty() || !testTaskEnabled.get()) {
             // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
             reportFile.parentFile.mkdirs()
             reportFile.writeText("")
             if (mutantCount == 0) {
                 logger.lifecycle("mutakt: no mutation points found, nothing to test")
+            } else if (!testTaskEnabled.get()) {
+                // 꺼 둔 테스트는 평소 빌드에서도 돌지 않음. 기기가 있어야 도는 테스트처럼 여기서만 실패하거나 멈출 수 있음.
+                logger.warn("mutakt: the test task is disabled, so its tests are not run and $mutantCount mutants are not judged")
             } else {
                 // 실패나 0%로 남기지 않음. 다른 모듈의 테스트로 검증하는 코드일 수 있고, 멀티모듈 전체의 실행을 막게 됨.
                 logger.warn("mutakt: no test classes found, so $mutantCount mutants are not judged")

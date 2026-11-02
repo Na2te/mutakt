@@ -65,6 +65,16 @@ private fun Test.platformFilterArgs(): List<String> {
 }
 
 /**
+ * 테스트 JVM의 인자. 힙 크기가 없으면 Gradle처럼 `-Xmx512m`을 붙임.
+ *
+ * Gradle은 이 기본값을 테스트 JVM을 띄울 때 붙여서 `allJvmArgs`에는 없음. 빠지면 JVM 기본값(메모리의 1/4)으로 돌아
+ * 힙 한도에 기대는 테스트가 `test`와 다르게 판정됨. `maxHeapSize`나 `jvmArgumentProviders`로 준 `-Xmx`는 `allJvmArgs`에
+ * 들어 있음.
+ */
+private fun Test.jvmArgsWithDefaultHeap(): List<String> =
+    allJvmArgs.let { args -> if (args.any { it.startsWith("-Xmx") }) args else args + "-Xmx512m" }
+
+/**
  * 테스트 클래스패스에 있는 JUnit Platform 버전. JUnit 5면 1.x, JUnit 6이면 6.x이고, 없으면 `null`.
  *
  * Launcher를 이 버전으로 붙여야 사용자의 테스트 엔진을 띄울 수 있음. Gradle 9부터는 사용자가 Launcher를 직접
@@ -124,7 +134,7 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.dependsOn(testTask.flatMap { test -> project.provider { test.taskDependencies } })
             task.testClasspath.from(testTask.flatMap { test -> project.provider { test.classpath } })
             task.javaLauncher.convention(testTask.flatMap { it.javaLauncher })
-            task.testJvmArgs.set(testTask.flatMap { test -> project.provider { test.allJvmArgs } })
+            task.testJvmArgs.set(testTask.flatMap { test -> project.provider { test.jvmArgsWithDefaultHeap() } })
             task.testEnvironment.set(testTask.flatMap { test -> project.provider { test.environment } })
             task.testWorkingDir.set(testTask.flatMap { test -> project.provider { test.workingDir } })
             task.testFilterArgs.set(testTask.flatMap { test -> project.provider { test.platformFilterArgs() } })
@@ -134,6 +144,7 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.ignoredTestFilterPatterns.set(
                 testTask.flatMap { test -> project.provider { test.filter.includePatterns + test.filter.excludePatterns } },
             )
+            task.testTaskEnabled.set(testTask.flatMap { test -> project.provider { test.enabled } })
             // `test`에 선언한 입력 파일(테스트 데이터 등)이 바뀌면 판정도 바뀔 수 있어 `mutate`의 입력에도 넣음.
             task.inputs.files(testTask.flatMap { test -> project.provider { test.inputs.files } }).withPropertyName("testTaskInputFiles")
             task.maxParallelForks.convention(extension.maxParallelForks)
