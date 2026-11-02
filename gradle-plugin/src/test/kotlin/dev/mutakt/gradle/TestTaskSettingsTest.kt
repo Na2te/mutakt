@@ -1,8 +1,11 @@
 package dev.mutakt.gradle
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 
 /** 테스트 JVM이 `test` 태스크와 같은 환경에서 도는지 봄. 환경이 다르면 평소와 다른 결과로 판정하게 됨. */
@@ -76,6 +79,90 @@ class TestTaskSettingsTest {
         sample.gradle("mutate", "-Pmutakt=true").build()
 
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["5.14.4", "6.1.3"])
+    fun `tests excluded by tag stay out as they do under the test task`(junit: String, @TempDir dir: File) {
+        val sample = SampleProject(dir, junit)
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { useJUnitPlatform { excludeTags(\"slow\") } }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Assertions.fail
+            import org.junit.jupiter.api.Tag
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Tag("slow") @Test fun excluded() { fail<Unit>("excluded by the test task") }
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
+    fun `test classes excluded by pattern stay out, and nested tests still run`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { exclude(\"**/*IT*\") }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeIT.kt",
+            """
+            import org.junit.jupiter.api.Assertions.fail
+            import org.junit.jupiter.api.Test
+
+            class AgeIT {
+                @Test fun excluded() { fail<Unit>("excluded by the test task") }
+            }
+            """,
+        )
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Nested
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Nested inner class Adult {
+                    @Test fun adult() = assertTrue(isAdult(30))
+                }
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
+    fun `a test filter that is not applied is reported`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { filter { includeTestsMatching(\"*AgeTest\") } }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        assertTrue("test filter" in output && "*AgeTest" in output, output)
     }
 
     private fun statuses(projectDir: File) = File(projectDir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }

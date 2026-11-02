@@ -52,6 +52,11 @@ one run never leaks into the next. That JVM uses these settings of your `test` t
 | System properties | `systemProperty("mode", "x")` |
 | Environment variables | `environment("MODE", "x")` |
 | Working directory | `workingDir = file("work")` |
+| Tags and engines | `useJUnitPlatform { excludeTags("slow") }` |
+| Test class patterns | `exclude("**/*IT*")` |
+
+`filter { includeTestsMatching(...) }` is not applied. mutakt prints a warning, and the tests the
+filter leaves out run too.
 
 ## Parallel runs (opt-in)
 
