@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit
  *
  * @param java 테스트를 돌릴 `java` 실행 파일.
  * @param classpath 대상 모듈·테스트·테스트 엔진과 러너(`TestRunMain`·JUnit Launcher).
+ * @param jvmArgs 테스트 JVM에 그대로 넘길 인자. mutakt가 정하는 프로퍼티는 명령줄에서 이 뒤에 놓여 이 값보다 우선함.
  * @param testClasses 테스트 클래스 디렉터리를 경로 구분자로 이은 것.
  * @param workDir 인자 파일·기준 실행 로그와 실행마다 만드는 디렉터리를 두는 곳.
  * @param maxParallelForks 동시에 띄울 수 있는 테스트 JVM 수.
@@ -32,17 +33,17 @@ import java.util.concurrent.TimeUnit
 class ForkedTests(
     private val java: File,
     classpath: List<File>,
+    jvmArgs: List<String> = emptyList(),
     private val testClasses: String,
     private val workDir: File,
     maxParallelForks: Int = 1,
     private val mainClass: String = "dev.mutakt.runner.TestRunMain",
 ) {
-    // 클래스패스는 인자 파일로 넘김. 명령줄로 넘기면 Windows의 명령줄 길이 제한에 걸릴 수 있음.
+    // 클래스패스와 JVM 인자는 인자 파일로 넘김. 명령줄로 넘기면 Windows의 명령줄 길이 제한에 걸릴 수 있음.
     // java는 인자 파일을 플랫폼 기본 인코딩으로 읽어서, 한글 경로가 깨지지 않게 같은 인코딩으로 씀.
-    // 따옴표 안에서는 역슬래시와 따옴표가 이스케이프 문자라 한 번 더 이스케이프함.
-    private val argFile = File(workDir, "classpath.args").apply {
-        val paths = classpath.joinToString(File.pathSeparator) { it.path.replace("\\", "\\\\").replace("\"", "\\\"") }
-        writeText("-cp \"$paths\"", Charset.forName(System.getProperty("native.encoding")))
+    private val argFile = File(workDir, "java.args").apply {
+        val args = listOf("-cp", classpath.joinToString(File.pathSeparator)) + jvmArgs
+        writeText(args.joinToString("\n", transform = ::quoted), Charset.forName(System.getProperty("native.encoding")))
     }
     private val freeWorkers = LinkedBlockingQueue((1..maxParallelForks).toList())
 
@@ -99,6 +100,10 @@ class ForkedTests(
         }
     }
 }
+
+/** 인자 파일에 쓸 따옴표 문자열로 바꿈. 따옴표 안에서는 역슬래시가 이스케이프 문자임. */
+private fun quoted(arg: String): String =
+    "\"" + arg.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") + "\""
 
 /**
  * [path]와 그 안을 지움. 링크(심볼릭 링크·Windows junction)는 따라 들어가지 않고 링크 자체만 지움. 지우지 못한
