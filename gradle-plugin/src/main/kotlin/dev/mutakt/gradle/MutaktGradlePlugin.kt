@@ -99,7 +99,12 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.runnerClasspath.from(runner)
             task.testClasspath.from(test.runtimeClasspath)
             task.testClassesDirs.from(test.output.classesDirs)
-            task.javaLauncher.convention(project.tasks.named(JavaPlugin.TEST_TASK_NAME, Test::class.java).flatMap { it.javaLauncher })
+            // `test` 태스크의 설정만 읽음. `testTask.map`으로 읽으면 Gradle이 의존 관계로 보고 `test`부터 돌림.
+            val testTask = project.tasks.named(JavaPlugin.TEST_TASK_NAME, Test::class.java)
+            task.javaLauncher.convention(testTask.flatMap { it.javaLauncher })
+            task.testJvmArgs.set(testTask.flatMap { test -> project.provider { test.allJvmArgs } })
+            task.testEnvironment.set(testTask.flatMap { test -> project.provider { test.environment } })
+            task.testWorkingDir.set(testTask.flatMap { test -> project.provider { test.workingDir } })
             task.maxParallelForks.convention(extension.maxParallelForks)
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())

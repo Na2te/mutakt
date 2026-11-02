@@ -4,10 +4,13 @@ import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.Nested
 import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputFile
@@ -61,6 +64,18 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     abstract val maxParallelForks: Property<Int>
 
+    /** `test` 태스크의 JVM 인자 전체(assertion·시스템 프로퍼티·힙 크기 포함). 평소 테스트와 같은 환경에서 판정하려고 그대로 넘김. */
+    @get:Input
+    abstract val testJvmArgs: ListProperty<String>
+
+    /** `test` 태스크의 환경 변수. 매번 바뀌는 값이 섞여 있어 입력으로 보지 않음. */
+    @get:Internal
+    abstract val testEnvironment: MapProperty<String, Any>
+
+    /** `test` 태스크의 작업 디렉터리. */
+    @get:Internal
+    abstract val testWorkingDir: Property<File>
+
     @TaskAction
     fun mutate() {
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
@@ -89,9 +104,14 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val classpathFile = File(temporaryDir, "test-classpath.txt").apply {
             writeText((testClasspath.files + runnerClasspath.files).joinToString("\n"))
         }
+        // 인자에는 줄바꿈이 들어갈 수 있어, 인자에 절대 들어갈 수 없는 NUL로 구분함.
+        val jvmArgsFile = File(temporaryDir, "test-jvm-args.txt").apply { writeText(testJvmArgs.get().joinToString("\u0000")) }
         val java = javaLauncher.get().executablePath.asFile
         val result = exec.javaexec {
             it.executable = java.path
+            // 테스트 JVM은 러너의 작업 디렉터리와 환경 변수를 물려받음.
+            it.workingDir = testWorkingDir.get()
+            it.setEnvironment(testEnvironment.get())
             it.classpath = runnerClasspath
             it.mainClass.set("dev.mutakt.runner.MainKt")
             it.args(
@@ -99,6 +119,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--report", reportFile.path,
                 "--test-classes", testClassesDirs.files.filter(File::exists).joinToString(File.pathSeparator),
                 "--classpath-file", classpathFile.path,
+                "--jvm-args-file", jvmArgsFile.path,
                 "--java", java.path,
                 "--work-dir", temporaryDir.path,
                 "--max-parallel-forks", parallel.toString(),

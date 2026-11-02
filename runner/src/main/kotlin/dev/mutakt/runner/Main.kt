@@ -8,8 +8,9 @@ import kotlin.system.exitProcess
  * 러너 진입점. Gradle의 `mutate` 태스크가 별도 JVM으로 띄우고, 이 JVM이 테스트 JVM을 실행마다 새로 띄움.
  *
  * 인자는 `--catalog <목록 파일> --report <결과 파일> --test-classes <디렉터리>[:<디렉터리>…]
- * --classpath-file <파일> --java <java 실행 파일> --work-dir <작업 디렉터리> [--max-parallel-forks <수>]`임.
- * 클래스패스 파일에는 테스트 JVM의 클래스패스를 한 줄에 하나씩 적음. 동시 실행 수는 주지 않으면 1임.
+ * --classpath-file <파일> --jvm-args-file <파일> --java <java 실행 파일> --work-dir <작업 디렉터리>
+ * [--max-parallel-forks <수>]`임. 클래스패스 파일에는 테스트 JVM의 클래스패스를 한 줄에 하나씩, JVM 인자 파일에는 테스트
+ * JVM의 인자를 NUL로 구분해 적음. 동시 실행 수는 주지 않으면 1임.
  */
 fun main(args: Array<String>) {
     val options = args.toList().chunked(2).associate { (name, value) -> name to value }
@@ -17,6 +18,7 @@ fun main(args: Array<String>) {
     val tests = ForkedTests(
         java = File(options.getValue("--java")),
         classpath = File(options.getValue("--classpath-file")).readLines().filter { it.isNotBlank() }.map(::File),
+        jvmArgs = File(options.getValue("--jvm-args-file")).readText().split('\u0000').filter { it.isNotEmpty() },
         testClasses = options.getValue("--test-classes"),
         workDir = File(options.getValue("--work-dir")),
         maxParallelForks = maxParallelForks,

@@ -42,8 +42,16 @@ mutakt: 2 mutants, 1 survived, score 50%
 Mutants are compiled in only with `-Pmutakt=true`, so regular builds are unaffected.
 The full report is written to `build/mutakt/report.tsv`.
 
-Every test run (once without mutants, then once per mutant) starts a fresh JVM on the same JDK
-as your `test` task, so state left by one run never leaks into the next.
+Every test run (once without mutants, then once per mutant) starts a fresh JVM, so state left by
+one run never leaks into the next. That JVM uses these settings of your `test` task:
+
+| Setting | Example |
+|---|---|
+| JDK | `kotlin { jvmToolchain(17) }` |
+| JVM arguments, heap size, assertions | `jvmArgs(...)`, `maxHeapSize`, `enableAssertions` |
+| System properties | `systemProperty("mode", "x")` |
+| Environment variables | `environment("MODE", "x")` |
+| Working directory | `workingDir = file("work")` |
 
 ## Parallel runs (opt-in)
 
