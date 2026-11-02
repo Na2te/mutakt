@@ -196,6 +196,47 @@ class TestTaskSettingsTest {
     }
 
     @Test
+    fun `test classes run in the order of the test task`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // `test`로도 돌려 이 순서로 통과함을 보임. Gradle 9의 `test`는 Launcher를 선언해야 돎.
+        File(dir, "build.gradle.kts").appendText("\ndependencies { testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\") }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        // `test`는 디렉터리마다 파일을 하위 디렉터리보다 먼저 이름 순으로 돌려 LoginTest가 먼저 돎. ProfileTest는 그 뒤에만
+        // 통과함. JUnit에 클래스를 찾게 하거나(해시 순) Windows가 디렉터리를 읽어 주는 순서로 돌리면 ProfileTest가 먼저 돎.
+        sample.source(
+            "src/test/kotlin/LoginTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class LoginTest {
+                @Test fun logIn() {
+                    System.setProperty("user", "kim")
+                    assertTrue(isAdult(18))
+                }
+            }
+            """,
+        )
+        sample.source(
+            "src/test/kotlin/account/ProfileTest.kt",
+            """
+            package account
+
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+
+            class ProfileTest {
+                @Test fun user() = assertEquals("kim", System.getProperty("user"))
+            }
+            """,
+        )
+
+        sample.gradle("test", "mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "KILLED"), statuses(dir))
+    }
+
+    @Test
     fun `Kotest 6 specs run as they do under the test task`(@TempDir dir: File) {
         // Kotest 6.0~6.1.7은 클래스를 하나씩 받아야 테스트를 찾음. `test` 태스크는 늘 그렇게 넘김. 이 Kotest는 JUnit 5용임.
         val sample = SampleProject(dir, "5.14.4")

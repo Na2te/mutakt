@@ -3,7 +3,10 @@ package dev.mutakt.gradle
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.EmptyFileVisitor
+import org.gradle.api.file.FileVisitDetails
 import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.file.ReproducibleFileVisitor
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
@@ -187,14 +190,24 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         summarize(reportFile, mutantCount)
     }
 
-    /** 돌릴 테스트 클래스의 이름. 익명 클래스와 `module-info`는 `test` 태스크의 테스트 스캐너처럼 뺌. */
+    /**
+     * 돌릴 테스트 클래스의 이름. 익명 클래스와 `module-info`는 `test` 태스크의 테스트 스캐너처럼 뺌.
+     *
+     * 순서도 그 스캐너와 같음. 디렉터리마다 파일을 하위 디렉터리보다 먼저 이름 순으로 훑어, 순서에 기대는 테스트도
+     * `test`에서처럼 돎.
+     */
     private fun testClassNames(): List<String> {
         val names = mutableListOf<String>()
-        candidateClassFiles.asFileTree.visit { file ->
-            val name = file.relativePath.pathString.removeSuffix(".class").replace('/', '.')
-            val isClass = !file.isDirectory && file.name.endsWith(".class") && file.name != "module-info.class"
-            if (isClass && !ANONYMOUS_CLASS.matches(name)) names += name
-        }
+        candidateClassFiles.asFileTree.visit(object : EmptyFileVisitor(), ReproducibleFileVisitor {
+            // 이 값이 참일 때만 Gradle이 이름 순으로 훑음. 아니면 운영체제가 디렉터리를 읽어 주는 순서임.
+            override fun isReproducibleFileOrder() = true
+
+            override fun visitFile(file: FileVisitDetails) {
+                val name = file.relativePath.pathString.removeSuffix(".class").replace('/', '.')
+                val isClass = file.name.endsWith(".class") && file.name != "module-info.class"
+                if (isClass && !ANONYMOUS_CLASS.matches(name)) names += name
+            }
+        })
         return names
     }
 
