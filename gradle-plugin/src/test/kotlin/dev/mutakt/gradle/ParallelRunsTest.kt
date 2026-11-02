@@ -48,6 +48,45 @@ class ParallelRunsTest {
     }
 
     @Test
+    fun `mutate tasks of different modules take turns under --parallel`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        val modules = listOf("a", "b")
+        for (module in modules) {
+            sample.module(module)
+            sample.source("$module/src/main/kotlin/Unused.kt", "fun unused(x: Int) = x >= 1")
+            // README가 권하듯 worker 번호로 고른 파일을 3초 동안 잠가 둠. 같은 번호의 테스트 JVM이 동시에 돌면 한쪽이 실패함.
+            sample.source(
+                "$module/src/test/kotlin/WorkerFileTest.kt",
+                """
+                import java.io.File
+                import java.nio.channels.FileChannel
+                import java.nio.file.StandardOpenOption.CREATE
+                import java.nio.file.StandardOpenOption.WRITE
+                import org.junit.jupiter.api.Test
+
+                class WorkerFileTest {
+                    @Test fun holdsFile() {
+                        val file = File("../worker-" + System.getProperty("org.gradle.test.worker") + ".lock")
+                        FileChannel.open(file.toPath(), CREATE, WRITE).use { channel ->
+                            checkNotNull(channel.tryLock()) { "another test JVM holds " + file }
+                            Thread.sleep(3000)
+                        }
+                    }
+                }
+                """,
+            )
+        }
+
+        sample.gradle(":a:mutate", ":b:mutate", "-Pmutakt=true", "--parallel").build()
+
+        // 테스트가 부르지 않는 코드라 모두 살아남아야 함.
+        for (module in modules) {
+            val statuses = File(dir, "$module/build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
+            assertEquals(listOf("SURVIVED", "SURVIVED"), statuses, module)
+        }
+    }
+
+    @Test
     fun `fewer than one parallel run fails with a message`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         File(dir, "build.gradle.kts").appendText("\nmutakt { maxParallelForks = 0 }\n")

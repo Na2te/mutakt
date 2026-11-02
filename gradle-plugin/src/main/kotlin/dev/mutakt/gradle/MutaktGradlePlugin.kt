@@ -4,6 +4,8 @@ import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
 import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
@@ -85,6 +87,17 @@ private fun Test.junitPlatformVersion(): String? =
     classpath.firstNotNullOfOrNull { JUNIT_ENGINE_JAR.matchEntire(it.name)?.groupValues?.get(1) }
 
 /**
+ * 빌드 하나에서 `mutate`가 한 번에 하나씩만 돌게 하는 자물쇠. 태스크는 쓴다고 선언만 함.
+ *
+ * 러너는 테스트 JVM 번호(`org.gradle.test.worker`)를 모듈마다 1부터 매김. `--parallel`이나 구성 캐시로 여러 모듈의
+ * `mutate`가 함께 돌면 같은 번호로 고른 포트·파일이 부딪침. 이 충돌로 변이체가 잘못 잡히거나 기준 실행이 실패함.
+ * 컴파일과 `test`는 이 자물쇠를 쓰지 않아 계속 병렬로 돎.
+ *
+ * `includeBuild`로 묶인 다른 빌드의 `mutate`와는 함께 돌 수 있음. 동시 사용 수 제한이 빌드마다 따로임.
+ */
+internal abstract class MutateLock : BuildService<BuildServiceParameters.None>
+
+/**
  * mutakt Gradle 플러그인.
  *
  * Kotlin Gradle 플러그인이 제공하는 [KotlinCompilerPluginSupportPlugin]을 구현해, Kotlin 컴파일 태스크에
@@ -123,10 +136,15 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             // JUnit이 없어도 여기서 멈추지 않음. 변이체나 테스트가 없는 모듈에는 필요 없고, 필요할 때는 `mutate`가 실행 중에 알려 줌.
             junitVersion.orNull?.let { dependencies.add(project.dependencies.create("org.junit.platform:junit-platform-launcher:$it")) }
         }
+        // 모듈마다 부르지만 이름이 같으면 처음 등록한 것을 돌려줌. 빌드 안의 모든 `mutate`가 자물쇠 하나를 나눠 씀.
+        val lock = project.gradle.sharedServices.registerIfAbsent("mutaktMutateLock", MutateLock::class.java) { spec ->
+            spec.maxParallelUsages.set(1)
+        }
 
         project.tasks.register("mutate", MutateTask::class.java) { task ->
             task.group = "verification"
             task.description = "Runs the tests against every mutant (needs -Pmutakt=true)"
+            task.usesService(lock)
             task.runnerClasspath.from(runner)
             task.junitPlatformVersion.set(junitVersion)
             // `test`가 의존하는 태스크(테스트 데이터 준비 등)를 먼저 돌림. `finalizedBy`는 따르지 않음. 흔히 쓰는
