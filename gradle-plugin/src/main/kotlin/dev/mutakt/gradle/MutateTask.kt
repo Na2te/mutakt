@@ -34,6 +34,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Classpath
     abstract val runnerClasspath: ConfigurableFileCollection
 
+    /** 테스트 클래스패스의 JUnit Platform 버전. 없으면 값이 없고, 돌릴 테스트가 있을 때 실패 이유가 됨. */
+    @get:Internal
+    abstract val junitPlatformVersion: Property<String>
+
     /** 대상 모듈·테스트·테스트 엔진. */
     @get:Classpath
     abstract val testClasspath: ConfigurableFileCollection
@@ -100,12 +104,20 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 이전 실행의 결과를 먼저 지움. 결과 파일에는 판정마다 한 줄씩 덧붙고, 변이 대상이 없어졌을 때 옛 판정이 남으면
         // 안 됨.
         val reportFile = report.get().asFile.apply { delete() }
-        if (mutantCount == 0) {
+        if (mutantCount == 0 || !hasTestClasses()) {
             // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
             reportFile.parentFile.mkdirs()
             reportFile.writeText("")
-            logger.lifecycle("mutakt: no mutation points found, nothing to test")
+            if (mutantCount == 0) {
+                logger.lifecycle("mutakt: no mutation points found, nothing to test")
+            } else {
+                // 실패나 0%로 남기지 않음. 다른 모듈의 테스트로 검증하는 코드일 수 있고, 멀티모듈 전체의 실행을 막게 됨.
+                logger.warn("mutakt: no test classes found, so $mutantCount mutants are not judged")
+            }
             return
+        }
+        if (!junitPlatformVersion.isPresent) {
+            throw GradleException("mutakt: no JUnit Platform on the test runtime classpath; mutakt runs JUnit 5 or 6 tests")
         }
         if (parallel > 1) {
             logger.warn(
@@ -153,6 +165,14 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         if (result.exitValue != 0) throw GradleException("mutakt runner failed with exit code ${result.exitValue}")
         summarize(reportFile, mutantCount)
     }
+
+    /** 돌릴 테스트 클래스가 있는지 여부. `test` 태스크가 건너뛰는 조건(`NO-SOURCE`)과 같음. */
+    private fun hasTestClasses(): Boolean =
+        if (testClassNames.isPresent) {
+            testClassNames.get().isNotEmpty()
+        } else {
+            testClassesDirs.asFileTree.any { it.name.endsWith(".class") }
+        }
 
     private fun summarize(reportFile: File, mutantCount: Int) {
         // 결과 파일의 열은 id·연산자·파일·줄·판정 순임(러너의 MutationReport 형식).
