@@ -45,6 +45,8 @@ fun main(args: Array<String>) {
     val request = LauncherDiscoveryRequestBuilder.request().selectors(selectors).filters(*filters(options)).build()
     val listener = SummaryGeneratingListener()
     LauncherFactory.create().execute(request, listener)
+    // 테스트가 둔 SecurityManager가 아래의 결과 쓰기와 `exit`을 막지 않게 함.
+    restoreSecurityManager()
     // 실패한 테스트의 이름·메시지·스택을 표준 출력에 남김. 기준 실행에서는 이 출력이 로그 파일로 감.
     listener.summary.printFailuresTo(PrintWriter(System.out, true))
     // 실패 수에는 테스트 클래스 초기화(@BeforeAll 등) 실패도 들어감.
@@ -60,6 +62,27 @@ fun main(args: Array<String>) {
 
 /** 테스트 JVM을 끝낼 때 shutdown hook을 기다리는 시간. */
 private const val SHUTDOWN_LIMIT_MILLIS = 5_000L
+
+/** JVM이 시작할 때의 SecurityManager. `test` 태스크가 `-Djava.security.manager`로 두지 않았으면 null임. */
+@Suppress("DEPRECATION")
+private val startupSecurityManager: SecurityManager? = System.getSecurityManager()
+
+/**
+ * 테스트가 바꾼 SecurityManager를 JVM이 시작할 때의 것으로 되돌림. Gradle의 `test` 태스크도 테스트를 마치면 이렇게 함.
+ *
+ * `System.exit`을 막는 SecurityManager가 남으면 이 JVM의 `exit`·`halt`도 막힘. 그러면 테스트가 남긴 일반 스레드 때문에
+ * 결과를 쓰고도 끝나지 않음. JDK 24부터는 SecurityManager를 둘 수 없어 늘 null이므로 아무것도 하지 않음.
+ */
+@Suppress("DEPRECATION")
+private fun restoreSecurityManager() {
+    if (System.getSecurityManager() === startupSecurityManager) return
+    try {
+        System.setSecurityManager(startupSecurityManager)
+    } catch (e: SecurityException) {
+        // 되돌리기까지 막는 SecurityManager이면 방법이 없음. JVM이 끝나지 않는 까닭을 로그에 남김.
+        System.err.println("mutakt: cannot remove the SecurityManager a test installed, so this JVM may not end: $e")
+    }
+}
 
 /**
  * 테스트가 띄우고 끝내지 않은 프로세스를 끝냄. 남으면 포트나 파일을 쥔 채로 다음 실행의 판정을 흐림.
