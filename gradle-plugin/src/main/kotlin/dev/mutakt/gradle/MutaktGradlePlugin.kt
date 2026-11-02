@@ -53,6 +53,7 @@ internal fun Project.catalogDir() = layout.buildDirectory.dir("mutakt/catalog")
 
 internal fun Project.catalogFile() = catalogDir().map { it.file("mutants.tsv") }
 
+private val JUNIT_LAUNCHER_JAR = Regex("""junit-platform-launcher-(.+)\.jar""")
 private val JUNIT_ENGINE_JAR = Regex("""junit-platform-engine-(.+)\.jar""")
 
 /** JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮김. */
@@ -79,12 +80,19 @@ private fun Test.jvmArgsWithDefaultHeap(): List<String> =
 /**
  * 테스트 클래스패스에 있는 JUnit Platform 버전. JUnit 5면 1.x, JUnit 6이면 6.x이고, 없으면 `null`.
  *
- * Launcher를 이 버전으로 붙여야 사용자의 테스트 엔진을 띄울 수 있음. Gradle 9부터는 사용자가 Launcher를 직접
- * 선언하지 않는 경우가 많아, 있는지가 아니라 엔진 버전을 봄. `test`의 클래스패스는 어느 구성에서 왔는지 알 수 없어
- * jar 이름으로 읽음.
+ * Launcher를 이 버전으로 붙여야 사용자의 테스트 엔진을 띄울 수 있음. Launcher가 이미 있으면 그 버전을 씀.
+ * `mutaktRunner`는 테스트 의존성과 같은 버전으로 맞춰 해석함. 그래서 Launcher를 엔진과 다른 버전으로 고정한
+ * 프로젝트에서 엔진 버전을 요청하면 해석이 실패함. Gradle 9부터는 Launcher를 선언하지 않는 경우가 많아 그때는
+ * 엔진 버전을 봄.
+ *
+ * `test`의 클래스패스는 어느 구성에서 왔는지 알 수 없어 jar 이름으로 읽음. 받지 못한 의존성이 있으면 Gradle의 해석
+ * 오류를 그대로 던짐. 실패를 무시하면 JUnit을 받지 못한 프로젝트에 JUnit이 없다고 잘못 안내함.
  */
-private fun Test.junitPlatformVersion(): String? =
-    classpath.firstNotNullOfOrNull { JUNIT_ENGINE_JAR.matchEntire(it.name)?.groupValues?.get(1) }
+private fun Test.junitPlatformVersion(): String? {
+    val jarNames = classpath.map { it.name }
+    fun versionOf(jar: Regex) = jarNames.firstNotNullOfOrNull { jar.matchEntire(it)?.groupValues?.get(1) }
+    return versionOf(JUNIT_LAUNCHER_JAR) ?: versionOf(JUNIT_ENGINE_JAR)
+}
 
 /**
  * 빌드 하나에서 `mutate`가 한 번에 하나씩만 돌게 하는 자물쇠. 태스크는 쓴다고 선언만 함.
