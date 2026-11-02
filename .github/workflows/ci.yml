@@ -1,0 +1,31 @@
+# PR마다 전체 빌드를 Linux에서 돌림. 개발 PC가 Windows라서 Linux에서만 나는 문제는 여기서 드러남.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          # 17은 툴체인 호환 테스트용. 마지막에 적은 21로 Gradle이 돎.
+          java-version: |
+            17
+            21
+      - uses: gradle/actions/setup-gradle@v6
+      - run: ./gradlew build --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: test-reports
+          path: '**/build/reports/tests/'
