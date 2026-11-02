@@ -128,6 +128,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     abstract val testTaskEnabled: Property<Boolean>
 
+    /** 빌드의 루트 디렉터리. 러너는 테스트 클래스패스 중 이 안의 jar도 실행 중에 바뀌는지 지켜봄. */
+    @get:Internal
+    abstract val rootDir: Property<File>
+
     @TaskAction
     fun mutate() {
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
@@ -204,6 +208,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--jvm-args-file", jvmArgsFile.path,
                 "--java", java.path,
                 "--work-dir", temporaryDir.path,
+                "--root-dir", rootDir.get().path,
                 "--max-parallel-forks", parallel.toString(),
             )
             it.args(testFilterArgs.get())

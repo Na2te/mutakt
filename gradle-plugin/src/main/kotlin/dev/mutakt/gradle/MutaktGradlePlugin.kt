@@ -313,6 +313,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
             task.projectDir.set(project.projectDir)
             task.report.set(project.layout.buildDirectory.file("mutakt/report.tsv"))
+            task.rootDir.set(project.rootDir)
         }
     }
 

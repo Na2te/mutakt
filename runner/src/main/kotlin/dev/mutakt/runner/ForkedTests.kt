@@ -24,11 +24,14 @@ import kotlin.streams.toList
  * 줌. 결과 파일과 임시 디렉터리(`java.io.tmpdir`)는 실행마다 새 디렉터리에 둠. 프로젝트 디렉터리나 고정 포트처럼
  * 테스트가 직접 고른 자원은 나누지 못함.
  *
+ * [run]은 테스트 JVM이 읽는 클래스가 이 객체를 만들 때와 달라졌으면 결과 대신 예외를 던짐([ClassFingerprint]).
+ *
  * @param java 테스트를 돌릴 `java` 실행 파일.
  * @param classpath 대상 모듈·테스트·테스트 엔진과 러너(`TestRunMain`·JUnit Launcher).
  * @param jvmArgs 테스트 JVM에 그대로 넘길 인자. mutakt가 정하는 프로퍼티는 명령줄에서 이 뒤에 놓여 이 값보다 우선함.
  * @param testRunArgs 테스트 JVM의 진입점에 그대로 넘길 인자([TEST_SELECTION_OPTIONS]).
  * @param workDir 인자 파일·기준 실행 로그와 실행마다 만드는 디렉터리를 두는 곳.
+ * @param rootDir 빌드의 루트 디렉터리. 이 안의 jar도 바뀌는지 지켜봄.
  * @param maxParallelForks 동시에 띄울 수 있는 테스트 JVM 수.
  * @param mainClass 테스트 JVM의 진입점. 테스트에서 가짜 진입점을 넣을 때만 바꿈.
  */
@@ -38,9 +41,12 @@ class ForkedTests(
     jvmArgs: List<String> = emptyList(),
     private val testRunArgs: List<String> = emptyList(),
     private val workDir: File,
+    rootDir: File,
     maxParallelForks: Int = 1,
     private val mainClass: String = "dev.mutakt.runner.TestRunMain",
 ) {
+    private val classes = ClassFingerprint(classpath, rootDir)
+
     // 클래스패스와 JVM 인자는 인자 파일로 넘김. 명령줄로 넘기면 Windows의 명령줄 길이 제한에 걸릴 수 있음.
     // java는 인자 파일을 플랫폼 기본 인코딩으로 읽어서, 한글 경로가 깨지지 않게 같은 인코딩으로 씀.
     private val argFile = File(workDir, "java.args").apply {
@@ -55,7 +61,7 @@ class ForkedTests(
     fun run(mutant: String, timeoutMillis: Long?): RunResult {
         val worker = freeWorkers.take()
         try {
-            return runAs(worker, mutant, timeoutMillis)
+            return runAs(worker, mutant, timeoutMillis).also { classes.checkUnchanged() }
         } finally {
             freeWorkers.put(worker)
         }

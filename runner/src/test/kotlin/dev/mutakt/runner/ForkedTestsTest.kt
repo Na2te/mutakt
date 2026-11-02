@@ -86,6 +86,7 @@ private fun forkedTests(workDir: File, maxParallelForks: Int = 1, jvmArgs: List<
     jvmArgs = jvmArgs,
     classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
     workDir = workDir,
+    rootDir = workDir,
     maxParallelForks = maxParallelForks,
     mainClass = FakeTestRun::class.java.name,
 )
