@@ -11,6 +11,7 @@ import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder
 import org.junit.platform.launcher.core.LauncherFactory
 import org.junit.platform.launcher.listeners.SummaryGeneratingListener
 import java.io.File
+import java.io.PrintWriter
 
 /** 어떤 테스트를 돌릴지 고르는 옵션. 러너가 받은 그대로 테스트 JVM에 넘김. */
 internal val TEST_SELECTION_OPTIONS =
@@ -39,6 +40,8 @@ fun main(args: Array<String>) {
     val request = LauncherDiscoveryRequestBuilder.request().selectors(selectors).filters(*filters(options)).build()
     val listener = SummaryGeneratingListener()
     LauncherFactory.create().execute(request, listener)
+    // 실패한 테스트의 이름·메시지·스택을 표준 출력에 남김. 기준 실행에서는 이 출력이 로그 파일로 감.
+    listener.summary.printFailuresTo(PrintWriter(System.out, true))
     // 실패 수에는 테스트 클래스 초기화(@BeforeAll 등) 실패도 들어감.
     File(options.getValue("--result")).writeText("${listener.summary.testsSucceededCount} ${listener.summary.totalFailureCount}")
     // 테스트가 띄우고 멈추지 않은 스레드가 있어도 기다리지 않고 끝냄. 기다리면 시간 초과로 잘못 판정됨.

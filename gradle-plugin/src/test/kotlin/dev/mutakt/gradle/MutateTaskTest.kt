@@ -8,6 +8,7 @@ import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
+import java.nio.charset.Charset
 
 class MutateTaskTest {
     @ParameterizedTest
@@ -154,6 +155,30 @@ class MutateTaskTest {
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
 
         assertTrue("no mutation points found" in output, output)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["5.14.4", "6.1.3"])
+    fun `tests failing without mutants show which test failed and why`(junit: String, @TempDir dir: File) {
+        val sample = SampleProject(dir, junit)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun `한글 이름`() = assertEquals(1, 2)
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+
+        assertTrue("expected: <1> but was: <2>" in output, output)
+        val log = File(dir, "build/tmp/mutate/baseline.log").readText(Charset.forName(System.getProperty("native.encoding")))
+        assertTrue("한글 이름" in log, log)
     }
 
     @Test

@@ -2,6 +2,7 @@ package dev.mutakt.runner
 
 import dev.mutakt.compiler.MutantCatalog
 import java.io.File
+import java.nio.charset.Charset
 import kotlin.system.exitProcess
 
 /**
@@ -29,7 +30,15 @@ fun main(args: Array<String>) {
         MutationRunner(tests::run, maxParallelForks = maxParallelForks).run(mutants, File(options.getValue("--report")))
     } catch (e: IllegalStateException) {
         System.err.println(e.message)
-        System.err.println("mutakt: output of the test run without mutants: ${tests.baselineLog}")
+        // 실패한 테스트는 기준 실행 출력의 끝에 있음. 로그를 열지 않아도 원인이 보이게 함.
+        tests.baselineLog.takeIf { it.exists() }
+            ?.readLines(Charset.forName(System.getProperty("native.encoding")))
+            ?.takeLast(FAILURE_LINES_SHOWN)
+            ?.forEach(System.err::println)
+        System.err.println("mutakt: full output of the test run without mutants: ${tests.baselineLog}")
         exitProcess(1)
     }
 }
+
+/** 기준 실행이 실패했을 때 Gradle 출력에 보여 줄 로그 줄 수. */
+private const val FAILURE_LINES_SHOWN = 40
