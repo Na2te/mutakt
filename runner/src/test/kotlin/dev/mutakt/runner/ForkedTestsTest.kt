@@ -3,6 +3,7 @@ package dev.mutakt.runner
 import dev.mutakt.runtime.MUTANT_PROPERTY
 import dev.mutakt.runtime.NO_MUTANT
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -45,9 +46,24 @@ object FakeTestRun {
             }
             // 임시 디렉터리가 비어 있었는지 알려 줌.
             "7" -> result.writeText(if (File(System.getProperty("java.io.tmpdir")).list()!!.isEmpty()) "1 0" else "0 1")
+            // 하위 프로세스를 띄워 번호를 작업 디렉터리에 남기고 기다림.
+            "8" -> {
+                val helper = ProcessBuilder(
+                    ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
+                    FakeHelper::class.java.name,
+                ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+                File(result.parentFile.parentFile, "helper.pid").writeText(helper.pid().toString())
+                Thread.sleep(Long.MAX_VALUE)
+            }
             else -> result.writeText("2 0")
         }
     }
+}
+
+/** [FakeTestRun]이 띄우는 하위 프로세스. 누가 끝낼 때까지 기다림. */
+object FakeHelper {
+    @JvmStatic
+    fun main(args: Array<String>) = Thread.sleep(Long.MAX_VALUE)
 }
 
 /** [ForkedTestsTest]가 띄웠다가 강제로 끝내는 러너. 테스트 JVM을 띄우고 그 실행이 끝나기를 기다림. */
@@ -133,6 +149,16 @@ class ForkedTestsTest {
         FileInputStream(marker).use {
             assertEquals(RunResult.Finished(succeeded = 1, failed = 0), forkedTests(work).run("7", 30_000))
         }
+    }
+
+    @Test
+    fun `a helper process of a timed out run does not outlive it`(@TempDir dir: File) {
+        assertEquals(RunResult.TimedOut, forkedTests(dir).run("8", 5_000))
+
+        val helper = ProcessHandle.of(File(dir, "helper.pid").readText().toLong())
+        val alive = helper.map { it.isAlive }.orElse(false)
+        helper.ifPresent { it.destroyForcibly() }
+        assertFalse(alive, "the helper process is still running")
     }
 
     private fun waitForMarker(work: File): File {

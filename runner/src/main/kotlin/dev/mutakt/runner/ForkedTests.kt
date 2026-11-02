@@ -99,10 +99,17 @@ class ForkedTests(
             val (succeeded, failed) = result.readText().split(' ').map(String::toLong)
             return RunResult.Finished(succeeded, failed)
         } finally {
-            // 시간 초과이거나 기다리던 스레드가 중단돼 나온 경우에도 테스트 JVM을 남기지 않음.
-            if (process.isAlive) process.destroyForcibly().waitFor()
+            // 시간 초과이거나 기다리던 스레드가 중단돼 나온 경우에도 테스트 JVM과 그 하위 프로세스를 남기지 않음.
+            // 테스트 JVM이 끝난 뒤에는 하위 프로세스를 찾을 수 없어 함께 모아 끝냄.
+            if (process.isAlive) destroyAll(process.descendants().toList() + process.toHandle())
         }
     }
+}
+
+/** [processes]를 강제로 끝내고, 포트나 파일을 놓을 때까지 잠시 기다림. */
+internal fun destroyAll(processes: List<ProcessHandle>) {
+    processes.forEach { it.destroyForcibly() }
+    processes.forEach { process -> runCatching { process.onExit().get(5, TimeUnit.SECONDS) } }
 }
 
 /** 인자 파일에 쓸 따옴표 문자열로 바꿈. 따옴표 안에서는 역슬래시가 이스케이프 문자임. */
