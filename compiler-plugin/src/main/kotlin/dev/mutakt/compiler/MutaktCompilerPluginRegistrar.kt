@@ -19,6 +19,9 @@ class MutaktCompilerPluginRegistrar : CompilerPluginRegistrar() {
     override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
         if (configuration.get(ENABLED_KEY) != true) return
         val catalog = configuration.get(CATALOG_KEY)?.let(::File)
-        IrGenerationExtension.registerExtension(MutaktIrGenerationExtension(catalog, configuration.get(MODULE_KEY) ?: ""))
+        val excludedRoots = configuration.getList(EXCLUDED_ROOTS_KEY).map(::File)
+        IrGenerationExtension.registerExtension(
+            MutaktIrGenerationExtension(catalog, configuration.get(MODULE_KEY) ?: "", excludedRoots),
+        )
     }
 }

@@ -32,6 +32,7 @@ import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
+import java.io.File
 
 /** 런타임 모듈의 Java 클래스 `dev.mutakt.runtime.MutantSwitch`. 변이 지점마다 이 클래스의 [IS_MUTANT_ACTIVE]를 부르는 코드를 넣음. */
 private val MUTANT_SWITCH = ClassId(FqName("dev.mutakt.runtime"), Name.identifier("MutantSwitch"))
@@ -62,6 +63,7 @@ class MutationTransformer(
     private val context: IrPluginContext,
     private val operators: List<MutationOperator>,
     private val module: String = "",
+    private val excludedRoots: List<File> = emptyList(),
 ) : IrElementTransformerVoid() {
     private var nextIndex = 0
     private lateinit var file: IrFile
@@ -77,6 +79,9 @@ class MutationTransformer(
 
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     override fun visitFile(declaration: IrFile): IrFile {
+        // 생성기가 빌드 디렉터리에 쓴 소스처럼 사용자가 고칠 수 없는 파일은 건너뜀. 경로는 디렉터리 단위로 비교해서
+        // `build`를 빼도 `build-logic`은 남음. Windows에서는 대소문자를 가리지 않음.
+        if (excludedRoots.any { File(declaration.fileEntry.name).startsWith(it) }) return declaration
         file = declaration
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.

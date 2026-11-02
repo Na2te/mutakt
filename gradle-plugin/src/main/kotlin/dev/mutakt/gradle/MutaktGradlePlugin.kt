@@ -347,6 +347,8 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
                 // 테스트 JVM 하나에 의존 모듈들의 변이체가 함께 올라가므로 번호에 모듈 경로를 넣음. 이 경로는 `includeBuild`로
                 // 묶인 빌드까지 프로젝트마다 다름.
                 SubpluginOption("module", encodeOptionValue(project.buildTreePath)),
+                // KSP·kapt·Wire 같은 생성기는 빌드 디렉터리에 소스를 씀. 사용자가 고칠 수 없는 코드라 변이하면 점수만 흐림.
+                SubpluginOption("exclude", encodeOptionValue(project.layout.buildDirectory.get().asFile.path)),
             )
         }
     }

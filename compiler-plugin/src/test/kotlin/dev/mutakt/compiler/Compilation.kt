@@ -11,6 +11,9 @@ import java.net.URLEncoder
 import java.nio.file.Files
 import java.nio.file.Path
 
+/** [compile]이 소스와 결과 클래스를 두는 디렉터리. */
+val compileRoot: Path = Path.of("build/tmp/compile").toAbsolutePath()
+
 /**
  * [source]를 mutakt 플러그인을 건 Kotlin 컴파일러로 컴파일하고, 결과 클래스를 읽는 클래스로더를 돌려줌.
  *
@@ -22,9 +25,10 @@ import java.nio.file.Path
  *
  * @param catalog 주면 이 파일에 변이체 목록을 씀.
  * @param module 주면 변이체 번호 앞에 이 모듈 경로를 붙임.
+ * @param exclude 이 디렉터리들 아래의 소스는 변이하지 않게 함.
  */
-fun compile(source: String, catalog: File? = null, module: String? = null): ClassLoader {
-    val root = Files.createDirectories(Path.of("build/tmp/compile").toAbsolutePath())
+fun compile(source: String, catalog: File? = null, module: String? = null, exclude: List<File> = emptyList()): ClassLoader {
+    val root = Files.createDirectories(compileRoot)
     val work = Files.createTempDirectory(root, "source").toFile()
     val src = File(work, "Source.kt").apply { writeText(source) }
     val out = File(work, "out")
@@ -43,6 +47,7 @@ fun compile(source: String, catalog: File? = null, module: String? = null): Clas
         "-P", "plugin:$PLUGIN_ID:enabled=true",
         *catalog?.let { pluginOption("catalog", it.path) }.orEmpty(),
         *module?.let { pluginOption("module", it) }.orEmpty(),
+        *exclude.flatMap { pluginOption("exclude", it.path).asList() }.toTypedArray(),
     )
     check(exit == ExitCode.OK) { "Compilation failed:\n$log" }
     return URLClassLoader(arrayOf(out.toURI().toURL()), Thread.currentThread().contextClassLoader)
