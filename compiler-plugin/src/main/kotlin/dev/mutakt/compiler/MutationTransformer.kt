@@ -27,13 +27,15 @@ import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
+import org.jetbrains.kotlin.ir.util.functions
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
-import org.jetbrains.kotlin.name.CallableId
+import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
 
-/** 런타임 모듈의 `dev.mutakt.runtime.isMutantActive`. 변이 지점마다 이 함수를 부르는 코드를 넣음. */
-private val IS_MUTANT_ACTIVE = CallableId(FqName("dev.mutakt.runtime"), Name.identifier("isMutantActive"))
+/** 런타임 모듈의 Java 클래스 `dev.mutakt.runtime.MutantSwitch`. 변이 지점마다 이 클래스의 [IS_MUTANT_ACTIVE]를 부르는 코드를 넣음. */
+private val MUTANT_SWITCH = ClassId(FqName("dev.mutakt.runtime"), Name.identifier("MutantSwitch"))
+private val IS_MUTANT_ACTIVE = Name.identifier("isMutantActive")
 
 /**
  * 변이를 넣을 함수의 출처. 사용자가 직접 쓴 함수·지역 함수·람다만 해당함.
@@ -73,10 +75,13 @@ class MutationTransformer(
     // `?.`·`?:`를 풀면서 컴파일러가 만든 널 검사. 소스 위치는 있지만 사용자가 쓴 비교가 아니라 변이하지 않음.
     private val generatedNullChecks = mutableSetOf<IrExpression>()
 
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
     override fun visitFile(declaration: IrFile): IrFile {
         file = declaration
-        // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구).
-        isMutantActive = context.finderForSource(declaration).findFunctions(IS_MUTANT_ACTIVE).singleOrNull()
+        // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
+        // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
+        isMutantActive = context.finderForSource(declaration).findClass(MUTANT_SWITCH)?.functions
+            ?.singleOrNull { it.owner.name == IS_MUTANT_ACTIVE }
             ?: error("mutakt: mutakt-runtime must be on the compile classpath")
         return super.visitFile(declaration)
     }

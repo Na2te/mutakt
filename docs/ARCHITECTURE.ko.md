@@ -53,7 +53,7 @@
 
 | 모듈 | 하는 일 | 먼저 읽을 파일 |
 |---|---|---|
-| `runtime` | 변이체 스위치(`activeMutant`, `isMutantActive`). 사용자 앱에 함께 들어감 | `MutantSwitch.kt` |
+| `runtime` | 변이체 스위치(`isMutantActive`). 사용자 앱에 함께 들어감 | `MutantSwitch.java` |
 | `compiler-plugin` | IR을 돌며 변이체를 넣고 목록 파일을 씀 | `MutationTransformer.kt` → `ComparisonOperator.kt` |
 | `runner` | 변이체마다 테스트 JVM을 띄워 판정 | `MutationRunner.kt` → `ForkedTests.kt` |
 | `gradle-plugin` | 위 셋을 사용자 빌드에 연결하고 `mutate` 태스크를 제공 | `MutaktGradlePlugin.kt` → `MutateTask.kt` |

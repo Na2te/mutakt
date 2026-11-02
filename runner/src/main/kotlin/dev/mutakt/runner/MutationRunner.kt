@@ -1,7 +1,7 @@
 package dev.mutakt.runner
 
 import dev.mutakt.compiler.Mutant
-import dev.mutakt.runtime.NO_MUTANT
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import java.io.File
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors

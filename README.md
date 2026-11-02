@@ -114,7 +114,7 @@ pick their ports and paths from `mutakt.worker`.
 
 | | Supported |
 |---|---|
-| Java | 17 or newer (artifacts target Java 17) |
+| Java | 17 or newer for Gradle and tests; your code may target Java 8 or newer |
 | Kotlin | 2.4.21 only — compiler plugins are tied to one Kotlin version; other versions stop with a message |
 | JUnit | 5 and 6 (runs on your project's JUnit Platform version) |
 | Gradle | Tested with 9.8.2 |

@@ -1,0 +1,74 @@
+package dev.mutakt.runtime;
+
+/**
+ * 변이체 스위치. 변이를 넣은 코드가 변이 지점마다 {@link #isMutantActive}로 켜진 변이체인지 물음.
+ *
+ * <p>{@code -Pmutakt=true}일 때 사용자 모듈의 클래스패스에 들어가서 의존성 없이 Java로 씀. Kotlin으로 쓰면
+ * kotlin-stdlib 의존성이 따라 들어가 사용자가 고정한 stdlib 버전을 변이 빌드에서만 올림.
+ */
+public final class MutantSwitch {
+    /** JVM 시작 때 켤 변이체 번호를 받는 시스템 프로퍼티 이름. */
+    public static final String MUTANT_PROPERTY = "mutakt.mutant";
+
+    /** 아무 변이체도 켜지 않았을 때의 {@link #getActiveMutant()} 값. */
+    public static final String NO_MUTANT = "";
+
+    /** 켜진 변이체. 없으면 {@code null}. */
+    private static volatile ActiveMutant active = parse(System.getProperty(MUTANT_PROPERTY, NO_MUTANT));
+
+    private MutantSwitch() {
+    }
+
+    /**
+     * 지금 켜진 변이체 번호. {@code <모듈 경로>#<모듈 안 순번>} 꼴임({@code :app#3}).
+     *
+     * <p>러너는 실행마다 테스트 JVM을 새로 띄우며 {@link #MUTANT_PROPERTY}로 번호를 넘기고, JVM이 시작할 때 그 번호가
+     * 이 값이 됨.
+     */
+    public static String getActiveMutant() {
+        ActiveMutant current = active;
+        return current == null ? NO_MUTANT : current.module + "#" + current.index;
+    }
+
+    /**
+     * 켤 변이체를 바꿈. {@link #getActiveMutant()}의 꼴이 아니면 아무것도 켜지 않음.
+     *
+     * <p>운영 코드는 부르지 않음. JVM 하나에서 변이체를 바꿔 가며 확인하는 테스트 때문에 열어 둠.
+     */
+    public static void setActiveMutant(String id) {
+        active = parse(id);
+    }
+
+    /**
+     * 모듈 {@code module}의 {@code index}번 변이체가 켜져 있는지 알려 줌.
+     *
+     * <p>컴파일러 플러그인이 변이 지점을 {@code if (isMutantActive(module, index)) 변이된 식 else 원래 식}으로 바꾸며
+     * 이 메서드를 부르게 함. 패키지·클래스·메서드 이름을 바꾸면 컴파일러 플러그인이 찾지 못해 컴파일이 실패함. 변이 지점은
+     * 반복문 안에서 아주 자주 불릴 수 있어, 순번을 먼저 비교해 문자열 비교를 줄임.
+     */
+    public static boolean isMutantActive(String module, int index) {
+        ActiveMutant current = active;
+        return current != null && current.index == index && current.module.equals(module);
+    }
+
+    private static ActiveMutant parse(String id) {
+        int separator = id.lastIndexOf('#');
+        if (separator < 0) return null;
+        try {
+            return new ActiveMutant(id.substring(0, separator), Integer.parseInt(id.substring(separator + 1)));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** 켜진 변이체. 경로와 순번을 나눠 둬서, 변이 지점에서 순번부터 비교할 수 있음. */
+    private static final class ActiveMutant {
+        final String module;
+        final int index;
+
+        ActiveMutant(String module, int index) {
+            this.module = module;
+            this.index = index;
+        }
+    }
+}

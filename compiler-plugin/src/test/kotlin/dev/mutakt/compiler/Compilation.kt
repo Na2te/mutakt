@@ -1,5 +1,6 @@
 package dev.mutakt.compiler
 
+import dev.mutakt.runtime.MutantSwitch
 import org.jetbrains.kotlin.cli.common.ExitCode
 import org.jetbrains.kotlin.cli.jvm.K2JVMCompiler
 import java.io.ByteArrayOutputStream
@@ -54,3 +55,8 @@ private fun pluginOption(name: String, value: String) =
 /** `Source.kt`의 최상위 함수 [name]을 부름. 최상위 함수는 `SourceKt` 클래스의 static 메서드로 컴파일됨. */
 fun ClassLoader.call(name: String, vararg args: Any?): Any? =
     loadClass("SourceKt").methods.single { it.name == name }.invoke(null, *args)
+
+/** 켜진 변이체. 런타임은 Java라 get·set static 메서드만 있어서, 테스트에서 프로퍼티처럼 쓰려고 감쌈. */
+var activeMutant: String
+    get() = MutantSwitch.getActiveMutant()
+    set(value) = MutantSwitch.setActiveMutant(value)

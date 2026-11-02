@@ -5,7 +5,8 @@ plugins {
     alias(libs.plugins.kotlin.jvm) apply false
 }
 
-// mutakt는 사용자의 Gradle·컴파일러·앱·테스트 JVM에서 돎. Java 17 이상이면 어디서든 돌도록 결과물을 17용으로 냄.
+// mutakt는 사용자의 Gradle·컴파일러·테스트 JVM에서 돎. Java 17 이상이면 어디서든 돌도록 Kotlin 모듈의 결과물을 17용으로 냄.
+// 사용자 앱에 들어가는 런타임은 Java 모듈이라 여기서 빠지고, 더 낮은 Java용으로 따로 냄(runtime/build.gradle.kts).
 // 빌드하는 JDK는 17 이상이면 무엇이든 됨. `-Xjdk-release`·`release`는 17에 없는 JDK API를 쓰면 컴파일 오류를 냄.
 subprojects {
     plugins.withId("org.jetbrains.kotlin.jvm") {
@@ -27,7 +28,9 @@ val localRepo = layout.buildDirectory.dir("repo")
 listOf(":runtime", ":compiler-plugin", ":runner").forEach { path ->
     project(path) {
         apply(plugin = "maven-publish")
-        plugins.withId("org.jetbrains.kotlin.jvm") {
+        // 런타임만 Kotlin 플러그인이 없는 Java 모듈임. Kotlin 모듈을 java 플러그인 기준으로 설정하면 Kotlin 플러그인이
+        // 적용되는 도중이라 소스 jar가 두 번 붙음.
+        plugins.withId(if (path == ":runtime") "java-library" else "org.jetbrains.kotlin.jvm") {
             extensions.configure<JavaPluginExtension> { withSourcesJar() }
             extensions.configure<PublishingExtension> {
                 publications.create<MavenPublication>("maven") {

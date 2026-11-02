@@ -1,7 +1,7 @@
 package dev.mutakt.runner
 
-import dev.mutakt.runtime.MUTANT_PROPERTY
-import dev.mutakt.runtime.NO_MUTANT
+import dev.mutakt.runtime.MutantSwitch.MUTANT_PROPERTY
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import java.io.File
 import java.lang.ProcessBuilder.Redirect
 import java.nio.charset.Charset
