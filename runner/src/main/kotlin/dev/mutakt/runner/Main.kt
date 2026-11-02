@@ -13,6 +13,16 @@ import kotlin.system.exitProcess
  * 주지 않으면 1임.
  */
 fun main(args: Array<String>) {
+    // Gradle 데몬이 러너를 끝내지 못하고 사라지면(강제 종료·충돌) 러너도 끝냄. 아니면 주인 없는 러너가 남은 변이체를
+    // 계속 돌리며 다음 `mutate`의 결과 파일에 판정을 덧붙임. 기준 실행 중에 사라지는 경우까지 잡으려고 맨 먼저 둠.
+    ProcessHandle.current().parent().ifPresent { gradle ->
+        gradle.onExit().thenRun {
+            // 테스트 JVM도 러너를 지켜보지만 막 뜨는 JVM은 아직 지켜보기 전이라 직접 끝냄. 끝나기를 기다리지는 않음.
+            // 기다리는 동안 실행 스레드가 결과 없이 끝난 테스트 JVM을 보고 새 JVM을 띄울 수 있음.
+            ProcessHandle.current().descendants().forEach { it.destroyForcibly() }
+            Runtime.getRuntime().halt(1)
+        }
+    }
     val options = args.toList().chunked(2).associate { (name, value) -> name to value }
     val maxParallelForks = options["--max-parallel-forks"]?.toInt() ?: 1
     val tests = ForkedTests(
