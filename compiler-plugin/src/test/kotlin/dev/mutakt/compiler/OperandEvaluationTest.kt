@@ -48,6 +48,31 @@ class OperandEvaluationTest {
     }
 
     @Test
+    fun `a null Java Integer throws before the right operand runs`() {
+        // 설정하지 않은 시스템 프로퍼티라 `Integer.getInteger`가 null을 돌려줌.
+        val loader = compile(
+            """
+            val log = StringBuilder()
+            fun right(): Int { log.append("R"); return 1 }
+            fun compare(): String {
+                val result = try {
+                    Integer.getInteger("mutakt.unset") < right()
+                } catch (e: NullPointerException) {
+                    "NPE"
+                }
+                return log.toString() + result
+            }
+            fun equal() = Integer.getInteger("mutakt.unset") == right()
+            """,
+        )
+
+        // 평소 빌드처럼 왼쪽 값을 `int`로 풀 때 NPE가 남. 오른쪽은 돌지 않음.
+        assertEquals("NPE", loader.call("compare"))
+        // `==`는 널도 받는 비교라 NPE 없이 false임. 고치기 전에도 통과하는 검사로, `==`의 피연산자는 풀지 않게 지킴.
+        assertEquals(false, loader.call("equal"))
+    }
+
+    @Test
     fun `comparisons work wherever they can appear`() {
         val loader = compile(
             """

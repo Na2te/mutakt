@@ -37,8 +37,11 @@ import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.types.isPrimitiveType
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.functions
+import org.jetbrains.kotlin.ir.util.implicitCastIfNeededTo
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
@@ -253,6 +256,7 @@ class MutationTransformer(
         }
     }
 
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
     override fun visitCall(expression: IrCall): IrExpression {
         // 안쪽 호출부터 바꿈. `f(a < b)`라면 `a < b`가 먼저 바뀌고, 그 결과가 `f` 호출의 인자가 됨.
         expression.transformChildrenVoid()
@@ -265,7 +269,8 @@ class MutationTransformer(
         return builder.irBlock(resultType = expression.type) {
             // 피연산자를 임시 변수에 한 번만 계산하고 비교만 갈래로 나눔. 갈래마다 피연산자를 복사하면 비교가 중첩될 때
             // 코드가 갈래 수의 거듭제곱으로 불어남.
-            val reads = expression.arguments.map { readOnce(it!!) }
+            val parameters = expression.symbol.owner.parameters
+            val reads = expression.arguments.mapIndexed { i, argument -> readOnce(argument!!, parameters[i].type) }
             reads.forEachIndexed { index, read -> expression.arguments[index] = read() }
             // 연산자 여럿이 같은 호출을 바꾸면 `if`가 겹겹이 쌓임. 바깥 `if`일수록 나중 연산자이고 순번이 큼.
             +targeting.fold<MutationOperator, IrExpression>(expression) { current, operator ->
@@ -291,10 +296,20 @@ class MutationTransformer(
         call.startOffset != UNDEFINED_OFFSET && call !in generatedComparisons &&
             operators.any { it.targets(call, context.irBuiltIns) }
 
-    /** [value]를 한 번만 계산해 두고, 그 값을 읽는 새 식을 만드는 함수를 돌려줌. 상수는 변수 없이 복사함. */
-    private fun IrStatementsBuilder<*>.readOnce(value: IrExpression): () -> IrExpression {
+    /**
+     * [value]를 한 번만 계산해 두고, 그 값을 읽는 새 식을 만드는 함수를 돌려줌. 상수는 변수 없이 복사함.
+     *
+     * 임시 변수는 [parameterType]이 `Int` 같은 기본 타입이면 그 타입으로 둠. `==`처럼 널도 받는 매개변수면
+     * 값의 타입을 그대로 씀.
+     *
+     * Java가 돌려준 `Integer`는 원래 코드에서 계산 직후 `int`로 풀림. 널이면 거기서 NPE가 나고 다음 피연산자는
+     * 돌지 않음. `@NotNull`이 붙은 `Integer`는 IR 타입이 `Int`여도 JVM에서는 박싱된 채임. 그래서 값의 타입으로는
+     * 가를 수 없음.
+     */
+    private fun IrStatementsBuilder<*>.readOnce(value: IrExpression, parameterType: IrType): () -> IrExpression {
         if (value is IrConst) return { value.deepCopyWithSymbols() }
-        val temporary = irTemporary(value)
+        val type = if (parameterType.isPrimitiveType()) parameterType else value.type
+        val temporary = irTemporary(value.implicitCastIfNeededTo(type), irType = type)
         return { irGet(temporary) }
     }
 }
