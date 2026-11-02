@@ -36,6 +36,24 @@ class MethodSizeLimitTest {
     }
 
     @Test
+    fun `initializers that run in one constructor or static initializer are counted together`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val output = StringBuilder()
+        compile(
+            "fun isAdult(age: Int) = age >= 18\n" +
+                "val seed = System.nanoTime().toInt()\n${numberedLines(1000) { "val top$it = seed < $it" }}\n" +
+                "class Flags(x: Int) {\ninit { check(x > -1) }\n${numberedLines(1000) { "val f$it = x < $it" }}\n}",
+            catalog,
+            output = output,
+        )
+
+        // 프로퍼티 하나에는 비교가 하나뿐이라 하나씩 세면 모두 변이되어 컴파일이 실패함.
+        assertEquals(listOf("#0", "#1"), MutantCatalog.read(catalog).map { it.id })
+        assertTrue("Source.kt:2:1: warning: mutakt: initializers of Source.kt not mutated: 1000 comparisons" in output, "$output")
+        assertTrue("Source.kt:1004:1: warning: mutakt: initializers of Flags not mutated: 1001 comparisons" in output, "$output")
+    }
+
+    @Test
     fun `lambdas inlined into a function count toward that function`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         compile(

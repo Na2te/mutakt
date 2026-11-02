@@ -17,11 +17,16 @@ import org.jetbrains.kotlin.ir.builders.irInt
 import org.jetbrains.kotlin.ir.builders.irString
 import org.jetbrains.kotlin.ir.builders.irTemporary
 import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer
+import org.jetbrains.kotlin.ir.declarations.IrClass
+import org.jetbrains.kotlin.ir.declarations.IrDeclaration
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationContainer
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
+import org.jetbrains.kotlin.ir.declarations.IrProperty
 import org.jetbrains.kotlin.ir.declarations.IrVariable
+import org.jetbrains.kotlin.ir.declarations.name
 import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
@@ -76,7 +81,7 @@ private const val MAX_POINTS_PER_METHOD = 500
  * 번호는 `<모듈 경로>#<순번>` 꼴이고 순번은 모듈 안에서 방문 순서대로 매김. 같은 소스를 다시 컴파일하면 같은 번호가
  * 나옴. 테스트 JVM 하나에 여러 모듈의 변이체가 함께 올라가므로, Gradle 플러그인이 모듈마다 고유한 경로를 [module]로 줌.
  *
- * 변이 지점이 [MAX_POINTS_PER_METHOD]보다 많은 함수는 변이하지 않고 [messages]로 경고함.
+ * 변이 지점이 [MAX_POINTS_PER_METHOD]보다 많은 함수와 초기값은 변이하지 않고 [messages]로 경고함.
  */
 class MutationTransformer(
     private val context: IrPluginContext,
@@ -98,6 +103,9 @@ class MutationTransformer(
     // 비교가 아니라 변이하지 않음.
     private val generatedComparisons = mutableSetOf<IrExpression>()
 
+    // 변이 지점이 너무 많아 통째로 건너뛰는 프로퍼티 초기값과 `init` 블록.
+    private val oversizedInitializers = mutableSetOf<IrDeclaration>()
+
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     override fun visitFile(declaration: IrFile): IrFile {
         // 생성기가 빌드 디렉터리에 쓴 소스처럼 사용자가 고칠 수 없는 파일은 건너뜀. 경로는 디렉터리 단위로 비교해서
@@ -109,7 +117,13 @@ class MutationTransformer(
         isMutantActive = context.finderForSource(declaration).findClass(MUTANT_SWITCH)?.functions
             ?.singleOrNull { it.owner.name == IS_MUTANT_ACTIVE }
             ?: error("mutakt: mutakt-runtime must be on the compile classpath")
+        skipOversizedInitializers(declaration, declaration.name)
         return super.visitFile(declaration)
+    }
+
+    override fun visitClass(declaration: IrClass): IrStatement {
+        skipOversizedInitializers(declaration, declaration.name.asString())
+        return super.visitClass(declaration)
     }
 
     override fun visitFunction(declaration: IrFunction): IrStatement {
@@ -123,11 +137,14 @@ class MutationTransformer(
     override fun visitField(declaration: IrField): IrStatement {
         // `const val`의 값은 컴파일할 때 정해져야 해서 실행 중에 고르는 식으로 바꿀 수 없음.
         if (declaration.correspondingPropertySymbol?.owner?.isConst == true) return declaration
+        if (declaration in oversizedInitializers) return declaration
         return inside(declaration.symbol) { super.visitField(declaration) }
     }
 
-    override fun visitAnonymousInitializer(declaration: IrAnonymousInitializer): IrStatement =
-        inside(declaration.symbol) { super.visitAnonymousInitializer(declaration) }
+    override fun visitAnonymousInitializer(declaration: IrAnonymousInitializer): IrStatement {
+        if (declaration in oversizedInitializers) return declaration
+        return inside(declaration.symbol) { super.visitAnonymousInitializer(declaration) }
+    }
 
     private inline fun <T> inside(owner: IrSymbol, visit: () -> T): T {
         owners.addLast(owner)
@@ -136,6 +153,23 @@ class MutationTransformer(
         } finally {
             owners.removeLast()
         }
+    }
+
+    /**
+     * [container]의 프로퍼티 초기값과 `init` 블록을 함께 세어 상한을 넘으면 모두 건너뛰게 함.
+     *
+     * 클래스의 것은 생성자에, 파일과 `object`의 것은 static 초기화 메서드에 모두 함께 들어가서 하나씩 세면 안 됨.
+     */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun skipOversizedInitializers(container: IrDeclarationContainer, name: String) {
+        val initializers = container.declarations.flatMap {
+            when (it) {
+                is IrProperty -> listOfNotNull(it.backingField)
+                is IrField, is IrAnonymousInitializer -> listOf(it)
+                else -> emptyList()
+            }
+        }
+        if (tooLargeToMutate(initializers, "initializers of $name")) oversizedInitializers += initializers
     }
 
     /** [code]의 변이 지점이 상한을 넘으면 [what]을 변이하지 않는다고 첫 선언의 위치에 경고하고 `true`를 돌려줌. */
