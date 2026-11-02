@@ -131,6 +131,8 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.ignoredTestFilterPatterns.set(
                 testTask.flatMap { test -> project.provider { test.filter.includePatterns + test.filter.excludePatterns } },
             )
+            // `test`에 선언한 입력 파일(테스트 데이터 등)이 바뀌면 판정도 바뀔 수 있어 `mutate`의 입력에도 넣음.
+            task.inputs.files(testTask.flatMap { test -> project.provider { test.inputs.files } }).withPropertyName("testTaskInputFiles")
             task.maxParallelForks.convention(extension.maxParallelForks)
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
