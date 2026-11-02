@@ -12,7 +12,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 class MutationRunnerTest {
-    private val mutants = (0..3).map { Mutant(it.toLong(), "NegateComparison", "A.kt", it + 1) }
+    private val mutants = (0..3).map { Mutant("#$it", "NegateComparison", "A.kt", it + 1) }
     private val passing = RunResult.Finished(succeeded = 2, failed = 0)
     private val failing = RunResult.Finished(succeeded = 1, failed = 1)
 
@@ -20,7 +20,7 @@ class MutationRunnerTest {
     fun `tests that fail under a mutant kill it`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
 
-        MutationRunner(runTests = { mutant, _ -> if (mutant == 1L) failing else passing }).run(mutants, report)
+        MutationRunner(runTests = { mutant, _ -> if (mutant == "#1") failing else passing }).run(mutants, report)
 
         assertEquals(
             listOf(Status.SURVIVED, Status.KILLED, Status.SURVIVED, Status.SURVIVED),
@@ -31,12 +31,12 @@ class MutationRunnerTest {
     @Test
     fun `runs that time out or end without results are judged and the rest still run`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
-        val timeouts = mutableMapOf<Long, Long?>()
-        val runTests = { mutant: Long, timeoutMillis: Long? ->
+        val timeouts = mutableMapOf<String, Long?>()
+        val runTests = { mutant: String, timeoutMillis: Long? ->
             timeouts[mutant] = timeoutMillis
             when (mutant) {
-                1L -> RunResult.TimedOut
-                2L -> RunResult.Crashed(exitCode = 0)
+                "#1" -> RunResult.TimedOut
+                "#2" -> RunResult.Crashed(exitCode = 0)
                 else -> passing
             }
         }
@@ -86,17 +86,17 @@ class MutationRunnerTest {
         val report = File(dir, "report.tsv")
         val running = AtomicInteger()
         val mostAtOnce = AtomicInteger()
-        val runTests = { mutant: Long, _: Long? ->
+        val runTests = { mutant: String, _: Long? ->
             mostAtOnce.accumulateAndGet(running.incrementAndGet(), ::maxOf)
             // 앞 변이체일수록 오래 걸려 뒤 변이체가 먼저 끝남.
-            Thread.sleep(if (mutant == NO_MUTANT) 0 else 200 - mutant * 50)
+            Thread.sleep(if (mutant == NO_MUTANT) 0 else 200 - mutant.removePrefix("#").toLong() * 50)
             running.decrementAndGet()
-            if (mutant == 1L) failing else passing
+            if (mutant == "#1") failing else passing
         }
 
         MutationRunner(runTests, maxParallelForks = 2).run(mutants, report)
 
-        assertEquals(listOf(0L, 1L, 2L, 3L), MutationReport.read(report).map { it.id })
+        assertEquals(listOf("#0", "#1", "#2", "#3"), MutationReport.read(report).map { it.id })
         assertEquals(
             listOf(Status.SURVIVED, Status.KILLED, Status.SURVIVED, Status.SURVIVED),
             MutationReport.read(report).map { it.status },
@@ -106,7 +106,7 @@ class MutationRunnerTest {
 
     @Test
     fun `the time limit grows with the number of parallel runs`() {
-        val runTests = { _: Long, _: Long? -> passing }
+        val runTests = { _: String, _: Long? -> passing }
 
         assertEquals(4_000L, MutationRunner(runTests, timeoutFloorMillis = 1_000).timeoutFor(baselineMillis = 1_000))
         assertEquals(

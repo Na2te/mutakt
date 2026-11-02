@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit
  * @param maxParallelForks 동시에 돌릴 변이체 실행 수. 기준 실행은 늘 혼자 돎.
  */
 class MutationRunner(
-    private val runTests: (mutant: Long, timeoutMillis: Long?) -> RunResult,
+    private val runTests: (mutant: String, timeoutMillis: Long?) -> RunResult,
     private val timeoutFloorMillis: Long = 5_000,
     private val maxParallelForks: Int = 1,
 ) {

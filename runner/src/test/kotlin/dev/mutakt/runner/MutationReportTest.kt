@@ -12,8 +12,8 @@ class MutationReportTest {
         val report = File(dir, "out/report.tsv")
         assertEquals(emptyList<MutantResult>(), MutationReport.read(report))
 
-        val first = Mutant(0, "NegateComparison", "A.kt", 3)
-        val second = Mutant(1, "ConditionalBoundary", "A.kt", 3)
+        val first = Mutant("#0", "NegateComparison", "A.kt", 3)
+        val second = Mutant("#1", "ConditionalBoundary", "A.kt", 3)
         MutationReport.append(report, first, Status.KILLED)
         MutationReport.append(report, second, Status.SURVIVED)
 

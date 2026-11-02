@@ -47,15 +47,6 @@ internal fun checkKotlinVersion(projectKotlin: String, builtFor: String = BUILT_
 private val Project.mutantsEnabled: Boolean
     get() = providers.gradleProperty("mutakt").orNull == "true"
 
-/**
- * 이 모듈의 첫 변이체 번호. 위쪽 32비트는 모듈마다 다르고 아래쪽 32비트는 모듈 안 순번임.
- *
- * 테스트 JVM 하나에 의존 모듈들의 변이체가 함께 올라가므로, 번호 공간을 나누지 않으면 다른 모듈의 변이체가
- * 같이 켜짐. 순서가 아니라 [Project.getBuildTreePath]의 해시로 정함. 이 경로는 `includeBuild`로 묶인 빌드까지
- * 프로젝트마다 다름. `rootProject.name`과 `path`의 조합은 이름이 같은 두 빌드에서 겹침.
- */
-internal fun Project.mutantIdBase(): Long = (buildTreePath.hashCode().toLong() and 0xFFFF_FFFFL) shl 32
-
 /** 변이체 목록이 들어가는 디렉터리. */
 internal fun Project.catalogDir() = layout.buildDirectory.dir("mutakt/catalog")
 
@@ -177,7 +168,9 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             listOf(
                 SubpluginOption("enabled", "true"),
                 SubpluginOption("catalog", it.asFile.path),
-                SubpluginOption("idBase", project.mutantIdBase().toString()),
+                // 테스트 JVM 하나에 의존 모듈들의 변이체가 함께 올라가므로 번호에 모듈 경로를 넣음. 이 경로는 `includeBuild`로
+                // 묶인 빌드까지 프로젝트마다 다름.
+                SubpluginOption("module", project.buildTreePath),
             )
         }
     }

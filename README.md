@@ -10,7 +10,7 @@ the IR before lowering, so only code you wrote is touched.
 All mutants are compiled into one build ("mutant schemata"):
 
 ```kotlin
-if (isMutantActive(17)) a >= b else a < b
+if (isMutantActive(":app", 17)) a >= b else a < b
 ```
 
 A runner switches the active mutant between test runs, so there is no

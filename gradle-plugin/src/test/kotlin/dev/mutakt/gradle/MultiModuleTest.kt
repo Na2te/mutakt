@@ -19,6 +19,19 @@ class MultiModuleTest {
     }
 
     @Test
+    fun `modules whose paths have the same hash code do not share mutants`(@TempDir dir: File) {
+        // ":Aa".hashCode() == ":BB".hashCode()
+        val sample = SampleProject(dir)
+        sample.module("Aa")
+        sample.module("BB", "Aa")
+        writeTicketSources(sample, core = "Aa/", app = "BB/")
+
+        sample.gradle(":BB:mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("NegateComparison" to "KILLED", "ConditionalBoundary" to "SURVIVED"), statuses(File(dir, "BB")))
+    }
+
+    @Test
     fun `mutants of an included build with the same name stay off`(@TempDir dir: File) {
         // 두 빌드 모두 rootProject.name이 common이고 경로도 `:`로 같음.
         val sample = SampleProject(dir)

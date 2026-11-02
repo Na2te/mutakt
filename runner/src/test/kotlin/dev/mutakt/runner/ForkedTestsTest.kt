@@ -54,7 +54,7 @@ object FakeTestRun {
 object FakeRunner {
     @JvmStatic
     fun main(args: Array<String>) {
-        forkedTests(File(args[0])).run(6, null)
+        forkedTests(File(args[0])).run("6", null)
     }
 }
 
@@ -81,9 +81,9 @@ class ForkedTestsTest {
         val tests = forkedTests(dir)
 
         assertEquals(RunResult.Finished(succeeded = 2, failed = 0), tests.run(NO_MUTANT, null))
-        assertEquals(RunResult.Finished(succeeded = 1, failed = 1), tests.run(3, 30_000))
-        assertEquals(RunResult.TimedOut, tests.run(1, 1_000))
-        assertEquals(RunResult.Crashed(exitCode = 0), tests.run(2, 30_000))
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 1), tests.run("3", 30_000))
+        assertEquals(RunResult.TimedOut, tests.run("1", 1_000))
+        assertEquals(RunResult.Crashed(exitCode = 0), tests.run("2", 30_000))
         // 기준 실행의 출력만 남김.
         assertTrue(tests.baselineLog.exists())
     }
@@ -94,7 +94,7 @@ class ForkedTestsTest {
         val threads = Executors.newFixedThreadPool(2)
 
         val results = try {
-            List(2) { threads.submit(Callable { tests.run(4, 30_000) }) }.map { it.get() }
+            List(2) { threads.submit(Callable { tests.run("4", 30_000) }) }.map { it.get() }
         } finally {
             threads.shutdown()
         }
@@ -109,7 +109,7 @@ class ForkedTestsTest {
         val tests = forkedTests(work)
 
         // 첫 실행이 링크를 남기고, 실행이 끝날 때마다 임시 디렉터리가 지워짐.
-        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run(5, 30_000))
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("5", 30_000))
         assertEquals(RunResult.Finished(succeeded = 2, failed = 0), tests.run(NO_MUTANT, null))
 
         assertTrue(keep.exists(), "the file the link points to was deleted")
@@ -131,7 +131,7 @@ class ForkedTestsTest {
 
         // 표식을 열어 둔 채로 돌림. Windows에서는 열린 파일을 지울 수 없어, 앞 실행의 파일을 못 지우는 경우까지 봄.
         FileInputStream(marker).use {
-            assertEquals(RunResult.Finished(succeeded = 1, failed = 0), forkedTests(work).run(7, 30_000))
+            assertEquals(RunResult.Finished(succeeded = 1, failed = 0), forkedTests(work).run("7", 30_000))
         }
     }
 

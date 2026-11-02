@@ -17,7 +17,7 @@ class MutantCatalogTest {
             catalog,
         )
         val mutants = MutantCatalog.read(catalog)
-        assertEquals(listOf(0L to "NegateComparison", 1L to "ConditionalBoundary"), mutants.map { it.id to it.operator })
+        assertEquals(listOf("#0" to "NegateComparison", "#1" to "ConditionalBoundary"), mutants.map { it.id to it.operator })
         assertEquals(listOf(3, 3), mutants.map { it.line })
     }
 
