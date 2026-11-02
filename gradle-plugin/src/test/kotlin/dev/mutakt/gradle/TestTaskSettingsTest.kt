@@ -1,6 +1,8 @@
 package dev.mutakt.gradle
 
+import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -209,6 +211,47 @@ class TestTaskSettingsTest {
         sample.gradle("mutate", "-Pmutakt=true").build()
 
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
+    fun `tasks the test task depends on run first, but the test task and its finalizers do not`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText(
+            """
+
+            val prepare = tasks.register("prepareTest") {
+                val out = layout.buildDirectory.file("prepared.txt")
+                outputs.file(out)
+                doLast { out.get().asFile.writeText("ok") }
+            }
+            val report = tasks.register("reportTest") { doLast { println("report") } }
+            tasks.test {
+                dependsOn(prepare)
+                finalizedBy(report)
+            }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.io.File
+
+            class AgeTest {
+                @Test fun prepared() = assertTrue(File("build/prepared.txt").exists())
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        val result = sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(TaskOutcome.SUCCESS, result.task(":prepareTest")?.outcome)
+        assertNull(result.task(":test"), result.output)
+        assertNull(result.task(":reportTest"), result.output)
     }
 
     @Test

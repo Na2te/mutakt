@@ -58,9 +58,13 @@ one run never leaks into the next. That JVM uses these settings of your `test` t
 | Tags and engines | `useJUnitPlatform { excludeTags("slow") }` |
 | Test class patterns | `exclude("**/*IT*")` |
 | Classpath and test classes | `classpath += files("extra")`, `testClassesDirs = ...` |
+| Tasks it depends on | `dependsOn(prepareTestData)` |
 
 `filter { includeTestsMatching(...) }` is not applied. mutakt prints a warning, and the tests the
 filter leaves out run too.
+
+`finalizedBy`, `doFirst` and `doLast` of `test` are not followed either. If your tests need them, for example
+to stop a test server, add them to `mutate` as well: `tasks.named("mutate") { finalizedBy(stopServer) }`.
 
 ## Parallel runs (opt-in)
 
