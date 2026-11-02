@@ -1,5 +1,6 @@
 package dev.mutakt.runner
 
+import dev.mutakt.runtime.MutantSwitch.MUTANT_ENV
 import dev.mutakt.runtime.MutantSwitch.MUTANT_PROPERTY
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import java.io.File
@@ -86,6 +87,9 @@ class ForkedTests(
         )
             .redirectErrorStream(true)
             .redirectOutput(if (mutant == NO_MUTANT) Redirect.to(baselineLog) else Redirect.DISCARD)
+            // 테스트가 띄운 하위 프로세스는 시스템 프로퍼티를 물려받지 못해 환경 변수로도 넘김. 기준 실행에도 빈 값을 넣어
+            // 러너가 물려받은 번호로 변이체가 켜지지 않게 함.
+            .apply { environment()[MUTANT_ENV] = mutant }
             .start()
         try {
             val finished = when (timeoutMillis) {

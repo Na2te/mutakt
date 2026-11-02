@@ -165,5 +165,41 @@ class IsolationTest {
         assertEquals(emptyList<Long>(), alive)
     }
 
+    @Test
+    fun `a test that runs the code in a child JVM kills its mutants`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source(
+            "src/main/kotlin/Cli.kt",
+            """
+            fun isAdult(age: Int) = age >= 18
+            fun main(args: Array<String>) = println(if (isAdult(args[0].toInt())) "adult" else "child")
+            """,
+        )
+        // 테스트가 띄운 JVM은 시스템 프로퍼티를 물려받지 못함. 켜진 변이체를 모르면 원래 코드가 돌아 둘 다 살아남음.
+        sample.source(
+            "src/test/kotlin/CliTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+
+            class CliTest {
+                private fun cli(arg: String): String {
+                    val java = ProcessHandle.current().info().command().get()
+                    val process = ProcessBuilder(java, "-cp", System.getProperty("java.class.path"), "CliKt", arg).start()
+                    return process.inputStream.bufferedReader().readText().trim()
+                }
+
+                @Test fun adult() = assertEquals("adult", cli("18"))
+                @Test fun child() = assertEquals("child", cli("17"))
+            }
+            """,
+        )
+
+        // 셸에 남은 번호는 쓰지 않음. 기준 실행의 하위 JVM에서 이 변이체가 켜지면 기준 실행이 실패해 빌드가 멈춤.
+        sample.gradle("mutate", "-Pmutakt=true").withEnvironment(System.getenv() + ("MUTAKT_MUTANT" to ":#0")).build()
+
+        assertEquals(listOf("KILLED", "KILLED"), statuses(dir))
+    }
+
     private fun statuses(projectDir: File) = File(projectDir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
 }
