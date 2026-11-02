@@ -35,7 +35,8 @@ class MutationRunner(
         val start = System.nanoTime()
         val baseline = runTests(NO_MUTANT, null)
         check(baseline !is RunResult.Crashed) {
-            "mutakt: the test JVM ended without reporting results even without any mutant; a test may call System.exit"
+            "mutakt: the test JVM ended without reporting results even without any mutant; " +
+                "a test may call System.exit, or the JVM could not start"
         }
         check(baseline is RunResult.Finished)
         check(baseline.failed == 0L) { "mutakt: tests fail without any mutant; fix them before mutation testing" }
