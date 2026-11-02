@@ -5,12 +5,12 @@ import java.io.File
 /**
  * 넣은 변이체 하나.
  *
- * @property id `isMutantActive`에 넘기는 번호. 러너가 이 번호로 변이체를 켬.
+ * @property id 변이체 번호(`:app#3`). 러너가 이 번호로 변이체를 켬.
  * @property operator 변이체를 만든 연산자 이름(`NegateComparison` 등).
  * @property file 소스 파일의 절대 경로.
  * @property line 1부터 세는 줄 번호.
  */
-data class Mutant(val id: Long, val operator: String, val file: String, val line: Int)
+data class Mutant(val id: String, val operator: String, val file: String, val line: Int)
 
 /**
  * 변이체 목록 파일. 컴파일러 플러그인이 쓰고 러너가 읽음.
@@ -29,6 +29,6 @@ object MutantCatalog {
 
     fun read(source: File): List<Mutant> = source.readLines().drop(1).filter { it.isNotBlank() }.map { line ->
         val (id, operator, file, number) = line.split('\t')
-        Mutant(id.toLong(), operator, file, number.toInt())
+        Mutant(id, operator, file, number.toInt())
     }
 }

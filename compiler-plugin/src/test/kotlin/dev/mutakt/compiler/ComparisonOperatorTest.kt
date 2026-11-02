@@ -16,7 +16,7 @@ class ComparisonOperatorTest {
     fun `comparison is negated only while its mutant is active`() {
         val loader = compile("fun isAdult(age: Int) = age >= 18")
         assertEquals(true, loader.call("isAdult", 20))
-        activeMutant = 0
+        activeMutant = "#0"
         assertEquals(false, loader.call("isAdult", 20))
         assertEquals(true, loader.call("isAdult", 10))
     }
@@ -25,9 +25,9 @@ class ComparisonOperatorTest {
     fun `each comparison gets its own mutant`() {
         val loader = compile("fun inRange(x: Long) = x > 0L && x <= 10L")
         assertEquals(true, loader.call("inRange", 5L))
-        activeMutant = 0
+        activeMutant = "#0"
         assertEquals(false, loader.call("inRange", 5L))
-        activeMutant = 2
+        activeMutant = "#2"
         assertEquals(false, loader.call("inRange", 5L))
         assertEquals(true, loader.call("inRange", 11L))
     }
@@ -35,17 +35,18 @@ class ComparisonOperatorTest {
     @Test
     fun `comparisons through compareTo are mutated too`() {
         val loader = compile("fun before(a: String, b: String) = a < b")
-        activeMutant = 0
+        activeMutant = "#0"
         assertEquals(false, loader.call("before", "a", "b"))
     }
 
     @Test
-    fun `ids start at the id base`() {
-        val base = 7L shl 32
-        val loader = compile("fun isAdult(age: Int) = age >= 18", idBase = base)
-        activeMutant = 0
+    fun `ids carry the module path`() {
+        val loader = compile("fun isAdult(age: Int) = age >= 18", module = ":app")
+        activeMutant = "#0"
         assertEquals(true, loader.call("isAdult", 20))
-        activeMutant = base
+        activeMutant = ":lib#0"
+        assertEquals(true, loader.call("isAdult", 20))
+        activeMutant = ":app#0"
         assertEquals(false, loader.call("isAdult", 20))
     }
 
@@ -53,7 +54,7 @@ class ComparisonOperatorTest {
     fun `boundary mutant moves the edge by one`() {
         val loader = compile("fun isAdult(age: Int) = age >= 18")
         assertEquals(true, loader.call("isAdult", 18))
-        activeMutant = 1
+        activeMutant = "#1"
         assertEquals(false, loader.call("isAdult", 18))
         assertEquals(true, loader.call("isAdult", 19))
     }
@@ -66,9 +67,9 @@ class ComparisonOperatorTest {
             fun differ(a: Int, b: Int) = a != b
             """,
         )
-        activeMutant = 0
+        activeMutant = "#0"
         assertEquals(false, loader.call("same", "x", "x"))
-        activeMutant = 1
+        activeMutant = "#1"
         assertEquals(false, loader.call("differ", 1, 2))
     }
 
@@ -81,11 +82,11 @@ class ComparisonOperatorTest {
             fun differ(a: Float, b: Float) = a != b
             """,
         )
-        activeMutant = 0
+        activeMutant = "#0"
         assertEquals(false, loader.call("same", 1.0, 1.0))
-        activeMutant = 1
+        activeMutant = "#1"
         assertEquals(false, loader.call("sameOrNull", 1.0, 1.0))
-        activeMutant = 2
+        activeMutant = "#2"
         assertEquals(false, loader.call("differ", 1f, 2f))
     }
 }

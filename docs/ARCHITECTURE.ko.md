@@ -25,8 +25,8 @@
 
    // 컴파일된 코드 (개념상)
    fun isAdult(age: Int) =
-       if (isMutantActive(1)) age > 18        // ConditionalBoundary
-       else if (isMutantActive(0)) age < 18   // NegateComparison
+       if (isMutantActive(":app", 1)) age > 18        // ConditionalBoundary
+       else if (isMutantActive(":app", 0)) age < 18   // NegateComparison
        else age >= 18                         // 원래 식
    ```
 

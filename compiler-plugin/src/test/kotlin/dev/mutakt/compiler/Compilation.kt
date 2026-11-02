@@ -19,9 +19,9 @@ import java.nio.file.Path
  * 지워지는 빌드 디렉터리에 둠.
  *
  * @param catalog 주면 이 파일에 변이체 목록을 씀.
- * @param idBase 주면 변이체 번호를 이 값부터 매김.
+ * @param module 주면 변이체 번호 앞에 이 모듈 경로를 붙임.
  */
-fun compile(source: String, catalog: File? = null, idBase: Long? = null): ClassLoader {
+fun compile(source: String, catalog: File? = null, module: String? = null): ClassLoader {
     val root = Files.createDirectories(Path.of("build/tmp/compile").toAbsolutePath())
     val work = Files.createTempDirectory(root, "source").toFile()
     val src = File(work, "Source.kt").apply { writeText(source) }
@@ -40,7 +40,7 @@ fun compile(source: String, catalog: File? = null, idBase: Long? = null): ClassL
         "-Xplugin=${pluginDirs.joinToString(",")}",
         "-P", "plugin:$PLUGIN_ID:enabled=true",
         *catalog?.let { arrayOf("-P", "plugin:$PLUGIN_ID:catalog=${it.path}") }.orEmpty(),
-        *idBase?.let { arrayOf("-P", "plugin:$PLUGIN_ID:idBase=$it") }.orEmpty(),
+        *module?.let { arrayOf("-P", "plugin:$PLUGIN_ID:module=$it") }.orEmpty(),
     )
     check(exit == ExitCode.OK) { "Compilation failed:\n$log" }
     return URLClassLoader(arrayOf(out.toURI().toURL()), Thread.currentThread().contextClassLoader)

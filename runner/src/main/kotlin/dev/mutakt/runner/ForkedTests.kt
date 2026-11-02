@@ -52,7 +52,7 @@ class ForkedTests(
     /** 기준 실행의 출력. 기준 실행이 실패했을 때 원인을 볼 수 있게 남김. */
     val baselineLog = File(workDir, "baseline.log")
 
-    fun run(mutant: Long, timeoutMillis: Long?): RunResult {
+    fun run(mutant: String, timeoutMillis: Long?): RunResult {
         val worker = freeWorkers.take()
         try {
             return runAs(worker, mutant, timeoutMillis)
@@ -61,7 +61,7 @@ class ForkedTests(
         }
     }
 
-    private fun runAs(worker: Int, mutant: Long, timeoutMillis: Long?): RunResult {
+    private fun runAs(worker: Int, mutant: String, timeoutMillis: Long?): RunResult {
         // 파일 시스템이 새로 만들어 주는 디렉터리를 씀. 이름을 직접 정하면 중단된 러너가 남긴 디렉터리를 다시 쓰게 됨.
         // 그래서 앞 실행의 파일을 지우지 못했어도 이번 실행에는 보이지 않음.
         val runDir = Files.createTempDirectory(workDir.toPath(), "run-")
@@ -72,7 +72,7 @@ class ForkedTests(
         }
     }
 
-    private fun runIn(runDir: Path, worker: Int, mutant: Long, timeoutMillis: Long?): RunResult {
+    private fun runIn(runDir: Path, worker: Int, mutant: String, timeoutMillis: Long?): RunResult {
         val result = runDir.resolve("result.txt").toFile()
         val tmpDir = Files.createDirectory(runDir.resolve("tmp"))
         val process = ProcessBuilder(

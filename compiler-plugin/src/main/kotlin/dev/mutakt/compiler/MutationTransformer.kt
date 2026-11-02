@@ -6,7 +6,8 @@ import org.jetbrains.kotlin.ir.IrStatement
 import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
 import org.jetbrains.kotlin.ir.builders.irCall
 import org.jetbrains.kotlin.ir.builders.irIfThenElse
-import org.jetbrains.kotlin.ir.builders.irLong
+import org.jetbrains.kotlin.ir.builders.irInt
+import org.jetbrains.kotlin.ir.builders.irString
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
@@ -40,15 +41,15 @@ private val MUTABLE_ORIGINS = setOf(
  * 이렇게 모든 변이체를 한 빌드에 넣어 두는 방식을 mutant schemata라고 함. 변이체마다 다시 컴파일할 필요가
  * 없고, 테스트 JVM을 띄울 때 켤 변이체 번호만 넘김.
  *
- * id는 [idBase]부터 방문 순서대로 매김. 같은 소스를 다시 컴파일하면 같은 id가 나옴. 테스트 JVM 하나에 여러 모듈의
- * 변이체가 함께 올라가므로, Gradle 플러그인이 모듈마다 겹치지 않는 [idBase]를 줌.
+ * 번호는 `<모듈 경로>#<순번>` 꼴이고 순번은 모듈 안에서 방문 순서대로 매김. 같은 소스를 다시 컴파일하면 같은 번호가
+ * 나옴. 테스트 JVM 하나에 여러 모듈의 변이체가 함께 올라가므로, Gradle 플러그인이 모듈마다 고유한 경로를 [module]로 줌.
  */
 class MutationTransformer(
     private val context: IrPluginContext,
     private val operators: List<MutationOperator>,
-    idBase: Long = 0L,
+    private val module: String = "",
 ) : IrElementTransformerVoid() {
-    private var nextId = idBase
+    private var nextIndex = 0
     private lateinit var file: IrFile
     private lateinit var isMutantActive: IrSimpleFunctionSymbol
     /** 지금까지 넣은 변이체. 변환이 끝나면 목록 파일로 씀. */
@@ -90,10 +91,13 @@ class MutationTransformer(
             val mutated = with(operator) { builder.mutate(expression, copy) } ?: return@fold current
             // getLineNumber는 0부터 셈.
             val line = file.fileEntry.getLineNumber(expression.startOffset) + 1
-            mutants += Mutant(nextId, operator.toString(), file.fileEntry.name, line)
+            mutants += Mutant("$module#$nextIndex", operator.toString(), file.fileEntry.name, line)
             builder.irIfThenElse(
                 expression.type,
-                builder.irCall(isMutantActive).apply { arguments[0] = builder.irLong(nextId++) },
+                builder.irCall(isMutantActive).apply {
+                    arguments[0] = builder.irString(module)
+                    arguments[1] = builder.irInt(nextIndex++)
+                },
                 mutated,
                 current,
             )
