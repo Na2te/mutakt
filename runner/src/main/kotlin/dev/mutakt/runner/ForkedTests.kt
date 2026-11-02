@@ -147,7 +147,7 @@ private fun writeArgFiles(args: List<String>, dir: File): List<String> {
     fun writePart() {
         val file = File(dir, "java-${files++}.args")
         file.writeText(part.joinToString("\n", transform = ::quoted), nativeCharset)
-        commandLine += "@${file.path}"
+        commandLine += "@${launcherPath(file)}"
         part.clear()
     }
     for (arg in args) {
@@ -160,6 +160,22 @@ private fun writeArgFiles(args: List<String>, dir: File): List<String> {
     }
     writePart()
     return commandLine
+}
+
+/**
+ * `java`가 [file]을 인자 파일로 열 수 있는 경로.
+ *
+ * `java`는 JVM을 띄우기 전에 인자 파일을 C 런타임으로 열어서, Windows에서는 MAX_PATH(260자) 이상인 경로를 열지
+ * 못함. 그런 경로는 길이 제한이 없는 `\\?\` 형식으로 바꿈. 이 형식은 `.`·`..`를 풀지 않아 먼저 절대 경로로 정리함.
+ */
+internal fun launcherPath(file: File): String {
+    val path = file.toPath().toAbsolutePath().normalize().toString()
+    return when {
+        !System.getProperty("os.name").startsWith("Windows") || path.length < 260 -> path
+        // 네트워크 공유 폴더(`\\서버\공유`)는 `\\?\UNC\서버\공유` 형식을 씀.
+        path.startsWith("""\\""") -> """\\?\UNC\""" + path.removePrefix("""\\""")
+        else -> """\\?\""" + path
+    }
 }
 
 /** 인자 파일에 쓸 따옴표 문자열로 바꿈. 따옴표 안에서는 역슬래시가 이스케이프 문자임. */

@@ -7,6 +7,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.io.FileInputStream
@@ -196,6 +198,21 @@ class ForkedTestsTest {
         val tests = forkedTests(dir, jvmArgs = listOf("@$userArgs", "-Dorder=after"))
 
         assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("argfile", 30_000))
+    }
+
+    @Test
+    fun `a work directory past the Windows path limit still starts the test JVM`(@TempDir dir: File) {
+        val deep = File(dir, List(3) { "d".repeat(100) }.joinToString(File.separator)).apply { mkdirs() }
+
+        assertEquals(RunResult.Finished(succeeded = 2, failed = 0), forkedTests(deep).run(NO_MUTANT, null))
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a long path on a network share is passed in the network form without the length limit`() {
+        val rest = """server\share\""" + "d".repeat(300) + """\java-0.args"""
+
+        assertEquals("""\\?\UNC\$rest""", launcherPath(File("""\\$rest""")))
     }
 
     private fun waitForMarker(work: File): File {
