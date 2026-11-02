@@ -1,0 +1,54 @@
+package dev.mutakt.compiler
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+
+/**
+ * 변이 지점이 너무 많은 코드는 변이하지 않는지 봄.
+ *
+ * 각 소스는 평소에는 컴파일되지만 모두 변이하면 JVM 메서드 하나가 64KB를 넘어 `Method too large`로 실패하는 크기임.
+ */
+class MethodSizeLimitTest {
+    @Test
+    fun `a function with too many comparisons is left unmutated, other functions keep their mutants`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val output = StringBuilder()
+        val loader = compile(
+            "fun isAdult(age: Int) = age >= 18\n" +
+                "fun count(x: Int): Int {\nvar c = 0\n${numberedLines(1000) { "if (x < $it) c++" }}\nreturn c\n}\n" +
+                "fun pick(x: Int) = if (x < 0) -1 else when (x) {\n${numberedLines(600) { "$it -> $it" }}\nelse -> -1\n}",
+            catalog,
+            output = output,
+            // 이 경고로 -Werror(allWarningsAsErrors)를 켠 빌드가 실패하면 안 됨.
+            arguments = listOf("-Werror"),
+        )
+
+        assertEquals(994, loader.call("count", 5))
+        // `when (x)`의 분기 비교는 변이하지 않으니 세지도 않아야 함. 세면 `pick`이 거짓 경고와 함께 변이체 둘을 잃음.
+        // 상한을 넣기 전에도 통과하는 검사로, 세는 기준이 변이 기준과 어긋나지 않게 지킴.
+        assertEquals(listOf("#0", "#1", "#2", "#3"), MutantCatalog.read(catalog).map { it.id })
+        assertTrue("Source.kt:2:1: warning: mutakt: function count not mutated: 1000 comparisons" in output, "$output")
+        assertFalse("function pick" in output, "$output")
+    }
+
+    @Test
+    fun `lambdas inlined into a function count toward that function`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        compile(
+            "fun isAdult(age: Int) = age >= 18\n" +
+                "fun countAll(xs: List<Int>): Int {\nvar c = 0\n" +
+                "${numberedLines(600) { "xs.forEach { if (it < $it) c++ }" }}\nreturn c\n}",
+            catalog,
+        )
+
+        // `forEach`의 람다는 `countAll`의 메서드 안에 펼쳐짐. 람다마다 따로 세면 모두 변이되어 컴파일이 실패함.
+        assertEquals(listOf("#0", "#1"), MutantCatalog.read(catalog).map { it.id })
+    }
+
+    /** [count]줄의 소스. 줄마다 0부터 센 순번으로 [line]을 불러 만듦. */
+    private fun numberedLines(count: Int, line: (Int) -> String) = (0 until count).joinToString("\n", transform = line)
+}

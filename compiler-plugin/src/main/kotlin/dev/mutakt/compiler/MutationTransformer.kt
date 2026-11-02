@@ -2,6 +2,10 @@ package dev.mutakt.compiler
 
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
+import org.jetbrains.kotlin.cli.common.messages.CompilerMessageLocation
+import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
+import org.jetbrains.kotlin.cli.common.messages.MessageCollector
+import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.IrStatement
 import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
 import org.jetbrains.kotlin.ir.builders.IrStatementsBuilder
@@ -31,6 +35,9 @@ import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.functions
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
+import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
+import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
+import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
@@ -53,6 +60,14 @@ private val MUTABLE_ORIGINS = setOf(
 )
 
 /**
+ * JVM 메서드 하나가 될 코드에 넣는 변이 지점 수의 상한. 넘으면 그 코드는 통째로 변이하지 않음.
+ *
+ * JVM은 메서드 하나의 바이트코드를 64KB까지만 받음. 넘으면 컴파일이 `Method too large`로 실패함. 변이 지점 하나는
+ * 바이트코드를 많게는 70바이트쯤 늘려서 500개면 약 34KB임. 나머지는 원래 코드 몫으로 남김.
+ */
+private const val MAX_POINTS_PER_METHOD = 500
+
+/**
  * IR 트리를 돌며 변이 대상 호출을 `if (isMutantActive(id)) 바꾼 식 else 원래 식`으로 바꿔 넣음.
  *
  * 이렇게 모든 변이체를 한 빌드에 넣어 두는 방식을 mutant schemata라고 함. 변이체마다 다시 컴파일할 필요가
@@ -60,12 +75,15 @@ private val MUTABLE_ORIGINS = setOf(
  *
  * 번호는 `<모듈 경로>#<순번>` 꼴이고 순번은 모듈 안에서 방문 순서대로 매김. 같은 소스를 다시 컴파일하면 같은 번호가
  * 나옴. 테스트 JVM 하나에 여러 모듈의 변이체가 함께 올라가므로, Gradle 플러그인이 모듈마다 고유한 경로를 [module]로 줌.
+ *
+ * 변이 지점이 [MAX_POINTS_PER_METHOD]보다 많은 함수는 변이하지 않고 [messages]로 경고함.
  */
 class MutationTransformer(
     private val context: IrPluginContext,
     private val operators: List<MutationOperator>,
     private val module: String = "",
     private val excludedRoots: List<File> = emptyList(),
+    private val messages: MessageCollector,
 ) : IrElementTransformerVoid() {
     private var nextIndex = 0
     private lateinit var file: IrFile
@@ -96,6 +114,8 @@ class MutationTransformer(
 
     override fun visitFunction(declaration: IrFunction): IrStatement {
         if (declaration.origin !in MUTABLE_ORIGINS) return declaration
+        // 바깥 함수에서 안쪽 람다·지역 함수까지 함께 셈. 인라인 함수에 넘긴 람다는 바깥 함수의 메서드 안에 펼쳐짐.
+        if (owners.isEmpty() && tooLargeToMutate(listOf(declaration), "function ${declaration.name}")) return declaration
         return inside(declaration.symbol) { super.visitFunction(declaration) }
     }
 
@@ -118,7 +138,53 @@ class MutationTransformer(
         }
     }
 
+    /** [code]의 변이 지점이 상한을 넘으면 [what]을 변이하지 않는다고 첫 선언의 위치에 경고하고 `true`를 돌려줌. */
+    private fun tooLargeToMutate(code: List<IrElement>, what: String): Boolean {
+        val points = code.sumOf(::mutationPointsIn)
+        if (points <= MAX_POINTS_PER_METHOD) return false
+        val start = code.first().startOffset
+        messages.report(
+            // -Werror(allWarningsAsErrors)도 오류로 바꾸지 않는 경고임. WARNING이면 이 경고 하나로 그런 빌드의 컴파일이 실패함.
+            CompilerMessageSeverity.FIXED_WARNING,
+            "mutakt: $what not mutated: $points comparisons, " +
+                "more than the $MAX_POINTS_PER_METHOD that fit safely in one JVM method",
+            CompilerMessageLocation.create(
+                file.fileEntry.name,
+                file.fileEntry.getLineNumber(start) + 1,
+                file.fileEntry.getColumnNumber(start) + 1,
+                null,
+            ),
+        )
+        return true
+    }
+
+    /** [element] 안에서 [isMutationPoint]인 호출의 수. 안쪽 람다와 클래스까지 셈. */
+    private fun mutationPointsIn(element: IrElement): Int {
+        var points = 0
+        element.acceptVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+
+            override fun visitBlock(expression: IrBlock) {
+                // 변환보다 먼저 세므로 `when (x)`의 비교 같은 것을 여기서 표시해야 빠짐.
+                markGeneratedComparisons(expression)
+                super.visitBlock(expression)
+            }
+
+            override fun visitCall(expression: IrCall) {
+                if (isMutationPoint(expression)) points++
+                super.visitCall(expression)
+            }
+        })
+        return points
+    }
+
     override fun visitBlock(expression: IrBlock): IrExpression {
+        markGeneratedComparisons(expression)
+        return super.visitBlock(expression)
+    }
+
+    /** [expression]이 `?.`·`?:`·`when (x)`를 풀어 쓴 블록이면 컴파일러가 넣은 비교를 [generatedComparisons]에 넣음. */
+    private fun markGeneratedComparisons(expression: IrBlock) {
         if (expression.origin == IrStatementOrigin.SAFE_CALL || expression.origin == IrStatementOrigin.ELVIS) {
             // 모양은 `{ val tmp = 왼쪽; when { tmp == null -> ...; else -> ... } }`임.
             (expression.statements.last() as? IrWhen)?.branches?.first()?.let { generatedComparisons += it.condition }
@@ -128,7 +194,6 @@ class MutationTransformer(
             // 모양은 `{ val subject = x; when { subject == 1 -> ...; else -> ... } }`임. 분기가 없으면 `when`이 빠짐.
             (expression.statements.last() as? IrWhen)?.branches?.forEach { markSubjectEquality(it.condition, subject) }
         }
-        return super.visitBlock(expression)
     }
 
     /**
@@ -159,10 +224,8 @@ class MutationTransformer(
         expression.transformChildrenVoid()
         // 함수·프로퍼티 초기값·`init` 블록 밖(enum 항목의 인자 등)이나 걸러진 함수 안이면 건드리지 않음.
         val owner = owners.lastOrNull() ?: return expression
-        // 소스 위치가 없는 호출은 컴파일러가 만든 것이라 건드리지 않음.
-        if (expression.startOffset == UNDEFINED_OFFSET || expression in generatedComparisons) return expression
+        if (!isMutationPoint(expression)) return expression
         val targeting = operators.filter { it.targets(expression, context.irBuiltIns) }
-        if (targeting.isEmpty()) return expression
 
         val builder = DeclarationIrBuilder(context, owner, expression.startOffset, expression.endOffset)
         return builder.irBlock(resultType = expression.type) {
@@ -188,6 +251,11 @@ class MutationTransformer(
             }
         }
     }
+
+    /** 변이할 호출인지. 소스 위치가 없거나 컴파일러가 만든 비교는 사용자가 쓴 것이 아니라 뺌. */
+    private fun isMutationPoint(call: IrCall): Boolean =
+        call.startOffset != UNDEFINED_OFFSET && call !in generatedComparisons &&
+            operators.any { it.targets(call, context.irBuiltIns) }
 
     /** [value]를 한 번만 계산해 두고, 그 값을 읽는 새 식을 만드는 함수를 돌려줌. 상수는 변수 없이 복사함. */
     private fun IrStatementsBuilder<*>.readOnce(value: IrExpression): () -> IrExpression {
