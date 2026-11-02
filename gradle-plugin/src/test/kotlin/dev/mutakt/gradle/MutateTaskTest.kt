@@ -39,6 +39,36 @@ class MutateTaskTest {
     }
 
     @Test
+    fun `logic in an init block is judged like any other code`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source(
+            "src/main/kotlin/Account.kt",
+            """
+            class Account(age: Int) {
+                val adult: Boolean
+                init { adult = age >= 18 }
+            }
+            """,
+        )
+        sample.source(
+            "src/test/kotlin/AccountTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AccountTest {
+                @Test fun adult() = assertTrue(Account(30).adult)
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses)
+    }
+
+    @Test
     fun `state left by an earlier run does not hide a mutant`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         // lazy 값은 처음 읽을 때 한 번만 계산됨. 실행끼리 클래스를 같이 쓰면 기준 실행 때 원래 코드로 계산된 값이
