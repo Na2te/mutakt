@@ -76,6 +76,19 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Internal
     abstract val testWorkingDir: Property<File>
 
+    /** `test` 태스크의 JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮긴 것. */
+    @get:Input
+    abstract val testFilterArgs: ListProperty<String>
+
+    /** `test` 태스크의 include·exclude를 적용한 테스트 클래스 이름. 패턴이 없으면 값이 없고, 그때는 테스트 디렉터리 전체를 뒤짐. */
+    @get:Optional
+    @get:Input
+    abstract val testClassNames: ListProperty<String>
+
+    /** 적용하지 못하는 `test` 태스크의 `filter` 패턴. 있으면 경고함. */
+    @get:Internal
+    abstract val ignoredTestFilterPatterns: ListProperty<String>
+
     @TaskAction
     fun mutate() {
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
@@ -99,6 +112,16 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "mutakt: running up to $parallel test JVMs at once. Tests that share files, ports or databases " +
                     "can make verdicts wrong; see 'Parallel runs' in the mutakt README.",
             )
+        }
+        val ignoredPatterns = ignoredTestFilterPatterns.get()
+        if (ignoredPatterns.isNotEmpty()) {
+            logger.warn("mutakt: the test filter of the test task is not applied, so tests it leaves out run too: $ignoredPatterns")
+        }
+        val classNamesArgs = if (testClassNames.isPresent) {
+            val file = File(temporaryDir, "test-class-names.txt").apply { writeText(testClassNames.get().joinToString("\n")) }
+            listOf("--test-class-names-file", file.path)
+        } else {
+            emptyList()
         }
         // 테스트 JVM은 사용자 테스트 클래스패스에 러너(TestRunMain·JUnit Launcher)를 더해 띄움.
         val classpathFile = File(temporaryDir, "test-classpath.txt").apply {
@@ -124,6 +147,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--work-dir", temporaryDir.path,
                 "--max-parallel-forks", parallel.toString(),
             )
+            it.args(testFilterArgs.get() + classNamesArgs)
             it.isIgnoreExitValue = true
         }
         if (result.exitValue != 0) throw GradleException("mutakt runner failed with exit code ${result.exitValue}")

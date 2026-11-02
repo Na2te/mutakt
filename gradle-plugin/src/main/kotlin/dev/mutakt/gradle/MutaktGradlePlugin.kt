@@ -7,6 +7,7 @@ import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
 import org.jetbrains.kotlin.gradle.plugin.KotlinBasePlugin
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
@@ -60,6 +61,29 @@ internal fun Project.catalogDir() = layout.buildDirectory.dir("mutakt/catalog")
 
 internal fun Project.catalogFile() = catalogDir().map { it.file("mutants.tsv") }
 
+/** JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮김. */
+private fun Test.platformFilterArgs(): List<String> {
+    val platform = options as? JUnitPlatformOptions ?: return emptyList()
+    return listOf(
+        "--include-tags" to platform.includeTags,
+        "--exclude-tags" to platform.excludeTags,
+        "--include-engines" to platform.includeEngines,
+        "--exclude-engines" to platform.excludeEngines,
+    ).filter { (_, values) -> values.isNotEmpty() }.flatMap { (name, values) -> listOf(name, values.joinToString(",")) }
+}
+
+/** include·exclude를 적용하고 남은 테스트 클래스의 이름. 패턴이 없으면 `null`. */
+private fun Test.selectedClassNames(): List<String>? {
+    if (includes.isEmpty() && excludes.isEmpty()) return null
+    val names = mutableListOf<String>()
+    candidateClassFiles.visit { file ->
+        if (!file.isDirectory && file.name.endsWith(".class")) {
+            names += file.relativePath.pathString.removeSuffix(".class").replace('/', '.')
+        }
+    }
+    return names
+}
+
 /**
  * mutakt Gradle 플러그인.
  *
@@ -105,6 +129,11 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.testJvmArgs.set(testTask.flatMap { test -> project.provider { test.allJvmArgs } })
             task.testEnvironment.set(testTask.flatMap { test -> project.provider { test.environment } })
             task.testWorkingDir.set(testTask.flatMap { test -> project.provider { test.workingDir } })
+            task.testFilterArgs.set(testTask.flatMap { test -> project.provider { test.platformFilterArgs() } })
+            task.testClassNames.set(testTask.flatMap { test -> project.provider<List<String>> { test.selectedClassNames() } })
+            task.ignoredTestFilterPatterns.set(
+                testTask.flatMap { test -> project.provider { test.filter.includePatterns + test.filter.excludePatterns } },
+            )
             task.maxParallelForks.convention(extension.maxParallelForks)
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
