@@ -125,7 +125,7 @@ pick their ports and paths from `mutakt.worker`.
 |---|---|
 | `NegateComparison` | `a < b` ↔ `a >= b`, `a <= b` ↔ `a > b` |
 | `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
-| `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`) |
+| `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`), and `when` branches on a value such as `when (x) { 1 -> ... }` |
 
 Where they apply:
 
@@ -133,7 +133,7 @@ Where they apply:
 |---|---|
 | Functions, lambdas, getters, constructors, default arguments | `const val` |
 | Property initializers, `init` blocks | Enum entry arguments |
-| | Code the compiler generates (data class members, for example) |
+| | Code the compiler generates (data class members, the null checks of `?.` and `?:`) |
 
 ## Modules
 

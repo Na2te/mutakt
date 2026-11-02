@@ -17,9 +17,12 @@ import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
+import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
@@ -67,6 +70,9 @@ class MutationTransformer(
     // 지금 방문 중인 함수·프로퍼티 초기값·`init` 블록. 람다 안이면 람다가 맨 위임. 새로 만든 식과 임시 변수의 소속으로 씀.
     private val owners = ArrayDeque<IrSymbol>()
 
+    // `?.`·`?:`를 풀면서 컴파일러가 만든 널 검사. 소스 위치는 있지만 사용자가 쓴 비교가 아니라 변이하지 않음.
+    private val generatedNullChecks = mutableSetOf<IrExpression>()
+
     override fun visitFile(declaration: IrFile): IrFile {
         file = declaration
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구).
@@ -99,13 +105,21 @@ class MutationTransformer(
         }
     }
 
+    override fun visitBlock(expression: IrBlock): IrExpression {
+        if (expression.origin == IrStatementOrigin.SAFE_CALL || expression.origin == IrStatementOrigin.ELVIS) {
+            // 모양은 `{ val tmp = 왼쪽; when { tmp == null -> ...; else -> ... } }`임.
+            (expression.statements.last() as? IrWhen)?.branches?.first()?.let { generatedNullChecks += it.condition }
+        }
+        return super.visitBlock(expression)
+    }
+
     override fun visitCall(expression: IrCall): IrExpression {
         // 안쪽 호출부터 바꿈. `f(a < b)`라면 `a < b`가 먼저 바뀌고, 그 결과가 `f` 호출의 인자가 됨.
         expression.transformChildrenVoid()
         // 함수·프로퍼티 초기값·`init` 블록 밖(enum 항목의 인자 등)이나 걸러진 함수 안이면 건드리지 않음.
         val owner = owners.lastOrNull() ?: return expression
         // 소스 위치가 없는 호출은 컴파일러가 만든 것이라 건드리지 않음.
-        if (expression.startOffset == UNDEFINED_OFFSET) return expression
+        if (expression.startOffset == UNDEFINED_OFFSET || expression in generatedNullChecks) return expression
         val targeting = operators.filter { it.targets(expression, context.irBuiltIns) }
         if (targeting.isEmpty()) return expression
 
