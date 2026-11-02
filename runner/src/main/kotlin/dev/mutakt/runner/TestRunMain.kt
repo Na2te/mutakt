@@ -12,6 +12,7 @@ import org.junit.platform.launcher.core.LauncherFactory
 import org.junit.platform.launcher.listeners.SummaryGeneratingListener
 import java.io.File
 import java.io.PrintWriter
+import kotlin.system.exitProcess
 
 /** 어떤 테스트를 돌릴지 고르는 옵션. 러너가 받은 그대로 테스트 JVM에 넘김. */
 internal val TEST_SELECTION_OPTIONS =
@@ -26,7 +27,14 @@ internal val TEST_SELECTION_OPTIONS =
  */
 fun main(args: Array<String>) {
     // 러너가 먼저 끝나면(빌드 취소 등) 이 JVM도 끝냄. 아니면 주인 없는 테스트 JVM이 남아 계속 돎.
-    ProcessHandle.current().parent().ifPresent { it.onExit().thenRun { Runtime.getRuntime().halt(1) } }
+    ProcessHandle.current().parent().ifPresent {
+        it.onExit().thenRun {
+            endHelperProcesses()
+            Runtime.getRuntime().halt(1)
+        }
+    }
+    // 테스트가 `System.exit`으로 끝내는 경우까지 막으려고 shutdown hook으로 둠.
+    Runtime.getRuntime().addShutdownHook(Thread(::endHelperProcesses))
     val options = args.toList().chunked(2).associate { (name, value) -> name to value }
     val testRoots = options.getValue("--test-classes").split(File.pathSeparator)
         .filter { it.isNotEmpty() }
@@ -44,8 +52,29 @@ fun main(args: Array<String>) {
     listener.summary.printFailuresTo(PrintWriter(System.out, true))
     // 실패 수에는 테스트 클래스 초기화(@BeforeAll 등) 실패도 들어감.
     File(options.getValue("--result")).writeText("${listener.summary.testsSucceededCount} ${listener.summary.totalFailureCount}")
-    // 테스트가 띄우고 멈추지 않은 스레드가 있어도 기다리지 않고 끝냄. 기다리면 시간 초과로 잘못 판정됨.
-    Runtime.getRuntime().halt(0)
+    // 판정은 이미 결과 파일에 있음. 테스트가 등록한 hook이 끝나지 않으면 강제로 끝냄. 아니면 시간 초과로 잘못 판정됨.
+    Thread {
+        Thread.sleep(SHUTDOWN_LIMIT_MILLIS)
+        Runtime.getRuntime().halt(0)
+    }.apply { isDaemon = true }.start()
+    // `exit`는 테스트가 등록한 shutdown hook을 돌리고, 테스트가 남긴 일반 스레드는 기다리지 않음.
+    exitProcess(0)
+}
+
+/** 테스트 JVM을 끝낼 때 shutdown hook을 기다리는 시간. */
+private const val SHUTDOWN_LIMIT_MILLIS = 5_000L
+
+/**
+ * 테스트가 띄우고 끝내지 않은 프로세스를 끝냄. 남으면 포트나 파일을 쥔 채로 다음 실행의 판정을 흐림.
+ *
+ * Windows가 콘솔 프로그램마다 자식으로 붙이는 `conhost.exe`는 이 JVM 자신의 콘솔이라 건드리지 않음.
+ */
+private fun endHelperProcesses() {
+    destroyAll(
+        ProcessHandle.current().descendants().toList().filterNot { process ->
+            process.info().command().map { it.endsWith("conhost.exe", ignoreCase = true) }.orElse(false)
+        },
+    )
 }
 
 /** 태그·엔진 옵션을 JUnit Platform 필터로 바꿈. 값은 쉼표로 이어져 있음(태그와 엔진 ID에는 쉼표를 쓸 수 없음). */

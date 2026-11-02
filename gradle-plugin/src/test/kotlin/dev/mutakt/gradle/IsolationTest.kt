@@ -81,5 +81,89 @@ class IsolationTest {
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(project))
     }
 
+    @Test
+    fun `shutdown hooks registered by tests run`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.io.File
+
+            class AgeTest {
+                @Test fun adult() {
+                    Runtime.getRuntime().addShutdownHook(Thread { File("hook-ran.txt").appendText("x\n") })
+                    assertTrue(isAdult(30))
+                }
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        // 변이체 없이 한 번, 변이체마다 한 번.
+        assertEquals(3, File(dir, "hook-ran.txt").readLines().size)
+    }
+
+    @Test
+    fun `a hook that never ends or a thread left running is not mistaken for a timeout`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() {
+                    Runtime.getRuntime().addShutdownHook(Thread { Thread.sleep(600_000) })
+                    Thread { Thread.sleep(600_000) }.start()
+                    assertTrue(isAdult(30))
+                }
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
+    fun `a helper process a test leaves running ends with its run`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source("src/test/kotlin/Sleeper.kt", "fun main() = Thread.sleep(600_000)")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.io.File
+
+            class AgeTest {
+                @Test fun adult() {
+                    val java = ProcessHandle.current().info().command().get()
+                    val helper = ProcessBuilder(java, "-cp", System.getProperty("java.class.path"), "SleeperKt")
+                        .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+                    File("helper.pid").appendText(helper.pid().toString() + "\n")
+                    assertTrue(isAdult(30))
+                }
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        val helpers = File(dir, "helper.pid").readLines().map { it.toLong() }
+        val alive = helpers.filter { pid -> ProcessHandle.of(pid).map { it.isAlive }.orElse(false) }
+        alive.forEach { pid -> ProcessHandle.of(pid).ifPresent { it.destroyForcibly() } }
+        assertEquals(3, helpers.size)
+        assertEquals(emptyList<Long>(), alive)
+    }
+
     private fun statuses(projectDir: File) = File(projectDir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
 }
