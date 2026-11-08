@@ -51,6 +51,16 @@ class ComparisonOperatorTest {
     }
 
     @Test
+    fun `ids spell the module path in printable ASCII`() {
+        val loader = compile("fun isAdult(age: Int) = age >= 18", module = ":café")
+        activeMutant = ":caf%00E9#0"
+        assertEquals(false, loader.call("isAdult", 20))
+        // `%`도 바뀌어서 이름이 `caf%00E9`인 모듈의 변이체는 켜지지 않음.
+        val lookalike = compile("fun isAdult(age: Int) = age >= 18", module = ":caf%00E9")
+        assertEquals(true, lookalike.call("isAdult", 20))
+    }
+
+    @Test
     fun `boundary mutant moves the edge by one`() {
         val loader = compile("fun isAdult(age: Int) = age >= 18")
         assertEquals(true, loader.call("isAdult", 18))

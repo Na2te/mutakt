@@ -62,6 +62,21 @@ class MultiModuleTest {
         assertEquals(listOf("NegateComparison" to "KILLED", "ConditionalBoundary" to "SURVIVED"), statuses(File(root, "c,d")))
     }
 
+    @Test
+    fun `a module name outside ASCII still turns its mutants on`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.module("core")
+        sample.module("cafe", "core")
+        // 디렉터리 이름은 ASCII로 둠. 시스템 코드 페이지에 없는 글자가 디렉터리에 있으면 평소 `test`부터 실패함.
+        File(dir, "settings.gradle.kts").appendText("\nproject(\":cafe\").name = \"café\"\n")
+        writeTicketSources(sample, core = "core/", app = "cafe/")
+
+        sample.gradle(":café:mutate", "-Pmutakt=true").build()
+
+        // `é`가 없는 코드 페이지(한국어 Windows의 MS949 등)에서 번호가 깨지면 변이체가 켜지지 않아 모두 놓친 것으로 나옴.
+        assertEquals(listOf("NegateComparison" to "KILLED", "ConditionalBoundary" to "SURVIVED"), statuses(File(dir, "cafe")))
+    }
+
     /**
      * core 쪽 `isAdult`를 쓰는 app 쪽 `ticket`과 그 테스트를 씀.
      *
