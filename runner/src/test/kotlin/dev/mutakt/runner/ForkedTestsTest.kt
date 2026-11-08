@@ -33,12 +33,16 @@ object FakeTestRun {
             "1" -> Thread.sleep(Long.MAX_VALUE)
             "2" -> exitProcess(0)
             "3" -> result.writeText("1 1")
-            // 작업 번호를 성공 수 자리에, 번호에 맞는 임시 디렉터리·Gradle 프로퍼티를 받았는지를 실패 수 자리에 적음.
+            // 작업 번호를 성공 수 자리에, 혼자 쓰는 빈 임시 디렉터리와 번호에 맞는 Gradle 프로퍼티를 받았는지를 실패 수
+            // 자리에 적음. 동시에 도는 실행과 임시 디렉터리를 같이 쓰면 그 실행이 남긴 파일도 보임.
             "4" -> {
                 val worker = System.getProperty("mutakt.worker")
-                val ownTmpDir = File(System.getProperty("java.io.tmpdir")) == File(result.parentFile, "tmp")
+                val tmpDir = File(System.getProperty("java.io.tmpdir"))
+                val wasEmpty = tmpDir.list()!!.isEmpty()
+                File(tmpDir, worker).writeText(worker)
                 val gradleWorker = System.getProperty("org.gradle.test.worker") == worker
                 Thread.sleep(500)
+                val ownTmpDir = wasEmpty && tmpDir.list()!!.toList() == listOf(worker)
                 result.writeText("$worker ${if (ownTmpDir && gradleWorker) 0 else 1}")
             }
             // 임시 디렉터리 안에 작업 디렉터리 옆의 outside를 가리키는 링크를 남김.
@@ -71,6 +75,11 @@ object FakeTestRun {
                 val fromFile = System.getProperty("from.argfile") == "yes"
                 result.writeText(if (fromFile && System.getProperty("order") == "after") "1 0" else "0 1")
             }
+            // 받은 임시 디렉터리의 경로를 작업 디렉터리에 남김.
+            "tmpdir" -> {
+                File(result.parentFile.parentFile, "seen-tmpdir.txt").writeText(System.getProperty("java.io.tmpdir"))
+                result.writeText("1 0")
+            }
             else -> result.writeText("2 0")
         }
     }
@@ -86,7 +95,7 @@ object FakeHelper {
 object FakeRunner {
     @JvmStatic
     fun main(args: Array<String>) {
-        forkedTests(File(args[0])).run("6", null)
+        forkedTests(File(args[0]), jvmArgs = listOf("-Djava.io.tmpdir=${args[1]}")).run("6", null)
     }
 }
 
@@ -148,32 +157,48 @@ class ForkedTestsTest {
     fun `a link left in the temp directory does not lead to deleting what it points to`(@TempDir dir: File) {
         val keep = File(dir, "outside/keep.txt").apply { parentFile.mkdirs() }.apply { writeText("keep") }
         val work = File(dir, "work").apply { mkdirs() }
-        val tests = forkedTests(work)
+        val tmp = File(dir, "tmp")
+        val tests = forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
 
         // 첫 실행이 링크를 남기고, 실행이 끝날 때마다 임시 디렉터리가 지워짐.
         assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("5", 30_000))
         assertEquals(RunResult.Finished(succeeded = 2, failed = 0), tests.run(NO_MUTANT, null))
 
         assertTrue(keep.exists(), "the file the link points to was deleted")
-        assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") }, "run directories or the link were left behind")
+        assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") }, "run directories were left behind")
+        assertEquals(emptyList<String>(), tmp.list().orEmpty().toList(), "temp directories or the link were left behind")
+    }
+
+    @Test
+    fun `a run's temp directory has a short name in the test task's temp directory`(@TempDir dir: File) {
+        val systemTmp = runTmpDir(dir)
+        assertEquals(File(System.getProperty("java.io.tmpdir")), systemTmp.parentFile)
+        // 이름이 길면 테스트가 그 안에 만드는 유닉스 도메인 소켓의 경로가 한도(100자 남짓)를 넘음.
+        assertTrue(systemTmp.name.length <= 8, "the temp directory name ${systemTmp.name} is too long")
+
+        // test 태스크가 정한 임시 디렉터리는 없으면 만들어서 씀.
+        val userTmp = File(dir, "user tmp")
+        assertEquals(userTmp, runTmpDir(dir, "-Djava.io.tmpdir=$userTmp").parentFile)
     }
 
     @Test
     fun `a runner killed midway leaves nothing for the next runner's tests to see`(@TempDir dir: File) {
         val work = File(dir, "work").apply { mkdirs() }
+        val tmp = File(dir, "tmp")
         val runner = ProcessBuilder(
             ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
-            FakeRunner::class.java.name, work.path,
+            FakeRunner::class.java.name, work.path, tmp.path,
         ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
         val marker = try {
-            waitForMarker(work)
+            waitForMarker(dir)
         } finally {
             runner.destroyForcibly().waitFor()
         }
 
         // 표식을 열어 둔 채로 돌림. Windows에서는 열린 파일을 지울 수 없어, 앞 실행의 파일을 못 지우는 경우까지 봄.
         FileInputStream(marker).use {
-            assertEquals(RunResult.Finished(succeeded = 1, failed = 0), forkedTests(work).run("7", 30_000))
+            val tests = forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+            assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("7", 30_000))
         }
     }
 
@@ -215,10 +240,19 @@ class ForkedTestsTest {
         assertEquals("""\\?\UNC\$rest""", launcherPath(File("""\\$rest""")))
     }
 
-    private fun waitForMarker(work: File): File {
+    /** [dir]에서 한 번 돌리고 그 실행이 받은 임시 디렉터리를 돌려줌. 그 디렉터리는 실행이 끝나면 지워져야 함. */
+    private fun runTmpDir(dir: File, vararg jvmArgs: String): File {
+        val tests = forkedTests(dir, jvmArgs = jvmArgs.toList())
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("tmpdir", 30_000))
+        val tmpDir = File(File(dir, "seen-tmpdir.txt").readText())
+        assertFalse(tmpDir.exists(), "the temp directory was left behind")
+        return tmpDir
+    }
+
+    private fun waitForMarker(dir: File): File {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
         while (System.nanoTime() < deadline) {
-            work.walkTopDown().firstOrNull { it.name == "marker" }?.let { return it }
+            dir.walkTopDown().firstOrNull { it.name == "marker" }?.let { return it }
             Thread.sleep(50)
         }
         error("the test JVM did not leave its marker")

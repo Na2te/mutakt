@@ -6,12 +6,16 @@ import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import java.io.File
 import java.lang.ProcessBuilder.Redirect
 import java.nio.charset.Charset
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileAttribute
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 import kotlin.streams.toList
 
 /**
@@ -29,6 +33,7 @@ import kotlin.streams.toList
  * @param java 테스트를 돌릴 `java` 실행 파일.
  * @param classpath 대상 모듈·테스트·테스트 엔진과 러너(`TestRunMain`·JUnit Launcher).
  * @param jvmArgs 테스트 JVM에 그대로 넘길 인자. mutakt가 정하는 프로퍼티는 명령줄에서 이 뒤에 놓여 이 값보다 우선함.
+ *   여기의 `java.io.tmpdir`은 실행마다 만드는 임시 디렉터리를 둘 곳으로 씀.
  * @param testRunArgs 테스트 JVM의 진입점에 그대로 넘길 인자([TEST_SELECTION_OPTIONS]).
  * @param workDir 인자 파일·기준 실행 로그와 실행마다 만드는 디렉터리를 두는 곳.
  * @param rootDir 빌드의 루트 디렉터리. 이 안의 jar도 바뀌는지 지켜봄.
@@ -51,6 +56,18 @@ class ForkedTests(
     private val classpathAndJvmArgs = writeArgFiles(listOf("-cp", classpath.joinToString(File.pathSeparator)) + jvmArgs, workDir)
     private val freeWorkers = LinkedBlockingQueue((1..maxParallelForks).toList())
 
+    // 실행마다 만드는 임시 디렉터리를 둘 곳. `test` 태스크의 JVM이 임시 파일을 두는 곳과 같음. JVM 인자의
+    // `java.io.tmpdir`이 가리키는 디렉터리(아직 없으면 만듦)이고, 그 인자가 없으면 시스템 임시 디렉터리임. 러너는
+    // `test` 태스크의 JDK와 환경 변수로 떠서 시스템 임시 디렉터리가 같음. 프로젝트 안에는 두지 않음. 경로가 길어져
+    // 유닉스 도메인 소켓을 만들지 못하고, Git처럼 상위 디렉터리로 올라가며 찾는 도구가 사용자 프로젝트를 찾음.
+    private val tmpBase: Path = Path.of(
+        jvmArgs.lastOrNull { it.startsWith("-Djava.io.tmpdir=") }?.substringAfter('=')
+            ?: System.getProperty("java.io.tmpdir"),
+    ).toAbsolutePath().also {
+        // 없을 때만 만듦. JDK 11의 createDirectories는 디렉터리를 가리키는 심볼릭 링크(macOS의 /tmp 등)에도 예외를 던짐.
+        if (!Files.isDirectory(it)) Files.createDirectories(it)
+    }
+
     /** 기준 실행의 출력. 기준 실행이 실패했을 때 원인을 볼 수 있게 남김. */
     val baselineLog = File(workDir, "baseline.log")
 
@@ -64,19 +81,20 @@ class ForkedTests(
     }
 
     private fun runAs(worker: Int, mutant: String, timeoutMillis: Long?): RunResult {
-        // 파일 시스템이 새로 만들어 주는 디렉터리를 씀. 이름을 직접 정하면 중단된 러너가 남긴 디렉터리를 다시 쓰게 됨.
-        // 그래서 앞 실행의 파일을 지우지 못했어도 이번 실행에는 보이지 않음.
+        // 결과 파일을 둘 디렉터리와 임시 디렉터리 모두 이번에 새로 만든 것만 씀. 이름이 같은 디렉터리가 이미 있으면
+        // 다른 이름으로 만듦. 그래서 중단된 러너가 남긴 파일을 지우지 못했어도 이번 실행에는 보이지 않음.
         val runDir = Files.createTempDirectory(workDir.toPath(), "run-")
+        val tmpDir = createShortTempDirectory(tmpBase)
         try {
-            return runIn(runDir, worker, mutant, timeoutMillis)
+            return runIn(runDir, tmpDir, worker, mutant, timeoutMillis)
         } finally {
+            deleteWithoutFollowingLinks(tmpDir)
             deleteWithoutFollowingLinks(runDir)
         }
     }
 
-    private fun runIn(runDir: Path, worker: Int, mutant: String, timeoutMillis: Long?): RunResult {
+    private fun runIn(runDir: Path, tmpDir: Path, worker: Int, mutant: String, timeoutMillis: Long?): RunResult {
         val result = runDir.resolve("result.txt").toFile()
-        val tmpDir = Files.createDirectory(runDir.resolve("tmp"))
         val process = ProcessBuilder(
             // 변이를 넣은 메서드는 HotSpot이 JIT 컴파일하지 않는 크기(8000바이트)를 넘기 쉬움. 넘으면 인터프리터로만 돌아
             // 열 배 넘게 느려지고 시간 제한이 있는 테스트와 코드의 결과가 바뀜. 인자 파일보다 앞에 둬서 사용자 JVM 인자가 이김.
@@ -181,6 +199,29 @@ internal fun launcherPath(file: File): String {
 /** 인자 파일에 쓸 따옴표 문자열로 바꿈. 따옴표 안에서는 역슬래시가 이스케이프 문자임. */
 private fun quoted(arg: String): String =
     "\"" + arg.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") + "\""
+
+/**
+ * [parent] 안에 이름이 8자 이하인 새 디렉터리를 만듦. 이미 있는 이름이면 다른 이름으로 다시 만들어서, 남이 만든
+ * 디렉터리를 쓰지 않음.
+ *
+ * 유닉스 도메인 소켓의 경로는 100자 남짓까지만 됨. `Files.createTempDirectory`는 20자 남짓한 이름을 붙여, 테스트가
+ * 이 안에 만드는 소켓의 경로가 그만큼 한도에 가까워짐. 시스템 임시 디렉터리는 다른 사용자도 써서, POSIX에서는
+ * `createTempDirectory`처럼 소유자만 들어갈 수 있게 만듦.
+ */
+private fun createShortTempDirectory(parent: Path): Path {
+    val ownerOnly: Array<FileAttribute<*>> = if ("posix" in parent.fileSystem.supportedFileAttributeViews()) {
+        arrayOf(PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+    } else {
+        emptyArray()
+    }
+    while (true) {
+        try {
+            return Files.createDirectory(parent.resolve("mt" + Random.nextInt(Int.MAX_VALUE).toString(36)), *ownerOnly)
+        } catch (e: FileAlreadyExistsException) {
+            // 다른 이름으로 다시 만듦.
+        }
+    }
+}
 
 /**
  * [path]와 그 안을 지움. 링크(심볼릭 링크·Windows junction)는 따라 들어가지 않고 링크 자체만 지움. 지우지 못한

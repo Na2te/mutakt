@@ -63,7 +63,8 @@ class MainTest {
         val catalog = File(dir, "mutants.tsv")
             .apply { writeText("id\toperator\tfile\tline\tcolumn\n:#0\tNegateComparison\tA.kt\t1\t1\n") }
         val classpathFile = File(dir, "classpath.txt").apply { writeText(classpath.replace(File.pathSeparator, "\n")) }
-        val jvmArgsFile = File(dir, "jvm-args.txt").apply { writeText("-D$MARKER_PROPERTY=$marker") }
+        // 강제로 끝난 러너가 남기는 임시 디렉터리가 시스템 임시 디렉터리에 쌓이지 않게 [dir] 안에 둠.
+        val jvmArgsFile = File(dir, "jvm-args.txt").apply { writeText("-D$MARKER_PROPERTY=$marker\u0000-Djava.io.tmpdir=$dir") }
         val classNamesFile = File(dir, "test-class-names.txt").apply { writeText(EndlessTest::class.java.name) }
         return listOf(
             "--catalog", catalog.path, "--report", File(dir, "report.tsv").path,
