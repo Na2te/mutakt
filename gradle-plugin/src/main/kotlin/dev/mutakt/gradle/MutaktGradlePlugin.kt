@@ -15,6 +15,7 @@ import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
 import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
 import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
 import org.jetbrains.kotlin.gradle.tasks.AbstractKotlinCompile
+import java.net.URLEncoder
 import java.util.Properties
 
 /** 빌드가 `mutakt.properties`에 넣어 준 이 플러그인의 그룹·버전. 런타임·러너·컴파일러 플러그인도 같은 좌표로 받음. */
@@ -121,6 +122,14 @@ private val PLUGINS_AFTER_MUTAKT = listOf(
     "org.jetbrains.kotlinx.atomicfu",
     "org.jetbrains.kotlin.parcelize",
 )
+
+/**
+ * 컴파일러 플러그인 옵션 값을 URL 인코딩함. 컴파일러 플러그인의 `MutaktCommandLineProcessor`가 되돌림.
+ *
+ * 컴파일러는 `-P` 값을 쉼표에서 나누고 쉼표를 넘길 방법이 없음. 인코딩하지 않으면 빌드 디렉터리나 모듈 경로에 쉼표가
+ * 있을 때 변이 빌드만 `Wrong plugin option format`으로 깨짐.
+ */
+private fun encodeOptionValue(value: String): String = URLEncoder.encode(value, Charsets.UTF_8)
 
 /**
  * mutakt Gradle 플러그인.
@@ -238,10 +247,10 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         return project.catalogFile().map {
             listOf(
                 SubpluginOption("enabled", "true"),
-                SubpluginOption("catalog", it.asFile.path),
+                SubpluginOption("catalog", encodeOptionValue(it.asFile.path)),
                 // 테스트 JVM 하나에 의존 모듈들의 변이체가 함께 올라가므로 번호에 모듈 경로를 넣음. 이 경로는 `includeBuild`로
                 // 묶인 빌드까지 프로젝트마다 다름.
-                SubpluginOption("module", project.buildTreePath),
+                SubpluginOption("module", encodeOptionValue(project.buildTreePath)),
             )
         }
     }

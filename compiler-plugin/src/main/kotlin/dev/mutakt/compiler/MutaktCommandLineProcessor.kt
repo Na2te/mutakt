@@ -5,6 +5,7 @@ import org.jetbrains.kotlin.compiler.plugin.CliOption
 import org.jetbrains.kotlin.compiler.plugin.CommandLineProcessor
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.config.CompilerConfigurationKey
+import java.net.URLDecoder
 
 /** 컴파일러가 플러그인 옵션을 구분하는 ID. `-P plugin:dev.mutakt:<옵션>=<값>` 꼴로 쓰임. */
 const val PLUGIN_ID = "dev.mutakt"
@@ -35,9 +36,12 @@ class MutaktCommandLineProcessor : CommandLineProcessor {
     override fun processOption(option: AbstractCliOption, value: String, configuration: CompilerConfiguration) {
         when (option.optionName) {
             "enabled" -> configuration.put(ENABLED_KEY, value.toBooleanStrict())
-            "catalog" -> configuration.put(CATALOG_KEY, value)
-            "module" -> configuration.put(MODULE_KEY, value)
+            "catalog" -> configuration.put(CATALOG_KEY, decodeOptionValue(value))
+            "module" -> configuration.put(MODULE_KEY, decodeOptionValue(value))
             else -> error("Unknown mutakt option: ${option.optionName}")
         }
     }
 }
+
+/** Gradle 플러그인이 URL 인코딩해 넘긴 옵션 값을 되돌림. 컴파일러가 `-P` 값을 쉼표에서 나눠서 경로는 인코딩해 받음. */
+private fun decodeOptionValue(value: String): String = URLDecoder.decode(value, Charsets.UTF_8)

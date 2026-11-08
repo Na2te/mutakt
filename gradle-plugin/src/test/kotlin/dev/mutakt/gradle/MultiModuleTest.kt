@@ -48,6 +48,20 @@ class MultiModuleTest {
         assertEquals(listOf("NegateComparison" to "KILLED", "ConditionalBoundary" to "SURVIVED"), statuses(dir))
     }
 
+    @Test
+    fun `a comma in the folder and the module name does not break the mutated build`(@TempDir dir: File) {
+        // 쉼표가 컴파일러 플러그인 옵션 두 개에 모두 들어감. 목록 파일 경로(빌드 디렉터리)와 모듈 경로임.
+        val root = File(dir, "a,b").apply { mkdirs() }
+        val sample = SampleProject(root)
+        sample.module("core")
+        sample.module("c,d", "core")
+        writeTicketSources(sample, core = "core/", app = "c,d/")
+
+        sample.gradle(":c,d:mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("NegateComparison" to "KILLED", "ConditionalBoundary" to "SURVIVED"), statuses(File(root, "c,d")))
+    }
+
     /**
      * core 쪽 `isAdult`를 쓰는 app 쪽 `ticket`과 그 테스트를 씀.
      *

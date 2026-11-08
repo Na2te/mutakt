@@ -6,6 +6,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
 import java.net.URLClassLoader
+import java.net.URLEncoder
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -39,12 +40,16 @@ fun compile(source: String, catalog: File? = null, module: String? = null): Clas
         "-classpath", classpath.joinToString(File.pathSeparator),
         "-Xplugin=${pluginDirs.joinToString(",")}",
         "-P", "plugin:$PLUGIN_ID:enabled=true",
-        *catalog?.let { arrayOf("-P", "plugin:$PLUGIN_ID:catalog=${it.path}") }.orEmpty(),
-        *module?.let { arrayOf("-P", "plugin:$PLUGIN_ID:module=$it") }.orEmpty(),
+        *catalog?.let { pluginOption("catalog", it.path) }.orEmpty(),
+        *module?.let { pluginOption("module", it) }.orEmpty(),
     )
     check(exit == ExitCode.OK) { "Compilation failed:\n$log" }
     return URLClassLoader(arrayOf(out.toURI().toURL()), Thread.currentThread().contextClassLoader)
 }
+
+/** Gradle 플러그인처럼 값을 URL 인코딩해 넘기는 `-P` 옵션. */
+private fun pluginOption(name: String, value: String) =
+    arrayOf("-P", "plugin:$PLUGIN_ID:$name=${URLEncoder.encode(value, Charsets.UTF_8)}")
 
 /** `Source.kt`의 최상위 함수 [name]을 부름. 최상위 함수는 `SourceKt` 클래스의 static 메서드로 컴파일됨. */
 fun ClassLoader.call(name: String, vararg args: Any?): Any? =
