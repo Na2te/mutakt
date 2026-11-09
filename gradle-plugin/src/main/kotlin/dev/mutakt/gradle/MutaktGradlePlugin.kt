@@ -365,7 +365,12 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         val lock = project.gradle.sharedServices.registerIfAbsent("mutaktMutateLock", MutateLock::class.java) { spec ->
             spec.maxParallelUsages.set(1)
         }
-        val currentReports = project.gradle.sharedServices.registerIfAbsent("mutaktCurrentReports", CurrentReports::class.java) {}
+        // 모듈마다 적은 플러그인 묶음이 다르면 mutakt가 모듈마다 다른 클래스로더에 올라감. 이름이 같으면 다른 클래스로더의
+        // 서비스를 받아 형 변환이 실패해서 이름에 클래스로더를 넣음. 자물쇠는 형 변환하지 않고 빌드에 하나여야 해서 그대로 둠.
+        val currentReports = project.gradle.sharedServices.registerIfAbsent(
+            "mutaktCurrentReports_${CurrentReports::class.java.classLoader.hashCode()}",
+            CurrentReports::class.java,
+        ) {}
         val reportFile = project.layout.buildDirectory.file("mutakt/report.tsv")
 
         val mutate = project.tasks.register("mutate", MutateTask::class.java) { task ->
