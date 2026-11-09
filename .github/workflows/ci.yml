@@ -1,18 +1,27 @@
 # PR마다 전체 빌드를 Linux에서 돌림. 개발 PC가 Windows라서 Linux에서만 나는 문제는 여기서 드러남.
 name: CI
 
+# 스택 PR은 위에서부터 병합하면 마지막에 main 대상 PR 하나로 모여, 거기서 전체가 한 번 검증됨. PR마다 돌리면 전체 빌드가
+# PR 수만큼 돌아 비공개 저장소의 Actions 무료 시간을 넘김. 다른 브랜치는 필요할 때 수동으로 돌림.
 on:
   pull_request:
+    branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# 같은 브랜치에 새로 푸시하면 이전 실행은 취소함.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
