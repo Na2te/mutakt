@@ -31,6 +31,35 @@ class IsolationTest {
     }
 
     @Test
+    fun `tests do not see the compiler plugin`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        // 컴파일러 플러그인을 만드는 프로젝트는 등록된 플러그인을 ServiceLoader로 확인함. 테스트 JVM에 mutakt
+        // 컴파일러 플러그인이 있으면 그 테스트가 기준 실행부터 실패함. 컴파일러 API를 받지 않으려고 등록 파일만 찾음.
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertNull
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun noCompilerPlugin() {
+                    val services = "META-INF/services/org.jetbrains.kotlin.compiler.plugin."
+                    assertNull(javaClass.classLoader.getResource(services + "CompilerPluginRegistrar"))
+                    assertNull(javaClass.classLoader.getResource(services + "CommandLineProcessor"))
+                }
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
     fun `a JDBC driver registered by one run does not break the next`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         File(dir, "build.gradle.kts").appendText("\ndependencies { testImplementation(\"com.h2database:h2:2.5.252\") }\n")
