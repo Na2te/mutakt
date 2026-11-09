@@ -65,6 +65,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:OutputFile
     abstract val report: RegularFileProperty
 
+    /** 놓친 변이체를 찍을 때 소스 경로를 이 디렉터리 기준으로 줄임. 결과 파일은 바뀌지 않아 입력으로 두지 않음. */
+    @get:Internal
+    abstract val projectDir: Property<File>
+
     /** 러너와 테스트를 돌릴 JVM. 기본값은 `test` 태스크의 JVM이라 툴체인 설정을 따름. */
     @get:Nested
     abstract val javaLauncher: Property<JavaLauncher>
@@ -231,7 +235,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     }
 
     private fun summarize(reportFile: File, mutantCount: Int) {
-        // 결과 파일의 열은 id·연산자·파일·줄·판정 순임(러너의 MutationReport 형식).
+        // 결과 파일의 열은 id·연산자·파일·줄·판정·열 번호 순임(러너의 MutationReport 형식).
         val rows = if (reportFile.exists()) reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
         // 러너가 정상 종료 코드로 끝났는데 판정이 모자라면 러너 JVM이 도중에 끝난 것임.
         if (rows.size != mutantCount) {
@@ -241,8 +245,19 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val survivors = rows.filter { it[4] == "SURVIVED" }
         val score = (rows.size - survivors.size) * 100 / rows.size
         logger.lifecycle("mutakt: ${rows.size} mutants, ${survivors.size} survived, score $score%")
-        survivors.forEach { logger.lifecycle("  survived  ${File(it[2]).name}:${it[3]}  ${it[1]}") }
+        survivors.forEach { logger.lifecycle("  survived  ${location(it)}  ${it[1]}") }
         logger.lifecycle("mutakt: report at ${reportFile.toURI()}")
+    }
+
+    /**
+     * 결과 파일의 한 줄 [row]가 가리키는 소스 위치. `src/main/kotlin/a/Util.kt:3:31`처럼 프로젝트 기준 경로·줄·열임.
+     *
+     * 경로는 `Util.kt`처럼 이름이 같은 파일을, 열은 한 줄에 있는 비교들을 가름. 다른 드라이브의 소스처럼 상대 경로로
+     * 바꿀 수 없는 파일은 절대 경로로 둠.
+     */
+    private fun location(row: List<String>): String {
+        val path = File(row[2]).relativeToOrSelf(projectDir.get()).invariantSeparatorsPath
+        return "$path:${row[3]}:${row[5]}"
     }
 }
 

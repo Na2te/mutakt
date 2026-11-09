@@ -35,7 +35,44 @@ class MutateTaskTest {
 
         val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t').let { row -> row[1] to row[4] } }
         assertEquals(listOf("NegateComparison" to "KILLED", "ConditionalBoundary" to "SURVIVED"), statuses)
-        assertTrue("survived  Age.kt:1  ConditionalBoundary" in output, output)
+        assertTrue("survived  src/main/kotlin/Age.kt:1:25  ConditionalBoundary" in output, output)
+    }
+
+    @Test
+    fun `survivors show their path in the project, line and column`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // 이름이 같은 두 파일에 비교가 둘인 줄이 하나씩 있음. 경계값을 확인하지 않아 비교마다 경계 변이체가 살아남음.
+        // 파일 이름과 줄만 찍으면 넷이 같은 줄이 됨.
+        listOf("a", "b").forEach {
+            sample.source("src/main/kotlin/$it/Util.kt", "package $it\nfun inRange(x: Int, y: Int) = x > 0 && y > 0")
+        }
+        sample.source(
+            "src/test/kotlin/UtilTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class UtilTest {
+                @Test fun inA() = assertTrue(a.inRange(1, 1))
+                @Test fun inB() = assertTrue(b.inRange(1, 1))
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        // 파일을 컴파일하는 순서에 기대지 않게 정렬해 비교함.
+        val survivors = output.lines().filter { it.startsWith("  survived  ") }.sorted()
+        assertEquals(
+            listOf(
+                "  survived  src/main/kotlin/a/Util.kt:2:31  ConditionalBoundary",
+                "  survived  src/main/kotlin/a/Util.kt:2:40  ConditionalBoundary",
+                "  survived  src/main/kotlin/b/Util.kt:2:31  ConditionalBoundary",
+                "  survived  src/main/kotlin/b/Util.kt:2:40  ConditionalBoundary",
+            ),
+            survivors,
+            output,
+        )
     }
 
     @Test

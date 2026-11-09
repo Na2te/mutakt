@@ -308,6 +308,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.maxParallelForks.convention(extension.maxParallelForks)
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
+            task.projectDir.set(project.projectDir)
             task.report.set(project.layout.buildDirectory.file("mutakt/report.tsv"))
         }
     }

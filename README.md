@@ -36,7 +36,7 @@ plugins {
 
 ```
 mutakt: 2 mutants, 1 survived, score 50%
-  survived  Age.kt:1  ConditionalBoundary
+  survived  src/main/kotlin/Age.kt:1:25  ConditionalBoundary
 ```
 
 Mutants are compiled in only with `-Pmutakt=true`, so regular builds are unaffected.
