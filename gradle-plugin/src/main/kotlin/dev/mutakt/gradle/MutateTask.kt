@@ -27,11 +27,13 @@ import org.gradle.jvm.toolchain.JavaLauncher
 import org.gradle.process.ExecOperations
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.HexFormat
+import java.util.zip.ZipFile
 import javax.inject.Inject
 
 /** 익명 클래스의 이름(`Outer$1`). */
@@ -39,6 +41,26 @@ private val ANONYMOUS_CLASS = Regex(""".*\$\d+""")
 
 /** `1 mutant`·`2 mutants`처럼 수에 맞춘 변이체 수. */
 private fun mutants(count: Int) = if (count == 1) "1 mutant" else "$count mutants"
+
+/** JUnit Platform Launcher가 테스트 엔진을 찾는 ServiceLoader 등록 파일. */
+private const val TEST_ENGINE_SERVICE = "META-INF/services/org.junit.platform.engine.TestEngine"
+
+/**
+ * 클래스패스 항목 [entry]에 JUnit Platform 테스트 엔진이 등록되어 있는지. [entry]는 디렉터리나 jar임.
+ *
+ * Launcher나 엔진 API(`junit-platform-engine`)만 있으면 Launcher가 엔진을 찾지 못해 테스트를 하나도 돌리지 못함.
+ * Kotest처럼 JUnit 밖의 엔진도 이 파일로 등록함.
+ */
+private fun hasTestEngine(entry: File): Boolean = when {
+    entry.isDirectory -> File(entry, TEST_ENGINE_SERVICE).isFile
+    entry.isFile && entry.extension == "jar" -> try {
+        ZipFile(entry).use { it.getEntry(TEST_ENGINE_SERVICE) != null }
+    } catch (e: IOException) {
+        // Git LFS 포인터만 남은 jar처럼 zip이 아닌 jar는 테스트 JVM도 조용히 건너뜀. 엔진이 없는 것과 같음.
+        false
+    }
+    else -> false
+}
 
 /**
  * 환경 변수 지문에서 빼는 변수. 셸과 터미널이 작업 폴더·셸 깊이·실행한 명령·세션에 따라 넣는 값이라 테스트 결과와 상관없음.
@@ -61,10 +83,6 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     /** 러너와 JUnit Launcher. 러너 JVM의 클래스패스이고, 테스트 JVM의 클래스패스에도 덧붙음. */
     @get:Classpath
     abstract val runnerClasspath: ConfigurableFileCollection
-
-    /** 테스트 클래스패스의 JUnit Platform 버전. 없으면 값이 없고, 돌릴 테스트가 있을 때 실패 이유가 됨. */
-    @get:Internal
-    abstract val junitPlatformVersion: Property<String>
 
     /** 대상 모듈·테스트·테스트 엔진. */
     @get:Classpath
@@ -202,12 +220,12 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             }
             return
         }
-        if (!junitPlatformVersion.isPresent) {
+        if (testClasspath.none(::hasTestEngine)) {
             // 러너는 JUnit Platform으로 테스트를 돌림. JUnit 4와 TestNG 테스트도 그 엔진만 더하면 돎.
             // 붙여 넣으면 바로 받도록 버전까지 적음. 이런 모듈에는 버전을 정해 줄 JUnit BOM이 없고, testng-engine은 BOM에도 없음.
             throw GradleException(
                 """
-                mutakt: no JUnit Platform on the test runtime classpath. Add the JUnit Platform engine for your tests:
+                mutakt: no JUnit Platform test engine on the test runtime classpath. Add the engine for your tests:
                   JUnit 5 or 6: testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
                   JUnit 4, or kotlin("test") without useJUnitPlatform(): testRuntimeOnly("org.junit.vintage:junit-vintage-engine:6.1.3")
                   TestNG: testRuntimeOnly("org.junit.support:testng-engine:1.0.6")

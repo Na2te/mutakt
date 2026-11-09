@@ -70,6 +70,61 @@ class JUnitPlatformTest {
         assertTrue("Could not find com.example.nothere:missing:1.0" in output, output)
     }
 
+    @Test
+    fun `a launcher without an engine gets the engine lines too`(@TempDir dir: File) {
+        val sample = junit4Sample(dir, "dependencies { testRuntimeOnly(\"org.junit.platform:junit-platform-launcher:1.11.4\") }")
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+
+        assertTrue("testRuntimeOnly(\"org.junit.vintage:junit-vintage-engine:" in output, output)
+    }
+
+    @Test
+    fun `an engine outside JUnit, such as Kotest, is enough`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // JUnit의 엔진 없이 Kotest 엔진만 있음.
+        File(dir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                kotlin("jvm")
+                id("io.github.na2te.mutakt")
+            }
+            dependencies { testImplementation("io.kotest:kotest-runner-junit5:6.0.7") }
+            tasks.test { useJUnitPlatform() }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeSpec.kt",
+            """
+            import io.kotest.core.spec.style.StringSpec
+            import io.kotest.matchers.shouldBe
+
+            class AgeSpec : StringSpec({
+                "adult" { isAdult(30) shouldBe true }
+            })
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
+    fun `a jar that is not a zip is skipped, as the test JVM skips it`(@TempDir dir: File) {
+        val sample = junit4Sample(dir, "dependencies { testRuntimeOnly(files(\"libs/broken.jar\")) }")
+        // Git LFS 포인터만 남은 jar처럼 zip이 아닌 파일. 테스트 JVM은 열지 못하는 jar를 건너뜀.
+        sample.source("libs/broken.jar", "version https://git-lfs.github.com/spec/v1")
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+        val engineLine = output.lines().first { "junit-vintage-engine" in it }.substringAfter(": ")
+        File(dir, "build.gradle.kts").appendText("\ndependencies { $engineLine }\n")
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
     @ParameterizedTest
     @CsvSource(
         "junit:junit:4.13.2, useJUnit(), org.junit.Test, junit-vintage-engine",
@@ -113,6 +168,33 @@ class JUnitPlatformTest {
         sample.gradle("mutate", "-Pmutakt=true").build()
 
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    /** JUnit 4 테스트를 `useJUnit()`으로 돌리고 JUnit Platform 엔진은 없는 프로젝트. [script]를 빌드 스크립트 끝에 붙임. */
+    private fun junit4Sample(dir: File, script: String): SampleProject {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                kotlin("jvm")
+                id("io.github.na2te.mutakt")
+            }
+            dependencies { testImplementation("junit:junit:4.13.2") }
+            tasks.test { useJUnit() }
+            """.trimIndent() + "\n" + script.trimIndent() + "\n",
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.Test
+
+            class AgeTest {
+                @Test fun adult() = check(isAdult(30))
+            }
+            """,
+        )
+        return sample
     }
 
     private fun statuses(projectDir: File) = File(projectDir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }

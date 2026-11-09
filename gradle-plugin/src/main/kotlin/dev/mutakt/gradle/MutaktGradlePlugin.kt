@@ -385,7 +385,6 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.description = "Runs the tests against every mutant (needs -Pmutakt=true)"
             task.usesService(lock)
             task.runnerClasspath.from(runner)
-            task.junitPlatformVersion.set(junitVersion)
             // `test`가 의존하는 태스크(테스트 데이터 준비 등)를 먼저 돌림. `finalizedBy`는 따르지 않음. 흔히 쓰는
             // `finalizedBy(jacocoTestReport)`까지 따르면 변이 빌드로 커버리지 리포트와 `test`가 돌게 됨.
             task.dependsOn(testTask.flatMap { test -> project.provider { test.taskDependencies } })
