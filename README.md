@@ -292,7 +292,7 @@ The comparison cannot show state that leaks the same way in both modes.
 | Java | 17 or newer for Gradle, 11 or newer for tests (JUnit 6 itself needs 17, so use JUnit 5 there); your code may target Java 8 or newer |
 | Kotlin | 2.4.21 only — compiler plugins are tied to one Kotlin version; `-Pmutakt=true` builds on other versions stop with a message |
 | JUnit | 5 and 6 (runs on your project's JUnit Platform version); Kotest, JUnit 4 and TestNG through their engines |
-| Gradle | 8.3 or newer, tested with 8.3 and 9.8.2. On older versions every build that applies mutakt stops |
+| Gradle | 8.3 or newer, tested with 8.3 and 9.8.2. On older versions mutakt does nothing but warn; `-Pmutakt=true` builds, `mutate` and build scripts with a `mutakt { }` block stop |
 
 For JUnit 4 or TestNG, keep `useJUnit()` or `useTestNG()` and add the engine. `mutate` prints these lines when it
 finds no engine, with 5.14.4 instead of 6.1.3 when the tests use a Java older than 17:

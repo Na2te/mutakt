@@ -56,19 +56,17 @@ internal fun checkKotlinVersion(projectKotlin: String, builtFor: String = BUILT_
 internal val MINIMUM_GRADLE: GradleVersion = GradleVersion.version("8.3")
 
 /**
- * 이 빌드의 Gradle이 [MINIMUM_GRADLE] 이상인지 확인함.
+ * 이 빌드의 Gradle이 [MINIMUM_GRADLE]보다 낮으면 올릴 버전을 알리는 문장. 낮지 않으면 `null`.
  *
- * 낮으면 변이 빌드가 없는 Gradle API를 부르다 메서드 시그니처 한 줄만 남기고 멈춤. 그래서 플러그인을 적용할 때 바로
- * 멈추고 올릴 버전을 알려 줌. 평소 빌드도 멈춰서 mutakt를 넣자마자 알게 됨.
+ * 낮은 Gradle에서 변이 빌드는 없는 Gradle API를 부르다 메서드 시그니처 한 줄만 남기고 멈춤. 그 전에 이 문장으로 알림.
  */
-internal fun checkGradleVersion(current: GradleVersion = GradleVersion.current()) {
+internal fun gradleVersionProblem(current: GradleVersion = GradleVersion.current()): String? =
     if (current < MINIMUM_GRADLE) {
-        throw GradleException(
-            "mutakt $VERSION needs Gradle ${MINIMUM_GRADLE.version} or newer, but this build uses Gradle ${current.version}. " +
-                "Update the Gradle wrapper.",
-        )
+        "mutakt $VERSION needs Gradle ${MINIMUM_GRADLE.version} or newer, but this build uses Gradle ${current.version}. " +
+            "Update the Gradle wrapper."
+    } else {
+        null
     }
-}
 
 /**
  * `-Pmutakt=true`로 빌드했는지 여부.
@@ -256,7 +254,11 @@ internal fun isFileInside(url: URI?, dir: File): Boolean = try {
  */
 class MutaktGradlePlugin : Plugin<Project> {
     override fun apply(target: Project) {
-        checkGradleVersion()
+        val gradleProblem = gradleVersionProblem()
+        if (gradleProblem != null) {
+            skipOnOldGradle(target, gradleProblem)
+            return
+        }
         try {
             Class.forName(
                 "org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin",
@@ -272,6 +274,28 @@ class MutaktGradlePlugin : Plugin<Project> {
             )
         }
         target.pluginManager.apply(MutaktKotlinSupportPlugin::class.java)
+    }
+
+    /**
+     * [MINIMUM_GRADLE]보다 낮은 Gradle에서 mutakt를 건너뜀. 평소 빌드는 mutakt 없이 돌고 [problem]을 경고로 한 번 찍음.
+     *
+     * 변이 빌드는 바로, `mutate`는 실행할 때 [problem]으로 멈춤. `tasks.named("mutate")`로 설정하는 빌드 스크립트도 돌도록
+     * `mutate`는 만들어 둠.
+     *
+     * `mutakt {}` 확장은 만들지 않음. build-logic(kotlin-dsl)은 확장의 접근자를 그 Gradle에 든 Kotlin으로 컴파일함.
+     * 8.1 이하에 든 Kotlin(1.8.10 이하)은 mutakt 클래스의 메타데이터(2.0)를 읽지 못해 평소 빌드도 멈춤.
+     * 대신 `mutakt {}` 블록을 적은 빌드 스크립트는 평소 빌드도 그 블록에서 멈춤.
+     */
+    private fun skipOnOldGradle(project: Project, problem: String) {
+        if (project.mutantsEnabled) throw GradleException(problem)
+        project.tasks.register("mutate") { task -> task.doFirst { throw GradleException(problem) } }
+        // 모듈마다 적용되어도 빌드에 한 번만 찍으려고 루트 프로젝트에 표시를 남김.
+        val extra = project.rootProject.extensions.extraProperties
+        val warned = "mutaktWarnedAboutOldGradle"
+        if (!extra.has(warned)) {
+            extra.set(warned, true)
+            project.logger.warn("$problem Until then mutakt does nothing.")
+        }
     }
 }
 
