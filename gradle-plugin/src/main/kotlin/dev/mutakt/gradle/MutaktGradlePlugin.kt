@@ -195,6 +195,9 @@ class MutaktGradlePlugin : Plugin<Project> {
  */
 class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
     override fun apply(target: Project) {
+        // 의존성 잠금은 해석 결과가 잠금 파일과 다르면 빌드를 멈춤. mutakt 런타임과 컴파일러 플러그인은 `-Pmutakt=true`일 때만
+        // 붙어서 잠금에서 뺌. `mutaktRunner`에는 평소 빌드에도 mutakt 산출물이 있어 이때도 빼야 변이 빌드와 잠금 파일이 같아짐.
+        target.dependencyLocking.ignoredDependencies.add("$GROUP:mutakt-*")
         val extension = target.extensions.create("mutakt", MutaktExtension::class.java)
         extension.maxParallelForks.convention(1)
         target.plugins.withId("org.jetbrains.kotlin.jvm") { kotlinPlugin ->
