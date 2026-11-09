@@ -73,6 +73,32 @@ class OperandEvaluationTest {
     }
 
     @Test
+    fun `a null from a Java @NotNull Double or Float throws before the right operand of == runs`() {
+        val loader = compile(
+            """
+            import dev.mutakt.compiler.JavaNumbers
+            val log = StringBuilder()
+            fun rightDouble(): Double { log.append("R"); return 1.0 }
+            fun rightFloat(): Float { log.append("R"); return 1f }
+            fun observe(compare: () -> Boolean): String {
+                log.clear()
+                val result = try { compare() } catch (e: NullPointerException) { "NPE" }
+                return log.toString() + result
+            }
+            fun doubleEqual() = observe { JavaNumbers.lyingNotNullDouble() == rightDouble() }
+            fun floatNotEqual() = observe { JavaNumbers.lyingNotNullFloat() != rightFloat() }
+            fun nullableEqual(x: Double?) = observe { x == rightDouble() }
+            """,
+        )
+
+        // 실수 `==`도 평소 빌드는 왼쪽 값을 계산 직후 `double`·`float`로 풀어 거기서 NPE가 남. 오른쪽은 돌지 않음.
+        assertEquals("NPE", loader.call("doubleEqual"))
+        assertEquals("NPE", loader.call("floatNotEqual"))
+        // 널일 수 있는 값은 평소 빌드도 풀지 않아 NPE 없이 false임. 고치기 전에도 통과하는 검사로, 풀지 않게 지킴.
+        assertEquals("Rfalse", loader.call("nullableEqual", null))
+    }
+
+    @Test
     fun `comparisons work wherever they can appear`() {
         val loader = compile(
             """

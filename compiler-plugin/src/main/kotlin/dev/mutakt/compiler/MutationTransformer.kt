@@ -44,10 +44,12 @@ import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.getClass
 import org.jetbrains.kotlin.ir.types.isChar
 import org.jetbrains.kotlin.ir.types.isInt
+import org.jetbrains.kotlin.ir.types.isNullablePrimitiveType
 import org.jetbrains.kotlin.ir.types.isNullableString
 import org.jetbrains.kotlin.ir.types.isPrimitiveType
 import org.jetbrains.kotlin.ir.types.isString
 import org.jetbrains.kotlin.ir.types.isUInt
+import org.jetbrains.kotlin.ir.types.makeNotNull
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.functions
 import org.jetbrains.kotlin.ir.util.hasAnnotation
@@ -55,6 +57,7 @@ import org.jetbrains.kotlin.ir.util.implicitCastIfNeededTo
 import org.jetbrains.kotlin.ir.util.isElseBranch
 import org.jetbrains.kotlin.ir.util.isEnumClass
 import org.jetbrains.kotlin.ir.util.isNullConst
+import org.jetbrains.kotlin.ir.util.isNullable
 import org.jetbrains.kotlin.ir.util.isTrueConst
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
@@ -410,16 +413,21 @@ class MutationTransformer(
     /**
      * [value]를 한 번만 계산해 두고, 그 값을 읽는 새 식을 만드는 함수를 돌려줌. 상수는 변수 없이 복사함.
      *
-     * 임시 변수는 [parameterType]이 `Int` 같은 기본 타입이면 그 타입으로 둠. `==`처럼 널도 받는 매개변수면
-     * 값의 타입을 그대로 씀.
+     * 임시 변수는 [parameterType]이 `Int` 같은 기본 타입이면 그 타입으로 둠. 실수 `==`의 `Double?`처럼 널도 받는
+     * 기본 타입이면 값이 널일 수 없을 때만 `?`를 뗀 타입으로 둠. 그 밖에 `==`처럼 널도 받는 매개변수면 값의 타입을
+     * 그대로 씀.
      *
      * Java가 돌려준 `Integer`는 원래 코드에서 계산 직후 `int`로 풀림. 널이면 거기서 NPE가 나고 다음 피연산자는
      * 돌지 않음. `@NotNull`이 붙은 `Integer`는 IR 타입이 `Int`여도 JVM에서는 박싱된 채임. 그래서 값의 타입으로는
-     * 가를 수 없음.
+     * 가를 수 없음. 실수 `==`는 백엔드가 널일 수 없는 피연산자만 이렇게 풀어서 `@NotNull`이 붙은 `Double`도 같음.
      */
     private fun IrStatementsBuilder<*>.readOnce(value: IrExpression, parameterType: IrType): () -> IrExpression {
         if (value is IrConst) return { value.deepCopyWithSymbols() }
-        val type = if (parameterType.isPrimitiveType()) parameterType else value.type
+        val type = when {
+            parameterType.isPrimitiveType() -> parameterType
+            parameterType.isNullablePrimitiveType() && !value.type.isNullable() -> parameterType.makeNotNull()
+            else -> value.type
+        }
         val temporary = irTemporary(value.implicitCastIfNeededTo(type), irType = type)
         return { irGet(temporary) }
     }
