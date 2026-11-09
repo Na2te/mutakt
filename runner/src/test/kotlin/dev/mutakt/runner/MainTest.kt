@@ -6,6 +6,11 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.lang.ProcessBuilder.Redirect
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.SPARSE
+import java.nio.file.StandardOpenOption.WRITE
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlin.streams.toList
@@ -56,6 +61,29 @@ class MainTest {
         val left = started.filter { it.isAlive }
         destroyAll(left)
         assertEquals(emptyList<ProcessHandle>(), left, "the runner or its test JVM kept running after Gradle ended")
+    }
+
+    @Test
+    fun `the end of a log too big for memory is still shown`(@TempDir dir: File) {
+        val log = File(dir, "baseline.log")
+        // 힙보다 긴 한 줄 뒤에 실패한 테스트가 남은 로그. 앞부분은 비워 둔 sparse 파일이라 디스크를 거의 차지하지 않음.
+        Files.newByteChannel(log.toPath(), CREATE_NEW, WRITE, SPARSE).use {
+            it.position(Runtime.getRuntime().maxMemory()).write(ByteBuffer.wrap("\nAgeTest > adult() FAILED\n".toByteArray()))
+        }
+
+        assertEquals(listOf("AgeTest > adult() FAILED"), logTail(log, 40))
+    }
+
+    @Test
+    fun `the tail of an ordinary log is its last lines`(@TempDir dir: File) {
+        // Windows의 테스트 JVM은 줄을 CRLF로 끝냄. 10줄은 40줄보다 짧아 첫 줄도 나와야 함. 200,000줄은 [logTail]이
+        // 읽는 범위보다 큼.
+        for (lines in listOf(10, 100, 200_000)) {
+            val log = File(dir, "baseline.log")
+            log.writeText((1..lines).joinToString("\r\n", postfix = "\r\n") { "줄 $it" })
+            assertEquals((1..lines).map { "줄 $it" }.takeLast(40), logTail(log, 40))
+        }
+        assertEquals(emptyList<String>(), logTail(File(dir, "missing.log"), 40))
     }
 
     private fun runnerArgs(dir: File, marker: File): List<String> {

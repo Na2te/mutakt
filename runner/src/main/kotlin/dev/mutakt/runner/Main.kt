@@ -4,6 +4,7 @@ import java.io.File
 import java.io.FileDescriptor
 import java.io.FileOutputStream
 import java.io.PrintStream
+import java.io.RandomAccessFile
 import java.nio.charset.Charset
 import kotlin.system.exitProcess
 
@@ -48,10 +49,7 @@ fun main(args: Array<String>) {
     } catch (e: IllegalStateException) {
         System.err.println(e.message)
         // 실패한 테스트는 기준 실행 출력의 끝에 있음. 로그를 열지 않아도 원인이 보이게 함.
-        tests.baselineLog.takeIf { it.exists() }
-            ?.readLines(Charsets.UTF_8)
-            ?.takeLast(FAILURE_LINES_SHOWN)
-            ?.forEach(System.err::println)
+        logTail(tests.baselineLog, FAILURE_LINES_SHOWN).forEach(System.err::println)
         System.err.println("mutakt: full output of the test run without mutants: ${tests.baselineLog}")
         // `test`에서 통과하는 테스트가 여기서만 실패하는 흔한 이유임. 이 설정들은 `mutate`가 따르지 못함.
         // 기준 실행이 이미 통과한 뒤의 실패(강제로 끝난 실행 뒤의 확인 등)에는 맞지 않아 붙이지 않음.
@@ -64,3 +62,26 @@ fun main(args: Array<String>) {
 
 /** 기준 실행이 실패했을 때 Gradle 출력에 보여 줄 로그 줄 수. */
 private const val FAILURE_LINES_SHOWN = 40
+
+/**
+ * UTF-8 [log]의 마지막 [count]줄. 파일이 없으면 빈 목록임.
+ *
+ * 로그 크기에는 제한이 없어서 끝의 [TAIL_BYTES]만 읽음. 전부 읽으면 큰 로그에서 메모리가 모자람. 그러면 실패한
+ * 테스트도 로그 경로도 보여 주지 못함.
+ */
+internal fun logTail(log: File, count: Int): List<String> {
+    if (!log.exists()) return emptyList()
+    RandomAccessFile(log, "r").use { file ->
+        val length = file.length()
+        val start = maxOf(0L, length - TAIL_BYTES)
+        val bytes = ByteArray((length - start).toInt())
+        file.seek(start)
+        file.readFully(bytes)
+        val lines = bytes.inputStream().reader(Charsets.UTF_8).readLines()
+        // 앞을 건너뛰었으면 중간부터 읽었을 수 있는 첫 줄을 버림.
+        return (if (start > 0) lines.drop(1) else lines).takeLast(count)
+    }
+}
+
+/** [logTail]이 읽는 로그 끝의 크기. 긴 줄이 섞여도 보여 줄 줄이 대개 다 들어감. */
+private const val TAIL_BYTES = 1024L * 1024
