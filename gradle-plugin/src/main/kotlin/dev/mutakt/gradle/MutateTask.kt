@@ -163,6 +163,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 """.trimIndent(),
             )
         }
+        javaLauncher.get().metadata.let { checkTestJavaVersion(it.languageVersion.asInt(), it.installationPath.asFile.path) }
         if (parallel > 1) {
             logger.warn(
                 "mutakt: running up to $parallel test JVMs at once. Tests that share files, ports or databases " +
@@ -242,5 +243,23 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         logger.lifecycle("mutakt: ${rows.size} mutants, ${survivors.size} survived, score $score%")
         survivors.forEach { logger.lifecycle("  survived  ${File(it[2]).name}:${it[3]}  ${it[1]}") }
         logger.lifecycle("mutakt: report at ${reportFile.toURI()}")
+    }
+}
+
+/** 러너가 도는 가장 낮은 Java. 러너를 11용으로 컴파일함(루트 build.gradle.kts). */
+private const val RUNNER_MIN_JAVA = 11
+
+/**
+ * 테스트를 돌릴 JDK에서 러너가 도는지 확인함.
+ *
+ * 러너는 테스트 JVM과 같은 JDK에서 돎. 더 낮은 JDK는 러너 클래스를 읽지 못하고 `UnsupportedClassVersionError`와 종료
+ * 코드만 남겨서, 러너를 띄우기 전에 찾은 버전과 필요한 버전을 알리고 멈춤.
+ */
+internal fun checkTestJavaVersion(version: Int, javaHome: String) {
+    if (version < RUNNER_MIN_JAVA) {
+        throw GradleException(
+            "mutakt: the tests run on Java $version ($javaHome), but mutakt needs Java $RUNNER_MIN_JAVA or newer to run them. " +
+                "Give the test task or the mutate task a Java $RUNNER_MIN_JAVA or newer toolchain (javaLauncher).",
+        )
     }
 }
