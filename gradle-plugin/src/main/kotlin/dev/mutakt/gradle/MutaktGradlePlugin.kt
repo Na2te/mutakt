@@ -5,6 +5,7 @@ import org.gradle.api.GradleException
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.artifacts.ResolveException
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
 import org.gradle.api.publish.ivy.tasks.PublishToIvyRepository
@@ -164,11 +165,17 @@ private fun Test.removedEnvironment(): Set<String> = untrackedProcessEnvironment
  * 프로젝트에서 엔진 버전을 요청하면 해석이 실패함. Gradle 9부터는 Launcher를 선언하지 않는 경우가 많아 그때는
  * 엔진 버전을 봄.
  *
- * `test`의 클래스패스는 어느 구성에서 왔는지 알 수 없어 jar 이름으로 읽음. 받지 못한 의존성이 있으면 Gradle의 해석
- * 오류를 그대로 던짐. 실패를 무시하면 JUnit을 받지 못한 프로젝트에 JUnit이 없다고 잘못 안내함.
+ * `test`의 클래스패스는 어느 구성에서 왔는지 알 수 없어 jar 이름으로 읽음. 받지 못한 의존성이 있으면 `null`임. 이 함수는
+ * `mutaktRunner`를 해석할 때 불림. 여기서 던지면 빌드 전체가 태스크를 돌리기도 전에 멈춤. 받지 못한 의존성은 이 모듈의
+ * `mutate`를 실행할 때 Gradle이 해석 오류로 알림. JUnit이 없다는 안내는 그보다 뒤에 나가서 JUnit을 받지 못한 프로젝트에는
+ * 나가지 않음.
  */
 private fun Test.junitPlatformVersion(): String? {
-    val jarNames = classpath.map { it.name }
+    val jarNames = try {
+        classpath.map { it.name }
+    } catch (e: ResolveException) {
+        return null
+    }
     fun versionOf(jar: Regex) = jarNames.firstNotNullOfOrNull { jar.matchEntire(it)?.groupValues?.get(1) }
     return versionOf(JUNIT_LAUNCHER_JAR) ?: versionOf(JUNIT_ENGINE_JAR)
 }

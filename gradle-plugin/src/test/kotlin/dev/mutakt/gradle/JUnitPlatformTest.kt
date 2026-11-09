@@ -49,6 +49,27 @@ class JUnitPlatformTest {
         assertFalse("no JUnit Platform" in output, output)
     }
 
+    @Test
+    fun `a test dependency that cannot be resolved stops only that module's mutate, when it runs`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        for (module in listOf("good", "bad")) {
+            sample.module(module)
+            sample.source("$module/src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+            sample.source("$module/src/test/kotlin/AgeTest.kt", ageTest)
+        }
+        // JUnit은 받지만 다른 테스트 의존성 하나를 받지 못함.
+        File(dir, "bad/build.gradle.kts").appendText("\ndependencies { testRuntimeOnly(\"com.example.nothere:missing:1.0\") }\n")
+
+        val output = sample.gradle(":bad:dependencies", "mutate", "-Pmutakt=true", "--continue").buildAndFail().output
+
+        // 태스크 순서를 정할 때 멈추지 않아 의존성 보고서가 끝까지 나오고 다른 모듈의 `mutate`도 돎.
+        assertTrue("com.example.nothere:missing:1.0 FAILED" in output, output)
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(File(dir, "good")))
+        // 이 모듈의 `mutate`는 실행할 때 Gradle의 해석 오류로 실패함.
+        assertTrue("Execution failed for task ':bad:mutate'" in output, output)
+        assertTrue("Could not find com.example.nothere:missing:1.0" in output, output)
+    }
+
     @ParameterizedTest
     @CsvSource(
         "junit:junit:4.13.2, useJUnit(), org.junit.Test, junit-vintage-engine",
