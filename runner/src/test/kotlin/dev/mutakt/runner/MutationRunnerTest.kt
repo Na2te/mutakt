@@ -11,7 +11,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 class MutationRunnerTest {
-    private val mutants = (0..3).map { Mutant("#$it", "NegateComparison", "A.kt", it + 1) }
+    private val mutants = (0..3).map { Mutant("#$it", "NegateComparison", "A.kt", it + 1, 1) }
     private val passing = RunResult.Finished(succeeded = 2, failed = 0)
     private val failing = RunResult.Finished(succeeded = 1, failed = 1)
 

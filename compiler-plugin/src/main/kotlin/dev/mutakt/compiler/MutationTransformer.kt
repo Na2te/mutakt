@@ -275,9 +275,11 @@ class MutationTransformer(
             // 연산자 여럿이 같은 호출을 바꾸면 `if`가 겹겹이 쌓임. 바깥 `if`일수록 나중 연산자이고 순번이 큼.
             +targeting.fold<MutationOperator, IrExpression>(expression) { current, operator ->
                 val mutated = with(operator) { mutate(expression) { reads[it]() } }
-                // getLineNumber는 0부터 셈.
+                // getLineNumber·getColumnNumber는 0부터 셈. 줄·열은 연산자가 아니라 비교 식이 시작하는 자리임. 여러 줄에
+                // 걸친 호출 사슬 끝의 비교는 사슬의 첫 줄이 됨. 컴파일러가 바이트코드에 적는 줄 번호와 같음.
                 val line = file.fileEntry.getLineNumber(expression.startOffset) + 1
-                mutants += Mutant("$module#$nextIndex", operator.toString(), file.fileEntry.name, line)
+                val column = file.fileEntry.getColumnNumber(expression.startOffset) + 1
+                mutants += Mutant("$module#$nextIndex", operator.toString(), file.fileEntry.name, line, column)
                 irIfThenElse(
                     expression.type,
                     irCall(isMutantActive).apply {
