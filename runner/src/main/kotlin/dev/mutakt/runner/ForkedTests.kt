@@ -12,6 +12,7 @@ import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.streams.toList
 
 /**
  * 테스트를 실행마다 새 JVM에서 돌림.
@@ -44,7 +45,7 @@ class ForkedTests(
     // java는 인자 파일을 플랫폼 기본 인코딩으로 읽어서, 한글 경로가 깨지지 않게 같은 인코딩으로 씀.
     private val argFile = File(workDir, "java.args").apply {
         val args = listOf("-cp", classpath.joinToString(File.pathSeparator)) + jvmArgs
-        writeText(args.joinToString("\n", transform = ::quoted), Charset.forName(System.getProperty("native.encoding")))
+        writeText(args.joinToString("\n", transform = ::quoted), nativeCharset)
     }
     private val freeWorkers = LinkedBlockingQueue((1..maxParallelForks).toList())
 
@@ -115,6 +116,15 @@ internal fun destroyAll(processes: List<ProcessHandle>) {
     processes.forEach { it.destroyForcibly() }
     processes.forEach { process -> runCatching { process.onExit().get(5, TimeUnit.SECONDS) } }
 }
+
+/**
+ * OS의 기본 문자셋. 인자 파일을 쓰고 기준 실행 로그를 읽을 때 씀.
+ *
+ * `native.encoding`은 JDK 17에 생긴 프로퍼티라, 러너가 JDK 11~16에서 돌면 없음. 그때는 OS가 파일 이름·명령줄에 쓰는
+ * `sun.jnu.encoding`을 씀.
+ */
+internal val nativeCharset: Charset =
+    Charset.forName(System.getProperty("native.encoding") ?: System.getProperty("sun.jnu.encoding"))
 
 /** 인자 파일에 쓸 따옴표 문자열로 바꿈. 따옴표 안에서는 역슬래시가 이스케이프 문자임. */
 private fun quoted(arg: String): String =

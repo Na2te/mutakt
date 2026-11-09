@@ -11,6 +11,7 @@ import org.junit.platform.launcher.core.LauncherFactory
 import org.junit.platform.launcher.listeners.SummaryGeneratingListener
 import java.io.File
 import java.io.PrintWriter
+import kotlin.streams.toList
 import kotlin.system.exitProcess
 
 /** 어떤 테스트를 돌릴지 고르는 옵션. 러너가 받은 그대로 테스트 JVM에 넘김. */

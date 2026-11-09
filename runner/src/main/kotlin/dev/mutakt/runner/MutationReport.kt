@@ -1,6 +1,5 @@
 package dev.mutakt.runner
 
-import dev.mutakt.compiler.Mutant
 import java.io.File
 
 /**

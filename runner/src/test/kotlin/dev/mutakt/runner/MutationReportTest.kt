@@ -1,6 +1,5 @@
 package dev.mutakt.runner
 
-import dev.mutakt.compiler.Mutant
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
