@@ -12,6 +12,7 @@ import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.io.FileInputStream
+import java.nio.charset.Charset
 import java.nio.file.Files
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -127,6 +128,14 @@ class ForkedTestsTest {
         assertEquals(RunResult.Crashed(exitCode = 0), tests.run("2", 30_000))
         // 기준 실행의 출력만 남김.
         assertTrue(tests.baselineLog.exists())
+    }
+
+    @Test
+    fun `the test JVM's default charset is the file encoding the test task gives it`(@TempDir dir: File) {
+        val tests = forkedTests(dir, jvmArgs = listOf("-Dfile.encoding=x-windows-949"))
+        assertEquals(Charset.forName("x-windows-949"), tests.testCharset)
+        // 이 JDK에 없는 이름이면 테스트 JVM처럼 UTF-8로 봄. 러너가 멈추지 않음.
+        assertEquals(Charsets.UTF_8, forkedTests(dir, jvmArgs = listOf("-Dfile.encoding=no-such-charset")).testCharset)
     }
 
     @Test

@@ -87,10 +87,18 @@ class ForkedTests(
      *
      * 표준 출력·오류는 UTF-8임. 기본 인코딩으로 쓰는 출력(charset을 정하지 않은 logback, JDK 17의
      * `PrintWriter(System.out)`·JUL 등)은 `test` 태스크의 `file.encoding`을 따름. 그 값이 UTF-8이 아니면(한국어
-     * Windows에서 Gradle이 JDK 17로 돌 때 등) 한 파일에 두 인코딩이 섞임. 러너가 보여 주는 로그 끝에서는 그 줄의
-     * ASCII 밖 글자가 깨짐.
+     * Windows에서 Gradle이 JDK 17로 돌 때 등) 한 파일에 두 인코딩이 섞임. 러너는 UTF-8로 읽을 수 없는 줄을
+     * [testCharset]으로 읽어 보여 줌.
      */
     val baselineLog = File(workDir, "baseline.log")
+
+    /**
+     * 테스트 JVM의 기본 인코딩. Gradle이 `test` 태스크의 JVM 인자에 늘 넣는 `-Dfile.encoding`의 값임. 이 JDK에 없는
+     * 이름이면 테스트 JVM처럼 UTF-8로 보고, 값이 없어도 UTF-8로 봄.
+     */
+    val testCharset: Charset = jvmArgs.lastOrNull { it.startsWith("-Dfile.encoding=") }
+        ?.let { runCatching { Charset.forName(it.substringAfter('=')) }.getOrNull() }
+        ?: Charsets.UTF_8
 
     fun run(mutant: String, timeoutMillis: Long?): RunResult {
         val worker = freeWorkers.take()
@@ -168,7 +176,7 @@ internal fun destroyAll(processes: List<ProcessHandle>) {
 }
 
 /**
- * OS의 기본 문자셋. 인자 파일을 쓸 때 씀. 기준 실행 로그는 테스트 JVM이 UTF-8로 써서 UTF-8로 읽음.
+ * OS의 기본 문자셋. 인자 파일을 쓸 때 씀. 기준 실행 로그를 읽을 때는 쓰지 않음([ForkedTests.baselineLog]).
  *
  * `native.encoding`은 JDK 17에 생긴 프로퍼티라, 러너가 JDK 11~16에서 돌면 없음. 그때는 OS가 파일 이름·명령줄에 쓰는
  * `sun.jnu.encoding`을 씀.

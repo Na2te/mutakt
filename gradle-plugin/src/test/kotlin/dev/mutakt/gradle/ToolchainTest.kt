@@ -62,7 +62,11 @@ class ToolchainTest {
             import org.junit.jupiter.api.Test
 
             class AgeTest {
-                @Test fun `한글 이름`() = assertEquals("가나다", "라마바 é 😀")
+                @Test fun `한글 이름`() {
+                    // JDK 17의 PrintWriter(System.out)은 표준 출력의 인코딩이 아닌 기본 인코딩으로 씀.
+                    java.io.PrintWriter(System.out, true).println("기본 인코딩 한글 줄")
+                    assertEquals("가나다", "라마바 é 😀")
+                }
             }
             """,
         )
@@ -74,5 +78,7 @@ class ToolchainTest {
         ).buildAndFail().output
 
         assertTrue("한글 이름" in output && "expected: <가나다> but was: <라마바 é 😀>" in output, output)
+        // 기본 인코딩으로 쓴 줄도 `test`에서처럼 읽힘.
+        assertTrue("기본 인코딩 한글 줄" in output, output)
     }
 }
