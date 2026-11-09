@@ -98,20 +98,26 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
     /** `mutate` 태스크를 등록함. 러너는 `mutaktRunner` 구성으로 받아 테스트 클래스패스에 덧붙임. */
     private fun registerMutateTask(project: Project, extension: MutaktExtension) {
         val runner = project.configurations.create("mutaktRunner")
+        // 이 모듈의 `mutate`만 쓰는 구성임. 다른 모듈에 노출되면 그 모듈을 평소처럼 컴파일할 때도 Gradle이 이 구성을 살펴서
+        // 아래 `withDependencies`까지 돌고, 이 모듈의 테스트 의존성을 해석함.
+        runner.isCanBeConsumed = false
         project.dependencies.add(runner.name, "$GROUP:mutakt-runner:$VERSION")
         val test = project.extensions.getByType(SourceSetContainer::class.java).getByName("test")
         val testRuntime = project.configurations.getByName(test.runtimeClasspathConfigurationName)
         // 테스트 JVM에서는 러너와 사용자 테스트가 한 클래스패스에 놓이므로 겹치는 의존성(kotlin-stdlib·JUnit Platform 등)은
         // 같은 버전으로 맞춤.
         runner.shouldResolveConsistentlyWith(testRuntime)
+        val junitVersion = project.provider<String> { junitPlatformVersion(testRuntime) }
         runner.withDependencies { dependencies ->
-            dependencies.add(project.dependencies.create("org.junit.platform:junit-platform-launcher:${junitPlatformVersion(testRuntime)}"))
+            // JUnit이 없어도 여기서 멈추지 않음. 변이체나 테스트가 없는 모듈에는 필요 없고, 필요할 때는 `mutate`가 실행 중에 알려 줌.
+            junitVersion.orNull?.let { dependencies.add(project.dependencies.create("org.junit.platform:junit-platform-launcher:$it")) }
         }
 
         project.tasks.register("mutate", MutateTask::class.java) { task ->
             task.group = "verification"
             task.description = "Runs the tests against every mutant (needs -Pmutakt=true)"
             task.runnerClasspath.from(runner)
+            task.junitPlatformVersion.set(junitVersion)
             task.testClasspath.from(test.runtimeClasspath)
             task.testClassesDirs.from(test.output.classesDirs)
             // `test` 태스크의 설정만 읽음. `testTask.map`으로 읽으면 Gradle이 의존 관계로 보고 `test`부터 돌림.
@@ -125,6 +131,8 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             task.ignoredTestFilterPatterns.set(
                 testTask.flatMap { test -> project.provider { test.filter.includePatterns + test.filter.excludePatterns } },
             )
+            // `test`에 선언한 입력 파일(테스트 데이터 등)이 바뀌면 판정도 바뀔 수 있어 `mutate`의 입력에도 넣음.
+            task.inputs.files(testTask.flatMap { test -> project.provider { test.inputs.files } }).withPropertyName("testTaskInputFiles")
             task.maxParallelForks.convention(extension.maxParallelForks)
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
@@ -136,14 +144,13 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
      * 사용자 테스트 클래스패스에 있는 JUnit Platform 버전. JUnit 5면 1.x, JUnit 6이면 6.x임.
      *
      * Launcher를 이 버전으로 붙여야 사용자의 테스트 엔진을 띄울 수 있음. Gradle 9부터는 사용자가 Launcher를
-     * 직접 선언하지 않는 경우가 많아, 있는지가 아니라 엔진 버전을 봄.
+     * 직접 선언하지 않는 경우가 많아, 있는지가 아니라 엔진 버전을 봄. 없으면 `null`.
      */
-    private fun junitPlatformVersion(testRuntime: Configuration): String =
+    private fun junitPlatformVersion(testRuntime: Configuration): String? =
         testRuntime.incoming.resolutionResult.allComponents
             .mapNotNull { it.moduleVersion }
             .firstOrNull { it.group == "org.junit.platform" && it.name == "junit-platform-engine" }
             ?.version
-            ?: throw GradleException("mutakt: no JUnit Platform on the test runtime classpath; mutakt runs JUnit 5 or 6 tests")
 
     /** 컴파일마다 불림. `test` 소스는 변이하지 않음. */
     override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean =
