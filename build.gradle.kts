@@ -22,7 +22,8 @@ subprojects {
 /** 빌드 디렉터리 안의 Maven 저장소. Gradle 플러그인 테스트가 여기서 mutakt 산출물을 받아 씀. */
 val localRepo = layout.buildDirectory.dir("repo")
 
-// 사용자 빌드가 의존성으로 받아 가는 세 모듈. Gradle 플러그인은 java-gradle-plugin이 따로 publish함.
+// 사용자 빌드가 의존성으로 받아 가는 세 모듈. Gradle 플러그인은 java-gradle-plugin이 publication을 만들어서
+// gradle-plugin/build.gradle.kts에서 따로 설정함. 여기에 넣으면 같은 jar의 publication이 하나 더 생김.
 listOf(":runtime", ":compiler-plugin", ":runner").forEach { path ->
     project(path) {
         apply(plugin = "maven-publish")
