@@ -31,6 +31,8 @@ class WhenMutationTest {
             fun mixedEntries(e: E, f: E) = when (e) { E.A -> 1; E.B if f == E.A -> 2; f -> 3; else -> 4 }
             fun calledEntry(e: E) = when (e) { E.A -> 1; pick() -> 2; else -> 3 }
             fun pick() = E.B
+            fun one(x: Int) = when (x) { 1 -> "a"; else -> "b" }
+            fun twoHashes(s: String) = when (s) { "Aa" -> 1; "BB" -> 2; "c" -> 3; else -> 4 }
             """.trimIndent(),
             catalog,
         )
@@ -38,10 +40,28 @@ class WhenMutationTest {
         val mutantsPerLine = MutantCatalog.read(catalog).groupingBy { it.line }.eachCount()
         // 3~8행은 백엔드가 switch나 `ordinal()` 비교로 바꿔 변이체가 없음. 9~14행은 평소 빌드도 if 사슬이라 모두 변이함.
         // 17행은 항목 비교만 빠져 guard와 `f`와의 비교가 남음. 18행은 호출과 비교하는 분기가 있어 백엔드가 바꾸지 않음.
+        // 20·21행은 값이 하나뿐이거나 String 해시가 둘뿐(`"Aa"`·`"BB"`는 해시가 같음)이라 백엔드가 if 사슬로 만듦.
         assertEquals(
-            mapOf(9 to 2, 10 to 1, 11 to 3, 12 to 1, 13 to 3, 14 to 2, 15 to 1, 17 to 2, 18 to 2),
+            mapOf(9 to 2, 10 to 1, 11 to 3, 12 to 1, 13 to 3, 14 to 2, 15 to 1, 17 to 2, 18 to 2, 20 to 1, 21 to 3),
             mutantsPerLine,
         )
+    }
+
+    @Test
+    fun `a Java @NotNull String subject throws on null like the regular build, also with one branch`() {
+        val loader = compile(
+            """
+            fun pick(): Any = try {
+                when (dev.mutakt.compiler.JavaStrings.lyingNotNull()) { "a" -> 1; else -> 2 }
+            } catch (e: NullPointerException) {
+                "NPE"
+            }
+            """,
+        )
+
+        // 분기가 적은 String `when`은 if 사슬이 되지만, Java가 `@NotNull`이라 한 대상은 하나여도 switch가 되어
+        // `hashCode()`에서 NPE가 남. 고치기 전에도 통과하는 검사로, 이 비교를 변이해 switch가 사라지지 않게 지킴.
+        assertEquals("NPE", loader.call("pick"))
     }
 
     @Test

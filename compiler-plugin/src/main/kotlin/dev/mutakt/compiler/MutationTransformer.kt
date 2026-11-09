@@ -60,6 +60,7 @@ import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
+import org.jetbrains.kotlin.load.java.JvmAnnotationNames
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
@@ -254,9 +255,10 @@ class MutationTransformer(
     /**
      * `when (x)`의 `x == 값` 중 JVM 백엔드가 다른 코드로 바꿔 쓰는 것. 백엔드의 규칙(SwitchGenerator)을 따름.
      *
-     * Int·Char·UInt·String 대상은 분기가 모두 상수와의 비교면 switch가 됨. 이 비교를 변이하면 백엔드가 if 사슬을 만들어
-     * 변이체를 켜지 않아도 느려지고 메서드가 JIT 컴파일 한도를 넘기도 함. switch는 대상의 `hashCode()`·`intValue()`를
-     * 바로 불러 런타임에 널이 든 대상이 NPE를 내는데, if 사슬은 `else`로 감. enum 대상은 [enumComparisons]임.
+     * Int·Char·UInt·String 대상은 분기가 모두 상수와의 비교면 switch가 될 수 있음([becomesSwitch]). 이 비교를 변이하면
+     * 백엔드가 if 사슬을 만들어 변이체를 켜지 않아도 느려지고 메서드가 JIT 컴파일 한도를 넘기도 함. switch는 대상의
+     * `hashCode()`·`intValue()`를 바로 불러 런타임에 널이 든 대상이 NPE를 내는데, if 사슬은 `else`로 감. enum 대상은
+     * [enumComparisons]임.
      *
      * 그 밖의 `when`(Long·Double 대상, 변수와의 비교, `is`·`in`·guard가 섞인 분기)은 평소 빌드도 if 사슬이라 모두 변이함.
      * Short·Byte 대상은 `x.toInt() == 값`으로 비교해서 switch가 되지 않음.
@@ -268,7 +270,22 @@ class MutationTransformer(
         val switchable = type.isInt() || type.isChar() || type.isUInt() || type.isString() || type.isNullableString()
         if (!switchable) return emptyList()
         val cases = branches.filterNot(::isElseBranch).flatMap { cases(it.condition, subject) ?: return emptyList() }
-        return if (cases.all { it.arguments[1]!!.isConstant() }) cases else emptyList()
+        return if (becomesSwitch(type, cases.map { it.arguments[1]!! })) cases else emptyList()
+    }
+
+    /**
+     * 대상 타입이 [type]이고 분기 값이 [operands]인 `when`을 백엔드가 switch로 만드는지.
+     *
+     * 값은 모두 상수여야 함. 값이 하나뿐이거나 String의 해시가 둘 이하면 if가 더 작아서 switch를 만들지 않음. 다만 Java가
+     * `@NotNull`이라고 한 String은 널에서 NPE가 나게 하려고 하나여도 만듦. `BASE + 1`처럼 아직 접히지 않은 상수는 값을
+     * 몰라 switch가 된다고 봄.
+     */
+    private fun becomesSwitch(type: IrType, operands: List<IrExpression>): Boolean {
+        if (!operands.all { it.isConstant() }) return false
+        val values = operands.map { (it as? IrConst ?: return true).value }.distinct()
+        if (!type.isString() && !type.isNullableString()) return values.size > 1
+        val hashes = values.filterNotNull().map { it.hashCode() }.distinct().size
+        return hashes > 2 || (hashes > 0 && type.hasAnnotation(JvmAnnotationNames.ENHANCED_NULLABILITY_ANNOTATION))
     }
 
     /**
