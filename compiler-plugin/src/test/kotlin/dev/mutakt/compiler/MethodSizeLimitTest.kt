@@ -28,7 +28,7 @@ class MethodSizeLimitTest {
         )
 
         assertEquals(994, loader.call("count", 5))
-        // `when (x)`의 분기 비교는 변이하지 않으니 세지도 않아야 함. 세면 `pick`이 거짓 경고와 함께 변이체 둘을 잃음.
+        // switch가 되는 `when (x)`의 분기 비교는 변이하지 않으니 세지도 않아야 함. 세면 `pick`이 거짓 경고와 함께 변이체 둘을 잃음.
         // 상한을 넣기 전에도 통과하는 검사로, 세는 기준이 변이 기준과 어긋나지 않게 지킴.
         assertEquals(listOf("#0", "#1", "#2", "#3"), MutantCatalog.read(catalog).map { it.id })
         assertTrue("Source.kt:2:1: warning: mutakt: function count not mutated: 1000 comparisons" in output, "$output")

@@ -28,20 +28,32 @@ import org.jetbrains.kotlin.ir.declarations.IrProperty
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.declarations.name
 import org.jetbrains.kotlin.ir.expressions.IrBlock
+import org.jetbrains.kotlin.ir.expressions.IrBranch
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.types.getClass
+import org.jetbrains.kotlin.ir.types.isChar
+import org.jetbrains.kotlin.ir.types.isInt
+import org.jetbrains.kotlin.ir.types.isNullableString
 import org.jetbrains.kotlin.ir.types.isPrimitiveType
+import org.jetbrains.kotlin.ir.types.isString
+import org.jetbrains.kotlin.ir.types.isUInt
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.functions
+import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.implicitCastIfNeededTo
+import org.jetbrains.kotlin.ir.util.isElseBranch
+import org.jetbrains.kotlin.ir.util.isEnumClass
+import org.jetbrains.kotlin.ir.util.isTrueConst
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
@@ -54,6 +66,9 @@ import java.io.File
 /** 런타임 모듈의 Java 클래스 `dev.mutakt.runtime.MutantSwitch`. 변이 지점마다 이 클래스의 [IS_MUTANT_ACTIVE]를 부르는 코드를 넣음. */
 private val MUTANT_SWITCH = ClassId(FqName("dev.mutakt.runtime"), Name.identifier("MutantSwitch"))
 private val IS_MUTANT_ACTIVE = Name.identifier("isMutantActive")
+
+/** 컴파일러가 상수로 계산해도 된다고 표시한 표준 라이브러리 연산(`Int.plus` 등)에 붙는 애너테이션. */
+private val INTRINSIC_CONST_EVALUATION = FqName("kotlin.internal.IntrinsicConstEvaluation")
 
 /**
  * 변이를 넣을 함수의 출처. 사용자가 직접 쓴 함수·지역 함수·람다만 해당함.
@@ -102,8 +117,8 @@ class MutationTransformer(
     // 지금 방문 중인 함수·프로퍼티 초기값·`init` 블록. 람다 안이면 람다가 맨 위임. 새로 만든 식과 임시 변수의 소속으로 씀.
     private val owners = ArrayDeque<IrSymbol>()
 
-    // 컴파일러가 만든 비교. `?.`·`?:`를 풀며 넣은 널 검사와 `when (x)`의 `x == 값`임. 소스 위치는 있지만 사용자가 쓴
-    // 비교가 아니라 변이하지 않음.
+    // 컴파일러가 만든 비교. `?.`·`?:`를 풀며 넣은 널 검사와, 백엔드가 switch 등으로 바꿔 쓰는 `when (x)`의 `x == 값`임.
+    // 소스 위치는 있지만 사용자가 쓴 비교가 아니라 변이하지 않음.
     private val generatedComparisons = mutableSetOf<IrExpression>()
 
     // 변이 지점이 너무 많아 통째로 건너뛰는 프로퍼티 초기값과 `init` 블록.
@@ -220,40 +235,80 @@ class MutationTransformer(
         return super.visitBlock(expression)
     }
 
-    /** [expression]이 `?.`·`?:`·`when (x)`를 풀어 쓴 블록이면 컴파일러가 넣은 비교를 [generatedComparisons]에 넣음. */
+    /** [expression]이 `?.`·`?:`·`when (x)`를 풀어 쓴 블록이면 변이하지 않을 비교를 [generatedComparisons]에 넣음. */
     private fun markGeneratedComparisons(expression: IrBlock) {
         if (expression.origin == IrStatementOrigin.SAFE_CALL || expression.origin == IrStatementOrigin.ELVIS) {
             // 모양은 `{ val tmp = 왼쪽; when { tmp == null -> ...; else -> ... } }`임.
             (expression.statements.last() as? IrWhen)?.branches?.first()?.let { generatedComparisons += it.condition }
         }
         val subject = expression.statements.firstOrNull() as? IrVariable
-        if (expression.origin == IrStatementOrigin.WHEN && subject != null) {
+        val branches = (expression.statements.lastOrNull() as? IrWhen)?.branches
+        if (expression.origin == IrStatementOrigin.WHEN && subject != null && branches != null) {
             // 모양은 `{ val subject = x; when { subject == 1 -> ...; else -> ... } }`임. 분기가 없으면 `when`이 빠짐.
-            (expression.statements.last() as? IrWhen)?.branches?.forEach { markSubjectEquality(it.condition, subject) }
+            generatedComparisons += rewrittenComparisons(branches, subject)
         }
     }
 
     /**
-     * `when (x)` 분기 조건 [condition]에서 컴파일러가 만든 `subject == 값`을 [generatedComparisons]에 넣음.
+     * `when (x)`의 `x == 값` 중 JVM 백엔드가 다른 코드로 바꿔 쓰는 것. 백엔드의 규칙(SwitchGenerator)을 따름.
      *
-     * 이 비교를 변이하면 JVM 백엔드가 `when`을 switch가 아닌 if 사슬로 만듦. 변이체를 켜지 않아도 느려지고 메서드가
-     * JIT 컴파일 한도를 넘기도 함. 널이 든 enum 대상이 NPE 대신 `else`로 가는 등 평소 빌드와 동작도 달라짐.
+     * Int·Char·UInt·String 대상은 분기가 모두 상수와의 비교면 switch가 됨. 이 비교를 변이하면 백엔드가 if 사슬을 만들어
+     * 변이체를 켜지 않아도 느려지고 메서드가 JIT 컴파일 한도를 넘기도 함. switch는 대상의 `hashCode()`·`intValue()`를
+     * 바로 불러 런타임에 널이 든 대상이 NPE를 내는데, if 사슬은 `else`로 감. enum 대상은 [enumComparisons]임.
      *
-     * `1, 2 ->`는 `||`로, guard가 붙은 `1 if ok ->`는 `&&`로 이어져 있음. guard `ok`와 `else if ok ->`의 `ok`는
-     * 사용자가 쓴 조건이라 고르지 않음. 다만 `when (val y = x)`의 `else if y == 1 ->`은 컴파일러가 만든 비교와 모양이
-     * 같아 함께 빠짐.
+     * 그 밖의 `when`(Long·Double 대상, 변수와의 비교, `is`·`in`·guard가 섞인 분기)은 평소 빌드도 if 사슬이라 모두 변이함.
+     * Short·Byte 대상은 `x.toInt() == 값`으로 비교해서 switch가 되지 않음.
      */
-    private fun markSubjectEquality(condition: IrExpression, subject: IrVariable) {
-        when {
-            condition is IrWhen && condition.origin == IrStatementOrigin.OROR -> condition.branches.forEach {
-                markSubjectEquality(it.condition, subject)
-                markSubjectEquality(it.result, subject)
-            }
-            condition is IrWhen && condition.origin == IrStatementOrigin.ANDAND ->
-                markSubjectEquality(condition.branches.first().condition, subject)
-            condition is IrCall && condition.origin == IrStatementOrigin.EQEQ &&
-                (condition.arguments[0] as? IrGetValue)?.symbol == subject.symbol -> generatedComparisons += condition
-        }
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun rewrittenComparisons(branches: List<IrBranch>, subject: IrVariable): List<IrCall> {
+        val type = subject.type
+        if (type.getClass()?.isEnumClass == true) return enumComparisons(branches, subject)
+        val switchable = type.isInt() || type.isChar() || type.isUInt() || type.isString() || type.isNullableString()
+        if (!switchable) return emptyList()
+        val cases = branches.filterNot(::isElseBranch).flatMap { cases(it.condition, subject) ?: return emptyList() }
+        return if (cases.all { it.arguments[1]!!.isConstant() }) cases else emptyList()
+    }
+
+    /**
+     * enum 대상 `when`의 `x == 값`. 백엔드는 분기 앞에서 `x.ordinal()`을 읽고 이 비교를 그 값과의 비교로 바꿈. 널이 든
+     * 대상은 거기서 NPE를 내는데, 변이하면 이 읽기가 빠져 `else`로 감.
+     */
+    private fun enumComparisons(branches: List<IrBranch>, subject: IrVariable): List<IrCall> =
+        branches.flatMap { cases(it.condition.withoutGuard(), subject).orEmpty() }
+
+    /** guard가 붙은 분기 조건 `E.A if ok`는 `when { E.A -> ok; else -> false }`라서 그 왼쪽 조건. 아니면 그대로. */
+    private fun IrExpression.withoutGuard() =
+        if (this is IrWhen && origin == IrStatementOrigin.ANDAND) branches[0].condition else this
+
+    /**
+     * 분기 조건 [condition]이 `x == 값`이거나 그것을 `||`로 이은 `1, 2 ->`이면 그 비교들. 다른 모양이면 null.
+     *
+     * `when (val y = x)`의 `else if y == 1 ->`도 모양이 같아 함께 들어감. 백엔드도 이것을 switch의 한 갈래로 씀.
+     */
+    private fun cases(condition: IrExpression, subject: IrVariable): List<IrCall>? = when {
+        // `a || b`는 `when { a -> true; else -> b }`임.
+        condition is IrWhen && condition.origin == IrStatementOrigin.OROR ->
+            condition.branches.flatMap { listOf(it.condition, it.result) }.filterNot { it.isTrueConst() }
+                .flatMap { cases(it, subject) ?: return null }
+        condition is IrCall && condition.origin == IrStatementOrigin.EQEQ && condition.arguments[0].reads(subject) ->
+            listOf(condition)
+        else -> null
+    }
+
+    /** 이 식이 [variable]을 그대로 읽는지. */
+    private fun IrExpression?.reads(variable: IrVariable) = (this as? IrGetValue)?.symbol == variable.symbol
+
+    /**
+     * 백엔드가 상수로 접는 식인지. 리터럴과 `const val`은 이미 상수임. `BASE + 1`·`"a" + KS`처럼 상수에
+     * `@IntrinsicConstEvaluation`이 붙은 연산을 쓴 식은 변이가 끝난 뒤 백엔드가 접음.
+     */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun IrExpression.isConstant(): Boolean = when (this) {
+        is IrConst -> true
+        is IrStringConcatenation -> arguments.all { it.isConstant() }
+        is IrCall -> symbol.owner.hasAnnotation(INTRINSIC_CONST_EVALUATION) &&
+            arguments.all { it?.isConstant() == true }
+        else -> false
     }
 
     @OptIn(UnsafeDuringIrConstructionAPI::class)

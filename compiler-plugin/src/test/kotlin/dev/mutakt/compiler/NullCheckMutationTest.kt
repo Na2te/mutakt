@@ -55,8 +55,8 @@ class NullCheckMutationTest {
         )
 
         val mutants = MutantCatalog.read(catalog)
-        // 5·6행 `when (x)`의 `x == 1`·`x == null`은 컴파일러가 만든 비교라 변이체가 없음.
-        assertEquals(mapOf(1 to 1, 2 to 1, 3 to 1, 4 to 2), mutants.groupingBy { it.line }.eachCount())
+        // 5행 `when (x)`의 `x == 1`은 switch가 될 수 있는 비교라 변이체가 없음. 6행 `Int?` 대상은 switch가 안 되어 변이함.
+        assertEquals(mapOf(1 to 1, 2 to 1, 3 to 1, 4 to 2, 6 to 1), mutants.groupingBy { it.line }.eachCount())
 
         // 사용자가 쓴 `== 1`만 뒤집힘. 널 검사는 그대로라 `null`을 넣어도 NPE가 나지 않음.
         activeMutant = mutants.single { it.line == 3 }.id
