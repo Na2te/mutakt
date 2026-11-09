@@ -37,16 +37,20 @@
 
 2. **테스트 반복** (`gradle-plugin` → `runner`)
    `mutate` 태스크가 별도 JVM에서 러너를 띄움. 러너는
-   - 변이체 없이 한 번 돌려(기준 실행) 테스트가 통과하는지와 걸린 시간을 확인하고(`test` 태스크의 `timeout`은 이 실행에만 씀)
-   - 변이체마다 테스트 JVM을 새로 띄워(`-Dmutakt.mutant=<번호>`, 환경 변수 `MUTAKT_MUTANT`) 같은 테스트를 돌리고 판정을 `build/tmp/mutate/report.tsv`에 한 줄씩 적음. 판정마다 진행 줄을 찍음
+   - 변이체 없이 한 번 돌려(기준 실행) 테스트가 통과하는지와 걸린 시간을 확인하고(`test` 태스크의 `timeout` × `maxParallelForks`를 이 실행에만 씀. `test`에 `filter`가 있으면 그 필터가 빼던 테스트도 돌아서 제한 없음)
+   - 변이체마다 테스트 JVM을 새로 띄워(`-Dmutakt.mutant=<번호>`, 환경 변수 `MUTAKT_MUTANT`) 같은 테스트를 돌리고 판정을 `build/tmp/mutate/report.tsv`에 한 줄씩 적음. 판정마다 진행 줄을 찍고, 실행 하나가 1분을 넘기면 1분마다 그 실행과 시간 제한을 찍음(출력 없는 작업을 끊는 CI 대비)
    - 테스트 JVM은 `test` 태스크의 JDK·JVM 인자·시스템 프로퍼티·환경 변수·작업 폴더를 그대로 씀(JaCoCo 에이전트만 뺌). 힙 크기가 없으면 Gradle처럼 512MB임(`forkEvery`·`maxParallelForks`로 클래스를 나눠 돌리는 `test`면 JVM 기본값). `forkEvery`·`doFirst`·`doLast`는 따르지 않음. `test`가 꺼져 있으면 모듈을 건너뜀
+   - 환경 변수는 구성 단계에 `test`에서 넣거나 바꾼 것과 뺀 것만 정함. 나머지는 실행할 때 `environmentVariablesPrefixedBy("")`로 Gradle 프로세스에서 읽음. ValueSource라 구성 캐시를 다시 써도 이번 빌드의 값임. 이 환경의 해시가 `mutate`의 입력이고, 셸이 폴더·세션·명령마다 바꾸는 변수(`PWD`·`SHLVL`·`=C:` 등)는 뺌
+   - 테스트 클래스는 `test`의 include·exclude를 적용한 파일에서 `test`와 같은 순서로 고름. 안쪽 클래스(`@Nested`)와 JUnit 4 `Enclosed` 안 클래스는 Gradle처럼 바깥 클래스를 통해서만 돌림(`useTestNG()`면 따로 돌림)
    - 시간 제한(기준 실행 시간 × 3 × 병렬 수 + 5초)을 넘긴 변이체는 두 배의 제한으로 한 번 더 돌림
    - 끝까지 돌지 못한 실행(시간 초과·결과 없이 끝남) 뒤에는 변이체 없이 한 번 더 돌려 남은 상태가 테스트를 깨뜨리지 않는지 봄. 테스트가 실패하면 다시 돌려 또 실패할 때 멈춤. 통과하면 경고하고 이어 감(flaky 테스트 한 번으로 멈추지 않게). 시간을 넘기면 다시 돌리지 않고 멈춤
    - 실행이 끝날 때마다 테스트 JVM이 읽는 클래스 파일과 빌드 루트 안의 jar가 그대로인지 봄. 바뀌었으면 그 파일을 밝히고 멈춤
 
 3. **요약** (`gradle-plugin`)
    다 판정하면 `mutate`가 작업 파일을 `build/mutakt/report.tsv`로 옮김. 뒤이어 `mutateSummary`가 결과 파일을 읽어
-   점수와 놓친·시간 초과 변이체의 위치(`경로:줄:열`)를 출력함. `mutate`가 UP-TO-DATE여도 돌고, 실패하면 돌지 않음.
+   점수와 놓친·시간 초과 변이체의 위치(`경로:줄:열`)를, 판정하지 못했으면 그 까닭(`not-judged.txt`)을 출력함.
+   `mutate`가 UP-TO-DATE여도 돌고, 실패하거나 `enabled`·`onlyIf`로 건너뛰면 돌지 않음. 이번 빌드에서 돌았거나
+   UP-TO-DATE로 확인된 `mutate`의 결과 파일을 빌드 서비스 `CurrentReports`가 기억해 가름.
 
 프로세스는 아래처럼 이어짐. 윗단이 사라지면(취소·강제 종료) 아랫단이 알아채고 자기 아래를 모두 끝낸 뒤 스스로 끝남.
 
@@ -63,10 +67,10 @@ Gradle 데몬 → 러너 JVM(Main.kt) → 테스트 JVM(TestRunMain.kt, 실행�
 | 백엔드가 바꿔 쓰는 `when (x)`의 분기 비교는 변이하지 않음 | 상수만 비교하는 `when`은 값이 둘 이상(String은 셋 이상)이면 switch가 되고, enum 항목 비교는 `ordinal()` 비교가 됨. 변이하면 백엔드가 바꾸지 못해 변이체를 켜지 않아도 느려지고, 널이 든 대상이 NPE 대신 `else`로 가는 등 동작도 달라짐. 평소에도 if 사슬인 비교(Long 대상, 변수와의 비교)는 변이함 |
 | 다른 IR 플러그인보다 먼저 돎 | serialization은 `init` 블록·기본값을, power-assert는 `\|\|`의 오른쪽을 복사함. 이들이 먼저 돌면 복사본에 변이가 빠지거나 두 벌 생김. `-Xcompiler-plugin-order`로 정함. 대신 변이 빌드의 power-assert 메시지에는 피연산자 값이 없음 |
 | 비교가 500개 넘는 메서드는 변이하지 않음 | JVM 메서드는 64KB까지임. 변이 지점 하나가 많게는 70바이트쯤 늘려서 넘으면 `Method too large`로 깨짐. `-Werror`에도 깨지지 않게 FIXED_WARNING으로 알림 |
-| 테스트 JVM에 `-XX:-DontCompileHugeMethods` | 변이를 넣은 메서드는 HotSpot이 JIT 컴파일하지 않는 8000바이트를 넘기 쉬움. 인터프리터로만 돌면 열 배 넘게 느려져 시간 제한이 있는 테스트의 결과가 바뀜 |
+| 변이 빌드의 `Test` 태스크에 `-XX:-DontCompileHugeMethods` | 변이를 넣은 메서드는 HotSpot이 JIT 컴파일하지 않는 8000바이트를 넘기 쉬움. 인터프리터로만 돌면 열 배 넘게 느려져 시간 제한이 있는 테스트의 결과가 바뀜. `mutate`의 테스트 JVM은 `test`의 JVM 인자로 받음. `mutate`에만 주면 `MUTAKT_MUTANT`로 돌린 `test`의 판정이 `mutate`와 달라짐 |
 | 테스트 실행마다 새 JVM | 한 번 계산된 `lazy`·static 값, JDBC 드라이버 등록처럼 JVM에 남는 상태가 다음 실행에 이어지면 판정이 틀림. 클래스로더만 새로 만드는 방식은 JVM을 나눠 쓰다 `kotlin-reflect`·JDBC를 깨뜨렸음. 끝나지 않는 변이체는 그 JVM만 끝내면 됨. 대신 실행마다 JVM을 띄우는 시간(약 1초)이 듦 |
 | 끝까지 돌지 못한 실행 뒤 변이체 없이 한 번 더 | 강제로 끝난 JVM은 `@AfterEach`·`finally`·shutdown hook이 돌지 못해 파일·DB에 상태를 남길 수 있음. 그 상태로 다음 변이체가 잘못 잡히면 점수가 말없이 오름 |
-| 실행마다 새 `java.io.tmpdir`을 `test` 태스크의 임시 디렉터리에 | 프로젝트 안(`build/tmp`)에 두면 경로가 길어져 유닉스 도메인 소켓의 경로 한도(100자 남짓)를 넘고, Git처럼 위로 올라가며 찾는 도구가 사용자 프로젝트를 찾음. 이름도 4자로 짧게 둠 |
+| 실행마다 새 `java.io.tmpdir`을 `test` 태스크의 임시 디렉터리에 | 프로젝트 안(`build/tmp`)에 두면 경로가 길어져 유닉스 도메인 소켓의 경로 한도(100자 남짓)를 넘고, Git처럼 위로 올라가며 찾는 도구가 사용자 프로젝트를 찾음. 이름도 4자로 짧게 둠. 그 경로에 코드 페이지로 쓸 수 없는 글자가 있으면 명령줄에서 `?`로 깨져서 `build/tmp/mutate`에 둠 |
 | 시간 초과면 두 배 제한으로 한 번 더 | 백신 등으로 잠깐 느려진 실행을 시간 초과로 잡으면 점수가 부풀음. 정말 끝나지 않는 변이체는 그만큼 늦게 판정됨 |
 | 테스트 JVM 병렬 실행은 기본으로 끔 | `mutakt { maxParallelForks = N }`으로 켬. JVM마다 테스트 전체를 돌려서 같은 테스트가 자기 자신과 동시에 돎. 고정 파일·포트·DB를 쓰는 테스트는 서로 부딪쳐 판정을 틀리게 함(Gradle `test`의 같은 이름 옵션은 테스트 클래스를 나눠 돌려 겹치지 않음). 위험 표와 판단 방법은 README의 Parallel runs 절 |
 | `mutate`는 빌드 안에서 한 번에 하나씩 | 러너가 테스트 JVM 번호를 모듈마다 1부터 매김. `--parallel`이나 구성 캐시로 모듈끼리 겹치면 포트·파일이 부딪침. `maxParallelUsages = 1`인 빌드 서비스(`MutateLock`)로 막음. `includeBuild`로 묶인 빌드끼리나 같은 실행의 `test`와는 못 막음 |
@@ -96,7 +100,8 @@ Kotlin Gradle 플러그인이 찾는 본체 `MutaktKotlinSupportPlugin`을 적�
 |---|---|---|
 | `build/mutakt/catalog/mutants.tsv` | 컴파일러 플러그인 → 러너 | 머리글 + `id 연산자 파일 줄 열`. 이 디렉터리는 모든 빌드에서 `compileKotlin`의 출력이라 평소 빌드가 비우고, 빌드 캐시가 클래스와 함께 되살림 |
 | `build/mutakt/report.tsv` | 러너 → `mutateSummary` 태스크 | `id 연산자 파일 줄 판정 열`, 머리글 없음. 판정마다 한 줄씩 `build/tmp/mutate/report.tsv`에 덧붙이고 다 판정하면 이 자리로 옮김 |
-| `build/tmp/mutate/` | `mutate`·러너 | 작업 디렉터리. 테스트 클래스 목록, 인자 파일(`java-N.args`), 기준 실행 로그(`baseline.log`, UTF-8), 실행마다 만드는 `run-*/` |
+| `build/mutakt/not-judged.txt` | `mutate` → `mutateSummary` 태스크 | 변이체를 판정하지 못한 까닭 한 문장(테스트 클래스 없음, `test` 꺼짐). 그럴 때만 있음 |
+| `build/tmp/mutate/` | `mutate`·러너 | 작업 디렉터리. 테스트 클래스 목록, 인자 파일(`java-N.args`), 기준 실행 로그(`baseline.log`. 표준 출력·오류는 UTF-8, 기본 인코딩으로 쓴 줄은 `test`의 `file.encoding`), 실행마다 만드는 `run-*/`(그 실행의 `java.io.tmpdir` 경로를 적어 둠) |
 
 두 tsv의 열은 컴파일러 플러그인·러너·Gradle 플러그인이 각자 읽고 씀. 열을 바꾸면 모두 함께 바꿈.
 
