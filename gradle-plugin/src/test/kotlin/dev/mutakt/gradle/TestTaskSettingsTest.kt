@@ -168,16 +168,21 @@ class TestTaskSettingsTest {
     @Test
     fun `test classes excluded by pattern stay out, and nested tests still run`(@TempDir dir: File) {
         val sample = SampleProject(dir)
-        File(dir, "build.gradle.kts").appendText("\ntasks.test { exclude(\"**/*IT*\") }\n")
+        // 패턴은 `AgeIT$Edge.class`에 맞지 않음. `test`는 @Nested 클래스를 바깥 클래스를 통해서만 돌려 함께 빠짐.
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { exclude(\"**/*IT.class\") }\n")
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
             "src/test/kotlin/AgeIT.kt",
             """
             import org.junit.jupiter.api.Assertions.fail
+            import org.junit.jupiter.api.Nested
             import org.junit.jupiter.api.Test
 
             class AgeIT {
                 @Test fun excluded() { fail<Unit>("excluded by the test task") }
+                @Nested inner class Edge {
+                    @Test fun excluded() { fail<Unit>("excluded by the test task") }
+                }
             }
             """,
         )
@@ -199,6 +204,104 @@ class TestTaskSettingsTest {
         sample.gradle("mutate", "-Pmutakt=true").build()
 
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
+    fun `JUnit 4 classes inside an Enclosed class excluded by pattern stay out`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // `test`는 Enclosed 안의 클래스를 바깥 클래스의 러너를 통해서만 돌림. 패턴에 맞지 않는 `AgeIT$Edge`도 함께 빠짐.
+        File(dir, "build.gradle.kts").appendText(
+            """
+
+            dependencies {
+                testImplementation("junit:junit:4.13.2")
+                testRuntimeOnly("org.junit.vintage:junit-vintage-engine")
+            }
+            tasks.test { exclude("**/*IT.class") }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeIT.kt",
+            """
+            import org.junit.Assert.fail
+            import org.junit.Test
+            import org.junit.experimental.runners.Enclosed
+            import org.junit.runner.RunWith
+
+            @RunWith(Enclosed::class)
+            class AgeIT {
+                class Edge {
+                    @Test fun excluded() { fail("excluded by the test task") }
+                }
+            }
+            """,
+        )
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
+    fun `TestNG inner classes of a class excluded by pattern still run`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // `useTestNG()`의 `test`는 안쪽 클래스도 따로 골라 돌림. 패턴에 맞지 않는 `AgeIT$Boundary`는 바깥 클래스가 빠져도 돎.
+        File(dir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                kotlin("jvm")
+                id("io.github.na2te.mutakt")
+            }
+            dependencies {
+                testImplementation("org.testng:testng:7.10.2")
+                testRuntimeOnly("org.junit.support:testng-engine:1.0.6")
+            }
+            tasks.test {
+                useTestNG()
+                exclude("**/*IT.class")
+            }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeIT.kt",
+            """
+            import org.testng.annotations.Test
+
+            class AgeIT {
+                @Test fun excluded() = check(false) { "excluded by the test task" }
+                inner class Boundary {
+                    @Test fun eighteen() = check(isAdult(18))
+                }
+            }
+            """,
+        )
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.testng.annotations.Test
+
+            class AgeTest {
+                @Test fun adult() = check(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "KILLED"), statuses(dir))
     }
 
     @Test

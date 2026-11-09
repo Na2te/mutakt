@@ -138,7 +138,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Internal
     abstract val testMaxParallelForks: Property<Int>
 
-    /** `test` 태스크의 JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮긴 것. */
+    /** `test` 태스크의 JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮긴 것. `useTestNG()`이면 그 사실만 담음. */
     @get:Input
     abstract val testFilterArgs: ListProperty<String>
 
@@ -268,7 +268,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     }
 
     /**
-     * 돌릴 테스트 클래스의 이름. 익명 클래스와 `module-info`는 `test` 태스크의 테스트 스캐너처럼 뺌.
+     * 돌릴 테스트 클래스의 이름. 익명 클래스와 `module-info`는 `test` 태스크의 테스트 스캐너처럼 뺌. `@Nested` 클래스처럼
+     * 바깥 클래스를 통해서만 도는 클래스는 테스트 JVM이 클래스를 읽어 뺌(러너의 `TestRunMain`). 조건은 Gradle이 JUnit
+     * Platform과 JUnit 4로 돌릴 때와 같음. `useTestNG()`의 `test`는 안쪽 클래스도 따로 돌려 빼지 않음.
      *
      * 순서도 그 스캐너와 같음. 디렉터리마다 파일을 하위 디렉터리보다 먼저 이름 순으로 훑어, 순서에 기대는 테스트도
      * `test`에서처럼 돎.

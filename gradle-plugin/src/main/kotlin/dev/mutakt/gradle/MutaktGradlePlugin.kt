@@ -14,6 +14,7 @@ import org.gradle.api.services.BuildServiceParameters
 import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
+import org.gradle.api.tasks.testing.testng.TestNGOptions
 import org.gradle.util.GradleVersion
 import org.jetbrains.kotlin.gradle.plugin.KotlinBasePlugin
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
@@ -85,8 +86,10 @@ internal fun Project.catalogFile() = catalogDir().map { it.file("mutants.tsv") }
 private val JUNIT_LAUNCHER_JAR = Regex("""junit-platform-launcher-(.+)\.jar""")
 private val JUNIT_ENGINE_JAR = Regex("""junit-platform-engine-(.+)\.jar""")
 
-/** JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮김. */
+/** JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮김. `useTestNG()`이면 그 사실만 넘김. */
 private fun Test.platformFilterArgs(): List<String> {
+    // Gradle은 TestNG로 돌릴 때만 안쪽 클래스도 따로 골라 돌림. 테스트 JVM이 이 값을 보고 `test`처럼 고름.
+    if (options is TestNGOptions) return listOf("--test-framework", "testng")
     val platform = options as? JUnitPlatformOptions ?: return emptyList()
     return listOf(
         "--include-tags" to platform.includeTags,
