@@ -1,6 +1,7 @@
 package dev.mutakt.runner
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
 import org.junit.jupiter.api.io.TempDir
@@ -71,7 +72,11 @@ class MainTest {
             it.position(Runtime.getRuntime().maxMemory()).write(ByteBuffer.wrap("\nAgeTest > adult() FAILED\n".toByteArray()))
         }
 
-        assertEquals(listOf("AgeTest > adult() FAILED"), logTail(log, 40))
+        val tail = logTail(log, 40)
+
+        // 힙보다 긴 줄도 버리지 않고 앞부분만 보여 줌.
+        assertEquals("AgeTest > adult() FAILED", tail.last())
+        assertTrue(tail.size == 2 && tail.first().length < 10_000 && tail.first().endsWith("... (line cut)"), "${tail.size}")
     }
 
     @Test
@@ -83,7 +88,32 @@ class MainTest {
             log.writeText((1..lines).joinToString("\r\n", postfix = "\r\n") { "줄 $it" })
             assertEquals((1..lines).map { "줄 $it" }.takeLast(40), logTail(log, 40))
         }
+        // 빈 줄이 있거나 줄바꿈으로 끝나지 않은 로그와 빈 로그도 `readLines`처럼 나눔.
+        val other = File(dir, "other.log").apply { writeText("\n첫 줄\n\n마지막 줄") }
+        assertEquals(listOf("", "첫 줄", "", "마지막 줄"), logTail(other, 40))
+        assertEquals(emptyList<String>(), logTail(other.apply { writeText("") }, 40))
         assertEquals(emptyList<String>(), logTail(File(dir, "missing.log"), 40))
+    }
+
+    @Test
+    fun `a line too long to show is cut, and the failing test's name before it still shows`(@TempDir dir: File) {
+        // 큰 JSON을 비교하는 테스트처럼 실패 메시지가 1 MiB를 넘는 한 줄임. 한글은 UTF-8로 3바이트라 자르는 자리에서
+        // 글자가 반으로 갈릴 수 있음.
+        val message = "    => AssertionFailedError: expected: <${"가".repeat(200_000)}> but was: <${"나".repeat(200_000)}>"
+        val log = File(dir, "baseline.log")
+        log.writeText(
+            listOf("Failures (1):", "  JUnit Jupiter:AgeTest:adult()", message, "       AgeTest.adult(AgeTest.kt:14)")
+                .joinToString("\r\n", postfix = "\r\n"),
+        )
+
+        val tail = logTail(log, 40)
+
+        assertEquals(listOf("Failures (1):", "  JUnit Jupiter:AgeTest:adult()"), tail.take(2))
+        assertEquals("       AgeTest.adult(AgeTest.kt:14)", tail.last())
+        // 반쪽 글자는 깨진 글자(�)로 남기지 않고 뺌.
+        val cut = tail[2]
+        assertTrue(cut.startsWith("    => AssertionFailedError: expected: <가가") && cut.length < 10_000, cut.take(100))
+        assertTrue(cut.endsWith("가... (line cut)"), cut.takeLast(100))
     }
 
     private fun runnerArgs(dir: File, marker: File): List<String> {

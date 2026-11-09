@@ -5,7 +5,10 @@ import java.io.FileDescriptor
 import java.io.FileOutputStream
 import java.io.PrintStream
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import kotlin.system.exitProcess
 
 /**
@@ -81,22 +84,60 @@ private const val FAILURE_LINES_SHOWN = 40
 /**
  * UTF-8 [log]의 마지막 [count]줄. 파일이 없으면 빈 목록임.
  *
- * 로그 크기에는 제한이 없어서 끝의 [TAIL_BYTES]만 읽음. 전부 읽으면 큰 로그에서 메모리가 모자람. 그러면 실패한
- * 테스트도 로그 경로도 보여 주지 못함.
+ * 로그 크기에는 제한이 없어서 끝에서부터 줄바꿈을 찾고 줄마다 앞의 [LINE_BYTES]만 읽음. 전부 읽으면 큰 로그에서
+ * 메모리가 모자람. 더 긴 줄은 잘랐다고 덧붙임. 긴 줄을 버리면 그 앞의 실패한 테스트 이름·메시지도 보이지 않음. 줄
+ * 전체는 뒤이어 경로를 알리는 로그 파일에 있음.
  */
 internal fun logTail(log: File, count: Int): List<String> {
     if (!log.exists()) return emptyList()
     RandomAccessFile(log, "r").use { file ->
         val length = file.length()
-        val start = maxOf(0L, length - TAIL_BYTES)
-        val bytes = ByteArray((length - start).toInt())
-        file.seek(start)
-        file.readFully(bytes)
-        val lines = bytes.inputStream().reader(Charsets.UTF_8).readLines()
-        // 앞을 건너뛰었으면 중간부터 읽었을 수 있는 첫 줄을 버림.
-        return (if (start > 0) lines.drop(1) else lines).takeLast(count)
+        if (length == 0L) return emptyList()
+        // 파일 끝의 줄바꿈은 마지막 줄을 끝낼 뿐 그 뒤에 빈 줄을 만들지 않음.
+        file.seek(length - 1)
+        val end = if (file.read() == '\n'.code) length - 1 else length
+        // 줄의 시작 위치를 끝에서부터 모음. 긴 줄도 그 시작까지 훑기만 하고 담지 않아 메모리를 더 쓰지 않음.
+        val starts = ArrayDeque<Long>()
+        val chunk = ByteArray(64 * 1024)
+        var position = end
+        while (position > 0 && starts.size < count) {
+            val size = minOf(chunk.size.toLong(), position).toInt()
+            position -= size
+            file.seek(position)
+            file.readFully(chunk, 0, size)
+            for (i in size - 1 downTo 0) {
+                if (chunk[i] == '\n'.code.toByte() && starts.size < count) starts.addFirst(position + i + 1)
+            }
+        }
+        // 줄바꿈이 모자라면 파일의 첫 줄부터임.
+        if (starts.size < count) starts.addFirst(0)
+        // 줄은 다음 줄 바로 앞의 줄바꿈에서 끝남.
+        val ends = starts.drop(1).map { it - 1 } + end
+        return starts.zip(ends) { start, lineEnd -> lineHead(file, start, lineEnd) }
     }
 }
 
-/** [logTail]이 읽는 로그 끝의 크기. 긴 줄이 섞여도 보여 줄 줄이 대개 다 들어감. */
-private const val TAIL_BYTES = 1024L * 1024
+/** [file]의 [start]부터 [end] 앞까지인 줄. 앞의 [LINE_BYTES]만 읽고, 더 길면 잘랐다고 덧붙임. */
+private fun lineHead(file: RandomAccessFile, start: Long, end: Long): String {
+    val bytes = ByteArray(minOf(end - start, LINE_BYTES).toInt())
+    file.seek(start)
+    file.readFully(bytes)
+    // Windows의 테스트 JVM은 줄을 CRLF로 끝냄.
+    if (bytes.size.toLong() == end - start) return decodeLine(bytes, complete = true).removeSuffix("\r")
+    return decodeLine(bytes, complete = false) + "... (line cut)"
+}
+
+/**
+ * UTF-8 로그 한 줄의 [bytes]를 읽은 글자. 줄의 앞부분만이면([complete]가 거짓) 자른 자리에서 반만 들어온 끝 글자는
+ * 뺌. 깨진 글자(�)로 남기지 않음.
+ */
+private fun decodeLine(bytes: ByteArray, complete: Boolean): String {
+    val chars = CharBuffer.allocate(bytes.size)
+    Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPLACE)
+        .decode(ByteBuffer.wrap(bytes), chars, complete)
+    return chars.flip().toString()
+}
+
+/** [logTail]이 줄마다 읽는 앞부분의 크기. 실패한 테스트의 예외와 메시지 앞부분이 들어감. 나머지는 로그 파일에 있음. */
+private const val LINE_BYTES = 8L * 1024
