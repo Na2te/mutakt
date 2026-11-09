@@ -368,7 +368,33 @@ class TestTaskSettingsTest {
 
         val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
 
-        assertTrue("did not finish within the timeout of the test task (5s)" in output && "baseline.log" in output, output)
+        assertTrue("did not finish within 5s" in output && "baseline.log" in output, output)
+    }
+
+    @Test
+    fun `the run without mutants may take the timeout of the test task times its maxParallelForks`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // `test`는 두 클래스를 JVM 둘에서 함께 돌려 3초 남짓에 끝냄. 기준 실행은 JVM 하나에서 차례로 돌려 6초 넘게 걸림.
+        val buildFile = File(dir, "build.gradle.kts")
+        buildFile.writeText(
+            "import java.time.Duration\n" + buildFile.readText() + "\n" +
+                "tasks.test { maxParallelForks = 2; timeout.set(Duration.ofSeconds(5)) }\n",
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/SlowTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AdultTest { @Test fun adult() { Thread.sleep(3_000); assertTrue(isAdult(30)) } }
+            class ChildTest { @Test fun child() { Thread.sleep(3_000); assertTrue(!isAdult(10)) } }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
     }
 
     @Test

@@ -200,13 +200,32 @@ class MutationRunnerTest {
         }
 
         val error = assertThrows<IllegalStateException> {
-            MutationRunner(runTests, baselineTimeoutMillis = 20_000).run(mutants, report)
+            MutationRunner(runTests, testTimeoutMillis = 20_000).run(mutants, report)
         }
 
         // 기준 실행에 받은 시간 제한을 그대로 주고 변이체는 하나도 돌리지 않음.
         assertEquals(listOf<Long?>(20_000), limits)
-        assertTrue("did not finish within the timeout of the test task (20s)" in error.message!!, error.message)
+        assertTrue("did not finish within 20s" in error.message!!, error.message)
+        assertTrue("The limit is the timeout of the test task (20s)" in error.message!!, error.message)
         assertFalse(report.exists())
+    }
+
+    @Test
+    fun `the run without mutants gets the timeout of the test task times its maxParallelForks`(@TempDir dir: File) {
+        val limits = mutableListOf<Long?>()
+        val runTests = { mutant: String, timeoutMillis: Long? ->
+            limits += timeoutMillis
+            if (mutant == NO_MUTANT) RunResult.TimedOut else passing
+        }
+        val runner = MutationRunner(runTests, testTimeoutMillis = 16_000, testMaxParallelForks = 2)
+
+        val error = assertThrows<IllegalStateException> { runner.run(mutants, File(dir, "report.tsv")) }
+
+        // `test`가 JVM 둘에 나눠 돌리던 클래스를 JVM 하나에서 차례로 돌려 두 배를 줌. 메시지는 그 값을 얻은 방법도 알림.
+        assertEquals(listOf<Long?>(32_000), limits)
+        val message = error.message!!
+        assertTrue("did not finish within 32s" in message, message)
+        assertTrue("the timeout of the test task (16s) times its maxParallelForks (2)" in message, message)
     }
 
     @Test

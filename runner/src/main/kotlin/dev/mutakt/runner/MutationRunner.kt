@@ -20,8 +20,10 @@ import kotlin.time.Duration.Companion.milliseconds
  *   2 이상의 [maxParallelForks]이면 여러 스레드에서 동시에 불림.
  * @param timeoutFloorMillis 시간 제한에 늘 더하는 여유. 기준 실행이 아주 짧을 때 제한이 너무 빡빡해지지 않게 함.
  * @param maxParallelForks 동시에 돌릴 변이체 실행 수. 기준 실행은 늘 혼자 돎.
- * @param baselineTimeoutMillis 기준 실행의 시간 제한(밀리초). `mutate`가 `test` 태스크의 값을 넘겨서 `test`에서 시간
- *   초과로 끝나는 테스트를 여기서도 끝없이 기다리지 않음. `null`이면 `test`처럼 제한이 없음.
+ * @param testTimeoutMillis `test` 태스크의 시간 제한(밀리초). 기준 실행에는 [testMaxParallelForks]를 곱해 둠. `test`에서
+ *   시간 초과로 끝나는 테스트를 여기서도 끝없이 기다리지 않음. `null`이면 `test`처럼 제한이 없음.
+ * @param testMaxParallelForks `test` 태스크의 `maxParallelForks`. `test`가 이만큼의 JVM에 나눠 함께 돌리던 클래스를 기준
+ *   실행은 JVM 하나에서 차례로 돌려 그만큼 오래 걸릴 수 있음.
  * @param progress 판정을 결과 파일에 하나 적을 때마다 지금까지 적은 수와 전체 수를 받음. 목록 순서대로 적어서 수는
  *   1부터 하나씩 커짐. [run]을 부른 스레드에서만 불림.
  */
@@ -29,7 +31,8 @@ class MutationRunner(
     private val runTests: (mutant: String, timeoutMillis: Long?) -> RunResult,
     private val timeoutFloorMillis: Long = 5_000,
     private val maxParallelForks: Int = 1,
-    private val baselineTimeoutMillis: Long? = null,
+    private val testTimeoutMillis: Long? = null,
+    private val testMaxParallelForks: Int = 1,
     private val progress: (judged: Int, total: Int) -> Unit = { _, _ -> },
 ) {
     init {
@@ -42,6 +45,7 @@ class MutationRunner(
         // 변이체 없이 한 번 돌려 통과하는지 보고, 걸린 시간으로 시간 제한을 정함.
         // 여기서 실패하는 테스트는 모든 변이체를 잡은 것처럼 보이게 만들어 결과가 무의미해짐. 성공한 테스트가 없으면
         // (전부 건너뜀·@Disabled·중단) 어떤 변이체도 잡을 수 없어 모두 살아남은 것처럼 보임.
+        val baselineTimeoutMillis = testTimeoutMillis?.let { it * testMaxParallelForks }
         val start = System.nanoTime()
         val baseline = runTests(NO_MUTANT, baselineTimeoutMillis)
         // JUnit은 `OutOfMemoryError`를 테스트 실패로 세지 않고 다시 던져 메모리가 모자란 JVM도 결과 없이 끝남.
@@ -51,9 +55,11 @@ class MutationRunner(
         }
         // 결과 없이 끝난 경우는 앞에서 걸러서 남은 실패는 시간 초과뿐임. 뒤의 확인이 `Finished`의 값을 읽도록 `if`로 걸러 냄.
         if (baseline !is RunResult.Finished) {
+            // 제한을 `test`의 어느 설정에서 얻었는지도 알림. 그래야 무엇을 고칠지 앎.
+            val scaled = if (testMaxParallelForks > 1) " times its maxParallelForks ($testMaxParallelForks)" else ""
             throw BaselineFailedException(
-                "mutakt: tests did not finish within the timeout of the test task (${baselineTimeoutMillis?.milliseconds}) " +
-                    "even without any mutant; a test may hang",
+                "mutakt: tests did not finish within ${baselineTimeoutMillis?.milliseconds} even without any mutant; " +
+                    "a test may hang. The limit is the timeout of the test task (${testTimeoutMillis?.milliseconds})$scaled",
             )
         }
         checkBaseline(baseline.failed == 0L) { "mutakt: tests fail without any mutant; fix them before mutation testing" }

@@ -13,9 +13,10 @@ import kotlin.system.exitProcess
  *
  * 인자는 `--catalog <목록 파일> --report <결과 파일>
  * --classpath-file <파일> --jvm-args-file <파일> --java <java 실행 파일> --work-dir <작업 디렉터리>
- * --root-dir <빌드 루트 디렉터리> [--max-parallel-forks <수>] [--baseline-timeout-millis <밀리초>]`와
- * [TEST_SELECTION_OPTIONS]임. 클래스패스 파일에는 테스트 JVM의 클래스패스를 한 줄에 하나씩, JVM 인자 파일에는 테스트
- * JVM의 인자를 NUL로 구분해 적음. 동시 실행 수는 주지 않으면 1임. 기준 실행의 시간 제한은 주지 않으면 없음.
+ * --root-dir <빌드 루트 디렉터리> [--max-parallel-forks <수>] [--test-timeout-millis <밀리초>
+ * --test-max-parallel-forks <수>]`와 [TEST_SELECTION_OPTIONS]임. 클래스패스 파일에는 테스트 JVM의 클래스패스를 한 줄에
+ * 하나씩, JVM 인자 파일에는 테스트 JVM의 인자를 NUL로 구분해 적음. 동시 실행 수는 주지 않으면 1임. `test` 태스크의 시간
+ * 제한을 주지 않으면 기준 실행에 제한이 없음.
  */
 fun main(args: Array<String>) {
     // Gradle 데몬이 러너를 끝내지 못하고 사라지면(강제 종료·충돌) 러너도 끝냄. 아니면 주인 없는 러너가 남은 변이체를
@@ -34,7 +35,6 @@ fun main(args: Array<String>) {
     System.setErr(PrintStream(FileOutputStream(FileDescriptor.err), true, Charset.defaultCharset()))
     val options = args.toList().chunked(2).associate { (name, value) -> name to value }
     val maxParallelForks = options["--max-parallel-forks"]?.toInt() ?: 1
-    val baselineTimeoutMillis = options["--baseline-timeout-millis"]?.toLong()
     val tests = ForkedTests(
         java = File(options.getValue("--java")),
         classpath = File(options.getValue("--classpath-file")).readLines().filter { it.isNotBlank() }.map(::File),
@@ -49,7 +49,8 @@ fun main(args: Array<String>) {
         MutationRunner(
             tests::run,
             maxParallelForks = maxParallelForks,
-            baselineTimeoutMillis = baselineTimeoutMillis,
+            testTimeoutMillis = options["--test-timeout-millis"]?.toLong(),
+            testMaxParallelForks = options["--test-max-parallel-forks"]?.toInt() ?: 1,
             // 다 판정할 때까지 아무것도 찍지 않으면 긴 실행이 멈춘 것과 구별되지 않음. `mutate`가 이 줄을 Gradle 로그로 옮김.
             progress = { judged, total -> println("mutakt: judged $judged of $total mutants") },
         ).run(mutants, File(options.getValue("--report")))

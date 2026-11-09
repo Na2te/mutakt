@@ -199,7 +199,7 @@ it the same way.
 
 | Run | Limit |
 |---|---|
-| Without mutants, first | The `timeout` of your `test` task; none if unset |
+| Without mutants, first | Your `test` task's `timeout` × its `maxParallelForks`; none if unset |
 | Mutant | L = 3 × the first run's time × `maxParallelForks` + 5 s |
 | Mutant again, after a timeout | 2 × L. Timing out again makes it `TIMED_OUT` |
 | Without mutants, after a run that timed out or ended without results | 2 × the limit of that run |
@@ -215,9 +215,10 @@ times out and `mutate` stops with `... The machine may be too busy, or state it 
 makes a test hang.` Run it again when the machine is quiet. A mutant that never ends costs about 3 × L plus two
 runs without mutants.
 
-If the first run exceeds the `test` task's `timeout`, `mutate` stops with `mutakt: tests did not finish within the
-timeout of the test task (10m) even without any mutant; a test may hang`. That run puts all test classes in one
-JVM, so it can be slower than a `test` task with `maxParallelForks`.
+The first run puts all test classes in one JVM, one after another, while `test` can spread them over
+`maxParallelForks` JVMs at once, hence the factor. If it still runs over, `mutate` stops with `mutakt: tests did not
+finish within 20m even without any mutant; a test may hang. The limit is the timeout of the test task (10m) times its
+maxParallelForks (2)`.
 
 ### Child processes
 

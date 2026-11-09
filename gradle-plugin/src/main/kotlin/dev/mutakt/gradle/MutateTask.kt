@@ -127,9 +127,13 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     val testWorkingDirPath: Provider<String>
         get() = testWorkingDir.map { it.path }
 
-    /** `test` 태스크의 시간 제한. 기준 실행에만 두고 값이 없으면 제한이 없음. 판정은 바꾸지 않아 입력으로 두지 않음. */
+    /** `test` 태스크의 시간 제한. 기준 실행에만 [testMaxParallelForks]를 곱해 두고 값이 없으면 제한이 없음. 판정은 바꾸지 않아 입력으로 두지 않음. */
     @get:Internal
     abstract val testTimeout: Property<Duration>
+
+    /** `test` 태스크의 `maxParallelForks`. 기준 실행의 시간 제한에만 씀. */
+    @get:Internal
+    abstract val testMaxParallelForks: Property<Int>
 
     /** `test` 태스크의 JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮긴 것. */
     @get:Input
@@ -242,7 +246,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             )
             it.args(testFilterArgs.get())
             it.isIgnoreExitValue = true
-            testTimeout.orNull?.let { limit -> it.args("--baseline-timeout-millis", limit.toMillis().toString()) }
+            testTimeout.orNull?.let { limit ->
+                it.args("--test-timeout-millis", limit.toMillis().toString())
+                it.args("--test-max-parallel-forks", testMaxParallelForks.get().toString())
+            }
         }
         if (result.exitValue != 0) throw GradleException("mutakt runner failed with exit code ${result.exitValue}")
         // 러너가 정상 종료 코드로 끝났는데 판정이 모자라면 러너 JVM이 도중에 끝난 것임.
