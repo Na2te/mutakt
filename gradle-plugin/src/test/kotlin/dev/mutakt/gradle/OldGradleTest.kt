@@ -15,8 +15,11 @@ private val COORDINATES = Properties().apply {
     OldGradleTest::class.java.getResourceAsStream("/mutakt.properties")!!.use(::load)
 }
 
-/** [MINIMUM_GRADLE] 바로 아래의 Gradle. */
-private const val OLD_GRADLE = "8.2.1"
+/**
+ * [MINIMUM_GRADLE]보다 낮은 Gradle 중 그 Gradle에 든 Kotlin(1.8.10)이 mutakt 클래스의 메타데이터(2.0)를 읽지 못하는 가장
+ * 새 Gradle. 8.2에 든 Kotlin(1.8.20)부터는 읽음.
+ */
+private const val OLD_GRADLE = "8.1.1"
 
 /**
  * [MINIMUM_GRADLE]보다 낮은 Gradle에서 mutakt를 적용한 빌드를 봄.
@@ -72,6 +75,59 @@ class OldGradleTest {
         assertEquals(TaskOutcome.FAILED, mutate.task(":a:mutate")?.outcome, mutate.output)
         // 경고 줄에도 같은 문장이 있음. Gradle은 실패 사유를 `> `를 붙여 찍음.
         assertTrue("> $problem" in mutate.output, mutate.output)
+    }
+
+    /**
+     * build-logic(kotlin-dsl)은 mutakt가 더한 것의 접근자를 그 Gradle에 든 Kotlin으로 컴파일함. 접근자가 그 Kotlin이
+     * 읽지 못하는 mutakt 클래스를 가리키면 평소 빌드도 멈춤.
+     */
+    @Test
+    fun `a convention plugin applying mutakt still builds on an older Gradle`(@TempDir dir: File) {
+        val jdk17 = System.getProperty("mutakt.jdk17")
+        assumeTrue(jdk17 != null, "needs a JDK 17 on this machine")
+        val repo = System.getProperty("mutakt.repo").replace('\\', '/')
+        val sample = SampleProject(dir)
+        sample.source("gradle.properties", "org.gradle.java.home=${jdk17.replace('\\', '/')}")
+        // build-logic의 의존성은 이 빌드가 pluginManagement의 저장소에서 받음.
+        sample.source(
+            "settings.gradle.kts",
+            """
+            pluginManagement {
+                includeBuild("build-logic")
+                repositories {
+                    maven(url = uri("file:///$repo"))
+                    gradlePluginPortal()
+                }
+            }
+            dependencyResolutionManagement { repositories { mavenCentral() } }
+            """,
+        )
+        sample.source(
+            "build-logic/settings.gradle.kts",
+            "dependencyResolutionManagement { repositories { maven(url = uri(\"file:///$repo\")); mavenCentral() } }",
+        )
+        sample.source(
+            "build-logic/build.gradle.kts",
+            """
+            plugins { `kotlin-dsl` }
+            dependencies {
+                implementation("org.jetbrains.kotlin:kotlin-gradle-plugin:${COORDINATES.getProperty("kotlin")}")
+                implementation("io.github.na2te:mutakt-gradle-plugin:${COORDINATES.getProperty("version")}")
+            }
+            """,
+        )
+        sample.source(
+            "build-logic/src/main/kotlin/conv.gradle.kts",
+            """
+            plugins {
+                id("org.jetbrains.kotlin.jvm")
+                id("io.github.na2te.mutakt")
+            }
+            """,
+        )
+        sample.source("build.gradle.kts", "plugins { id(\"conv\") }")
+
+        gradle(dir, "build").build()
     }
 
     private fun gradle(dir: File, vararg args: String) = GradleRunner.create()
