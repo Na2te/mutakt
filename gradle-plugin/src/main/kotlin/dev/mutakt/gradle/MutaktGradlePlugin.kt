@@ -106,6 +106,32 @@ private fun Test.jvmArgsWithDefaultHeap(): List<String> =
     allJvmArgs.let { args -> if (args.any { it.startsWith("-Xmx") }) args else args + "-Xmx512m" }
 
 /**
+ * Gradle 프로세스의 환경 변수. 구성 단계에 `test`에서 바꾼 변수를 가려낼 때만 씀.
+ *
+ * `System.getenv()`로 읽으면 구성 캐시가 읽은 변수를 모두 구성 입력으로 기록함. 그러면 `cd`처럼 셸 변수 하나만 바뀌어도
+ * 캐시를 버림. `ProcessBuilder`가 만든 사본은 기록하지 않음.
+ */
+private fun untrackedProcessEnvironment(): Map<String, String> = ProcessBuilder().environment()
+
+/**
+ * 빌드가 `test`에 넣거나 값을 바꾼 환경 변수. Gradle 프로세스와 값이 같으면 물려받은 것으로 봄.
+ *
+ * 그래서 셸과 같은 값을 넣은 변수는 구성 캐시를 다시 쓰는 빌드에서 셸의 새 값을 따름.
+ */
+private fun Test.changedEnvironment(): Map<String, String> {
+    val process = untrackedProcessEnvironment()
+    return environment.mapValues { it.value.toString() }.filter { (name, value) -> process[name] != value }
+}
+
+/**
+ * 빌드가 `test`에서 뺀 환경 변수. 구성할 때 Gradle 프로세스에 있던 이름만 가려냄.
+ *
+ * 그래서 구성 캐시를 다시 쓰는 빌드에서는 그 뒤 셸에 생긴 변수를 빼지 못함. `environment.clear()`나 `setEnvironment(...)`로
+ * 비운 `test`라도 그런 변수는 테스트 JVM에 감.
+ */
+private fun Test.removedEnvironment(): Set<String> = untrackedProcessEnvironment().keys - environment.keys
+
+/**
  * 테스트 클래스패스에 있는 JUnit Platform 버전. JUnit 5면 1.x, JUnit 6이면 6.x이고, 없으면 `null`.
  *
  * Launcher를 이 버전으로 붙여야 사용자의 테스트 엔진을 띄울 수 있음. Launcher가 이미 있으면 그 버전을 씀.
@@ -295,7 +321,12 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.testClasspath.from(testTask.flatMap { test -> project.provider { test.classpath } })
             task.javaLauncher.convention(testTask.flatMap { it.javaLauncher })
             task.testJvmArgs.set(testTask.flatMap { test -> project.provider { test.jvmArgsWithDefaultHeap() } })
-            task.testEnvironment.set(testTask.flatMap { test -> project.provider { test.environment } })
+            // 환경 변수는 빌드가 `test`에서 바꾼 것만 구성 단계에 정하고 나머지는 실행할 때 읽음. `test.environment`를
+            // 통째로 넘기면 구성 캐시에 그때의 셸 환경이 굳음. 그러면 캐시를 다시 쓰는 빌드의 테스트가 이번 셸의 값을 보지 못함.
+            // `environmentVariablesPrefixedBy`는 ValueSource라 구성 캐시가 값 대신 읽는 방법을 저장함.
+            task.processEnvironment.set(project.providers.environmentVariablesPrefixedBy(""))
+            task.testEnvironment.set(testTask.flatMap { test -> project.provider { test.changedEnvironment() } })
+            task.removedTestEnvironment.set(testTask.flatMap { test -> project.provider { test.removedEnvironment() } })
             task.testWorkingDir.set(testTask.flatMap { test -> project.provider { test.workingDir } })
             task.testTimeout.set(testTask.flatMap { it.timeout })
             task.testFilterArgs.set(testTask.flatMap { test -> project.provider { test.platformFilterArgs() } })

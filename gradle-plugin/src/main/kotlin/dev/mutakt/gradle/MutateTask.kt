@@ -12,6 +12,7 @@ import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
+import org.gradle.api.provider.SetProperty
 import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
@@ -92,19 +93,27 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     abstract val testJvmArgs: ListProperty<String>
 
-    /** `test` 태스크의 환경 변수. */
+    /** Gradle 프로세스의 환경 변수. 실행할 때 읽어서 구성 캐시를 다시 쓰는 빌드에서도 이번 빌드의 값임. */
     @get:Internal
-    abstract val testEnvironment: MapProperty<String, Any>
+    abstract val processEnvironment: MapProperty<String, String>
+
+    /** 빌드가 `test` 태스크에 넣거나 값을 바꾼 환경 변수. 물려받은 나머지는 [processEnvironment]에서 옴. */
+    @get:Internal
+    abstract val testEnvironment: MapProperty<String, String>
+
+    /** 빌드가 `test` 태스크에서 뺀 환경 변수의 이름. */
+    @get:Internal
+    abstract val removedTestEnvironment: SetProperty<String>
 
     /**
-     * [testEnvironment]의 지문. 환경 변수에 따라 테스트 결과가 달라질 수 있어, 바뀌면 다시 돌도록 입력으로 둠.
+     * 테스트 JVM이 받는 환경 변수의 지문. 환경 변수에 따라 테스트 결과가 달라질 수 있어, 바뀌면 다시 돌도록 입력으로 둠.
      *
      * 값을 그대로 입력으로 두면 토큰 같은 값이 Gradle 실행 기록(`.gradle`)에 평문으로 남음. [SHELL_BOOKKEEPING]은 뺌.
      */
     @get:Input
     val testEnvironmentFingerprint: Provider<String>
-        get() = testEnvironment.map { environment ->
-            val tested = environment.filterKeys { !SHELL_BOOKKEEPING.matches(it) }
+        get() = processEnvironment.map { process ->
+            val tested = testJvmEnvironment(process).filterKeys { !SHELL_BOOKKEEPING.matches(it) }
             val text = tested.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" }
             HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
         }
@@ -217,7 +226,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             it.executable = java.path
             // 테스트 JVM은 러너의 작업 디렉터리와 환경 변수를 물려받음.
             it.workingDir = testWorkingDir.get()
-            it.setEnvironment(testEnvironment.get())
+            it.setEnvironment(testJvmEnvironment(processEnvironment.get()))
             it.classpath = runnerClasspath
             it.mainClass.set("dev.mutakt.runner.MainKt")
             it.args(
@@ -264,6 +273,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         })
         return names
     }
+
+    /** 테스트 JVM이 받는 환경 변수. Gradle 프로세스의 환경 변수 [process]에 빌드가 `test`에서 바꾼 것을 덧씌움. */
+    private fun testJvmEnvironment(process: Map<String, String>) =
+        process - removedTestEnvironment.get() + testEnvironment.get()
 }
 
 /**
