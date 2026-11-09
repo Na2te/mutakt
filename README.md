@@ -344,7 +344,9 @@ message passes under `test` but fails the run without mutants.
 - `io.github.na2te:mutakt-runtime` (Java 8, no dependencies) is added to `implementation`. Your pinned
   kotlin-stdlib stays as it is.
 - Maven and Ivy publish tasks of modules that apply mutakt fail with `mutakt: refusing to publish because this
-  build has mutakt=true ...`. So does `mutate` when the `test` task depends on one of them.
+  build has mutakt=true ...`, unless they publish to a file repository inside the root project's build directory,
+  such as `build/repo` for tests. Files published there contain the mutants too. `mutate` fails when the `test`
+  task depends on a refused one.
 
 ### Flaky tests
 

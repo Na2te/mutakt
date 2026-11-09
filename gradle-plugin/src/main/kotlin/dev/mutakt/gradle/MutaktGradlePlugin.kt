@@ -1,6 +1,5 @@
 package dev.mutakt.gradle
 
-import org.gradle.api.Action
 import org.gradle.api.GradleException
 import org.gradle.api.Plugin
 import org.gradle.api.Project
@@ -11,6 +10,7 @@ import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
 import org.gradle.api.publish.ivy.tasks.PublishToIvyRepository
 import org.gradle.api.publish.maven.tasks.AbstractPublishToMaven
+import org.gradle.api.publish.maven.tasks.PublishToMavenRepository
 import org.gradle.api.services.BuildService
 import org.gradle.api.services.BuildServiceParameters
 import org.gradle.api.tasks.SourceSetContainer
@@ -24,6 +24,7 @@ import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
 import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
 import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
 import java.io.File
+import java.net.URI
 import java.net.URLEncoder
 import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
@@ -234,6 +235,18 @@ private val PLUGINS_AFTER_MUTAKT = listOf(
 private fun encodeOptionValue(value: String): String = URLEncoder.encode(value, Charsets.UTF_8)
 
 /**
+ * [url]이 [dir] 안을 가리키는 파일 주소인지. 원격 주소와 `null`은 안이 아님.
+ *
+ * 경로를 정규화해 `..`로 빠져나간 주소를 막음. 문자열이 아니라 디렉터리 단위로 비교해서 `build-old` 같은 옆 디렉터리도 막음.
+ */
+internal fun isFileInside(url: URI?, dir: File): Boolean = try {
+    url != null && File(url).toPath().normalize().startsWith(dir.toPath().normalize())
+} catch (e: IllegalArgumentException) {
+    // `File(URI)`는 `file:`이 아닌 주소에서, `toPath()`는 경로에 쓸 수 없는 글자에서 던짐.
+    false
+}
+
+/**
  * mutakt Gradle 플러그인(`io.github.na2te.mutakt`)의 진입점. Gradle 버전과 Kotlin Gradle 플러그인 API를 확인하고
  * [MutaktKotlinSupportPlugin]을 적용함.
  *
@@ -321,18 +334,34 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
     /**
      * 변이 빌드에서 Maven·Ivy 배포 태스크를 실행하자마자 실패시킴. 변이 빌드는 클래스에 변이체를 넣고 POM에 `mutakt-runtime`을 더함.
      *
+     * 루트 프로젝트의 빌드 디렉터리 안 파일 저장소는 받음. 테스트가 그곳에 먼저 배포하고 읽는 일이 흔함. `mutate`도
+     * `test`가 의존하는 배포를 돌려서 막으면 함께 멈춤. 그곳의 파일에는 빌드 디렉터리의 jar처럼 변이체가 들어 있음.
+     * `publishToMavenLocal`은 저장소 주소가 없어 늘 막음.
+     *
      * 구성 캐시를 다시 쓰는 빌드는 구성 단계를 건너뛰어서 태스크 동작으로 막음. 이 동작도 구성 캐시에 저장되므로 `Project`를 쓰지 않음.
+     * 배포 태스크의 저장소는 구성 캐시에 저장되지 않아서 주소를 Provider로 넘겨 그 값을 저장하게 함.
      */
     private fun refusePublishing(project: Project) {
-        val refuse = Action<Task> {
-            throw GradleException(
-                "mutakt: refusing to publish because this build has mutakt=true, so its classes contain mutants. " +
-                    "Publish from a build without mutakt=true. It can come from -Pmutakt=true, gradle.properties " +
-                    "or ORG_GRADLE_PROJECT_mutakt.",
-            )
+        val buildDir = project.rootProject.layout.buildDirectory
+        fun refuseOutsideBuildDir(task: Task, url: Provider<URI>) {
+            task.doFirst {
+                val dir = buildDir.get().asFile
+                if (!isFileInside(url.orNull, dir)) {
+                    throw GradleException(
+                        "mutakt: refusing to publish because this build has mutakt=true, so its classes contain " +
+                            "mutants. Publish from a build without mutakt=true. It can come from -Pmutakt=true, " +
+                            "gradle.properties or ORG_GRADLE_PROJECT_mutakt. Tests can still publish to a file " +
+                            "repository inside $dir.",
+                    )
+                }
+            }
         }
-        project.tasks.withType(AbstractPublishToMaven::class.java).configureEach { it.doFirst(refuse) }
-        project.tasks.withType(PublishToIvyRepository::class.java).configureEach { it.doFirst(refuse) }
+        project.tasks.withType(AbstractPublishToMaven::class.java).configureEach { task ->
+            refuseOutsideBuildDir(task, project.provider { (task as? PublishToMavenRepository)?.repository?.url })
+        }
+        project.tasks.withType(PublishToIvyRepository::class.java).configureEach { task ->
+            refuseOutsideBuildDir(task, project.provider { task.repository?.url })
+        }
     }
 
     /**
