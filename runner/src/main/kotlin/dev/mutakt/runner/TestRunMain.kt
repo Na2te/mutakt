@@ -48,8 +48,9 @@ fun main(args: Array<String>) {
     LauncherFactory.create().execute(request, listener)
     // 테스트가 둔 SecurityManager가 아래의 결과 쓰기와 `exit`을 막지 않게 함.
     restoreSecurityManager()
-    // 실패한 테스트의 이름·메시지·스택을 표준 출력에 남김. 기준 실행에서는 이 출력이 로그 파일로 감.
-    listener.summary.printFailuresTo(PrintWriter(System.out, true))
+    // 실패한 테스트의 이름·메시지·스택을 표준 출력에 남김. 기준 실행에서는 이 출력이 로그 파일로 감. [ForkedTests]가
+    // 표준 출력을 UTF-8로 두어 같은 인코딩으로 씀. JDK 17의 `PrintWriter(System.out)`은 `file.encoding`으로 씀.
+    listener.summary.printFailuresTo(PrintWriter(System.out, true, Charsets.UTF_8))
     // 실패 수에는 테스트 클래스 초기화(@BeforeAll 등) 실패도 들어감.
     File(options.getValue("--result")).writeText("${listener.summary.testsSucceededCount} ${listener.summary.totalFailureCount}")
     // 판정은 이미 결과 파일에 있음. 테스트가 등록한 hook이 끝나지 않으면 강제로 끝냄. 아니면 시간 초과로 잘못 판정됨.

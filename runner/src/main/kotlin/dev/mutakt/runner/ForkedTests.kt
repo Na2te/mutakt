@@ -76,7 +76,14 @@ class ForkedTests(
         workDir.listFiles().orEmpty().filter { it.name.startsWith("run-") }.forEach { deleteRunDir(it.toPath()) }
     }
 
-    /** 기준 실행의 출력. 기준 실행이 실패했을 때 원인을 볼 수 있게 남김. */
+    /**
+     * 기준 실행의 출력. 기준 실행이 실패했을 때 원인을 볼 수 있게 남김.
+     *
+     * 표준 출력·오류는 UTF-8임. 기본 인코딩으로 쓰는 출력(charset을 정하지 않은 logback, JDK 17의
+     * `PrintWriter(System.out)`·JUL 등)은 `test` 태스크의 `file.encoding`을 따름. 그 값이 UTF-8이 아니면(한국어
+     * Windows에서 Gradle이 JDK 17로 돌 때 등) 한 파일에 두 인코딩이 섞임. 러너가 보여 주는 로그 끝에서는 그 줄의
+     * ASCII 밖 글자가 깨짐.
+     */
     val baselineLog = File(workDir, "baseline.log")
 
     fun run(mutant: String, timeoutMillis: Long?): RunResult {
@@ -113,6 +120,13 @@ class ForkedTests(
                 // 포트나 경로를 나누는 테스트는 그대로 돎.
                 "-Dmutakt.worker=$worker", "-Dorg.gradle.test.worker=$worker",
                 "-Djava.io.tmpdir=$tmpDir",
+                // 표준 출력·오류를 UTF-8로 씀. 러너가 기준 실행 로그를 UTF-8로 읽음. 정하지 않으면 파일로 돌린 출력의
+                // 인코딩이 JDK마다 다름. JDK 19부터는 플랫폼 인코딩(한국어 Windows는 MS949)이라 거기 없는 글자가 `?`가 됨.
+                // JDK 17·18은 `sun.`이 붙은 이름을 읽음. 테스트가 보는 `file.encoding`은 `test` 태스크 값 그대로 둠.
+                // 바꾸면 기본 인코딩을 쓰는 테스트가 `test`와 다르게 돎. 그래서 기본 인코딩으로 쓰는 출력은 그 값을
+                // 따름([baselineLog]).
+                "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
+                "-Dsun.stdout.encoding=UTF-8", "-Dsun.stderr.encoding=UTF-8",
                 mainClass, "--result", result.path,
             ) + testRunArgs,
         )
@@ -150,7 +164,7 @@ internal fun destroyAll(processes: List<ProcessHandle>) {
 }
 
 /**
- * OS의 기본 문자셋. 인자 파일을 쓰고 기준 실행 로그를 읽을 때 씀.
+ * OS의 기본 문자셋. 인자 파일을 쓸 때 씀. 기준 실행 로그는 테스트 JVM이 UTF-8로 써서 UTF-8로 읽음.
  *
  * `native.encoding`은 JDK 17에 생긴 프로퍼티라, 러너가 JDK 11~16에서 돌면 없음. 그때는 OS가 파일 이름·명령줄에 쓰는
  * `sun.jnu.encoding`을 씀.

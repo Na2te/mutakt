@@ -1,6 +1,10 @@
 package dev.mutakt.runner
 
 import java.io.File
+import java.io.FileDescriptor
+import java.io.FileOutputStream
+import java.io.PrintStream
+import java.nio.charset.Charset
 import kotlin.system.exitProcess
 
 /**
@@ -23,6 +27,10 @@ fun main(args: Array<String>) {
             Runtime.getRuntime().halt(1)
         }
     }
+    // 표준 오류를 Gradle이 읽는 인코딩으로 씀. Gradle은 러너의 출력을 자기 기본 인코딩으로 읽고 그 인코딩을
+    // `-Dfile.encoding`으로 넘김. System.err는 JDK 19부터 플랫폼 인코딩(한국어 Windows는 MS949)으로 씀. Gradle이
+    // UTF-8로 돌면 한글이 되살릴 수 없게 깨짐.
+    System.setErr(PrintStream(FileOutputStream(FileDescriptor.err), true, Charset.defaultCharset()))
     val options = args.toList().chunked(2).associate { (name, value) -> name to value }
     val maxParallelForks = options["--max-parallel-forks"]?.toInt() ?: 1
     val tests = ForkedTests(
@@ -41,7 +49,7 @@ fun main(args: Array<String>) {
         System.err.println(e.message)
         // 실패한 테스트는 기준 실행 출력의 끝에 있음. 로그를 열지 않아도 원인이 보이게 함.
         tests.baselineLog.takeIf { it.exists() }
-            ?.readLines(nativeCharset)
+            ?.readLines(Charsets.UTF_8)
             ?.takeLast(FAILURE_LINES_SHOWN)
             ?.forEach(System.err::println)
         System.err.println("mutakt: full output of the test run without mutants: ${tests.baselineLog}")

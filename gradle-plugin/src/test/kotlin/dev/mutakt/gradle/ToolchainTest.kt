@@ -1,7 +1,9 @@
 package dev.mutakt.gradle
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
+import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
@@ -40,5 +42,37 @@ class ToolchainTest {
 
         val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
         assertEquals(listOf("KILLED", "SURVIVED"), statuses)
+    }
+
+    @Test
+    fun `tests failing without mutants show the failure intact on JDK 17`(@TempDir dir: File) {
+        val jdk17 = System.getProperty("mutakt.jdk17")
+        assumeTrue(jdk17 != null, "needs a JDK 17 on this machine")
+        val sample = SampleProject(dir)
+        // 테스트 JVM의 기본 인코딩을 MS949로 둠. 한국어 Windows에서 Gradle이 JDK 17로 돌면 이렇게 됨. JDK 17은 출력
+        // 일부를 이 인코딩으로 씀. 그러면 기준 실행 로그에서 MS949에 없는 글자가 `?`가 되거나 인코딩이 섞임.
+        File(dir, "build.gradle.kts").appendText(
+            "\nkotlin { jvmToolchain(17) }\ntasks.test { defaultCharacterEncoding = \"MS949\" }\n",
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun `한글 이름`() = assertEquals("가나다", "라마바 é 😀")
+            }
+            """,
+        )
+
+        val output = sample.gradle(
+            "mutate", "-Pmutakt=true",
+            "-Porg.gradle.java.installations.paths=$jdk17",
+            "-Porg.gradle.java.installations.auto-download=false",
+        ).buildAndFail().output
+
+        assertTrue("한글 이름" in output && "expected: <가나다> but was: <라마바 é 😀>" in output, output)
     }
 }

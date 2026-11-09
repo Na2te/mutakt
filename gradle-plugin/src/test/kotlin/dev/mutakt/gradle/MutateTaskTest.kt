@@ -8,7 +8,6 @@ import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
-import java.nio.charset.Charset
 
 class MutateTaskTest {
     @ParameterizedTest
@@ -254,7 +253,10 @@ class MutateTaskTest {
     @ParameterizedTest
     @ValueSource(strings = ["5.14.4", "6.1.3"])
     fun `tests failing without mutants show which test failed and why`(junit: String, @TempDir dir: File) {
-        val sample = SampleProject(dir, junit)
+        // 경로·이름·메시지에 한글을, 메시지에는 MS949(한국어 Windows의 플랫폼 인코딩)에 없는 글자도 넣음.
+        // 플랫폼 인코딩을 거치면 깨지거나 `?`가 됨.
+        val project = File(dir, "한글 경로").apply { mkdirs() }
+        val sample = SampleProject(project, junit)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
             "src/test/kotlin/AgeTest.kt",
@@ -263,16 +265,17 @@ class MutateTaskTest {
             import org.junit.jupiter.api.Test
 
             class AgeTest {
-                @Test fun `한글 이름`() = assertEquals(1, 2)
+                @Test fun `한글 이름`() = assertEquals("가나다", "라마바 é 😀")
             }
             """,
         )
 
         val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
 
-        assertTrue("expected: <1> but was: <2>" in output, output)
-        val log = File(dir, "build/tmp/mutate/baseline.log").readText(Charset.forName(System.getProperty("native.encoding")))
-        assertTrue("한글 이름" in log, log)
+        val failure = "expected: <가나다> but was: <라마바 é 😀>"
+        val log = File(project, "build/tmp/mutate/baseline.log")
+        assertTrue("한글 이름" in output && failure in output && log.canonicalPath in output, output)
+        assertTrue(failure in log.readText(), log.readText())
     }
 
     @Test
