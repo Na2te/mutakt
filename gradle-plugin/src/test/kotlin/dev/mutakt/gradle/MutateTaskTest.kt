@@ -311,7 +311,8 @@ class MutateTaskTest {
 
         val failure = "expected: <가나다> but was: <라마바 é 😀>"
         val log = File(project, "build/tmp/mutate/baseline.log")
-        assertTrue("한글 이름" in output && failure in output && log.canonicalPath in output, output)
+        // Gradle의 출력에는 Gradle의 인코딩에 있는 글자만 보임. 로그에는 모두 남음.
+        assertTrue(shownByGradle("한글 이름") in output && shownByGradle(failure) in output && log.canonicalPath in output, output)
         assertTrue(failure in log.readText(), log.readText())
     }
 

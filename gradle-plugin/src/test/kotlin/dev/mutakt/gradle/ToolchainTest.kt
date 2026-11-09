@@ -77,8 +77,8 @@ class ToolchainTest {
             "-Porg.gradle.java.installations.auto-download=false",
         ).buildAndFail().output
 
-        assertTrue("한글 이름" in output && "expected: <가나다> but was: <라마바 é 😀>" in output, output)
+        assertTrue(listOf("한글 이름", "expected: <가나다> but was: <라마바 é 😀>").all { shownByGradle(it) in output }, output)
         // 기본 인코딩으로 쓴 줄도 `test`에서처럼 읽힘.
-        assertTrue("기본 인코딩 한글 줄" in output, output)
+        assertTrue(shownByGradle("기본 인코딩 한글 줄") in output, output)
     }
 }
