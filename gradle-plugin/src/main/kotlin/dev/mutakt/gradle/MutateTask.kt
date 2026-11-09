@@ -81,6 +81,14 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:OutputFile
     abstract val report: RegularFileProperty
 
+    /**
+     * 판정하지 못한 변이체가 있을 때 그 까닭을 적는 파일. 없으면 파일도 없음.
+     *
+     * 경고는 [MutateSummaryTask]가 이 파일을 읽어 찍음. 로그로만 남기면 UP-TO-DATE로 건너뛴 다음 실행에서 사라짐.
+     */
+    @get:OutputFile
+    abstract val notJudged: RegularFileProperty
+
     /** 러너와 테스트를 돌릴 JVM. 기본값은 `test` 태스크의 JVM이라 툴체인 설정을 따름. */
     @get:Nested
     abstract val javaLauncher: Property<JavaLauncher>
@@ -173,6 +181,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val mutantCount = if (catalogFile.exists()) catalogFile.readLines().drop(1).count { it.isNotBlank() } else 0
         // 이전 실행의 결과를 먼저 지움. 이번 실행이 도중에 실패하면 결과 파일이 없어야 옛 판정을 이번 판정으로 읽지 않음.
         val reportFile = report.get().asFile.apply { delete() }
+        val notJudgedFile = notJudged.get().asFile.apply { delete() }
         val classNames = testClassNames()
         if (mutantCount == 0 || classNames.isEmpty() || !testTaskEnabled.get()) {
             // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
@@ -182,10 +191,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 logger.lifecycle("mutakt: no mutation points found, nothing to test")
             } else if (!testTaskEnabled.get()) {
                 // 꺼 둔 테스트는 평소 빌드에서도 돌지 않음. 기기가 있어야 도는 테스트처럼 여기서만 실패하거나 멈출 수 있음.
-                logger.warn("mutakt: the test task is disabled, so its tests are not run and $mutantCount mutants are not judged")
+                notJudgedFile.writeText("the test task is disabled, so its tests are not run and $mutantCount mutants are not judged")
             } else {
                 // 실패나 0%로 남기지 않음. 다른 모듈의 테스트로 검증하는 코드일 수 있고, 멀티모듈 전체의 실행을 막게 됨.
-                logger.warn("mutakt: no test classes found, so $mutantCount mutants are not judged")
+                notJudgedFile.writeText("no test classes found, so $mutantCount mutants are not judged")
             }
             return
         }
@@ -296,7 +305,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
 }
 
 /**
- * `mutate`의 결과 파일을 읽어 점수와 살아남은 변이체를 출력하는 태스크. `mutate`가 끝나면 뒤이어 돎.
+ * `mutate`의 결과 파일을 읽어 점수와 살아남은 변이체를, 판정하지 못했으면 그 까닭을 출력하는 태스크. `mutate`가 끝나면
+ * 뒤이어 돎.
  *
  * `mutate`가 UP-TO-DATE로 건너뛰어져도 지난 점수를 보여 주려고 `mutate`와 나눔. 출력을 선언하지 않아 UP-TO-DATE가 되지
  * 않음. `mutate`를 `enabled`·`onlyIf`로 건너뛴 빌드에서는 돌지 않음([CurrentReports]).
@@ -307,6 +317,11 @@ abstract class MutateSummaryTask : DefaultTask() {
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val report: RegularFileProperty
 
+    /** 판정하지 못한 까닭을 적은 [MutateTask.notJudged]. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val notJudged: RegularFileProperty
+
     /** 놓친 변이체를 찍을 때 소스 경로를 이 디렉터리 기준으로 줄임. */
     @get:Internal
     abstract val projectDir: Property<File>
@@ -316,8 +331,11 @@ abstract class MutateSummaryTask : DefaultTask() {
         val reportFile = report.get().asFile
         // 결과 파일의 열은 id·연산자·파일·줄·판정·열 번호 순임(러너의 MutationReport 형식).
         val rows = if (reportFile.exists()) reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
-        // 판정한 변이체가 없으면 점수도 없음. 그 까닭은 `mutate`가 돌 때 알림.
-        if (rows.isEmpty()) return
+        // 판정한 변이체가 없으면 점수도 없음. 판정하지 못한 변이체가 있으면 그 까닭을 매번 알림.
+        if (rows.isEmpty()) {
+            notJudged.get().asFile.takeIf { it.exists() }?.let { logger.warn("mutakt: ${it.readText()}") }
+            return
+        }
         // 시간 초과도 잡은 것으로 셈.
         val survivors = rows.filter { it[4] == "SURVIVED" }
         val score = (rows.size - survivors.size) * 100 / rows.size

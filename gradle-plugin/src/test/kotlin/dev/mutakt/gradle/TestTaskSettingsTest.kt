@@ -716,6 +716,11 @@ class TestTaskSettingsTest {
         assertTrue("test task is disabled" in output, output)
         assertEquals(emptyList<String>(), statuses(dir))
 
+        // 바뀐 것이 없어 UP-TO-DATE여도 다시 알림.
+        val same = sample.gradle("mutate", "-Pmutakt=true", "-PtestEnabled=false").build()
+        assertEquals(TaskOutcome.UP_TO_DATE, same.task(":mutate")?.outcome, same.output)
+        assertTrue("test task is disabled" in same.output, same.output)
+
         // 다시 켜면 이전 결과를 재사용하지 않고 판정함.
         sample.gradle("mutate", "-Pmutakt=true", "-PtestEnabled=true").build()
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))

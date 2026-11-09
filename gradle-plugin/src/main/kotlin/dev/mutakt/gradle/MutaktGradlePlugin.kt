@@ -406,6 +406,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
             task.report.set(reportFile)
+            task.notJudged.set(project.layout.buildDirectory.file("mutakt/not-judged.txt"))
             task.rootDir.set(project.rootDir)
             // 요약이 찍어도 되는 결과 파일로 적음. Gradle은 `enabled`·`onlyIf`로 건너뛰지 않은 태스크에만 UP-TO-DATE인지
             // 물음(`upToDateWhen`, 참을 돌려줘 판단은 바꾸지 않음). `--rerun-tasks`처럼 묻지 않고 돌릴 때는 `doFirst`에서
@@ -419,6 +420,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         val summary = project.tasks.register("mutateSummary", MutateSummaryTask::class.java) { task ->
             task.description = "Prints the score of the last mutate run"
             task.report.set(mutate.flatMap { it.report })
+            task.notJudged.set(mutate.flatMap { it.notJudged })
             task.projectDir.set(project.projectDir)
             task.usesService(currentReports)
             task.onlyIf("mutate ran or was up to date") { reportFile.get().asFile in currentReports.get() }
