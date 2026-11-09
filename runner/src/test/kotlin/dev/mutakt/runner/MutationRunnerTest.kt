@@ -48,11 +48,60 @@ class MutationRunnerTest {
             listOf(Status.SURVIVED, Status.TIMED_OUT, Status.KILLED, Status.SURVIVED),
             MutationReport.read(report).map { it.status },
         )
-        // 끝까지 돌지 못한 실행 바로 뒤에만 변이체 없이 다시 돌림.
-        assertEquals(listOf(NO_MUTANT, "#0", "#1", NO_MUTANT, "#2", NO_MUTANT, "#3"), calls.map { it.first })
+        // 끝까지 돌지 못한 실행 바로 뒤에만 변이체 없이 다시 돌림. 시간 초과한 변이체는 한 번 더 돌림.
+        assertEquals(
+            listOf(NO_MUTANT, "#0", "#1", NO_MUTANT, "#1", NO_MUTANT, "#2", NO_MUTANT, "#3"),
+            calls.map { it.first },
+        )
         // 처음 기준 실행에만 시간 제한이 없음. 다시 돌리는 실행은 남은 상태에 걸려 멈출 수 있어 제한이 있음.
         assertEquals(null, calls.first().second)
         assertTrue(calls.drop(1).all { it.second != null }, calls.toString())
+    }
+
+    @Test
+    fun `a run that times out is tried once more with twice the time limit`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        val limits = mutableListOf<Long?>()
+        val runTests = { mutant: String, timeoutMillis: Long? ->
+            if (mutant == "#1") limits += timeoutMillis
+            // 바쁜 PC에서 첫 실행만 CPU를 받지 못해 시간 제한을 넘김.
+            if (mutant == "#1" && limits.size == 1) RunResult.TimedOut else passing
+        }
+
+        MutationRunner(runTests).run(mutants, report)
+
+        assertEquals(Status.SURVIVED, MutationReport.read(report)[1].status)
+        assertEquals(listOf(limits[0], limits[0]!! * 2), limits)
+    }
+
+    @Test
+    fun `the run without mutants after a timeout also gets twice the time limit`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        var firstLimit = 0L
+        val runTests = { mutant: String, timeoutMillis: Long? ->
+            when {
+                mutant == "#1" && firstLimit == 0L -> RunResult.TimedOut.also { firstLimit = timeoutMillis!! }
+                // 바쁜 상태가 첫 실행 뒤에도 이어져 변이체 없는 실행도 두 배의 제한을 다 써야 끝남.
+                mutant == NO_MUTANT && timeoutMillis != null && timeoutMillis < firstLimit * 2 -> RunResult.TimedOut
+                else -> passing
+            }
+        }
+
+        MutationRunner(runTests).run(mutants, report)
+
+        assertEquals(Status.SURVIVED, MutationReport.read(report)[1].status)
+    }
+
+    @Test
+    fun `a run without mutants that times out too says the machine may be too busy`(@TempDir dir: File) {
+        // 기준 실행 뒤로 PC가 아주 바빠져 시간 제한이 있는 실행은 모두 시간을 넘김.
+        val busy = MutationRunner(runTests = { _, limit -> if (limit == null) passing else RunResult.TimedOut })
+
+        val error = assertThrows<IllegalStateException> { busy.run(mutants, File(dir, "report.tsv")) }
+
+        assertTrue("too busy" in error.message!!, error.message)
+        // 테스트가 실패하지는 않았으니 남은 상태 탓으로만 알리지 않음.
+        assertFalse("no longer pass" in error.message!!, error.message)
     }
 
     @Test
@@ -118,8 +167,8 @@ class MutationRunnerTest {
 
         MutationRunner(runTests, maxParallelForks = 2).run(mutants, File(dir, "report.tsv"))
 
-        // 처음 기준 실행과 #0 뒤에 다시 돌린 실행 모두 다른 실행과 겹치지 않음.
-        assertEquals(listOf(listOf(NO_MUTANT), listOf(NO_MUTANT)), runningAtStart.filter { NO_MUTANT in it })
+        // 처음 기준 실행도, 시간 초과한 #0의 두 실행 뒤마다 다시 돌린 실행도 다른 실행과 겹치지 않음.
+        assertEquals(List(3) { listOf(NO_MUTANT) }, runningAtStart.filter { NO_MUTANT in it })
     }
 
     @Test

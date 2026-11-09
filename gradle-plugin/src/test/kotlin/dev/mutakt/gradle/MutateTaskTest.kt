@@ -365,7 +365,7 @@ class MutateTaskTest {
     fun `the summary shows which mutants timed out`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
-        // 경계 변이체(:#1)를 켜면 끝나지 않음. CPU를 받지 못해 시간 제한을 넘긴 실행도 이렇게 보임.
+        // 경계 변이체(:#1)를 켜면 끝나지 않아 두 배의 제한으로 다시 돌려도 시간을 넘김.
         sample.source(
             "src/test/kotlin/AgeTest.kt",
             """

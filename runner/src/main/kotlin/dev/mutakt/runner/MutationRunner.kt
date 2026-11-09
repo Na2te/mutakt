@@ -68,9 +68,10 @@ class MutationRunner(
         try {
             val statuses = mutants.map { mutant ->
                 executor.submit(Callable {
-                    val run = lock.read { runTests(mutant.id, timeoutMillis) }
-                    if (run !is RunResult.Finished) lock.write { checkNothingLeftBehind(mutant, run, timeoutMillis) }
-                    judge(run)
+                    // 시간 초과는 바쁜 PC에서 CPU를 잠깐 받지 못한 탓일 수도 있음. 그래서 시간 제한을 두 배로 늘려
+                    // 한 번 더 돌린 결과로 판정함. 정말 끝나지 않는 변이체는 그만큼 늦게 판정됨.
+                    val first = runMutant(mutant, timeoutMillis, lock)
+                    judge(if (first == RunResult.TimedOut) runMutant(mutant, timeoutMillis * 2, lock) else first)
                 })
             }
             mutants.zip(statuses).forEachIndexed { index, (mutant, status) ->
@@ -85,6 +86,15 @@ class MutationRunner(
             executor.shutdownNow()
             executor.awaitTermination(1, TimeUnit.MINUTES)
         }
+    }
+
+    /** [mutant]를 켜고 테스트를 한 번 돌림. 끝까지 돌지 못했으면 남긴 상태가 없는지 바로 확인함. */
+    private fun runMutant(mutant: Mutant, timeoutMillis: Long, lock: ReentrantReadWriteLock): RunResult {
+        val run = lock.read { runTests(mutant.id, timeoutMillis) }
+        // 변이체 없이 다시 돌리는 실행도 같은 테스트라 바쁜 PC에서는 똑같이 느림. 같은 제한이면 두 배로 다시 돌리기 전에
+        // 여기서 먼저 시간을 넘겨 mutate가 멈춤. 보통은 테스트 한 번이면 끝나서 제한을 늘려도 더 기다리지 않음.
+        if (run !is RunResult.Finished) lock.write { checkNothingLeftBehind(mutant, run, timeoutMillis * 2) }
+        return run
     }
 
     /**
@@ -103,9 +113,16 @@ class MutationRunner(
             } else {
                 "ended without results, so its @AfterEach methods and finally blocks may not have run"
             }
-            "mutakt: tests no longer pass without any mutant after the test JVM of mutant ${mutant.id} $cause. " +
-                "It probably left state behind, such as files or database tables. " +
-                "Make such tests tolerate leftovers or keep their files under @TempDir."
+            if (again == RunResult.TimedOut) {
+                // 끝나지 않은 것은 PC가 너무 바쁜 탓일 수도 있음. 남은 상태만 탓하면 없는 파일을 찾아 헤맴.
+                "mutakt: tests did not finish within ${timeoutMillis.milliseconds} even without any mutant " +
+                    "after the test JVM of mutant ${mutant.id} $cause. " +
+                    "The machine may be too busy, or state it left behind, such as a lock file, makes a test hang."
+            } else {
+                "mutakt: tests no longer pass without any mutant after the test JVM of mutant ${mutant.id} $cause. " +
+                    "It probably left state behind, such as files or database tables. " +
+                    "Make such tests tolerate leftovers or keep their files under @TempDir."
+            }
         }
     }
 
