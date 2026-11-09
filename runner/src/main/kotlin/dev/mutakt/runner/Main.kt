@@ -46,8 +46,13 @@ fun main(args: Array<String>) {
     )
     val mutants = MutantCatalog.read(File(options.getValue("--catalog")))
     try {
-        MutationRunner(tests::run, maxParallelForks = maxParallelForks, baselineTimeoutMillis = baselineTimeoutMillis)
-            .run(mutants, File(options.getValue("--report")))
+        MutationRunner(
+            tests::run,
+            maxParallelForks = maxParallelForks,
+            baselineTimeoutMillis = baselineTimeoutMillis,
+            // 다 판정할 때까지 아무것도 찍지 않으면 긴 실행이 멈춘 것과 구별되지 않음. `mutate`가 이 줄을 Gradle 로그로 옮김.
+            progress = { judged, total -> println("mutakt: judged $judged of $total mutants") },
+        ).run(mutants, File(options.getValue("--report")))
     } catch (e: IllegalStateException) {
         System.err.println(e.message)
         // 실패한 테스트는 기준 실행 출력의 끝에 있음. 로그를 열지 않아도 원인이 보이게 함.

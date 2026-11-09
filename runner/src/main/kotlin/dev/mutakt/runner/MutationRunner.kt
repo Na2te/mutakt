@@ -22,12 +22,15 @@ import kotlin.time.Duration.Companion.milliseconds
  * @param maxParallelForks 동시에 돌릴 변이체 실행 수. 기준 실행은 늘 혼자 돎.
  * @param baselineTimeoutMillis 기준 실행의 시간 제한(밀리초). `mutate`가 `test` 태스크의 값을 넘겨서 `test`에서 시간
  *   초과로 끝나는 테스트를 여기서도 끝없이 기다리지 않음. `null`이면 `test`처럼 제한이 없음.
+ * @param progress 판정을 결과 파일에 하나 적을 때마다 지금까지 적은 수와 전체 수를 받음. 목록 순서대로 적어서 수는
+ *   1부터 하나씩 커짐. [run]을 부른 스레드에서만 불림.
  */
 class MutationRunner(
     private val runTests: (mutant: String, timeoutMillis: Long?) -> RunResult,
     private val timeoutFloorMillis: Long = 5_000,
     private val maxParallelForks: Int = 1,
     private val baselineTimeoutMillis: Long? = null,
+    private val progress: (judged: Int, total: Int) -> Unit = { _, _ -> },
 ) {
     init {
         require(maxParallelForks >= 1) { "mutakt: maxParallelForks must be at least 1, but was $maxParallelForks" }
@@ -70,7 +73,10 @@ class MutationRunner(
                     judge(run)
                 })
             }
-            mutants.zip(statuses).forEach { (mutant, status) -> MutationReport.append(report, mutant, status.get()) }
+            mutants.zip(statuses).forEachIndexed { index, (mutant, status) ->
+                MutationReport.append(report, mutant, status.get())
+                progress(index + 1, mutants.size)
+            }
         } catch (e: ExecutionException) {
             // 실행 스레드가 던진 예외를 꺼내 던짐. ExecutionException에 싸인 채면 main이 잡지 못해 로그를 보여 주지 않음.
             throw e.cause ?: e

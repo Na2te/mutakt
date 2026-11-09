@@ -334,6 +334,34 @@ class MutateTaskTest {
     }
 
     @Test
+    fun `prints the number of mutants first and the progress while judging`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+        val quiet = sample.gradle("mutate", "--rerun", "-Pmutakt=true", "-q").build().output
+
+        // 변이체 수는 판정 전에, 판정한 수는 요약보다 먼저 하나씩 찍음.
+        val positions = listOf(
+            "judging 2 mutants", "judged 1 of 2 mutants", "judged 2 of 2 mutants", "2 mutants, 1 survived",
+        ).map { output.indexOf("mutakt: $it") }
+        assertTrue(positions.first() >= 0 && positions == positions.sorted(), output)
+        // 진행 줄도 요약처럼 `-q`에서는 보이지 않음.
+        assertFalse("mutakt: judged" in quiet, quiet)
+    }
+
+    @Test
     fun `refuses to run on code compiled without mutants`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")

@@ -7,6 +7,7 @@ import org.gradle.api.file.EmptyFileVisitor
 import org.gradle.api.file.FileVisitDetails
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.file.ReproducibleFileVisitor
+import org.gradle.api.logging.LogLevel
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
@@ -198,6 +199,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 인자에는 줄바꿈이 들어갈 수 있어, 인자에 절대 들어갈 수 없는 NUL로 구분함.
         val jvmArgsFile = File(temporaryDir, "test-jvm-args.txt").apply { writeText(testJvmArgs.get().joinToString("\u0000")) }
         val java = javaLauncher.get().executablePath.asFile
+        // 러너가 판정마다 표준 출력에 쓰는 진행 줄을 요약처럼 LIFECYCLE로 남김. 기본값 QUIET이면 `-q`에서도 보임.
+        logging.captureStandardOutput(LogLevel.LIFECYCLE)
+        logger.lifecycle("mutakt: judging $mutantCount mutants; the tests run once without mutants, then once per mutant")
         val result = exec.javaexec {
             it.executable = java.path
             // 테스트 JVM은 러너의 작업 디렉터리와 환경 변수를 물려받음.

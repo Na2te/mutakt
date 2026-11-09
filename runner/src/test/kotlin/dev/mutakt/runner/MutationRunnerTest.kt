@@ -8,6 +8,8 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class MutationRunnerTest {
@@ -190,6 +192,22 @@ class MutationRunnerTest {
             MutationReport.read(report).map { it.status },
         )
         assertEquals(2, mostAtOnce.get())
+    }
+
+    @Test
+    fun `each verdict is reported while the rest still run`(@TempDir dir: File) {
+        val firstReported = CountDownLatch(1)
+        val reported = mutableListOf<Pair<Int, Int>>()
+        val runTests = { mutant: String, _: Long? ->
+            // 마지막 변이체는 첫 판정을 알린 뒤에야 끝남. 다 판정한 뒤에 몰아서 알리면 여기서 기다리다 실패함.
+            if (mutant == "#3") assertTrue(firstReported.await(10, TimeUnit.SECONDS), "the first verdict was not reported")
+            passing
+        }
+
+        MutationRunner(runTests, progress = { judged, total -> reported += judged to total; firstReported.countDown() })
+            .run(mutants, File(dir, "report.tsv"))
+
+        assertEquals(listOf(1 to 4, 2 to 4, 3 to 4, 4 to 4), reported)
     }
 
     @Test
