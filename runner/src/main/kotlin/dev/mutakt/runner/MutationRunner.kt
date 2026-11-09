@@ -3,13 +3,16 @@ package dev.mutakt.runner
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import java.io.File
 import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
+import kotlin.concurrent.thread
 import kotlin.concurrent.write
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * 변이체마다 테스트를 돌리고 판정을 하나씩 결과 파일에 덧붙임.
@@ -27,6 +30,9 @@ import kotlin.time.Duration.Companion.milliseconds
  * @param progress 판정을 결과 파일에 하나 적을 때마다 지금까지 적은 수와 전체 수를 받음. 목록 순서대로 적어서 수는
  *   1부터 하나씩 커짐. [run]을 부른 스레드에서만 불림.
  * @param warn 판정을 멈추지 않고 알릴 경고를 받음. 변이체를 돌리는 스레드에서 불리지만 동시에 불리지는 않음.
+ * @param stillRunning 실행 하나가 [heartbeatMillis]보다 오래 걸리면 그 간격마다 어떤 실행이 얼마나 돌았는지와 시간
+ *   제한을 알리는 줄을 받음. 실행마다 띄우는 스레드에서 불려 동시에 불릴 수 있음.
+ * @param heartbeatMillis [stillRunning]을 부르는 간격(밀리초). 이보다 빨리 끝나는 실행은 알리지 않음.
  */
 class MutationRunner(
     private val runTests: (mutant: String, timeoutMillis: Long?) -> RunResult,
@@ -36,6 +42,8 @@ class MutationRunner(
     private val testMaxParallelForks: Int = 1,
     private val progress: (judged: Int, total: Int) -> Unit = { _, _ -> },
     private val warn: (message: String) -> Unit = {},
+    private val stillRunning: (message: String) -> Unit = {},
+    private val heartbeatMillis: Long = 60_000,
 ) {
     init {
         require(maxParallelForks >= 1) { "mutakt: maxParallelForks must be at least 1, but was $maxParallelForks" }
@@ -49,7 +57,7 @@ class MutationRunner(
         // (전부 건너뜀·@Disabled·중단) 어떤 변이체도 잡을 수 없어 모두 살아남은 것처럼 보임.
         val baselineTimeoutMillis = testTimeoutMillis?.let { it * testMaxParallelForks }
         val start = System.nanoTime()
-        val baseline = runTests(NO_MUTANT, baselineTimeoutMillis)
+        val baseline = runWatched(NO_MUTANT, baselineTimeoutMillis)
         // JUnit은 `OutOfMemoryError`를 테스트 실패로 세지 않고 다시 던져 메모리가 모자란 JVM도 결과 없이 끝남.
         checkBaseline(baseline !is RunResult.Crashed) {
             "mutakt: the test JVM ended without reporting results even without any mutant; " +
@@ -99,7 +107,7 @@ class MutationRunner(
 
     /** [mutant]를 켜고 테스트를 한 번 돌림. 끝까지 돌지 못했으면 남긴 상태가 없는지 바로 확인함. */
     private fun runMutant(mutant: Mutant, timeoutMillis: Long, lock: ReentrantReadWriteLock): RunResult {
-        val run = lock.read { runTests(mutant.id, timeoutMillis) }
+        val run = lock.read { runWatched(mutant.id, timeoutMillis) }
         // 변이체 없이 다시 돌리는 실행도 같은 테스트라 바쁜 PC에서는 똑같이 느림. 같은 제한이면 두 배로 다시 돌리기 전에
         // 여기서 먼저 시간을 넘겨 mutate가 멈춤. 보통은 테스트 한 번이면 끝나서 제한을 늘려도 더 기다리지 않음.
         if (run !is RunResult.Finished) lock.write { checkNothingLeftBehind(mutant, run, timeoutMillis * 2) }
@@ -118,10 +126,10 @@ class MutationRunner(
      */
     private fun checkNothingLeftBehind(mutant: Mutant, run: RunResult, timeoutMillis: Long) {
         // 남은 잠금 파일 같은 상태로 테스트가 끝나지 않을 수 있어 시간 제한을 둠.
-        var again = runTests(NO_MUTANT, timeoutMillis)
+        var again = runWatched(NO_MUTANT, timeoutMillis)
         // 시간 초과는 다시 돌리지 않음. 바쁜 PC는 두 배의 제한으로 이미 감안함. 남은 잠금 파일 탓이면 그만큼 또 기다리기만 함.
         if (!passes(again) && again != RunResult.TimedOut) {
-            again = runTests(NO_MUTANT, timeoutMillis)
+            again = runWatched(NO_MUTANT, timeoutMillis)
             if (passes(again)) {
                 warn(
                     "mutakt: tests failed in the extra run without mutants after mutant ${mutant.id} but passed when " +
@@ -152,6 +160,34 @@ class MutationRunner(
     }
 
     private fun passes(run: RunResult) = run is RunResult.Finished && run.failed == 0L
+
+    /**
+     * [runTests]로 테스트를 한 번 돌림. 실행이 [heartbeatMillis]보다 오래 걸리면 그 간격마다 [stillRunning]에 알림.
+     *
+     * 끝나지 않는 변이체는 판정까지 시간 제한의 세 배와 변이체 없는 실행 두 번이 걸림. 판정은 목록 순서대로 찍어서
+     * 뒤의 판정도 그동안 찍히지 않음. 아무것도 찍지 않으면 출력 없는 작업을 10분 뒤에 끝내는 CI가 실행을 끊음.
+     * 사용자도 멈춘 것과 구별하지 못함.
+     */
+    private fun runWatched(mutant: String, timeoutMillis: Long?): RunResult {
+        val what = if (mutant == NO_MUTANT) "the test run without mutants" else "mutant $mutant"
+        // 1분마다 찍는 줄이라 초 아래는 버림.
+        val limit = timeoutMillis?.let { "time limit ${(it / 1000).seconds}" } ?: "no time limit"
+        val start = System.nanoTime()
+        val finished = CountDownLatch(1)
+        // 실행을 부른 스레드는 결과를 기다리느라 막혀 있어 따로 띄운 스레드가 알림. 데몬이라 러너 JVM이 끝나는 것을
+        // 막지 않음.
+        thread(isDaemon = true) {
+            while (!finished.await(heartbeatMillis, TimeUnit.MILLISECONDS)) {
+                val elapsed = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start).seconds
+                stillRunning("mutakt: $what is still running after $elapsed ($limit)")
+            }
+        }
+        try {
+            return runTests(mutant, timeoutMillis)
+        } finally {
+            finished.countDown()
+        }
+    }
 
     /**
      * 변이체 실행 한 번의 시간 제한. 기준 실행 시간의 3배에 여유를 더함.

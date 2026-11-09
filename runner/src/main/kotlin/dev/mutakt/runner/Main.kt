@@ -54,6 +54,8 @@ fun main(args: Array<String>) {
             // 다 판정할 때까지 아무것도 찍지 않으면 긴 실행이 멈춘 것과 구별되지 않음. `mutate`가 이 줄을 Gradle 로그로 옮김.
             progress = { judged, total -> println("mutakt: judged $judged of $total ${if (total == 1) "mutant" else "mutants"}") },
             warn = System.err::println,
+            // 판정 하나가 오래 걸려도 출력이 끊기지 않게 함. 진행 줄처럼 `mutate`가 Gradle 로그로 옮김.
+            stillRunning = ::println,
         ).run(mutants, File(options.getValue("--report")))
     } catch (e: IllegalStateException) {
         System.err.println(e.message)
