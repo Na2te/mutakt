@@ -20,6 +20,7 @@ import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
 import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
 import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
+import java.io.File
 import java.net.URLEncoder
 import java.util.Properties
 
@@ -104,6 +105,19 @@ private fun Test.platformFilterArgs(): List<String> {
  */
 private fun Test.jvmArgsWithDefaultHeap(): List<String> =
     allJvmArgs.let { args -> if (args.any { it.startsWith("-Xmx") }) args else args + "-Xmx512m" }
+
+/**
+ * JaCoCo 플러그인이 `test`에 붙이는 커버리지 에이전트(`-javaagent:…/jacocoagent.jar=…`)인지. `mutate`에는 넘기지 않음.
+ *
+ * 변이 테스트에는 커버리지가 필요 없음. 넘기면 변이체를 돌린 커버리지가 `test`의 `build/jacoco/test.exec`에 쌓임.
+ * 구성 캐시는 이 인자를 구성을 저장할 때 읽어 둠. 그 인자는 그때 빌드 디렉터리에 풀린 jar를 가리켜서 `clean` 뒤에는
+ * 테스트 JVM이 뜨지 못함.
+ *
+ * Mockito 같은 다른 에이전트는 테스트가 기댈 수 있어 그대로 넘김.
+ */
+private fun isJacocoAgent(jvmArg: String): Boolean =
+    jvmArg.startsWith("-javaagent:") &&
+        File(jvmArg.removePrefix("-javaagent:").substringBefore('=')).name == "jacocoagent.jar"
 
 /**
  * Gradle 프로세스의 환경 변수. 구성 단계에 `test`에서 바꾼 변수를 가려낼 때만 씀.
@@ -320,7 +334,9 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.dependsOn(testTask.flatMap { test -> project.provider { test.taskDependencies } })
             task.testClasspath.from(testTask.flatMap { test -> project.provider { test.classpath } })
             task.javaLauncher.convention(testTask.flatMap { it.javaLauncher })
-            task.testJvmArgs.set(testTask.flatMap { test -> project.provider { test.jvmArgsWithDefaultHeap() } })
+            task.testJvmArgs.set(
+                testTask.flatMap { test -> project.provider { test.jvmArgsWithDefaultHeap().filterNot(::isJacocoAgent) } },
+            )
             // 환경 변수는 빌드가 `test`에서 바꾼 것만 구성 단계에 정하고 나머지는 실행할 때 읽음. `test.environment`를
             // 통째로 넘기면 구성 캐시에 그때의 셸 환경이 굳음. 그러면 캐시를 다시 쓰는 빌드의 테스트가 이번 셸의 값을 보지 못함.
             // `environmentVariablesPrefixedBy`는 ValueSource라 구성 캐시가 값 대신 읽는 방법을 저장함.

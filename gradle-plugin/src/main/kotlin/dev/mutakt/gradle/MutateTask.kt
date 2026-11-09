@@ -89,7 +89,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     abstract val maxParallelForks: Property<Int>
 
-    /** `test` 태스크의 JVM 인자 전체(assertion·시스템 프로퍼티·힙 크기 포함). 평소 테스트와 같은 환경에서 판정하려고 그대로 넘김. */
+    /** `test` 태스크의 JVM 인자(assertion·시스템 프로퍼티·힙 크기 포함). 평소 테스트와 같은 환경에서 판정하려고 넘김. JaCoCo 에이전트는 뺌. */
     @get:Input
     abstract val testJvmArgs: ListProperty<String>
 
