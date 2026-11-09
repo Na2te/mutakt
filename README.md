@@ -321,12 +321,13 @@ Where they apply:
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |
 | | Functions with more than 500 comparisons |
 
-A JVM method holds at most 64 KB of bytecode, so a function with more than 500 comparisons is not mutated. Neither
-are the property initializers and `init` blocks of one class, object or file when together they have more than
-500. The compiler then warns (`mutakt: function f not mutated: 1000 comparisons, ...`), and `-Werror` does not turn
-this into an error. The warning shows only when `compileKotlin` runs, not when it is up to date or from the build
-cache. An inline function is copied, mutants included, into each caller, so hundreds of calls in one function can
-still fail with `Method too large`.
+A JVM method holds at most 64 KB of bytecode, so a function with more than 500 comparisons is not mutated, nor a
+long one with fewer. Neither are the property initializers and `init` blocks of one class, object or file when
+together they have more than 500. Lambdas that are not inlined and local classes count separately, since they
+compile to separate methods. The compiler then warns (`mutakt: function f not mutated: 1000 comparisons, ...`),
+and `-Werror` does not turn this into an error. The warning shows only when `compileKotlin` runs, not when it is
+up to date or from the build cache. An inline function is copied, mutants included, into each caller, so hundreds
+of calls in one function can still fail with `Method too large`.
 
 With `-Pmutakt=true`, mutakt runs before kotlinx.serialization, power-assert, Compose, atomicfu and parcelize,
 whatever the order in `plugins {}`, so code they copy carries the same mutants as your source. In exchange,
