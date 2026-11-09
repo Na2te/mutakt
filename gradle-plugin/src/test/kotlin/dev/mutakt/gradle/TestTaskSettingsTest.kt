@@ -548,5 +548,40 @@ class TestTaskSettingsTest {
         assertTrue("doFirst" in output, output)
     }
 
+    @Test
+    fun `tests running out of memory in one JVM point at maxParallelForks of the test task`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // `test`는 두 클래스를 JVM 둘에 하나씩 돌려 JVM마다 160MB만 붙잡음. `mutate`는 둘을 256MB인 JVM 하나에서 돌려
+        // 메모리가 모자람. Gradle 9의 `test`는 Launcher를 선언해야 돎.
+        File(dir, "build.gradle.kts").appendText(
+            """
+
+            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            tasks.test {
+                maxParallelForks = 2
+                maxHeapSize = "256m"
+            }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/MemoryTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            object Retained { val arrays = mutableListOf<ByteArray>() }
+
+            class AdultTest { @Test fun adult() { Retained.arrays += ByteArray(160 shl 20); assertTrue(isAdult(30)) } }
+            class ChildTest { @Test fun child() { Retained.arrays += ByteArray(160 shl 20); assertTrue(!isAdult(10)) } }
+            """,
+        )
+
+        val result = sample.gradle("test", "mutate", "-Pmutakt=true").buildAndFail()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":test")?.outcome, result.output)
+        assertTrue("run out of memory" in result.output && "maxParallelForks" in result.output, result.output)
+    }
+
     private fun statuses(projectDir: File) = File(projectDir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
 }

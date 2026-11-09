@@ -180,7 +180,7 @@ Not followed:
 | JUnit 4 categories, TestNG groups | Not applied, and no warning |
 
 If the run without mutants fails, `mutate` stops, shows the end of `build/tmp/mutate/baseline.log` and points at
-`forkEvery`, `doFirst` and `doLast`.
+`forkEvery`, `maxParallelForks`, `doFirst` and `doLast`.
 
 mutakt adds to every test JVM (its `-D` values come after yours and win):
 

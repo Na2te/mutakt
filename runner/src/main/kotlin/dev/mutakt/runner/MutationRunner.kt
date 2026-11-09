@@ -44,9 +44,10 @@ class MutationRunner(
         // (전부 건너뜀·@Disabled·중단) 어떤 변이체도 잡을 수 없어 모두 살아남은 것처럼 보임.
         val start = System.nanoTime()
         val baseline = runTests(NO_MUTANT, baselineTimeoutMillis)
+        // JUnit은 `OutOfMemoryError`를 테스트 실패로 세지 않고 다시 던져 메모리가 모자란 JVM도 결과 없이 끝남.
         checkBaseline(baseline !is RunResult.Crashed) {
             "mutakt: the test JVM ended without reporting results even without any mutant; " +
-                "a test may call System.exit, or the JVM could not start"
+                "a test may call System.exit or run out of memory, or the JVM could not start"
         }
         // 결과 없이 끝난 경우는 앞에서 걸러서 남은 실패는 시간 초과뿐임. 뒤의 확인이 `Finished`의 값을 읽도록 `if`로 걸러 냄.
         if (baseline !is RunResult.Finished) {

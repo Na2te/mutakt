@@ -59,9 +59,13 @@ fun main(args: Array<String>) {
         logTail(tests.baselineLog, FAILURE_LINES_SHOWN).forEach(System.err::println)
         System.err.println("mutakt: full output of the test run without mutants: ${tests.baselineLog}")
         // `test`에서 통과하는 테스트가 여기서만 실패하는 흔한 이유임. 이 설정들은 `mutate`가 따르지 못함.
+        // `forkEvery`·`maxParallelForks`로 여러 JVM에 나눠 돌던 클래스는 JVM 하나에 모여 정적 상태가 섞이거나 힙이 모자랄 수 있음.
         // 기준 실행이 이미 통과한 뒤의 실패(강제로 끝난 실행 뒤의 확인 등)에는 맞지 않아 붙이지 않음.
         if (e is BaselineFailedException) {
-            System.err.println("mutakt: if the tests pass under the test task, check its forkEvery, doFirst and doLast; mutate does not apply them")
+            System.err.println(
+                "mutakt: if the tests pass under the test task, check its forkEvery, maxParallelForks, doFirst and doLast; " +
+                    "mutate does not apply them",
+            )
         }
         exitProcess(1)
     }
