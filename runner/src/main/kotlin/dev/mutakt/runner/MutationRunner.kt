@@ -26,6 +26,7 @@ import kotlin.time.Duration.Companion.milliseconds
  *   실행은 JVM 하나에서 차례로 돌려 그만큼 오래 걸릴 수 있음.
  * @param progress 판정을 결과 파일에 하나 적을 때마다 지금까지 적은 수와 전체 수를 받음. 목록 순서대로 적어서 수는
  *   1부터 하나씩 커짐. [run]을 부른 스레드에서만 불림.
+ * @param warn 판정을 멈추지 않고 알릴 경고를 받음. 변이체를 돌리는 스레드에서 불리지만 동시에 불리지는 않음.
  */
 class MutationRunner(
     private val runTests: (mutant: String, timeoutMillis: Long?) -> RunResult,
@@ -34,6 +35,7 @@ class MutationRunner(
     private val testTimeoutMillis: Long? = null,
     private val testMaxParallelForks: Int = 1,
     private val progress: (judged: Int, total: Int) -> Unit = { _, _ -> },
+    private val warn: (message: String) -> Unit = {},
 ) {
     init {
         require(maxParallelForks >= 1) { "mutakt: maxParallelForks must be at least 1, but was $maxParallelForks" }
@@ -110,11 +112,25 @@ class MutationRunner(
      * 그런 실행은 `@AfterEach`·`finally`·shutdown hook이 돌지 못해 파일이나 DB에 상태를 남길 수 있음. 남은 상태로
      * 테스트가 실패하면 다음 변이체가 잘못 잡힘. 다음 실행의 정리 코드가 그 상태를 치우기도 함. 그래서 모든 변이체를
      * 판정한 뒤에 확인하면 놓침.
+     *
+     * 테스트가 실패하면 한 번 더 돌림. flaky 테스트가 한 번 실패한 것만으로 긴 실행을 멈추지 않게 함. 그때 통과하면
+     * 경고만 하고 이어 감. 남은 상태가 있었더라도 이제는 테스트를 깨뜨리지 않음.
      */
     private fun checkNothingLeftBehind(mutant: Mutant, run: RunResult, timeoutMillis: Long) {
         // 남은 잠금 파일 같은 상태로 테스트가 끝나지 않을 수 있어 시간 제한을 둠.
-        val again = runTests(NO_MUTANT, timeoutMillis)
-        check(again is RunResult.Finished && again.failed == 0L) {
+        var again = runTests(NO_MUTANT, timeoutMillis)
+        // 시간 초과는 다시 돌리지 않음. 바쁜 PC는 두 배의 제한으로 이미 감안함. 남은 잠금 파일 탓이면 그만큼 또 기다리기만 함.
+        if (!passes(again) && again != RunResult.TimedOut) {
+            again = runTests(NO_MUTANT, timeoutMillis)
+            if (passes(again)) {
+                warn(
+                    "mutakt: tests failed in the extra run without mutants after mutant ${mutant.id} but passed when " +
+                        "run once more, so judging goes on. The failed run may have cleaned up state the mutant left " +
+                        "behind, or a test is flaky, which makes mutants look killed and inflates the score.",
+                )
+            }
+        }
+        check(passes(again)) {
             val cause = if (run == RunResult.TimedOut) {
                 "was killed at the time limit, so its @AfterEach methods, finally blocks and shutdown hooks did not run"
             } else {
@@ -126,12 +142,16 @@ class MutationRunner(
                     "after the test JVM of mutant ${mutant.id} $cause. " +
                     "The machine may be too busy, or state it left behind, such as a lock file, makes a test hang."
             } else {
+                // flaky 테스트도 두 번 연달아 실패할 수 있어 함께 알림.
                 "mutakt: tests no longer pass without any mutant after the test JVM of mutant ${mutant.id} $cause. " +
-                    "It probably left state behind, such as files or database tables. " +
-                    "Make such tests tolerate leftovers or keep their files under @TempDir."
+                    "They failed again when run once more. The mutant may have left state behind, such as files or " +
+                    "database tables, or a test is flaky. Make tests tolerate leftovers or keep their files under " +
+                    "@TempDir, and fix flaky tests."
             }
         }
     }
+
+    private fun passes(run: RunResult) = run is RunResult.Finished && run.failed == 0L
 
     /**
      * 변이체 실행 한 번의 시간 제한. 기준 실행 시간의 3배에 여유를 더함.

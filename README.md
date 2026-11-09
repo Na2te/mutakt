@@ -208,10 +208,10 @@ it the same way.
 | Without mutants, after a run that timed out or ended without results | 2 × the limit of that run |
 
 A run over its limit is killed, so its `@AfterEach` methods, `finally` blocks and shutdown hooks do not run. The
-extra run without mutants checks that nothing it left behind breaks the tests. If they fail, `mutate` stops with
-`mutakt: tests no longer pass without any mutant after the test JVM of mutant :#3 was killed ...`. Let fixtures
-tolerate leftovers (delete before create, `DROP TABLE IF EXISTS`), or keep their files under `@TempDir` or
-`java.io.tmpdir`.
+extra run without mutants checks that nothing it left behind breaks the tests. If they fail twice in a row, `mutate`
+stops with `mutakt: tests no longer pass without any mutant after the test JVM of mutant :#3 was killed ...`. If
+they fail only once, `mutate` warns that a test may be flaky and goes on. Let fixtures tolerate leftovers (delete
+before create, `DROP TABLE IF EXISTS`), or keep their files under `@TempDir` or `java.io.tmpdir`.
 
 The retry absorbs short CPU stalls, for example from an antivirus. If the machine stays too busy, the extra run
 times out and `mutate` stops with `... The machine may be too busy, or state it left behind, such as a lock file,
