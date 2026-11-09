@@ -32,6 +32,7 @@ import org.jetbrains.kotlin.ir.expressions.IrBranch
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
@@ -53,6 +54,7 @@ import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.implicitCastIfNeededTo
 import org.jetbrains.kotlin.ir.util.isElseBranch
 import org.jetbrains.kotlin.ir.util.isEnumClass
+import org.jetbrains.kotlin.ir.util.isNullConst
 import org.jetbrains.kotlin.ir.util.isTrueConst
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
@@ -117,8 +119,8 @@ class MutationTransformer(
     // 지금 방문 중인 함수·프로퍼티 초기값·`init` 블록. 람다 안이면 람다가 맨 위임. 새로 만든 식과 임시 변수의 소속으로 씀.
     private val owners = ArrayDeque<IrSymbol>()
 
-    // 컴파일러가 만든 비교. `?.`·`?:`를 풀며 넣은 널 검사와, 백엔드가 switch 등으로 바꿔 쓰는 `when (x)`의 `x == 값`임.
-    // 소스 위치는 있지만 사용자가 쓴 비교가 아니라 변이하지 않음.
+    // 컴파일러가 만든 비교. `?.`·`?:`를 풀며 넣은 널 검사와, 백엔드가 switch 등으로 바꿔 쓰는 `when (x)`의 `x == 값`과
+    // 그 판단에 걸린 조건임. 소스 위치는 있지만 사용자가 쓴 비교가 아니라 변이하지 않음.
     private val generatedComparisons = mutableSetOf<IrExpression>()
 
     // 변이 지점이 너무 많아 통째로 건너뛰는 프로퍼티 초기값과 `init` 블록.
@@ -270,11 +272,35 @@ class MutationTransformer(
     }
 
     /**
-     * enum 대상 `when`의 `x == 값`. 백엔드는 분기 앞에서 `x.ordinal()`을 읽고 이 비교를 그 값과의 비교로 바꿈. 널이 든
-     * 대상은 거기서 NPE를 내는데, 변이하면 이 읽기가 빠져 `else`로 감.
+     * enum 대상 `when`에서 변이하지 않을 비교. 백엔드가 바꿔 쓰는 `x == 항목`·`x == null`과 바꿀지를 가르는 조건 일부임.
+     *
+     * 백엔드(EnumWhenLowering)는 분기 앞에서 `x.ordinal()`을 읽고 항목 비교를 그 값과의 비교로 바꿈. switch가 안 되는
+     * `when`도 그래서 널이 든 대상은 NPE를 냄. 항목 비교를 변이하면 이 읽기가 빠져 `else`로 감.
+     *
+     * 백엔드는 분기 조건을 하나씩 통째로만 봄. `==`가 아닌 호출이나 대상과 호출을 비교하는 `==`인 조건이 있으면 바꾸지
+     * 않음. 이런 조건을 변이하면 변이 빌드에서만 바꾸게 됨. 그래서 `x == f()`·`else if a < b ->`가 있으면 항목 비교까지
+     * 모두 변이함. `E.A if a < b ->`는 `&&`로 이은 조건이라 guard 안은 보지 않고 바꿈.
+     *
+     * 프로퍼티 읽기는 이 판단 전에 백엔드가 필드 읽기로 바꾸기도 함. `in 1..5`도 비교로 풀림. 그래서 프로퍼티와의 비교와
+     * 변이하지 않는 조건(`in`, `!ok`)은 그대로 두고 항목 비교도 뺌. 두 빌드가 같은 판단을 받음. 상수 식(`BASE > 5`)은
+     * 먼저 상수로 접혀 막지 않음. 변수와의 비교(`f ->`)처럼 판단에 들지 않아 변이함.
      */
-    private fun enumComparisons(branches: List<IrBranch>, subject: IrVariable): List<IrCall> =
-        branches.flatMap { cases(it.condition.withoutGuard(), subject).orEmpty() }
+    private fun enumComparisons(branches: List<IrBranch>, subject: IrVariable): List<IrCall> {
+        val kept = mutableListOf<IrCall>()
+        for (branch in branches) {
+            val condition = branch.condition as? IrCall ?: continue
+            // 백엔드가 이 `when`을 바꾸지 못하게 막는 호출. `==`면 대상의 상대 쪽, 아니면 조건 전체임.
+            val stopper =
+                if (condition.symbol == context.irBuiltIns.eqeqSymbol) condition.otherThan(subject) else condition
+            if (stopper !is IrCall || stopper.isConstant()) continue
+            if (isMutationPoint(condition) && !stopper.isPropertyRead()) return emptyList()
+            kept += condition
+        }
+        return kept + branches.flatMap { branch ->
+            cases(branch.condition.withoutGuard(), subject).orEmpty()
+                .filter { it.arguments[1] is IrGetEnumValue || it.arguments[1]!!.isNullConst() }
+        }
+    }
 
     /** guard가 붙은 분기 조건 `E.A if ok`는 `when { E.A -> ok; else -> false }`라서 그 왼쪽 조건. 아니면 그대로. */
     private fun IrExpression.withoutGuard() =
@@ -297,6 +323,17 @@ class MutationTransformer(
 
     /** 이 식이 [variable]을 그대로 읽는지. */
     private fun IrExpression?.reads(variable: IrVariable) = (this as? IrGetValue)?.symbol == variable.symbol
+
+    /** 이 `==`의 한쪽이 [subject]를 그대로 읽으면 다른 쪽. 대상이 오른쪽에 있어도 됨. 아니면 null. */
+    private fun IrCall.otherThan(subject: IrVariable) = when {
+        arguments[0].reads(subject) -> arguments[1]
+        arguments[1].reads(subject) -> arguments[0]
+        else -> null
+    }
+
+    /** 프로퍼티의 getter를 부르는지. */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun IrCall.isPropertyRead() = symbol.owner.correspondingPropertySymbol != null
 
     /**
      * 백엔드가 상수로 접는 식인지. 리터럴과 `const val`은 이미 상수임. `BASE + 1`·`"a" + KS`처럼 상수에
