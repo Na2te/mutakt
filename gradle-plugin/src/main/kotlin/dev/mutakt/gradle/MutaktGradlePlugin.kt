@@ -283,7 +283,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             spec.maxParallelUsages.set(1)
         }
 
-        project.tasks.register("mutate", MutateTask::class.java) { task ->
+        val mutate = project.tasks.register("mutate", MutateTask::class.java) { task ->
             task.group = "verification"
             task.description = "Runs the tests against every mutant (needs -Pmutakt=true)"
             task.usesService(lock)
@@ -312,10 +312,17 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.maxParallelForks.convention(extension.maxParallelForks)
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
-            task.projectDir.set(project.projectDir)
             task.report.set(project.layout.buildDirectory.file("mutakt/report.tsv"))
             task.rootDir.set(project.rootDir)
         }
+        // 마무리 태스크(finalizedBy)는 `mutate`가 실패해도 돎. 결과 파일을 `mutate`의 출력에서 받아 `mutate`에 의존하게
+        // 함. 그러면 `mutate`가 실패할 때 돌지 않아 남아 있는 지난 결과의 점수를 이번 결과처럼 찍지 않음.
+        val summary = project.tasks.register("mutateSummary", MutateSummaryTask::class.java) { task ->
+            task.description = "Prints the score of the last mutate run"
+            task.report.set(mutate.flatMap { it.report })
+            task.projectDir.set(project.projectDir)
+        }
+        mutate.configure { it.finalizedBy(summary) }
     }
 
     /**

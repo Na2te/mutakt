@@ -26,6 +26,8 @@ import org.gradle.jvm.toolchain.JavaLauncher
 import org.gradle.process.ExecOperations
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.HexFormat
@@ -35,7 +37,7 @@ import javax.inject.Inject
 private val ANONYMOUS_CLASS = Regex(""".*\$\d+""")
 
 /**
- * `mutate` 태스크. 변이를 넣어 컴파일한 코드에 러너를 돌리고 결과를 요약해 출력함.
+ * `mutate` 태스크. 변이를 넣어 컴파일한 코드에 러너를 돌림. 결과 요약은 뒤이어 도는 [MutateSummaryTask]가 출력함.
  *
  * 러너는 Gradle과 다른 JVM에서 돌고, 테스트는 러너가 실행마다 새로 띄우는 JVM에서 돎.
  */
@@ -66,10 +68,6 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
 
     @get:OutputFile
     abstract val report: RegularFileProperty
-
-    /** 놓친 변이체를 찍을 때 소스 경로를 이 디렉터리 기준으로 줄임. 결과 파일은 바뀌지 않아 입력으로 두지 않음. */
-    @get:Internal
-    abstract val projectDir: Property<File>
 
     /** 러너와 테스트를 돌릴 JVM. 기본값은 `test` 태스크의 JVM이라 툴체인 설정을 따름. */
     @get:Nested
@@ -146,8 +144,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 목록 첫 줄은 머리글임(컴파일러 플러그인의 MutantCatalog 형식).
         val catalogFile = catalog.get().asFile
         val mutantCount = if (catalogFile.exists()) catalogFile.readLines().drop(1).count { it.isNotBlank() } else 0
-        // 이전 실행의 결과를 먼저 지움. 결과 파일에는 판정마다 한 줄씩 덧붙고, 변이 대상이 없어졌을 때 옛 판정이 남으면
-        // 안 됨.
+        // 이전 실행의 결과를 먼저 지움. 이번 실행이 도중에 실패하면 결과 파일이 없어야 옛 판정을 이번 판정으로 읽지 않음.
         val reportFile = report.get().asFile.apply { delete() }
         val classNames = testClassNames()
         if (mutantCount == 0 || classNames.isEmpty() || !testTaskEnabled.get()) {
@@ -198,6 +195,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         }
         // 인자에는 줄바꿈이 들어갈 수 있어, 인자에 절대 들어갈 수 없는 NUL로 구분함.
         val jvmArgsFile = File(temporaryDir, "test-jvm-args.txt").apply { writeText(testJvmArgs.get().joinToString("\u0000")) }
+        // 러너는 판정마다 작업 파일에 한 줄씩 덧붙임. 실패하거나 취소된 실행이 일부 판정만 담은 결과 파일을 남기지 않게
+        // 다 판정한 뒤에만 결과 파일 자리로 옮김.
+        val workingReport = File(temporaryDir, "report.tsv").apply { delete() }
         val java = javaLauncher.get().executablePath.asFile
         // 러너가 판정마다 표준 출력에 쓰는 진행 줄을 요약처럼 LIFECYCLE로 남김. 기본값 QUIET이면 `-q`에서도 보임.
         logging.captureStandardOutput(LogLevel.LIFECYCLE)
@@ -211,7 +211,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             it.mainClass.set("dev.mutakt.runner.MainKt")
             it.args(
                 "--catalog", catalogFile.path,
-                "--report", reportFile.path,
+                "--report", workingReport.path,
                 "--test-class-names-file", classNamesFile.path,
                 "--classpath-file", classpathFile.path,
                 "--jvm-args-file", jvmArgsFile.path,
@@ -225,7 +225,12 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             testTimeout.orNull?.let { limit -> it.args("--baseline-timeout-millis", limit.toMillis().toString()) }
         }
         if (result.exitValue != 0) throw GradleException("mutakt runner failed with exit code ${result.exitValue}")
-        summarize(reportFile, mutantCount)
+        // 러너가 정상 종료 코드로 끝났는데 판정이 모자라면 러너 JVM이 도중에 끝난 것임.
+        val judged = if (workingReport.exists()) workingReport.readLines().count { it.isNotBlank() } else 0
+        if (judged != mutantCount) {
+            throw GradleException("mutakt: the runner judged $judged of $mutantCount mutants and stopped")
+        }
+        Files.move(workingReport.toPath(), reportFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
     }
 
     /**
@@ -248,14 +253,30 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         })
         return names
     }
+}
 
-    private fun summarize(reportFile: File, mutantCount: Int) {
+/**
+ * `mutate`의 결과 파일을 읽어 점수와 살아남은 변이체를 출력하는 태스크. `mutate`가 끝나면 뒤이어 돎.
+ *
+ * `mutate`가 UP-TO-DATE로 건너뛰어져도 지난 점수를 보여 주려고 `mutate`와 나눔. 출력을 선언하지 않아 늘 돎.
+ */
+@DisableCachingByDefault(because = "Only prints the report of mutate")
+abstract class MutateSummaryTask : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val report: RegularFileProperty
+
+    /** 놓친 변이체를 찍을 때 소스 경로를 이 디렉터리 기준으로 줄임. */
+    @get:Internal
+    abstract val projectDir: Property<File>
+
+    @TaskAction
+    fun summarize() {
+        val reportFile = report.get().asFile
         // 결과 파일의 열은 id·연산자·파일·줄·판정·열 번호 순임(러너의 MutationReport 형식).
         val rows = if (reportFile.exists()) reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
-        // 러너가 정상 종료 코드로 끝났는데 판정이 모자라면 러너 JVM이 도중에 끝난 것임.
-        if (rows.size != mutantCount) {
-            throw GradleException("mutakt: the runner judged ${rows.size} of $mutantCount mutants and stopped")
-        }
+        // 판정한 변이체가 없으면 점수도 없음. 그 까닭은 `mutate`가 돌 때 알림.
+        if (rows.isEmpty()) return
         // 시간 초과도 잡은 것으로 셈.
         val survivors = rows.filter { it[4] == "SURVIVED" }
         val score = (rows.size - survivors.size) * 100 / rows.size

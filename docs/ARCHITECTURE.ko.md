@@ -63,7 +63,7 @@
 | 파일 | 쓰는 쪽 → 읽는 쪽 | 형식 |
 |---|---|---|
 | `build/mutakt/catalog/mutants.tsv` | 컴파일러 플러그인 → 러너 | 머리글 + `id 연산자 파일 줄 열` |
-| `build/mutakt/report.tsv` | 러너 → `mutate` 태스크 | `id 연산자 파일 줄 판정 열`, 판정마다 한 줄씩 덧붙임 |
+| `build/mutakt/report.tsv` | 러너 → `mutate` 태스크 | `id 연산자 파일 줄 판정 열`, 판정마다 한 줄씩 `build/tmp/mutate/report.tsv`에 덧붙이고 다 판정하면 이 자리로 옮김 |
 
 ## 용어
 
