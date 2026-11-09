@@ -80,6 +80,11 @@ object FakeTestRun {
                 File(result.parentFile.parentFile, "seen-tmpdir.txt").writeText(System.getProperty("java.io.tmpdir"))
                 result.writeText("1 0")
             }
+            // 임시 디렉터리에 읽기 전용 파일을 남김. Git이 객체 파일을 이렇게 만듦.
+            "readonly" -> {
+                File(System.getProperty("java.io.tmpdir"), "ro.txt").apply { writeText("x") }.setReadOnly()
+                result.writeText("1 0")
+            }
             else -> result.writeText("2 0")
         }
     }
@@ -182,24 +187,42 @@ class ForkedTestsTest {
     }
 
     @Test
+    fun `a read-only file left in the temp directory is deleted with it`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val tmp = File(dir, "tmp")
+        val tests = forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("readonly", 30_000))
+
+        assertEquals(emptyList<String>(), tmp.list()!!.toList(), "the temp directory was left behind")
+        assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") }, "the run directory was left behind")
+    }
+
+    @Test
     fun `a runner killed midway leaves nothing for the next runner's tests to see`(@TempDir dir: File) {
         val work = File(dir, "work").apply { mkdirs() }
         val tmp = File(dir, "tmp")
-        val runner = ProcessBuilder(
-            ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
-            FakeRunner::class.java.name, work.path, tmp.path,
-        ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
-        val marker = try {
-            waitForMarker(dir)
-        } finally {
-            runner.destroyForcibly().waitFor()
-        }
+        val marker = killRunnerMidway(work, tmp)
 
         // 표식을 열어 둔 채로 돌림. Windows에서는 열린 파일을 지울 수 없어, 앞 실행의 파일을 못 지우는 경우까지 봄.
         FileInputStream(marker).use {
             val tests = forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
             assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("7", 30_000))
         }
+    }
+
+    @Test
+    fun `what a killed runner left behind is deleted when the next runner starts`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val tmp = File(dir, "tmp")
+        val marker = killRunnerMidway(work, tmp)
+
+        // Windows에서는 열린 파일을 지울 수 없음. 그때 지우지 못한 것은 그다음 러너가 시작할 때 다시 지움.
+        FileInputStream(marker).use { forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp")) }
+        forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+
+        assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") }, "run directories were left behind")
+        assertEquals(emptyList<String>(), tmp.list()!!.toList(), "temp directories were left behind")
     }
 
     @Test
@@ -247,6 +270,19 @@ class ForkedTestsTest {
         val tmpDir = File(File(dir, "seen-tmpdir.txt").readText())
         assertFalse(tmpDir.exists(), "the temp directory was left behind")
         return tmpDir
+    }
+
+    /** [work]에서 실행을 돌리던 러너를 강제로 끝내고, 그 테스트 JVM이 [tmp] 아래 임시 디렉터리에 남긴 표식을 돌려줌. */
+    private fun killRunnerMidway(work: File, tmp: File): File {
+        val runner = ProcessBuilder(
+            ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
+            FakeRunner::class.java.name, work.path, tmp.path,
+        ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+        try {
+            return waitForMarker(tmp)
+        } finally {
+            runner.destroyForcibly().waitFor()
+        }
     }
 
     private fun waitForMarker(dir: File): File {

@@ -6,11 +6,13 @@ import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import java.io.File
 import java.lang.ProcessBuilder.Redirect
 import java.nio.charset.Charset
+import java.nio.file.AccessDeniedException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.DosFileAttributeView
 import java.nio.file.attribute.FileAttribute
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.LinkedBlockingQueue
@@ -35,7 +37,8 @@ import kotlin.streams.toList
  * @param jvmArgs 테스트 JVM에 그대로 넘길 인자. mutakt가 정하는 프로퍼티는 명령줄에서 이 뒤에 놓여 이 값보다 우선함.
  *   여기의 `java.io.tmpdir`은 실행마다 만드는 임시 디렉터리를 둘 곳으로 씀.
  * @param testRunArgs 테스트 JVM의 진입점에 그대로 넘길 인자([TEST_SELECTION_OPTIONS]).
- * @param workDir 인자 파일·기준 실행 로그와 실행마다 만드는 디렉터리를 두는 곳.
+ * @param workDir 인자 파일·기준 실행 로그와 실행마다 만드는 디렉터리를 두는 곳. 이 객체를 만들 때 앞 러너가 남긴
+ *   실행 디렉터리를 지워서, 두 객체가 함께 쓰면 안 됨.
  * @param rootDir 빌드의 루트 디렉터리. 이 안의 jar도 바뀌는지 지켜봄.
  * @param maxParallelForks 동시에 띄울 수 있는 테스트 JVM 수.
  * @param mainClass 테스트 JVM의 진입점. 테스트에서 가짜 진입점을 넣을 때만 바꿈.
@@ -68,6 +71,11 @@ class ForkedTests(
         if (!Files.isDirectory(it)) Files.createDirectories(it)
     }
 
+    init {
+        // 강제로 끝난 러너는 실행 디렉터리와 임시 디렉터리를 지우지 못함. 다음 실행에 보이지는 않지만 쌓이지 않게 지움.
+        workDir.listFiles().orEmpty().filter { it.name.startsWith("run-") }.forEach { deleteRunDir(it.toPath()) }
+    }
+
     /** 기준 실행의 출력. 기준 실행이 실패했을 때 원인을 볼 수 있게 남김. */
     val baselineLog = File(workDir, "baseline.log")
 
@@ -84,12 +92,13 @@ class ForkedTests(
         // 결과 파일을 둘 디렉터리와 임시 디렉터리 모두 이번에 새로 만든 것만 씀. 이름이 같은 디렉터리가 이미 있으면
         // 다른 이름으로 만듦. 그래서 중단된 러너가 남긴 파일을 지우지 못했어도 이번 실행에는 보이지 않음.
         val runDir = Files.createTempDirectory(workDir.toPath(), "run-")
-        val tmpDir = createShortTempDirectory(tmpBase)
         try {
+            val tmpDir = createShortTempDirectory(tmpBase)
+            // 러너가 강제로 끝나 finally가 돌지 못하면 다음 러너가 이 기록을 보고 임시 디렉터리를 지움.
+            Files.writeString(runDir.resolve(TMP_DIR_RECORD), tmpDir.toString())
             return runIn(runDir, tmpDir, worker, mutant, timeoutMillis)
         } finally {
-            deleteWithoutFollowingLinks(tmpDir)
-            deleteWithoutFollowingLinks(runDir)
+            deleteRunDir(runDir)
         }
     }
 
@@ -223,9 +232,25 @@ private fun createShortTempDirectory(parent: Path): Path {
     }
 }
 
+/** 실행 디렉터리에서 그 실행의 임시 디렉터리 경로를 적어 두는 파일. */
+private const val TMP_DIR_RECORD = "tmpdir.txt"
+
 /**
- * [path]와 그 안을 지움. 링크(심볼릭 링크·Windows junction)는 따라 들어가지 않고 링크 자체만 지움. 지우지 못한
- * 파일은 남겨 둠.
+ * 실행 디렉터리 [runDir]와 거기 적어 둔 임시 디렉터리를 지움.
+ *
+ * 임시 디렉터리를 다 지우지 못했으면 실행 디렉터리를 남겨, 다음 러너가 시작할 때 다시 지우게 함. 기록을 쓰다 끝난
+ * 러너는 빈 파일을 남길 수 있음. 빈 경로는 러너의 작업 디렉터리(사용자 프로젝트)를 가리켜서 절대 경로만 따름.
+ */
+private fun deleteRunDir(runDir: Path) {
+    val tmpDir = runCatching { Path.of(Files.readString(runDir.resolve(TMP_DIR_RECORD))) }.getOrNull()
+        ?.takeIf { it.isAbsolute }
+    tmpDir?.let(::deleteWithoutFollowingLinks)
+    if (tmpDir == null || Files.notExists(tmpDir, LinkOption.NOFOLLOW_LINKS)) deleteWithoutFollowingLinks(runDir)
+}
+
+/**
+ * [path]와 그 안을 지움. 링크(심볼릭 링크·Windows junction)는 따라 들어가지 않고 링크 자체만 지움. 읽기 전용
+ * 파일은 속성을 풀고 지움. 다른 프로세스가 연 파일처럼 지우지 못한 것은 남겨 둠.
  *
  * `File.deleteRecursively`는 링크를 따라 들어가서, 테스트가 임시 디렉터리에 남긴 링크가 가리키는 바깥 파일까지 지움.
  */
@@ -234,9 +259,18 @@ internal fun deleteWithoutFollowingLinks(path: Path) {
         Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
     }.getOrNull() ?: return
     // JDK는 Windows junction을 심볼릭 링크가 아니라 디렉터리이면서 isOther(재분석 지점)인 것으로 봄.
-    if (attributes.isDirectory && !attributes.isSymbolicLink && !attributes.isOther) {
+    val isLink = attributes.isSymbolicLink || attributes.isOther
+    if (attributes.isDirectory && !isLink) {
         runCatching { Files.newDirectoryStream(path).use { it.toList() } }.getOrDefault(emptyList())
             .forEach(::deleteWithoutFollowingLinks)
     }
-    runCatching { Files.delete(path) }
+    val deleted = runCatching { Files.delete(path) }
+    // Windows는 읽기 전용 속성이 붙은 것을 지우지 않음(Git이 객체 파일을 이렇게 만듦). 속성을 풀고 다시 지움.
+    // 링크는 속성을 바꾸지 않음.
+    if (deleted.exceptionOrNull() is AccessDeniedException && !isLink) {
+        runCatching {
+            Files.getFileAttributeView(path, DosFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)?.setReadOnly(false)
+            Files.delete(path)
+        }
+    }
 }
