@@ -14,6 +14,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.nio.charset.Charset
 import java.nio.file.Files
+import java.nio.file.attribute.DosFileAttributes
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -78,6 +79,12 @@ object FakeTestRun {
             // 임시 디렉터리에 읽기 전용 파일을 남김. Git이 객체 파일을 이렇게 만듦.
             "readonly" -> {
                 File(System.getProperty("java.io.tmpdir"), "ro.txt").apply { writeText("x") }.setReadOnly()
+                result.writeText("1 0")
+            }
+            // 임시 디렉터리에 바깥 파일(outside 프로퍼티)의 하드 링크를 남김. 로컬 git clone이 객체 파일을 이렇게 가져옴.
+            "hardlink" -> {
+                val link = File(System.getProperty("java.io.tmpdir"), "link.txt")
+                Files.createLink(link.toPath(), File(System.getProperty("outside")).toPath())
                 result.writeText("1 0")
             }
             else -> result.writeText("2 0")
@@ -199,6 +206,21 @@ class ForkedTestsTest {
 
         assertEquals(emptyList<String>(), tmp.list()!!.toList(), "the temp directory was left behind")
         assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") }, "the run directory was left behind")
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a file outside that a run hard-links into its temp directory stays read-only`(@TempDir dir: File) {
+        // 실행 전부터 있던 바깥 파일. 속성은 이름이 아니라 파일에 붙어서, 링크 쪽에서 풀면 이 파일도 쓸 수 있게 됨.
+        // 다른 OS는 읽기 전용 파일도 지워져, 러너가 속성을 푸는 것은 Windows뿐임.
+        val outside = File(dir, "outside.txt").apply { writeText("keep") }.apply { setReadOnly() }
+        val work = File(dir, "work").apply { mkdirs() }
+        val tests = forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=${File(dir, "tmp")}", "-Doutside=$outside"))
+
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("hardlink", 30_000))
+
+        val attributes = Files.readAttributes(outside.toPath(), DosFileAttributes::class.java)
+        assertTrue(attributes.isReadOnly, "the file the link points to lost its read-only attribute")
     }
 
     @Test

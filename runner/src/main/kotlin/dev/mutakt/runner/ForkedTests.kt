@@ -14,6 +14,7 @@ import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.DosFileAttributeView
 import java.nio.file.attribute.FileAttribute
+import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -275,25 +276,34 @@ private fun deleteRunDir(runDir: Path) {
 }
 
 /**
- * [path]와 그 안을 지움. 링크(심볼릭 링크·Windows junction)는 따라 들어가지 않고 링크 자체만 지움. 읽기 전용
- * 파일은 속성을 풀고 지움. 다른 프로세스가 연 파일처럼 지우지 못한 것은 남겨 둠.
+ * [path]와 그 안을 지움. 링크(심볼릭 링크·Windows junction)는 따라 들어가지 않고 링크 자체만 지움. 다른 프로세스가
+ * 연 파일처럼 지우지 못한 것은 남겨 둠.
+ *
+ * Windows는 읽기 전용 속성이 붙은 것을 지우지 않음(Git이 객체 파일을 이렇게 만듦). [path]를 만든 뒤에 생긴 것만
+ * 속성을 풀고 다시 지움. 그 전부터 있던 파일은 테스트가 바깥 파일에 건 하드 링크(로컬 `git clone`의 객체 파일 등)일
+ * 수 있음. 속성은 이름이 아니라 파일에 붙어서, 풀면 바깥 파일의 속성도 바뀜.
+ *
+ * 하드 링크는 원래 파일의 만든 때를 보여 줘서 그것으로 가려냄. Java로는 Windows에서 하드 링크 수를 읽지 못해, 실행
+ * 중에 만든 바깥 파일에 건 링크는 가려내지 못함.
  *
  * `File.deleteRecursively`는 링크를 따라 들어가서, 테스트가 임시 디렉터리에 남긴 링크가 가리키는 바깥 파일까지 지움.
+ *
+ * @param since 이보다 나중에 생긴 것만 읽기 전용 속성을 풂. 비우면 [path]를 만든 때를 씀.
  */
-internal fun deleteWithoutFollowingLinks(path: Path) {
+internal fun deleteWithoutFollowingLinks(path: Path, since: FileTime? = null) {
     val attributes = runCatching {
         Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
     }.getOrNull() ?: return
+    val start = since ?: attributes.creationTime()
     // JDK는 Windows junction을 심볼릭 링크가 아니라 디렉터리이면서 isOther(재분석 지점)인 것으로 봄.
     val isLink = attributes.isSymbolicLink || attributes.isOther
     if (attributes.isDirectory && !isLink) {
         runCatching { Files.newDirectoryStream(path).use { it.toList() } }.getOrDefault(emptyList())
-            .forEach(::deleteWithoutFollowingLinks)
+            .forEach { deleteWithoutFollowingLinks(it, start) }
     }
     val deleted = runCatching { Files.delete(path) }
-    // Windows는 읽기 전용 속성이 붙은 것을 지우지 않음(Git이 객체 파일을 이렇게 만듦). 속성을 풀고 다시 지움.
-    // 링크는 속성을 바꾸지 않음.
-    if (deleted.exceptionOrNull() is AccessDeniedException && !isLink) {
+    // 읽기 전용이면 속성을 풀고 다시 지움. 링크와 start 전부터 있던 파일은 그대로 둠.
+    if (deleted.exceptionOrNull() is AccessDeniedException && !isLink && attributes.creationTime() > start) {
         runCatching {
             Files.getFileAttributeView(path, DosFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)?.setReadOnly(false)
             Files.delete(path)
