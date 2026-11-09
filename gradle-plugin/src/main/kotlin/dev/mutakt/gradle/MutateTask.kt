@@ -114,6 +114,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Nested
     abstract val javaLauncher: Property<JavaLauncher>
 
+    /** Gradle이 테스트 의존성을 고를 때 맞추는 Java 버전. `targetCompatibility`나 툴체인에서 옴. 엔진 안내의 JUnit 버전을 고르는 데 씀. */
+    @get:Internal
+    abstract val testTargetJava: Property<Int>
+
     /** 테스트 JVM을 동시에 몇 개까지 띄울지. 기본값은 [MutaktExtension.maxParallelForks]를 따름. */
     @get:Input
     abstract val maxParallelForks: Property<Int>
@@ -223,11 +227,15 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         if (testClasspath.none(::hasTestEngine)) {
             // 러너는 JUnit Platform으로 테스트를 돌림. JUnit 4와 TestNG 테스트도 그 엔진만 더하면 돎.
             // 붙여 넣으면 바로 받도록 버전까지 적음. 이런 모듈에는 버전을 정해 줄 JUnit BOM이 없고, testng-engine은 BOM에도 없음.
+            // JUnit 6은 Java 17 이상에서만 돎. Gradle도 테스트 의존성을 17보다 낮은 Java용으로 고르면 JUnit 6을 받지 않음.
+            // 그래서 테스트 JVM이나 그 Java가 17보다 낮으면 JUnit 5 버전을 적음.
+            val testJava = javaLauncher.get().metadata.languageVersion.asInt()
+            val junit = if (minOf(testJava, testTargetJava.getOrElse(testJava)) < 17) "5.14.4" else "6.1.3"
             throw GradleException(
                 """
                 mutakt: no JUnit Platform test engine on the test runtime classpath. Add the engine for your tests:
-                  JUnit 5 or 6: testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
-                  JUnit 4, or kotlin("test") without useJUnitPlatform(): testRuntimeOnly("org.junit.vintage:junit-vintage-engine:6.1.3")
+                  JUnit 5 or 6: testImplementation("org.junit.jupiter:junit-jupiter:$junit")
+                  JUnit 4, or kotlin("test") without useJUnitPlatform(): testRuntimeOnly("org.junit.vintage:junit-vintage-engine:$junit")
                   TestNG: testRuntimeOnly("org.junit.support:testng-engine:1.0.6")
                 """.trimIndent(),
             )

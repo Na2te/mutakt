@@ -295,7 +295,7 @@ The comparison cannot show state that leaks the same way in both modes.
 | Gradle | 8.3 or newer, tested with 8.3 and 9.8.2. On older versions every build that applies mutakt stops |
 
 For JUnit 4 or TestNG, keep `useJUnit()` or `useTestNG()` and add the engine. `mutate` prints these lines when it
-finds no engine:
+finds no engine, with 5.14.4 instead of 6.1.3 when the tests use a Java older than 17:
 
 ```kotlin
 testRuntimeOnly("org.junit.vintage:junit-vintage-engine:6.1.3")  // JUnit 4, or kotlin("test") without useJUnitPlatform()

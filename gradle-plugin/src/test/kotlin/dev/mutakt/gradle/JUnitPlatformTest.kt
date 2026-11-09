@@ -80,6 +80,25 @@ class JUnitPlatformTest {
     }
 
     @Test
+    fun `tests built for Java 11 get a JUnit 5 engine line, which works there`(@TempDir dir: File) {
+        // Android 프로젝트의 JVM 모듈에서 흔한 설정. Gradle은 테스트 의존성도 Java 11에서 도는 것만 받음.
+        val sample = junit4Sample(
+            dir,
+            """
+            java { targetCompatibility = JavaVersion.VERSION_11 }
+            kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11) } }
+            """,
+        )
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+        val engineLine = output.lines().first { "junit-vintage-engine" in it }.substringAfter(": ")
+        File(dir, "build.gradle.kts").appendText("\ndependencies { $engineLine }\n")
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
     fun `an engine outside JUnit, such as Kotest, is enough`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         // JUnit의 엔진 없이 Kotest 엔진만 있음.

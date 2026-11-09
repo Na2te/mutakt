@@ -6,6 +6,7 @@ import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.artifacts.ResolveException
+import org.gradle.api.attributes.java.TargetJvmVersion
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
 import org.gradle.api.publish.ivy.tasks.PublishToIvyRepository
@@ -390,6 +391,9 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.dependsOn(testTask.flatMap { test -> project.provider { test.taskDependencies } })
             task.testClasspath.from(testTask.flatMap { test -> project.provider { test.classpath } })
             task.javaLauncher.convention(testTask.flatMap { it.javaLauncher })
+            task.testTargetJava.set(
+                project.provider { testRuntime.attributes.getAttribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE) },
+            )
             task.testJvmArgs.set(
                 testTask.flatMap { test -> project.provider { test.jvmArgsWithDefaultHeap().filterNot(::isJacocoAgent) } },
             )
