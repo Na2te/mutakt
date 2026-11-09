@@ -1,11 +1,15 @@
 # mutakt
 
-Mutation testing for Kotlin and Android, built as a Kotlin compiler plugin.
+Mutation testing for Kotlin, built as a Kotlin compiler plugin.
+
+Mutation testing plants one small bug (a *mutant*) in your code, such as `>=` turned into `>`, and runs your
+tests. If a test fails, the mutant is *killed*. If every test passes, it *survived*: no test checks what that
+code does.
 
 Existing JVM tools mutate bytecode, so on Kotlin they also mutate code the compiler
 generated (null checks, data class members, coroutine state machines, Compose
 `$changed` masks) and flood reports with mutants no test can kill. mutakt mutates
-the IR before lowering, so only code you wrote is touched.
+the IR before lowering and skips the comparisons the compiler adds there.
 
 All mutants are compiled into one build ("mutant schemata"):
 
@@ -14,36 +18,106 @@ if (isMutantActive(":app", 17)) a >= b else a < b
 ```
 
 A runner switches the active mutant between test runs, so there is no
-recompilation per mutant — and the same APK can be used for on-device tests.
+recompilation per mutant.
 
 ## Status
 
 Early development. Not published yet. Kotlin/JVM modules with JUnit Platform tests
-work; Android (unit and on-device tests) is next.
+work. Android and Kotlin Multiplatform modules are not mutated yet; Android is next.
 
 ## Usage
+
+You need a Kotlin/JVM module whose tests run on the JUnit Platform, and Gradle 8.3 or newer running on Java 17
+or newer ([compatibility](#compatibility)).
+
+**1. Get mutakt.** Until the first release, run `./gradlew publishToMavenLocal` in a mutakt checkout. It puts the
+Gradle plugin and `io.github.na2te:mutakt-{runtime,runner,compiler-plugin}` into `~/.m2`. Including the checkout
+with `includeBuild` does not work.
+
+**2. Add `mavenLocal()`** to both repository blocks of `settings.gradle.kts`:
+
+```kotlin
+pluginManagement {
+    repositories {
+        mavenLocal()  // the Gradle plugin
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositories {
+        mavenLocal()  // the runtime, runner and compiler plugin that -Pmutakt=true adds
+        mavenCentral()
+    }
+}
+```
+
+If your build declares repositories in its build files, add the second `mavenLocal()` there.
+
+**3. Apply the plugin:**
 
 ```kotlin
 plugins {
     kotlin("jvm") version "2.4.21"
-    id("io.github.na2te.mutakt")
+    id("io.github.na2te.mutakt") version "0.1.0-SNAPSHOT"
 }
+
+dependencies {  // your usual JUnit setup
+    testImplementation(platform("org.junit:junit-bom:6.1.3"))
+    testImplementation("org.junit.jupiter:junit-jupiter")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test { useJUnitPlatform() }
 ```
+
+**4. Run it:**
 
 ```
 ./gradlew mutate -Pmutakt=true
 ```
 
 ```
+> Task :mutate
+mutakt: judging 2 mutants; the tests run once without mutants, then once per mutant
+mutakt: judged 1 of 2 mutants
+mutakt: judged 2 of 2 mutants
+
+> Task :mutateSummary
 mutakt: 2 mutants, 1 survived, score 50%
   survived  src/main/kotlin/Age.kt:1:25  ConditionalBoundary
+mutakt: report at file:/home/me/app/build/mutakt/report.tsv
 ```
+
+`Age.kt` holds `fun isAdult(age: Int) = age >= 18`, and the only test checks `isAdult(30)`. The survivor turned
+`>=` into `>`, and no test checks `isAdult(18)`. A run takes about (mutants + 1) × (time of the test suite +
+about 1 s to start a JVM).
 
 Mutants are compiled in only with `-Pmutakt=true`, so regular builds are unaffected.
 The full report is written to `build/mutakt/report.tsv`.
 
+### Multi-module builds
+
+Apply the plugin to every module you want mutated, and declare both plugins in the root build file:
+
+```kotlin
+plugins {  // root build.gradle.kts; modules then apply kotlin("jvm") and id("io.github.na2te.mutakt")
+    kotlin("jvm") version "2.4.21" apply false
+    id("io.github.na2te.mutakt") version "0.1.0-SNAPSHOT" apply false
+}
+```
+
+`./gradlew mutate -Pmutakt=true` at the root runs the `mutate` task of every module, one module at a time.
+
 Each module judges its mutants with its own tests. A module without test classes is skipped with a warning,
 even if another module's tests exercise its code.
+
+- If mutakt cannot see the Kotlin Gradle plugin, the build stops with `mutakt cannot see the Kotlin Gradle plugin
+  from project ':app'`. Declare the Kotlin plugin next to mutakt or in the root build file, as above.
+- A module that applies mutakt without `kotlin("jvm")` (Android, Kotlin Multiplatform, plain Java, for example
+  through `subprojects {}`) builds as usual, without mutants or a `mutate` task. With `-Pmutakt=true` it prints
+  `mutakt: project ':x' is not mutated because only Kotlin/JVM modules (org.jetbrains.kotlin.jvm) are supported for now`.
+
+## How `mutate` runs your tests
 
 Every test run (once without mutants, then once per mutant) starts a fresh JVM, so state in memory never leaks
 from one run into the next, but files and databases on disk do. That JVM uses these settings of your `test` task:
@@ -114,10 +188,19 @@ pick their ports and paths from `mutakt.worker`.
 
 | | Supported |
 |---|---|
-| Java | 17 or newer for Gradle, 11 or newer for tests; your code may target Java 8 or newer |
-| Kotlin | 2.4.21 only — compiler plugins are tied to one Kotlin version; other versions stop with a message |
-| JUnit | 5 and 6 (runs on your project's JUnit Platform version) |
-| Gradle | Tested with 9.8.2 |
+| Modules | Kotlin/JVM (`kotlin("jvm")`), `main` sources only. Android and Kotlin Multiplatform are not mutated yet |
+| Java | 17 or newer for Gradle, 11 or newer for tests (JUnit 6 itself needs 17, so use JUnit 5 there); your code may target Java 8 or newer |
+| Kotlin | 2.4.21 only — compiler plugins are tied to one Kotlin version; `-Pmutakt=true` builds on other versions stop with a message |
+| JUnit | 5 and 6 (runs on your project's JUnit Platform version); Kotest, JUnit 4 and TestNG through their engines |
+| Gradle | 8.3 or newer, tested with 8.3 and 9.8.2. On older versions every build that applies mutakt stops |
+
+For JUnit 4 or TestNG, keep `useJUnit()` or `useTestNG()` and add the engine. `mutate` prints these lines when it
+finds no engine:
+
+```kotlin
+testRuntimeOnly("org.junit.vintage:junit-vintage-engine:6.1.3")  // JUnit 4, or kotlin("test") without useJUnitPlatform()
+testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
+```
 
 ## Mutation operators
 
