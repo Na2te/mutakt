@@ -283,9 +283,7 @@ class MutaktGradlePlugin : Plugin<Project> {
  */
 class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
     override fun apply(target: Project) {
-        // 의존성 잠금은 해석 결과가 잠금 파일과 다르면 빌드를 멈춤. mutakt 런타임과 컴파일러 플러그인은 `-Pmutakt=true`일 때만
-        // 붙어서 잠금에서 뺌. `mutaktRunner`에는 평소 빌드에도 mutakt 산출물이 있어 이때도 빼야 변이 빌드와 잠금 파일이 같아짐.
-        target.dependencyLocking.ignoredDependencies.add("$GROUP:mutakt-*")
+        excludeFromDependencyLocking(target)
         val extension = target.extensions.create("mutakt", MutaktExtension::class.java)
         extension.maxParallelForks.convention(1)
         target.plugins.withId("org.jetbrains.kotlin.jvm") { kotlinPlugin ->
@@ -310,6 +308,35 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
                             "because only Kotlin/JVM modules (org.jetbrains.kotlin.jvm) are supported for now",
                     )
                 }
+            }
+        }
+    }
+
+    /**
+     * mutakt 산출물을 의존성 잠금에서 뺌.
+     *
+     * 의존성 잠금은 해석 결과가 잠금 파일과 다르면 빌드를 멈춤. mutakt 런타임과 컴파일러 플러그인은 `-Pmutakt=true`일 때만
+     * 붙어서 잠금에서 뺌. `mutaktRunner`에는 평소 빌드에도 mutakt 산출물이 있어 이때도 빼야 변이 빌드와 잠금 파일이 같아짐.
+     *
+     * Gradle은 잠근 구성을 처음 해석할 때 `ignoredDependencies`를 굳힘. 그 뒤에 더하면 예외를 던짐. 구성을 해석한 뒤
+     * `apply(plugin = ...)`로 mutakt를 적용하는 빌드 스크립트가 그런 경우임. 이때는 빼지 않고 넘어감. 평소 빌드는 사용자
+     * 구성에 mutakt 산출물을 붙이지 않아 그대로 돎. 변이 빌드만 잠금 파일과 어긋날 수 있어 고칠 방법을 알림.
+     */
+    private fun excludeFromDependencyLocking(project: Project) {
+        val artifacts = "$GROUP:mutakt-*"
+        val ignored = project.dependencyLocking.ignoredDependencies
+        try {
+            ignored.add(artifacts)
+        } catch (e: IllegalStateException) {
+            // 사용자가 해석 전에 직접 뺐으면 알릴 것이 없음.
+            if (project.mutantsEnabled && artifacts !in ignored.get()) {
+                project.logger.warn(
+                    "mutakt: ${project.displayName} resolved a locked configuration before mutakt was applied, so " +
+                        "mutakt cannot leave its own artifacts out of the dependency locks. Regular builds and " +
+                        "-Pmutakt=true builds may then need different lockfiles. Apply mutakt in the plugins { } " +
+                        "block, or add dependencyLocking { ignoredDependencies.add(\"$artifacts\") } before the " +
+                        "configuration is resolved.",
+                )
             }
         }
     }

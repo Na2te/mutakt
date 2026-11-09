@@ -1,6 +1,7 @@
 package dev.mutakt.gradle
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -94,5 +95,38 @@ class RuntimeDependencyTest {
         assertEquals(written, lockfile.readText())
         // 사용자 의존성은 계속 잠김.
         assertTrue("org.junit.jupiter:junit-jupiter:6.1.3=" in written, written)
+    }
+
+    @Test
+    fun `mutakt applied after a locked configuration was resolved warns only in a mutated build`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // Gradle은 잠근 구성을 처음 해석할 때 잠금 설정을 굳힘. 이 스크립트는 그 뒤에 mutakt를 적용함.
+        // 변이 빌드는 `implementation`에 런타임을 더함. 그 전에 `compileClasspath`를 해석하면 Gradle이 이 변경을 막음.
+        // 그래서 따로 만든 구성을 해석함.
+        fun buildScript(locking: String) = sample.source(
+            "build.gradle.kts",
+            """
+            plugins {
+                kotlin("jvm")
+                id("io.github.na2te.mutakt") apply false
+            }
+            dependencyLocking { $locking }
+            println(configurations.create("tools").files)
+            apply(plugin = "io.github.na2te.mutakt")
+            """,
+        )
+        val ignore = "ignoredDependencies.add(\"io.github.na2te:mutakt-*\")"
+        buildScript("lockAllConfigurations()")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+
+        val regular = sample.gradle("assemble").build().output
+        assertFalse("mutakt:" in regular, regular)
+        val mutated = sample.gradle("help", "-Pmutakt=true").build().output
+        assertTrue(ignore in mutated, mutated)
+
+        // 안내대로 해석 전에 직접 빼면 더 알리지 않음.
+        buildScript("lockAllConfigurations(); $ignore")
+        val fixed = sample.gradle("help", "-Pmutakt=true").build().output
+        assertFalse("mutakt:" in fixed, fixed)
     }
 }

@@ -378,6 +378,10 @@ the lock state. If you set `dependencyLocking.ignoredDependencies` yourself, use
 module that does not apply mutakt but depends on one that does gets `mutakt-runtime` in `-Pmutakt=true` builds;
 if it locks its configurations, resolve them only in regular builds.
 
+mutakt can keep its artifacts out only if it is applied before any locked configuration is resolved, as with
+`plugins { }`. Otherwise add `ignoredDependencies.add("io.github.na2te:mutakt-*")` to `dependencyLocking { }`
+before that resolution. Until you do, `-Pmutakt=true` builds print a warning.
+
 ### Composite builds
 
 The `mutate` tasks of one build take turns, but those of builds joined with `includeBuild` can run at once and
