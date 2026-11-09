@@ -88,9 +88,9 @@ class IsolationTest {
     }
 
     @Test
-    fun `a project path with Korean letters and spaces works`(@TempDir dir: File) {
+    fun `a project path with non-ASCII letters and spaces works`(@TempDir dir: File) {
         // 테스트 JVM의 클래스패스를 인자 파일로 넘기는데, java가 그 파일을 플랫폼 기본 인코딩으로 읽음.
-        val project = File(dir, "한글 경로").apply { mkdirs() }
+        val project = File(dir, nonAsciiName()).apply { mkdirs() }
         val sample = SampleProject(project)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(

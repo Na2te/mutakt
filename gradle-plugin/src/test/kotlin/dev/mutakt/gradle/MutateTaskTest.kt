@@ -290,9 +290,9 @@ class MutateTaskTest {
     @ParameterizedTest
     @ValueSource(strings = ["5.14.4", "6.1.3"])
     fun `tests failing without mutants show which test failed and why`(junit: String, @TempDir dir: File) {
-        // 경로·이름·메시지에 한글을, 메시지에는 MS949(한국어 Windows의 플랫폼 인코딩)에 없는 글자도 넣음.
-        // 플랫폼 인코딩을 거치면 깨지거나 `?`가 됨.
-        val project = File(dir, "한글 경로").apply { mkdirs() }
+        // 이름·메시지에 한글을, 메시지에는 MS949(한국어 Windows의 플랫폼 인코딩)에 없는 글자도 넣음.
+        // 플랫폼 인코딩을 거치면 깨지거나 `?`가 됨. 경로는 러너의 명령줄을 거쳐서 플랫폼 인코딩에 있는 글자로 고름.
+        val project = File(dir, nonAsciiName()).apply { mkdirs() }
         val sample = SampleProject(project, junit)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
