@@ -59,12 +59,54 @@ class MethodSizeLimitTest {
         compile(
             "fun isAdult(age: Int) = age >= 18\n" +
                 "fun countAll(xs: List<Int>): Int {\nvar c = 0\n" +
-                "${numberedLines(600) { "xs.forEach { if (it < $it) c++ }" }}\nreturn c\n}",
+                "${numberedLines(300) { "xs.forEach { if (it < $it) c++ }" }}\n" +
+                "${numberedLines(300) { "IntArray(1) { if (it < $it) c++; it }" }}\nreturn c\n}",
             catalog,
         )
 
-        // `forEach`의 람다는 `countAll`의 메서드 안에 펼쳐짐. 람다마다 따로 세면 모두 변이되어 컴파일이 실패함.
+        // `forEach`와 `IntArray(1) { }`의 람다는 `countAll`의 메서드 안에 펼쳐짐. 람다마다 따로 세면 모두 변이되어 컴파일이
+        // 실패함.
         assertEquals(listOf("#0", "#1"), MutantCatalog.read(catalog).map { it.id })
+    }
+
+    @Test
+    fun `lambdas and local classes that become their own JVM methods are counted apart`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val output = StringBuilder()
+        compile(
+            "fun rules(): List<(Int) -> Boolean> {\n" +
+                "class Local { fun count(x: Int): Int {\nvar c = 0\n" +
+                "${numberedLines(300) { "if (x < $it) c++" }}\nreturn c\n} }\n" +
+                "return listOf(\n${numberedLines(300) { "{ it < $it }," }}\n{ Local().count(it) > 0 })\n}",
+            catalog,
+            output = output,
+        )
+
+        // `listOf`는 인라인 함수가 아니라서 람다마다 따로 메서드가 됨. 지역 클래스의 메서드도 따로임. `rules`에 모두 더해
+        // 세면 상한을 넘어 601개 비교의 변이체를 모두 잃음.
+        assertEquals(1202, MutantCatalog.read(catalog).size)
+        assertFalse("not mutated" in output, "$output")
+    }
+
+    @Test
+    fun `a lambda over the limit is left unmutated alone, not its function or an object in it`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val output = StringBuilder()
+        compile(
+            "fun build(x: Int): Int {\nvar c = 0\n${numberedLines(300) { "if (x < $it) c++" }}\n" +
+                "val o = object {\n${numberedLines(300) { "val a$it = x < $it" }}\n}\n" +
+                "val check: (Int) -> Int = { y ->\nvar d = 0\n${numberedLines(1000) { "if (y < $it) d++" }}\nd\n}\n" +
+                "return c + check(x) + o.hashCode()\n}",
+            catalog,
+            output = output,
+        )
+
+        // 람다는 따로 메서드가 되어 람다만 상한을 넘음. `build`에 더해 세면 `build`도 변이체를 잃음. 람다를 따로 검사하지
+        // 않으면 모두 변이되어 컴파일이 실패함. 익명 객체의 초기값은 그 객체의 생성자에 들어감. `build`에 더하면 600개로
+        // 상한을 넘음.
+        assertEquals(1200, MutantCatalog.read(catalog).size)
+        assertTrue("Source.kt:605:27: warning: mutakt: lambda not mutated: 1000 comparisons" in output, "$output")
+        assertFalse("function build" in output, "$output")
     }
 
     /** [count]줄의 소스. 줄마다 0부터 센 순번으로 [line]을 불러 만듦. */

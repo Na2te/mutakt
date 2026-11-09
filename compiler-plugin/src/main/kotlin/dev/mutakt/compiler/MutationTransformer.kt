@@ -32,6 +32,8 @@ import org.jetbrains.kotlin.ir.expressions.IrBranch
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
@@ -56,13 +58,13 @@ import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.implicitCastIfNeededTo
 import org.jetbrains.kotlin.ir.util.isElseBranch
 import org.jetbrains.kotlin.ir.util.isEnumClass
+import org.jetbrains.kotlin.ir.util.isInlineParameter
 import org.jetbrains.kotlin.ir.util.isNullConst
 import org.jetbrains.kotlin.ir.util.isNullable
 import org.jetbrains.kotlin.ir.util.isTrueConst
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
-import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.load.java.JvmAnnotationNames
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
@@ -152,8 +154,10 @@ class MutationTransformer(
 
     override fun visitFunction(declaration: IrFunction): IrStatement {
         if (declaration.origin !in MUTABLE_ORIGINS) return declaration
-        // 바깥 함수에서 안쪽 람다·지역 함수까지 함께 셈. 인라인 함수에 넘긴 람다는 바깥 함수의 메서드 안에 펼쳐짐.
-        if (owners.isEmpty() && tooLargeToMutate(listOf(declaration), "function ${declaration.name}")) return declaration
+        // 함수마다 자기 JVM 메서드에 들어갈 코드만 셈. 인라인 함수에 넘긴 람다는 바깥 함수와 함께 세어 이미 상한 안임.
+        val lambda = declaration.origin == IrDeclarationOrigin.LOCAL_FUNCTION_FOR_LAMBDA
+        val what = if (lambda) "lambda" else "function ${declaration.name}"
+        if (tooLargeToMutate(listOf(declaration), what)) return declaration
         return inside(declaration.symbol) { super.visitFunction(declaration) }
     }
 
@@ -216,11 +220,34 @@ class MutationTransformer(
         return true
     }
 
-    /** [element] 안에서 [isMutationPoint]인 호출의 수. 안쪽 람다와 클래스까지 셈. */
+    /**
+     * [element]와 같은 JVM 메서드에 들어갈 코드에서 [isMutationPoint]인 호출의 수.
+     *
+     * 인라인 함수에 넘긴 람다는 부른 쪽 메서드 안에 펼쳐져서 함께 셈. 다른 람다와 지역 함수는 따로 메서드가, 지역·익명
+     * 클래스는 따로 클래스가 되어 뺌. 이들은 [visitFunction]과 [visitClass]에서 따로 셈.
+     */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun mutationPointsIn(element: IrElement): Int {
         var points = 0
-        element.acceptVoid(object : IrVisitorVoid() {
+        val inlinedLambdas = mutableSetOf<IrFunction>()
+        element.acceptChildrenVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+
+            override fun visitFunction(declaration: IrFunction) {
+                if (declaration in inlinedLambdas) super.visitFunction(declaration)
+            }
+
+            override fun visitClass(declaration: IrClass) = Unit
+
+            override fun visitFunctionAccess(expression: IrFunctionAccessExpression) {
+                // `forEach { }`나 `IntArray(n) { }`의 람다처럼 인라인 매개변수에 바로 넘긴 람다만 펼쳐짐.
+                for ((parameter, argument) in expression.symbol.owner.parameters.zip(expression.arguments)) {
+                    if (argument is IrFunctionExpression && parameter.isInlineParameter()) {
+                        inlinedLambdas += argument.function
+                    }
+                }
+                super.visitFunctionAccess(expression)
+            }
 
             override fun visitBlock(expression: IrBlock) {
                 // 변환보다 먼저 세므로 `when (x)`의 비교 같은 것을 여기서 표시해야 빠짐.
