@@ -49,6 +49,10 @@ internal fun checkKotlinVersion(projectKotlin: String, builtFor: String = BUILT_
 private val Project.mutantsEnabled: Boolean
     get() = providers.gradleProperty("mutakt").orNull == "true"
 
+/** Kotlin/JVM 모듈인지. 지금은 이런 모듈만 변이함. */
+private val Project.isKotlinJvm: Boolean
+    get() = plugins.hasPlugin("org.jetbrains.kotlin.jvm")
+
 /** 변이체 목록이 들어가는 디렉터리. */
 internal fun Project.catalogDir() = layout.buildDirectory.dir("mutakt/catalog")
 
@@ -225,9 +229,16 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         }
     }
 
-    /** 컴파일마다 불림. `test` 소스는 변이하지 않음. */
-    override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean =
-        kotlinCompilation.name == "main" && kotlinCompilation.target.project.mutantsEnabled
+    /**
+     * 컴파일마다 불림. `test` 소스는 변이하지 않음.
+     *
+     * Kotlin Multiplatform 모듈의 타깃별 컴파일도 이름이 `main`임. 런타임 의존성은 Kotlin/JVM 모듈에만 붙음. 다른 모듈의
+     * 컴파일은 변이한 코드가 부를 `isMutantActive`가 없어 컴파일러 내부 오류로 멈춤.
+     */
+    override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean {
+        val project = kotlinCompilation.target.project
+        return kotlinCompilation.name == "main" && project.mutantsEnabled && project.isKotlinJvm
+    }
 
     override fun getCompilerPluginId() = "dev.mutakt"
 
