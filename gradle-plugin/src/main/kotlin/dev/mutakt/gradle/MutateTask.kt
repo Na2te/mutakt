@@ -298,7 +298,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
 /**
  * `mutate`의 결과 파일을 읽어 점수와 살아남은 변이체를 출력하는 태스크. `mutate`가 끝나면 뒤이어 돎.
  *
- * `mutate`가 UP-TO-DATE로 건너뛰어져도 지난 점수를 보여 주려고 `mutate`와 나눔. 출력을 선언하지 않아 늘 돎.
+ * `mutate`가 UP-TO-DATE로 건너뛰어져도 지난 점수를 보여 주려고 `mutate`와 나눔. 출력을 선언하지 않아 UP-TO-DATE가 되지
+ * 않음. `mutate`를 `enabled`·`onlyIf`로 건너뛴 빌드에서는 돌지 않음([CurrentReports]).
  */
 @DisableCachingByDefault(because = "Only prints the report of mutate")
 abstract class MutateSummaryTask : DefaultTask() {

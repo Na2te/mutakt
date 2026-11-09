@@ -453,6 +453,53 @@ class MutateTaskTest {
     }
 
     @Test
+    fun `a skipped mutate does not print the score of an earlier run`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+        sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+        // 저장한 구성을 다시 쓰는 빌드도 UP-TO-DATE인 `mutate`의 점수는 다시 찍음.
+        val same = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build().output
+        assertTrue("Reusing configuration cache" in same && "score 50%" in same, same)
+
+        // 건너뛰는 동안 경계값을 확인하는 테스트가 생김. 남은 결과 파일의 50%는 지금 코드의 점수가 아님.
+        sample.source(
+            "src/test/kotlin/AgeEdgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeEdgeTest {
+                @Test fun edge() = assertTrue(isAdult(18))
+            }
+            """,
+        )
+        val buildFile = File(dir, "build.gradle.kts")
+        val script = buildFile.readText()
+        for (skip in listOf("enabled = false", "onlyIf { false }")) {
+            buildFile.writeText("$script\ntasks.named(\"mutate\") { $skip }\n")
+            val skipped = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+            assertEquals(TaskOutcome.SKIPPED, skipped.task(":mutate")?.outcome, skipped.output)
+            assertFalse("score" in skipped.output, skipped.output)
+        }
+
+        // 다시 켜면 지금 코드로 판정한 점수를 찍음. `--rerun-tasks`는 UP-TO-DATE인지 묻지 않고 태스크를 돌림.
+        buildFile.writeText(script)
+        val rerun = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache", "--rerun-tasks").build().output
+        assertTrue("score 100%" in rerun, rerun)
+    }
+
+    @Test
     fun `refuses to run on code compiled without mutants`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")

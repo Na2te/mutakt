@@ -24,6 +24,7 @@ import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
 import java.io.File
 import java.net.URLEncoder
 import java.util.Properties
+import java.util.concurrent.ConcurrentHashMap
 
 /** 빌드가 `mutakt.properties`에 넣어 준 이 플러그인의 그룹·버전. 런타임·러너·컴파일러 플러그인도 같은 좌표로 받음. */
 private val COORDINATES = Properties().apply {
@@ -182,6 +183,22 @@ private fun Test.junitPlatformVersion(): String? {
  * `includeBuild`로 묶인 다른 빌드의 `mutate`와는 함께 돌 수 있음. 동시 사용 수 제한이 빌드마다 따로임.
  */
 internal abstract class MutateLock : BuildService<BuildServiceParameters.None>
+
+/**
+ * 이번 빌드에서 돌았거나 UP-TO-DATE로 확인된 `mutate`의 결과 파일. 빌드마다 빈 채로 시작함.
+ *
+ * `mutate`를 `enabled = false`나 `onlyIf`로 건너뛰어도 마무리 태스크인 `mutateSummary`는 돎. 그때 남은 결과 파일은 지난
+ * 코드의 판정이라 요약은 여기 있는 결과 파일만 찍음. `--parallel`이면 여러 모듈이 함께 적어서 동시에 써도 되는 집합임.
+ */
+internal abstract class CurrentReports : BuildService<BuildServiceParameters.None> {
+    private val reports = ConcurrentHashMap.newKeySet<File>()
+
+    fun add(report: File) {
+        reports += report
+    }
+
+    operator fun contains(report: File) = report in reports
+}
 
 /**
  * mutakt보다 나중에 돌게 하는 컴파일러 플러그인의 ID. IR 단계에서 사용자 코드를 고치거나 새 코드를 만드는 플러그인임.
@@ -348,6 +365,8 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         val lock = project.gradle.sharedServices.registerIfAbsent("mutaktMutateLock", MutateLock::class.java) { spec ->
             spec.maxParallelUsages.set(1)
         }
+        val currentReports = project.gradle.sharedServices.registerIfAbsent("mutaktCurrentReports", CurrentReports::class.java) {}
+        val reportFile = project.layout.buildDirectory.file("mutakt/report.tsv")
 
         val mutate = project.tasks.register("mutate", MutateTask::class.java) { task ->
             task.group = "verification"
@@ -386,8 +405,14 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.maxParallelForks.convention(extension.maxParallelForks)
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
-            task.report.set(project.layout.buildDirectory.file("mutakt/report.tsv"))
+            task.report.set(reportFile)
             task.rootDir.set(project.rootDir)
+            // 요약이 찍어도 되는 결과 파일로 적음. Gradle은 `enabled`·`onlyIf`로 건너뛰지 않은 태스크에만 UP-TO-DATE인지
+            // 물음(`upToDateWhen`, 참을 돌려줘 판단은 바꾸지 않음). `--rerun-tasks`처럼 묻지 않고 돌릴 때는 `doFirst`에서
+            // 적음. 그래서 건너뛴 `mutate`의 결과 파일만 빠짐.
+            task.usesService(currentReports)
+            task.outputs.upToDateWhen { currentReports.get().add(reportFile.get().asFile); true }
+            task.doFirst { currentReports.get().add(reportFile.get().asFile) }
         }
         // 마무리 태스크(finalizedBy)는 `mutate`가 실패해도 돎. 결과 파일을 `mutate`의 출력에서 받아 `mutate`에 의존하게
         // 함. 그러면 `mutate`가 실패할 때 돌지 않아 남아 있는 지난 결과의 점수를 이번 결과처럼 찍지 않음.
@@ -395,6 +420,8 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.description = "Prints the score of the last mutate run"
             task.report.set(mutate.flatMap { it.report })
             task.projectDir.set(project.projectDir)
+            task.usesService(currentReports)
+            task.onlyIf("mutate ran or was up to date") { reportFile.get().asFile in currentReports.get() }
         }
         mutate.configure { it.finalizedBy(summary) }
     }
