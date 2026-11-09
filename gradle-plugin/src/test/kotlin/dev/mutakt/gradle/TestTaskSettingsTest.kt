@@ -112,6 +112,34 @@ class TestTaskSettingsTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = ["forkEvery = 1", "maxParallelForks = 3"])
+    fun `without a heap size, tests get the JVM's default if the test task splits classes`(split: String, @TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // 512MB는 클래스 일부만 도는 `test`의 JVM 하나에 맞춘 한도임. `mutate`는 모든 클래스를 JVM 하나에서 돌림.
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { $split }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/HeapTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.lang.management.ManagementFactory
+
+            class HeapTest {
+                private val heapArgs = ManagementFactory.getRuntimeMXBean().inputArguments.filter { it.startsWith("-Xmx") }
+                @Test fun heap() = assertEquals(emptyList<String>(), heapArgs)
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = ["5.14.4", "6.1.3"])
     fun `tests excluded by tag stay out as they do under the test task`(junit: String, @TempDir dir: File) {
         val sample = SampleProject(dir, junit)

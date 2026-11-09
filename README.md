@@ -157,7 +157,7 @@ from one run into the next, but files and databases on disk do. That JVM uses th
 | Setting | Example |
 |---|---|
 | JDK | `kotlin { jvmToolchain(17) }` |
-| JVM arguments, heap size, assertions | `jvmArgs(...)`, also `jvmArgs("@jvm.args")`; `maxHeapSize` (512 MB if unset, as under `test`); `enableAssertions` |
+| JVM arguments, heap size, assertions | `jvmArgs(...)`, also `jvmArgs("@jvm.args")`; `maxHeapSize` (512 MB if unset, as under `test`, or the JVM's default if `forkEvery` or `maxParallelForks` splits the classes); `enableAssertions` |
 | System properties | `systemProperty("mode", "x")` |
 | Environment variables | `environment("MODE", "x")` |
 | Working directory | `workingDir = file("work")` |
@@ -253,7 +253,7 @@ Each of these can make verdicts wrong. Turn parallel runs on only if your tests 
 | Tests use a fixed file, directory or database (a file under the project directory, a SQLite file, a shared dev database) | Runs overwrite or lock each other | **KILLED** by a failure the mutant did not cause, so the score is too high. Rarely **SURVIVED** because a run read another run's data |
 | Tests open a fixed network port | Only one JVM can bind it | **KILLED** |
 | CPU contention | Runs get slower than the run without mutants, which runs alone. mutakt multiplies the time limit by `maxParallelForks` and retries a timeout, but a busy machine can still exceed it | **TIMED_OUT**, which counts as killed |
-| Memory | Up to `maxParallelForks` JVMs run at once, each with the heap of the `test` task (512 MB unless set). A JVM that runs out of memory ends without results | **KILLED** |
+| Memory | Up to `maxParallelForks` JVMs run at once, each with the heap described [above](#how-mutate-runs-your-tests). A JVM that runs out of memory ends without results | **KILLED** |
 | Timing-sensitive tests | They fail more often under load | **KILLED** |
 
 ### What mutakt does about it

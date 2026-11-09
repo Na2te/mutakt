@@ -102,9 +102,16 @@ private fun Test.platformFilterArgs(): List<String> {
  * Gradle은 이 기본값을 테스트 JVM을 띄울 때 붙여서 `allJvmArgs`에는 없음. 빠지면 JVM 기본값(메모리의 1/4)으로 돌아
  * 힙 한도에 기대는 테스트가 `test`와 다르게 판정됨. `maxHeapSize`나 `jvmArgumentProviders`로 준 `-Xmx`는 `allJvmArgs`에
  * 들어 있음.
+ *
+ * `forkEvery`나 `maxParallelForks`로 클래스를 여러 JVM에 나눠 돌리는 `test`에는 붙이지 않음. 512MB는 클래스 일부만 도는
+ * JVM 하나의 한도인데 `mutate`는 모든 클래스를 JVM 하나에서 돌림. 붙이면 `test`는 통과하는 테스트가 기준 실행에서
+ * `OutOfMemoryError`로 멈출 수 있음.
  */
-private fun Test.jvmArgsWithDefaultHeap(): List<String> =
-    allJvmArgs.let { args -> if (args.any { it.startsWith("-Xmx") }) args else args + "-Xmx512m" }
+private fun Test.jvmArgsWithDefaultHeap(): List<String> {
+    val args = allJvmArgs
+    val splitsClasses = forkEvery > 0 || maxParallelForks > 1
+    return if (splitsClasses || args.any { it.startsWith("-Xmx") }) args else args + "-Xmx512m"
+}
 
 /**
  * JaCoCo 플러그인이 `test`에 붙이는 커버리지 에이전트(`-javaagent:…/jacocoagent.jar=…`)인지. `mutate`에는 넘기지 않음.
