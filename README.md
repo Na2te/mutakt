@@ -332,7 +332,7 @@ Where they apply:
 |---|---|
 | Functions, lambdas, getters, constructors, default arguments | `const val` |
 | Property initializers, `init` blocks, arguments of enum entries with a non-empty body: `A(x > 0) { ... }` | Arguments of other enum entries: `A(x > 0)`, `A(x > 0) {}` |
-| `when` without a subject (`when { x == 1 -> ... }`), guard conditions, other `when (x)` branch checks (`limit ->`, a `Long` subject) | Code the compiler generates (data class members, the null checks of `?.` and `?:`), `when (x)` branch checks it turns into a switch (only constants: two or more `Int`, `Char` or `UInt` values, three or more `String`s) and most enum `when (x)` checks against entries or properties |
+| `when` without a subject (`when { x == 1 -> ... }`), guard conditions, other `when (x)` branch checks (`limit ->`, a `Long` subject) | Code the compiler generates (data class members, the null checks of `?.` and `?:`), `when (x)` branch checks it turns into a switch (only constants: two or more `Int`, `Char` or `UInt` values, three or more `String`s), `when (x)` branch checks on a `Double` or `Float` subject, and most enum `when (x)` checks against entries or properties |
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |
 | | Functions, classes and files marked `@Suppress("mutakt")`, with all they contain |
 | | Functions with more than 500 comparisons, or fewer if very long |
