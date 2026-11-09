@@ -139,6 +139,68 @@ class TestTaskSettingsTest {
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
     }
 
+    @Test
+    fun `huge methods are JIT-compiled under test as under mutate, with the option given once`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // `MUTAKT_MUTANT`로 `test`를 돌려 본 판정이 `mutate`와 같으려면 두 JVM의 옵션이 같아야 함.
+        // Gradle 9의 `test`는 Launcher를 선언해야 돎.
+        File(dir, "build.gradle.kts").appendText("\ndependencies { testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\") }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/JitTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.lang.management.ManagementFactory
+
+            class JitTest {
+                private val jitArgs = ManagementFactory.getRuntimeMXBean().inputArguments.filter { "DontCompileHugeMethods" in it }
+                @Test fun jit() = assertEquals(listOf("-XX:-DontCompileHugeMethods"), jitArgs)
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("test", "mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
+    fun `huge methods stay interpreted when the JVM arguments of the test task say so`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // 사용자가 준 옵션은 mutakt가 넣은 옵션 뒤에 놓여 이김.
+        File(dir, "build.gradle.kts").appendText(
+            """
+
+            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            tasks.test { jvmArgs("-XX:+DontCompileHugeMethods") }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/JitTest.kt",
+            """
+            import com.sun.management.HotSpotDiagnosticMXBean
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.lang.management.ManagementFactory
+
+            class JitTest {
+                private val hotspot = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean::class.java)
+                @Test fun jit() = assertEquals("true", hotspot.getVMOption("DontCompileHugeMethods").value)
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("test", "mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
     @ParameterizedTest
     @ValueSource(strings = ["5.14.4", "6.1.3"])
     fun `tests excluded by tag stay out as they do under the test task`(junit: String, @TempDir dir: File) {

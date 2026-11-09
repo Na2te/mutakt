@@ -188,7 +188,9 @@ mutakt adds to every test JVM (its `-D` values come after yours and win):
 - `-Dmutakt.worker` and `-Dorg.gradle.test.worker`, 1 unless runs are [parallel](#parallel-runs-opt-in)
 - a new, empty `java.io.tmpdir` inside the one your `test` task sets (or the system temp directory), deleted after the run
 - UTF-8 standard output and error. Standard input is closed, as under `test`
-- `-XX:-DontCompileHugeMethods` before your JVM arguments, so mutated methods over 8000 bytes still get JIT-compiled
+- `-XX:-DontCompileHugeMethods` before your JVM arguments, so mutated methods over 8000 bytes still get JIT-compiled.
+  `-Pmutakt=true` adds it to the `Test` tasks of every module that applies mutakt, so `test` gets it too.
+  `jvmArgs = listOf(...)` removes it
 
 The test JVMs load classes straight from the build directories. If those class files, or jars inside the build's
 root directory, change during the run, `mutate` stops with `mutakt: classes the tests load changed during the run`.

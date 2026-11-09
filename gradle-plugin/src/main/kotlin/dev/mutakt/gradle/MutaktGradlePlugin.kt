@@ -260,6 +260,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             registerMutateTask(target, extension)
         }
         if (target.mutantsEnabled) refusePublishing(target)
+        if (target.mutantsEnabled) jitCompileHugeMethodsInTests(target)
         // Android·Kotlin Multiplatform 모듈은 변이 빌드도 변이체 없이 성공함. 알리지 않으면 변이한 줄 알게 됨.
         // Kotlin/JVM 플러그인이 mutakt보다 나중에 적용될 수 있어(`subprojects {}`, 컨벤션 플러그인) 빌드 스크립트를 다 읽은
         // 뒤에 봄.
@@ -307,6 +308,21 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         }
         project.tasks.withType(AbstractPublishToMaven::class.java).configureEach { it.doFirst(refuse) }
         project.tasks.withType(PublishToIvyRepository::class.java).configureEach { it.doFirst(refuse) }
+    }
+
+    /**
+     * 변이 빌드의 모든 `Test` 태스크에 `-XX:-DontCompileHugeMethods`를 넣음. `mutate`의 테스트 JVM도 `test`의 JVM 인자로
+     * 이 옵션을 받아서 러너는 따로 넣지 않음.
+     *
+     * 변이를 넣은 메서드는 HotSpot이 JIT 컴파일하지 않는 크기(8000바이트)를 넘기 쉬움. 넘으면 인터프리터로만 돌아 열 배 넘게
+     * 느려짐. 그러면 시간 제한이 있는 테스트와 코드의 결과가 바뀜. `mutate`에만 넣으면 `MUTAKT_MUTANT`로 돌린 `test`의 판정이
+     * `mutate`와 달라짐.
+     *
+     * 플러그인을 적용할 때 등록해서 빌드 스크립트가 `jvmArgs(...)`로 준 인자보다 앞에 놓임. 같은 옵션을 사용자가 주면 뒤에 놓인
+     * 그 값이 이김. `jvmArgs = listOf(...)`처럼 인자를 통째로 바꾸면 이 옵션도 빠짐.
+     */
+    private fun jitCompileHugeMethodsInTests(project: Project) {
+        project.tasks.withType(Test::class.java).configureEach { it.jvmArgs("-XX:-DontCompileHugeMethods") }
     }
 
     /** `mutate` 태스크를 등록함. 러너는 `mutaktRunner` 구성으로 받아 테스트 클래스패스에 덧붙임. */

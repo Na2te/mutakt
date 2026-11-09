@@ -112,9 +112,7 @@ class ForkedTests(
     private fun runIn(runDir: Path, tmpDir: Path, worker: Int, mutant: String, timeoutMillis: Long?): RunResult {
         val result = runDir.resolve("result.txt").toFile()
         val process = ProcessBuilder(
-            // 변이를 넣은 메서드는 HotSpot이 JIT 컴파일하지 않는 크기(8000바이트)를 넘기 쉬움. 넘으면 인터프리터로만 돌아
-            // 열 배 넘게 느려지고 시간 제한이 있는 테스트와 코드의 결과가 바뀜. 인자 파일보다 앞에 둬서 사용자 JVM 인자가 이김.
-            listOf(java.path, "-XX:-DontCompileHugeMethods") + classpathAndJvmArgs + listOf(
+            listOf(java.path) + classpathAndJvmArgs + listOf(
                 "-D$MUTANT_PROPERTY=$mutant",
                 // 동시에 도는 JVM끼리 겹치지 않는 번호. Gradle의 test 태스크도 org.gradle.test.worker를 줘서, 이 번호로
                 // 포트나 경로를 나누는 테스트는 그대로 돎.
