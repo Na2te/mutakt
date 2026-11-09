@@ -313,6 +313,37 @@ class TestTaskSettingsTest {
     }
 
     @Test
+    fun `tests that hang without mutants stop at the timeout of the test task`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // 빌드 스크립트 안의 `java`는 java 확장을 가리켜서 `Duration`은 맨 앞에 import함. `mutate`의 시간 제한은 기준
+        // 실행에 제한이 없을 때 이 테스트가 끝나지 않게 하는 안전장치임.
+        val buildFile = File(dir, "build.gradle.kts")
+        buildFile.writeText(
+            "import java.time.Duration\n" + buildFile.readText() + "\n" +
+                "tasks.test { timeout.set(Duration.ofSeconds(5)) }\n" +
+                "tasks.named(\"mutate\") { timeout.set(Duration.ofSeconds(90)) }\n",
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.util.concurrent.CountDownLatch
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+                @Test fun deadlocks() = CountDownLatch(1).await()
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+
+        assertTrue("did not finish within the timeout of the test task (5s)" in output && "baseline.log" in output, output)
+    }
+
+    @Test
     fun `tests come from the classes and classpath the test task points at`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         // JUnit도 이 소스 세트에만 있음. `test` 소스 세트만 보면 테스트도 JUnit도 찾지 못함.

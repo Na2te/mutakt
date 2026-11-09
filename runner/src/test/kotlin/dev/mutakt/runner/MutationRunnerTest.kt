@@ -140,6 +140,25 @@ class MutationRunnerTest {
     }
 
     @Test
+    fun `a suite that runs past the timeout of the test task stops before judging mutants`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        val limits = mutableListOf<Long?>()
+        val runTests = { mutant: String, timeoutMillis: Long? ->
+            limits += timeoutMillis
+            if (mutant == NO_MUTANT) RunResult.TimedOut else passing
+        }
+
+        val error = assertThrows<IllegalStateException> {
+            MutationRunner(runTests, baselineTimeoutMillis = 20_000).run(mutants, report)
+        }
+
+        // 기준 실행에 받은 시간 제한을 그대로 주고 변이체는 하나도 돌리지 않음.
+        assertEquals(listOf<Long?>(20_000), limits)
+        assertTrue("did not finish within the timeout of the test task (20s)" in error.message!!, error.message)
+        assertFalse(report.exists())
+    }
+
+    @Test
     fun `no mutants means no test run and no report`(@TempDir dir: File) {
         var runs = 0
         val report = File(dir, "report.tsv")

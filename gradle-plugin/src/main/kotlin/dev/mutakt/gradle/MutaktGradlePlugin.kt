@@ -297,6 +297,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.testJvmArgs.set(testTask.flatMap { test -> project.provider { test.jvmArgsWithDefaultHeap() } })
             task.testEnvironment.set(testTask.flatMap { test -> project.provider { test.environment } })
             task.testWorkingDir.set(testTask.flatMap { test -> project.provider { test.workingDir } })
+            task.testTimeout.set(testTask.flatMap { it.timeout })
             task.testFilterArgs.set(testTask.flatMap { test -> project.provider { test.platformFilterArgs() } })
             // 클래스 목록은 `mutate`가 실행될 때 만듦. 구성 단계에서 만들면 구성 캐시에 그 목록이 굳어, 그 뒤에 컴파일한
             // 테스트 클래스를 놓침.

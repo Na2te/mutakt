@@ -26,6 +26,7 @@ import org.gradle.process.ExecOperations
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
 import java.security.MessageDigest
+import java.time.Duration
 import java.util.HexFormat
 import javax.inject.Inject
 
@@ -106,6 +107,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     val testWorkingDirPath: Provider<String>
         get() = testWorkingDir.map { it.path }
+
+    /** `test` 태스크의 시간 제한. 기준 실행에만 두고 값이 없으면 제한이 없음. 판정은 바꾸지 않아 입력으로 두지 않음. */
+    @get:Internal
+    abstract val testTimeout: Property<Duration>
 
     /** `test` 태스크의 JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮긴 것. */
     @get:Input
@@ -213,6 +218,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             )
             it.args(testFilterArgs.get())
             it.isIgnoreExitValue = true
+            testTimeout.orNull?.let { limit -> it.args("--baseline-timeout-millis", limit.toMillis().toString()) }
         }
         if (result.exitValue != 0) throw GradleException("mutakt runner failed with exit code ${result.exitValue}")
         summarize(reportFile, mutantCount)

@@ -9,6 +9,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * 변이체마다 테스트를 돌리고 판정을 하나씩 결과 파일에 덧붙임.
@@ -19,11 +20,14 @@ import kotlin.concurrent.write
  *   2 이상의 [maxParallelForks]이면 여러 스레드에서 동시에 불림.
  * @param timeoutFloorMillis 시간 제한에 늘 더하는 여유. 기준 실행이 아주 짧을 때 제한이 너무 빡빡해지지 않게 함.
  * @param maxParallelForks 동시에 돌릴 변이체 실행 수. 기준 실행은 늘 혼자 돎.
+ * @param baselineTimeoutMillis 기준 실행의 시간 제한(밀리초). `mutate`가 `test` 태스크의 값을 넘겨서 `test`에서 시간
+ *   초과로 끝나는 테스트를 여기서도 끝없이 기다리지 않음. `null`이면 `test`처럼 제한이 없음.
  */
 class MutationRunner(
     private val runTests: (mutant: String, timeoutMillis: Long?) -> RunResult,
     private val timeoutFloorMillis: Long = 5_000,
     private val maxParallelForks: Int = 1,
+    private val baselineTimeoutMillis: Long? = null,
 ) {
     init {
         require(maxParallelForks >= 1) { "mutakt: maxParallelForks must be at least 1, but was $maxParallelForks" }
@@ -36,12 +40,18 @@ class MutationRunner(
         // 여기서 실패하는 테스트는 모든 변이체를 잡은 것처럼 보이게 만들어 결과가 무의미해짐. 성공한 테스트가 없으면
         // (전부 건너뜀·@Disabled·중단) 어떤 변이체도 잡을 수 없어 모두 살아남은 것처럼 보임.
         val start = System.nanoTime()
-        val baseline = runTests(NO_MUTANT, null)
+        val baseline = runTests(NO_MUTANT, baselineTimeoutMillis)
         checkBaseline(baseline !is RunResult.Crashed) {
             "mutakt: the test JVM ended without reporting results even without any mutant; " +
                 "a test may call System.exit, or the JVM could not start"
         }
-        check(baseline is RunResult.Finished)
+        // 결과 없이 끝난 경우는 앞에서 걸러서 남은 실패는 시간 초과뿐임. 뒤의 확인이 `Finished`의 값을 읽도록 `if`로 걸러 냄.
+        if (baseline !is RunResult.Finished) {
+            throw BaselineFailedException(
+                "mutakt: tests did not finish within the timeout of the test task (${baselineTimeoutMillis?.milliseconds}) " +
+                    "even without any mutant; a test may hang",
+            )
+        }
         checkBaseline(baseline.failed == 0L) { "mutakt: tests fail without any mutant; fix them before mutation testing" }
         checkBaseline(baseline.succeeded > 0L) {
             "mutakt: no test passed without any mutant (all skipped, disabled or aborted), so no mutant can be killed"
