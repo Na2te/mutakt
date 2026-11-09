@@ -37,6 +37,17 @@ import javax.inject.Inject
 private val ANONYMOUS_CLASS = Regex(""".*\$\d+""")
 
 /**
+ * 환경 변수 지문에서 빼는 변수. 셸과 터미널이 작업 폴더·셸 깊이·실행한 명령·세션에 따라 넣는 값이라 테스트 결과와 상관없음.
+ *
+ * 넣으면 `cd`, 새 터미널 탭, 실패한 명령 하나만으로 모든 변이체를 다시 판정함.
+ * 테스트의 작업 폴더는 [MutateTask.testWorkingDirPath]가 따로 봄.
+ *
+ * `=`로 시작하는 이름은 cmd.exe만 만드는 드라이브별 작업 폴더(`=C:`), 직전 명령의 종료 코드(`=ExitCode`·`=ExitCodeAscii`),
+ * `=::`임. POSIX 이름에는 `=`가 들어갈 수 없고 `set`으로도 만들 수 없어, 테스트가 읽는 변수는 빠지지 않음.
+ */
+private val SHELL_BOOKKEEPING = Regex("""OLDPWD|PWD|SHLVL|_|=.*|WT_SESSION|TERM_SESSION_ID|ITERM_SESSION_ID|TMUX_PANE""")
+
+/**
  * `mutate` 태스크. 변이를 넣어 컴파일한 코드에 러너를 돌림. 결과 요약은 뒤이어 도는 [MutateSummaryTask]가 출력함.
  *
  * 러너는 Gradle과 다른 JVM에서 돌고, 테스트는 러너가 실행마다 새로 띄우는 JVM에서 돎.
@@ -88,13 +99,13 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     /**
      * [testEnvironment]의 지문. 환경 변수에 따라 테스트 결과가 달라질 수 있어, 바뀌면 다시 돌도록 입력으로 둠.
      *
-     * 값을 그대로 입력으로 두면 토큰 같은 값이 Gradle 실행 기록(`.gradle`)에 평문으로 남음. 새 터미널처럼 세션 변수만
-     * 바뀌어도 다시 돌지만, 이전 점수가 틀린 채로 남는 것보다 나음.
+     * 값을 그대로 입력으로 두면 토큰 같은 값이 Gradle 실행 기록(`.gradle`)에 평문으로 남음. [SHELL_BOOKKEEPING]은 뺌.
      */
     @get:Input
     val testEnvironmentFingerprint: Provider<String>
         get() = testEnvironment.map { environment ->
-            val text = environment.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" }
+            val tested = environment.filterKeys { !SHELL_BOOKKEEPING.matches(it) }
+            val text = tested.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" }
             HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
         }
 
