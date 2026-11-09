@@ -64,9 +64,10 @@ Gradle 데몬 → 러너 JVM(Main.kt) → 테스트 JVM(TestRunMain.kt, 실행�
 |---|---|
 | 바이트코드가 아니라 IR에서 변이 | 기존 도구(PIT)는 바이트코드를 바꿔서, Kotlin 컴파일러가 만든 널 검사·data class 멤버·코루틴 코드까지 변이함. 그런 변이체는 테스트로 잡을 수 없어 결과를 흐림. IR 단계에는 아직 소스 파일에 적힌 코드만 있음. 이미 들어 있는 컴파일러의 비교(`?.`·`?:`의 널 검사, 백엔드가 바꿔 쓰는 `when (x)`의 분기 비교)는 골라서 빼고, 생성기가 빌드 디렉터리에 쓴 소스도 뺌 |
 | 모든 변이체를 한 번에 컴파일 (mutant schemata) | 변이체마다 다시 컴파일하면 너무 느림. 한 번 컴파일하고, 테스트 JVM을 띄울 때 켤 변이체 번호만 넘김. Android를 지원하게 되면 같은 APK로 기기 테스트도 돌릴 계획임 |
-| 백엔드가 바꿔 쓰는 `when (x)`의 분기 비교는 변이하지 않음 | 상수만 비교하는 `when`은 값이 둘 이상(String은 셋 이상)이면 switch가 되고, enum 항목 비교는 `ordinal()` 비교가 됨. 변이하면 백엔드가 바꾸지 못해 변이체를 켜지 않아도 느려지고, 널이 든 대상이 NPE 대신 `else`로 가는 등 동작도 달라짐. 평소에도 if 사슬인 비교(Long 대상, 변수와의 비교)는 변이함 |
-| 다른 IR 플러그인보다 먼저 돎 | serialization은 `init` 블록·기본값을, power-assert는 `\|\|`의 오른쪽을 복사함. 이들이 먼저 돌면 복사본에 변이가 빠지거나 두 벌 생김. `-Xcompiler-plugin-order`로 정함. 대신 변이 빌드의 power-assert 메시지에는 피연산자 값이 없음 |
-| 비교가 500개 넘는 메서드는 변이하지 않음 | JVM 메서드는 64KB까지임. 변이 지점 하나가 많게는 70바이트쯤 늘려서 넘으면 `Method too large`로 깨짐. `-Werror`에도 깨지지 않게 FIXED_WARNING으로 알림 |
+| 백엔드가 바꿔 쓰는 `when (x)`의 분기 비교는 변이하지 않음 | 상수만 비교하는 `when`은 값이 둘 이상(String은 셋 이상)이면 switch가 되고, enum 항목 비교는 `ordinal()` 비교가 됨. 변이하면 백엔드가 바꾸지 못해 변이체를 켜지 않아도 느려지고, 널이 든 대상이 NPE 대신 `else`로 가는 등 동작도 달라짐. 평소에도 if 사슬인 비교(Long 대상, 변수와의 비교)는 변이함. enum `when`의 프로퍼티와의 비교·`in` 같은 조건은 항목 비교와 함께 둠. 백엔드가 판단 전에 프로퍼티 읽기를 필드 읽기로, `in 1..5`를 비교로 바꿈 |
+| 다른 IR 플러그인보다 먼저 돎 | serialization은 `init` 블록·기본값을, power-assert는 `\|\|`의 오른쪽을 복사함. 이들이 먼저 돌면 복사본에 변이가 빠지거나 두 벌 생김. `-Xcompiler-plugin-order`로 정함. 대신 변이 빌드의 power-assert 그림은 피연산자 값이 빠지거나 틀림. 사용자가 순서를 거꾸로 주면 컴파일러가 순환으로 보고 멈춤 |
+| JVM 메서드 하나에 넘칠 코드는 변이하지 않음 | JVM 메서드는 64KB까지임. 넘으면 `Method too large`로 깨짐. 변이 지점 하나가 많게는 70바이트쯤 늘리고, 원래 코드는 IR 노드당 2바이트로 어림함. 둘을 더해 64KB 안이고 지점이 500개 이하일 때만 변이함. 인라인되지 않는 람다·지역 함수·지역 클래스는 따로 메서드·클래스가 되어 따로 셈. `-Werror`에도 깨지지 않게 FIXED_WARNING으로 알림 |
+| `@Suppress("mutakt")`로 함수·클래스·파일을 뺌 | 표준 라이브러리 애너테이션이라 의존성이 필요 없음. SOURCE 보존이지만 mutakt가 도는 IR 단계까지 남음. 컴파일러는 모르는 이름에 경고하지 않아 `-Werror` 빌드도 깨지지 않음. 호출이 많은 코드는 크기를 작게 어림해 `Method too large`가 날 수 있어 그때의 탈출구도 됨 |
 | 변이 빌드의 `Test` 태스크에 `-XX:-DontCompileHugeMethods` | 변이를 넣은 메서드는 HotSpot이 JIT 컴파일하지 않는 8000바이트를 넘기 쉬움. 인터프리터로만 돌면 열 배 넘게 느려져 시간 제한이 있는 테스트의 결과가 바뀜. `mutate`의 테스트 JVM은 `test`의 JVM 인자로 받음. `mutate`에만 주면 `MUTAKT_MUTANT`로 돌린 `test`의 판정이 `mutate`와 달라짐 |
 | 테스트 실행마다 새 JVM | 한 번 계산된 `lazy`·static 값, JDBC 드라이버 등록처럼 JVM에 남는 상태가 다음 실행에 이어지면 판정이 틀림. 클래스로더만 새로 만드는 방식은 JVM을 나눠 쓰다 `kotlin-reflect`·JDBC를 깨뜨렸음. 끝나지 않는 변이체는 그 JVM만 끝내면 됨. 대신 실행마다 JVM을 띄우는 시간(약 1초)이 듦 |
 | 끝까지 돌지 못한 실행 뒤 변이체 없이 한 번 더 | 강제로 끝난 JVM은 `@AfterEach`·`finally`·shutdown hook이 돌지 못해 파일·DB에 상태를 남길 수 있음. 그 상태로 다음 변이체가 잘못 잡히면 점수가 말없이 오름 |
@@ -77,7 +78,7 @@ Gradle 데몬 → 러너 JVM(Main.kt) → 테스트 JVM(TestRunMain.kt, 실행�
 | `-Pmutakt=true`일 때만 변이 | 평소 빌드와 배포 산출물에 변이체가 섞이지 않게 함. 변이 빌드의 Maven·Ivy 배포는 거부함(구성 캐시 포함). 테스트가 읽는 루트 빌드 디렉터리 안 파일 저장소만 받음. jar 등 다른 산출물에는 변이체가 들어 있음 |
 | `report.tsv`는 다 판정한 뒤에만 옮김, 요약은 별도 태스크 | 도중에 멈춘 실행이 일부만 담은 결과를 완성된 것처럼 남기지 않음. 요약을 나눠서 UP-TO-DATE여도 점수가 보이고, 실패하면 지난 점수가 보이지 않음 |
 | runtime은 의존성 없는 Java 8 라이브러리 | 사용자 모듈 클래스패스에 들어감. Kotlin으로 쓰면 kotlin-stdlib이 따라 들어가 고정한 버전을 올리고, Java 17용이면 Java 8·11 대상 모듈이 받지 못함 |
-| runner는 Java 11, 컴파일러 플러그인에 의존하지 않음 | 러너는 사용자 테스트 JVM과 같은 JDK에서 돌고, 그 jar와 의존성은 테스트 JVM 클래스패스에도 붙음. 컴파일러 플러그인은 Java 17용이고, 테스트 JVM에 올라가면 사용자 테스트의 ServiceLoader가 그 등록 파일을 찾음. 그래서 목록 파일을 직접 읽음 |
+| runner는 Java 11, 컴파일러 플러그인에 의존하지 않음 | 러너는 사용자 테스트 JVM과 같은 JDK에서 돌고, 그 jar와 의존성은 테스트 JVM 클래스패스에도 붙음. 컴파일러 플러그인은 Java 17용이고, 테스트 JVM에 올라가면 사용자 테스트의 ServiceLoader가 그 등록 파일을 찾음. 그래서 목록 파일을 직접 읽음. 겹치는 의존성은 테스트 쪽 버전으로 맞춰서, kotlin-stdlib을 1.8보다 낮게 고정한 프로젝트에서는 러너가 돌지 못함 |
 | gradle-plugin은 Kotlin Gradle 플러그인 API에만 compileOnly로 의존 | 루트에 serialization만 둔 빌드 등에서는 mutakt에 API만 보임. 본체에만 있는 증분 컴파일 설정은 리플렉션으로 부르고, 세터가 없으면 예외로 멈춤. API를 배포 의존성에 넣으면 그 BOM이 사용자의 Kotlin 플러그인 버전을 말없이 올림 |
 | gradle-plugin은 Kotlin 언어·API 2.0으로 내고 kotlin-stdlib을 배포 의존성에서 뺌 | build-logic(kotlin-dsl)은 Gradle에 든 Kotlin(8.3은 1.9)으로 이 플러그인을 읽고, 그 표준 라이브러리로 돌림. 그래서 지원하는 가장 낮은 Gradle 8.3에서도 컨벤션 플러그인으로 쓸 수 있음 |
 
@@ -92,7 +93,10 @@ Gradle 데몬 → 러너 JVM(Main.kt) → 테스트 JVM(TestRunMain.kt, 실행�
 
 compiler-plugin과 gradle-plugin은 Gradle과 Kotlin 컴파일러 안에서 돌아서 17용임. `MutaktGradlePlugin.kt`에는 클래스가
 둘 있음. 진입점 `MutaktGradlePlugin`은 Gradle API만 써서 Gradle 버전과 Kotlin Gradle 플러그인 API가 보이는지 확인하고,
-Kotlin Gradle 플러그인이 찾는 본체 `MutaktKotlinSupportPlugin`을 적용함.
+Kotlin Gradle 플러그인이 찾는 본체 `MutaktKotlinSupportPlugin`을 적용함. Gradle이 8.3보다 낮으면 본체 없이 경고만 남겨
+평소 빌드는 그대로 돎. `-Pmutakt=true` 빌드는 멈추고, `mutate`는 실행하면 실패하는 빈 태스크임. `mutakt { }` 확장은
+만들지 않음. 만들면 build-logic이 그 접근자를 Gradle에 든 Kotlin으로 컴파일하는데, 8.1 이하의 Kotlin은 mutakt 클래스의
+메타데이터(2.0)를 읽지 못해 멈춤.
 
 ## 파일
 
