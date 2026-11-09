@@ -5,6 +5,7 @@ import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.abort
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
@@ -168,6 +169,15 @@ class ForkedTestsTest {
         // test 태스크가 정한 임시 디렉터리는 없으면 만들어서 씀.
         val userTmp = File(dir, "user tmp")
         assertEquals(userTmp, runTmpDir(dir, "-Djava.io.tmpdir=$userTmp").parentFile)
+    }
+
+    @Test
+    fun `a temp directory path the code page cannot write is replaced by the work directory`(@TempDir dir: File) {
+        // 테스트 JVM의 명령줄을 거치며 OS 기본 문자셋에 없는 글자가 `?`가 되는 경로. é는 한국어 Windows(MS949)에,
+        // 한은 영어 Windows(windows-1252)에 없음. 둘 다 쓸 수 있는 UTF-8 등에서는 건너뜀.
+        val letter = listOf("é", "한").firstOrNull { !nativeCharset.newEncoder().canEncode(it) }
+            ?: abort("$nativeCharset can write all the candidate letters")
+        assertEquals(dir, runTmpDir(dir, "-Djava.io.tmpdir=${File(dir, "tmp-$letter")}").parentFile)
     }
 
     @Test

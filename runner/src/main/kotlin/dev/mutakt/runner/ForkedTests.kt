@@ -35,7 +35,8 @@ import kotlin.streams.toList
  * @param java 테스트를 돌릴 `java` 실행 파일.
  * @param classpath 대상 모듈·테스트·테스트 엔진과 러너(`TestRunMain`·JUnit Launcher).
  * @param jvmArgs 테스트 JVM에 그대로 넘길 인자. mutakt가 정하는 프로퍼티는 명령줄에서 이 뒤에 놓여 이 값보다 우선함.
- *   여기의 `java.io.tmpdir`은 실행마다 만드는 임시 디렉터리를 둘 곳으로 씀.
+ *   여기의 `java.io.tmpdir`은 실행마다 만드는 임시 디렉터리를 둘 곳으로 씀. OS 기본 문자셋으로 쓸 수 없는 경로면
+ *   [workDir]에 둠.
  * @param testRunArgs 테스트 JVM의 진입점에 그대로 넘길 인자([TEST_SELECTION_OPTIONS]).
  * @param workDir 인자 파일·기준 실행 로그와 실행마다 만드는 디렉터리를 두는 곳. 이 객체를 만들 때 앞 러너가 남긴
  *   실행 디렉터리를 지워서, 두 객체가 함께 쓰면 안 됨.
@@ -66,7 +67,12 @@ class ForkedTests(
     private val tmpBase: Path = Path.of(
         jvmArgs.lastOrNull { it.startsWith("-Djava.io.tmpdir=") }?.substringAfter('=')
             ?: System.getProperty("java.io.tmpdir"),
-    ).toAbsolutePath().also {
+    ).toAbsolutePath().let { base ->
+        // 여기 만드는 디렉터리의 경로는 테스트 JVM의 명령줄로 넘어감. 명령줄은 OS 기본 문자셋(Windows는 코드 페이지)을
+        // 거쳐 거기 없는 글자가 `?`가 됨. 그러면 임시 파일을 만드는 테스트와 JUnit 6의 Launcher가 실패해서, 그럴 때만
+        // 작업 디렉터리에 둠. 명령줄로 넘기는 인자 파일도 거기 있어서, 테스트 JVM이 뜨는 한 그 문자셋으로 쓸 수 있음.
+        if (nativeCharset.newEncoder().canEncode(base.toString())) base else workDir.toPath().toAbsolutePath()
+    }.also {
         // 없을 때만 만듦. JDK 11의 createDirectories는 디렉터리를 가리키는 심볼릭 링크(macOS의 /tmp 등)에도 예외를 던짐.
         if (!Files.isDirectory(it)) Files.createDirectories(it)
     }

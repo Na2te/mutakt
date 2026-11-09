@@ -186,7 +186,8 @@ mutakt adds to every test JVM (its `-D` values come after yours and win):
 
 - the mutant, as `-Dmutakt.mutant=<id>` and as the environment variable `MUTAKT_MUTANT`, empty without a mutant
 - `-Dmutakt.worker` and `-Dorg.gradle.test.worker`, 1 unless runs are [parallel](#parallel-runs-opt-in)
-- a new, empty `java.io.tmpdir` inside the one your `test` task sets (or the system temp directory), deleted after the run
+- a new, empty `java.io.tmpdir` inside the one your `test` task sets (or the system temp directory), deleted after the run.
+  If that path has characters outside the Windows code page, it goes in `build/tmp/mutate` instead
 - UTF-8 standard output and error. Standard input is closed, as under `test`
 - `-XX:-DontCompileHugeMethods` before your JVM arguments, so mutated methods over 8000 bytes still get JIT-compiled.
   `-Pmutakt=true` adds it to the `Test` tasks of every module that applies mutakt, so `test` gets it too.
