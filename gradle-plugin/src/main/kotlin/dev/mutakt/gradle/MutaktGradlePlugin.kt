@@ -1,10 +1,14 @@
 package dev.mutakt.gradle
 
+import org.gradle.api.Action
 import org.gradle.api.GradleException
 import org.gradle.api.Plugin
 import org.gradle.api.Project
+import org.gradle.api.Task
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
+import org.gradle.api.publish.ivy.tasks.PublishToIvyRepository
+import org.gradle.api.publish.maven.tasks.AbstractPublishToMaven
 import org.gradle.api.services.BuildService
 import org.gradle.api.services.BuildServiceParameters
 import org.gradle.api.tasks.SourceSetContainer
@@ -202,6 +206,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             declareCatalogOutput(target)
             registerMutateTask(target, extension)
         }
+        if (target.mutantsEnabled) refusePublishing(target)
         // Android·Kotlin Multiplatform 모듈은 변이 빌드도 변이체 없이 성공함. 알리지 않으면 변이한 줄 알게 됨.
         // Kotlin/JVM 플러그인이 mutakt보다 나중에 적용될 수 있어(`subprojects {}`, 컨벤션 플러그인) 빌드 스크립트를 다 읽은
         // 뒤에 봄.
@@ -232,6 +237,23 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         project.tasks.named("compileKotlin") { task ->
             task.outputs.dir(project.catalogDir()).withPropertyName("mutaktCatalog")
         }
+    }
+
+    /**
+     * 변이 빌드에서 Maven·Ivy 배포 태스크를 실행하자마자 실패시킴. 변이 빌드는 클래스에 변이체를 넣고 POM에 `mutakt-runtime`을 더함.
+     *
+     * 구성 캐시를 다시 쓰는 빌드는 구성 단계를 건너뛰어서 태스크 동작으로 막음. 이 동작도 구성 캐시에 저장되므로 `Project`를 쓰지 않음.
+     */
+    private fun refusePublishing(project: Project) {
+        val refuse = Action<Task> {
+            throw GradleException(
+                "mutakt: refusing to publish because this build has mutakt=true, so its classes contain mutants. " +
+                    "Publish from a build without mutakt=true. It can come from -Pmutakt=true, gradle.properties " +
+                    "or ORG_GRADLE_PROJECT_mutakt.",
+            )
+        }
+        project.tasks.withType(AbstractPublishToMaven::class.java).configureEach { it.doFirst(refuse) }
+        project.tasks.withType(PublishToIvyRepository::class.java).configureEach { it.doFirst(refuse) }
     }
 
     /** `mutate` 태스크를 등록함. 러너는 `mutaktRunner` 구성으로 받아 테스트 클래스패스에 덧붙임. */
