@@ -42,6 +42,9 @@ mutakt: 2 mutants, 1 survived, score 50%
 Mutants are compiled in only with `-Pmutakt=true`, so regular builds are unaffected.
 The full report is written to `build/mutakt/report.tsv`.
 
+Each module judges its mutants with its own tests. A module without test classes is skipped with a warning,
+even if another module's tests exercise its code.
+
 Every test run (once without mutants, then once per mutant) starts a fresh JVM, so state left by
 one run never leaks into the next. That JVM uses these settings of your `test` task:
 

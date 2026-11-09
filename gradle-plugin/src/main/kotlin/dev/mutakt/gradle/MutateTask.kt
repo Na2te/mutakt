@@ -7,6 +7,7 @@ import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
@@ -21,6 +22,8 @@ import org.gradle.jvm.toolchain.JavaLauncher
 import org.gradle.process.ExecOperations
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
+import java.security.MessageDigest
+import java.util.HexFormat
 import javax.inject.Inject
 
 /**
@@ -33,6 +36,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     /** 러너와 JUnit Launcher. 러너 JVM의 클래스패스이고, 테스트 JVM의 클래스패스에도 덧붙음. */
     @get:Classpath
     abstract val runnerClasspath: ConfigurableFileCollection
+
+    /** 테스트 클래스패스의 JUnit Platform 버전. 없으면 값이 없고, 돌릴 테스트가 있을 때 실패 이유가 됨. */
+    @get:Internal
+    abstract val junitPlatformVersion: Property<String>
 
     /** 대상 모듈·테스트·테스트 엔진. */
     @get:Classpath
@@ -68,13 +75,31 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     abstract val testJvmArgs: ListProperty<String>
 
-    /** `test` 태스크의 환경 변수. 매번 바뀌는 값이 섞여 있어 입력으로 보지 않음. */
+    /** `test` 태스크의 환경 변수. */
     @get:Internal
     abstract val testEnvironment: MapProperty<String, Any>
+
+    /**
+     * [testEnvironment]의 지문. 환경 변수에 따라 테스트 결과가 달라질 수 있어, 바뀌면 다시 돌도록 입력으로 둠.
+     *
+     * 값을 그대로 입력으로 두면 토큰 같은 값이 Gradle 실행 기록(`.gradle`)에 평문으로 남음. 새 터미널처럼 세션 변수만
+     * 바뀌어도 다시 돌지만, 이전 점수가 틀린 채로 남는 것보다 나음.
+     */
+    @get:Input
+    val testEnvironmentFingerprint: Provider<String>
+        get() = testEnvironment.map { environment ->
+            val text = environment.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" }
+            HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
+        }
 
     /** `test` 태스크의 작업 디렉터리. */
     @get:Internal
     abstract val testWorkingDir: Property<File>
+
+    /** [testWorkingDir]의 경로. 상대 경로로 파일을 읽는 테스트는 이 값에 따라 결과가 달라짐. */
+    @get:Input
+    val testWorkingDirPath: Provider<String>
+        get() = testWorkingDir.map { it.path }
 
     /** `test` 태스크의 JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮긴 것. */
     @get:Input
@@ -100,12 +125,20 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 이전 실행의 결과를 먼저 지움. 결과 파일에는 판정마다 한 줄씩 덧붙고, 변이 대상이 없어졌을 때 옛 판정이 남으면
         // 안 됨.
         val reportFile = report.get().asFile.apply { delete() }
-        if (mutantCount == 0) {
+        if (mutantCount == 0 || !hasTestClasses()) {
             // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
             reportFile.parentFile.mkdirs()
             reportFile.writeText("")
-            logger.lifecycle("mutakt: no mutation points found, nothing to test")
+            if (mutantCount == 0) {
+                logger.lifecycle("mutakt: no mutation points found, nothing to test")
+            } else {
+                // 실패나 0%로 남기지 않음. 다른 모듈의 테스트로 검증하는 코드일 수 있고, 멀티모듈 전체의 실행을 막게 됨.
+                logger.warn("mutakt: no test classes found, so $mutantCount mutants are not judged")
+            }
             return
+        }
+        if (!junitPlatformVersion.isPresent) {
+            throw GradleException("mutakt: no JUnit Platform on the test runtime classpath; mutakt runs JUnit 5 or 6 tests")
         }
         if (parallel > 1) {
             logger.warn(
@@ -153,6 +186,14 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         if (result.exitValue != 0) throw GradleException("mutakt runner failed with exit code ${result.exitValue}")
         summarize(reportFile, mutantCount)
     }
+
+    /** 돌릴 테스트 클래스가 있는지 여부. `test` 태스크가 건너뛰는 조건(`NO-SOURCE`)과 같음. */
+    private fun hasTestClasses(): Boolean =
+        if (testClassNames.isPresent) {
+            testClassNames.get().isNotEmpty()
+        } else {
+            testClassesDirs.asFileTree.any { it.name.endsWith(".class") }
+        }
 
     private fun summarize(reportFile: File, mutantCount: Int) {
         // 결과 파일의 열은 id·연산자·파일·줄·판정 순임(러너의 MutationReport 형식).
