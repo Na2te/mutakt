@@ -399,6 +399,34 @@ class MutateTaskTest {
     }
 
     @Test
+    fun `a single mutant is counted in the singular`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // `==` 하나는 변이체를 하나만 만듦.
+        sample.source("src/main/kotlin/Zero.kt", "fun isZero(x: Int) = x == 0")
+        val notJudged = sample.gradle("mutate", "-Pmutakt=true").build().output
+        sample.source(
+            "src/test/kotlin/ZeroTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class ZeroTest {
+                @Test fun zero() = assertTrue(isZero(0))
+            }
+            """,
+        )
+        val judged = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        assertTrue("mutakt: no test classes found, so 1 mutant is not judged" in notJudged.lines(), notJudged)
+        val lines = listOf(
+            "mutakt: judging 1 mutant; the tests run once without mutants, then once per mutant",
+            "mutakt: judged 1 of 1 mutant",
+            "mutakt: 1 mutant, 0 survived, score 100%",
+        )
+        assertTrue(judged.lines().containsAll(lines), judged)
+    }
+
+    @Test
     fun `the summary shows which mutants timed out`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")

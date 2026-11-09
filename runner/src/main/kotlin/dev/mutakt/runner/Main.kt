@@ -52,7 +52,7 @@ fun main(args: Array<String>) {
             testTimeoutMillis = options["--test-timeout-millis"]?.toLong(),
             testMaxParallelForks = options["--test-max-parallel-forks"]?.toInt() ?: 1,
             // 다 판정할 때까지 아무것도 찍지 않으면 긴 실행이 멈춘 것과 구별되지 않음. `mutate`가 이 줄을 Gradle 로그로 옮김.
-            progress = { judged, total -> println("mutakt: judged $judged of $total mutants") },
+            progress = { judged, total -> println("mutakt: judged $judged of $total ${if (total == 1) "mutant" else "mutants"}") },
         ).run(mutants, File(options.getValue("--report")))
     } catch (e: IllegalStateException) {
         System.err.println(e.message)

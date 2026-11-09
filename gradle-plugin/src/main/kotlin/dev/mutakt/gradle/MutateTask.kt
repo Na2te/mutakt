@@ -37,6 +37,9 @@ import javax.inject.Inject
 /** 익명 클래스의 이름(`Outer$1`). */
 private val ANONYMOUS_CLASS = Regex(""".*\$\d+""")
 
+/** `1 mutant`·`2 mutants`처럼 수에 맞춘 변이체 수. */
+private fun mutants(count: Int) = if (count == 1) "1 mutant" else "$count mutants"
+
 /**
  * 환경 변수 지문에서 빼는 변수. 셸과 터미널이 작업 폴더·셸 깊이·실행한 명령·세션에 따라 넣는 값이라 테스트 결과와 상관없음.
  *
@@ -187,14 +190,15 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
             reportFile.parentFile.mkdirs()
             reportFile.writeText("")
+            val mutantsAre = if (mutantCount == 1) "1 mutant is" else "$mutantCount mutants are"
             if (mutantCount == 0) {
                 logger.lifecycle("mutakt: no mutation points found, nothing to test")
             } else if (!testTaskEnabled.get()) {
                 // 꺼 둔 테스트는 평소 빌드에서도 돌지 않음. 기기가 있어야 도는 테스트처럼 여기서만 실패하거나 멈출 수 있음.
-                notJudgedFile.writeText("the test task is disabled, so its tests are not run and $mutantCount mutants are not judged")
+                notJudgedFile.writeText("the test task is disabled, so its tests are not run and $mutantsAre not judged")
             } else {
                 // 실패나 0%로 남기지 않음. 다른 모듈의 테스트로 검증하는 코드일 수 있고, 멀티모듈 전체의 실행을 막게 됨.
-                notJudgedFile.writeText("no test classes found, so $mutantCount mutants are not judged")
+                notJudgedFile.writeText("no test classes found, so $mutantsAre not judged")
             }
             return
         }
@@ -240,7 +244,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val java = javaLauncher.get().executablePath.asFile
         // 러너가 판정마다 표준 출력에 쓰는 진행 줄을 요약처럼 LIFECYCLE로 남김. 기본값 QUIET이면 `-q`에서도 보임.
         logging.captureStandardOutput(LogLevel.LIFECYCLE)
-        logger.lifecycle("mutakt: judging $mutantCount mutants; the tests run once without mutants, then once per mutant")
+        logger.lifecycle("mutakt: judging ${mutants(mutantCount)}; the tests run once without mutants, then once per mutant")
         val result = exec.javaexec {
             it.executable = java.path
             // 테스트 JVM은 러너의 작업 디렉터리와 환경 변수를 물려받음.
@@ -271,7 +275,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 러너가 정상 종료 코드로 끝났는데 판정이 모자라면 러너 JVM이 도중에 끝난 것임.
         val judged = if (workingReport.exists()) workingReport.readLines().count { it.isNotBlank() } else 0
         if (judged != mutantCount) {
-            throw GradleException("mutakt: the runner judged $judged of $mutantCount mutants and stopped")
+            throw GradleException("mutakt: the runner judged $judged of ${mutants(mutantCount)} and stopped")
         }
         Files.move(workingReport.toPath(), reportFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
     }
@@ -342,7 +346,7 @@ abstract class MutateSummaryTask : DefaultTask() {
         // 시간 초과는 바쁜 PC에서 CPU를 받지 못한 실행일 수도 있어 살아남은 변이체처럼 따로 보여 줌.
         val timedOut = rows.filter { it[4] == "TIMED_OUT" }
         val timedOutNote = if (timedOut.isEmpty()) "" else ", ${timedOut.size} timed out (counted as killed)"
-        logger.lifecycle("mutakt: ${rows.size} mutants, ${survivors.size} survived$timedOutNote, score $score%")
+        logger.lifecycle("mutakt: ${mutants(rows.size)}, ${survivors.size} survived$timedOutNote, score $score%")
         survivors.forEach { logger.lifecycle("  survived  ${location(it)}  ${it[1]}") }
         timedOut.forEach { logger.lifecycle("  timed out  ${location(it)}  ${it[1]}") }
         logger.lifecycle("mutakt: report at ${reportFile.toURI()}")
