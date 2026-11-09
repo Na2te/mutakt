@@ -14,7 +14,6 @@ import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
 import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
 import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
-import org.jetbrains.kotlin.gradle.tasks.AbstractKotlinCompile
 import java.net.URLEncoder
 import java.util.Properties
 
@@ -262,7 +261,9 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         kotlinCompilation.compileTaskProvider.configure { task ->
             // 증분 컴파일은 바뀐 파일만 컴파일러에 넘김. 그러면 목록이 그 파일들의 변이체로 덮이고 번호도 처음부터
             // 다시 매겨져, 다시 컴파일하지 않은 파일의 변이체와 번호가 겹침. 변이 빌드에서만 끔.
-            (task as? AbstractKotlinCompile<*>)?.incremental = false
+            // 이 설정은 Kotlin Gradle 플러그인 본체의 `AbstractKotlinCompile`에만 있음. mutakt에서는 본체가 안 보일 때가 있어
+            // 리플렉션으로 부름. 세터가 없으면 예외로 멈춤. 삼키고 넘어가면 증분 컴파일이 켜진 채 목록이 말없이 틀어짐.
+            task.javaClass.getMethod("setIncremental", Boolean::class.javaPrimitiveType).invoke(task, false)
             // `A>B`는 플러그인 A를 B보다 먼저 돌리라는 뜻임.
             task.compilerOptions.freeCompilerArgs.addAll(
                 PLUGINS_AFTER_MUTAKT.map { "-Xcompiler-plugin-order=${getCompilerPluginId()}>$it" },

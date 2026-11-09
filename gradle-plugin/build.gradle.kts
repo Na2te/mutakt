@@ -4,10 +4,9 @@ plugins {
 }
 
 dependencies {
+    // Kotlin Gradle 플러그인은 API에만 의존함. 루트에 serialization만 둔 빌드 등에서는 mutakt에 API만 보임.
+    // 그때 본체(kotlin-gradle-plugin) 클래스를 쓰면 변이 빌드가 NoClassDefFoundError로 멈춤.
     compileOnly(libs.kotlin.gradle.plugin.api)
-    // 증분 컴파일 끄기(AbstractKotlinCompile.incremental)가 공개 API에 없어 본체에 의존함. Kotlin 버전을 하나로
-    // 고정하고 있어(checkKotlinVersion) 호환 범위는 늘지 않음.
-    compileOnly(libs.kotlin.gradle.plugin)
 
     testImplementation(libs.kotlin.gradle.plugin.api)
 
