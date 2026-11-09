@@ -179,8 +179,9 @@ class ForkedTestsTest {
     fun `a run's temp directory has a short name in the test task's temp directory`(@TempDir dir: File) {
         val systemTmp = runTmpDir(dir)
         assertEquals(File(System.getProperty("java.io.tmpdir")), systemTmp.parentFile)
-        // 이름이 길면 테스트가 그 안에 만드는 유닉스 도메인 소켓의 경로가 한도(100자 남짓)를 넘음.
-        assertTrue(systemTmp.name.length <= 8, "the temp directory name ${systemTmp.name} is too long")
+        // 이름이 길면 테스트가 그 안에 만드는 유닉스 도메인 소켓의 경로가 한도(100자 남짓)를 넘음. 길이는 실행마다 같고,
+        // 숫자로 시작해 Windows가 장치에 쓰는 이름(com1 등)이 되지 않음.
+        assertTrue(systemTmp.name.matches(Regex("[1-9][0-9a-z]{3}")), "unexpected temp directory name ${systemTmp.name}")
 
         // test 태스크가 정한 임시 디렉터리는 없으면 만들어서 씀.
         val userTmp = File(dir, "user tmp")

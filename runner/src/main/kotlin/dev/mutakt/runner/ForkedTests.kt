@@ -237,12 +237,18 @@ private fun quoted(arg: String): String =
     "\"" + arg.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") + "\""
 
 /**
- * [parent] 안에 이름이 8자 이하인 새 디렉터리를 만듦. 이미 있는 이름이면 다른 이름으로 다시 만들어서, 남이 만든
+ * [parent] 안에 이름이 4자인 새 디렉터리를 만듦. 이미 있는 이름이면 다른 이름으로 다시 만들어서, 남이 만든
  * 디렉터리를 쓰지 않음.
  *
- * 유닉스 도메인 소켓의 경로는 100자 남짓까지만 됨. `Files.createTempDirectory`는 20자 남짓한 이름을 붙여, 테스트가
- * 이 안에 만드는 소켓의 경로가 그만큼 한도에 가까워짐. 시스템 임시 디렉터리는 다른 사용자도 써서, POSIX에서는
- * `createTempDirectory`처럼 소유자만 들어갈 수 있게 만듦.
+ * 유닉스 도메인 소켓의 경로는 100자 남짓까지만 됨. 테스트가 이 안에 만드는 경로는 `test`에서보다 5자(구분자와
+ * 이름)만 길어짐. 길이가 실행마다 같아서, 한도에 걸리는 테스트는 변이체 없는 실행에서부터 실패하고 변이체를 잘못
+ * 잡지 않음.
+ *
+ * 이름을 더 줄이지 않음. 다른 프로그램과 같이 쓰는 디렉터리이고, 다 지우지 못한 실행의 디렉터리(바깥 파일의 하드
+ * 링크 등)도 실행마다 쌓일 수 있음. 이름이 모자라면 빈 이름을 찾느라 끝나지 않음. 강제로 끝난 실행의 것은 다음
+ * 러너가 기록한 이름으로 지워서, 이름이 적으면 그사이 남이 같은 이름으로 만든 것을 지울 수 있음.
+ *
+ * 시스템 임시 디렉터리는 다른 사용자도 써서, POSIX에서는 `createTempDirectory`처럼 소유자만 들어갈 수 있게 만듦.
  */
 private fun createShortTempDirectory(parent: Path): Path {
     val ownerOnly: Array<FileAttribute<*>> = if ("posix" in parent.fileSystem.supportedFileAttributeViews()) {
@@ -251,8 +257,10 @@ private fun createShortTempDirectory(parent: Path): Path {
         emptyArray()
     }
     while (true) {
+        // 36진수 네 자리 중 첫 자리가 1~9인 수(41만여 개). 숫자로 시작해 Windows가 장치에 쓰는 이름(`com1` 등)이 되지 않음.
+        val name = Random.nextInt(36 * 36 * 36, 10 * 36 * 36 * 36).toString(36)
         try {
-            return Files.createDirectory(parent.resolve("mt" + Random.nextInt(Int.MAX_VALUE).toString(36)), *ownerOnly)
+            return Files.createDirectory(parent.resolve(name), *ownerOnly)
         } catch (e: FileAlreadyExistsException) {
             // 다른 이름으로 다시 만듦.
         }
