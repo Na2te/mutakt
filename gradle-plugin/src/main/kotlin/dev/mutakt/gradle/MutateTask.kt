@@ -259,8 +259,12 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 시간 초과도 잡은 것으로 셈.
         val survivors = rows.filter { it[4] == "SURVIVED" }
         val score = (rows.size - survivors.size) * 100 / rows.size
-        logger.lifecycle("mutakt: ${rows.size} mutants, ${survivors.size} survived, score $score%")
+        // 시간 초과는 바쁜 PC에서 CPU를 받지 못한 실행일 수도 있어 살아남은 변이체처럼 따로 보여 줌.
+        val timedOut = rows.filter { it[4] == "TIMED_OUT" }
+        val timedOutNote = if (timedOut.isEmpty()) "" else ", ${timedOut.size} timed out (counted as killed)"
+        logger.lifecycle("mutakt: ${rows.size} mutants, ${survivors.size} survived$timedOutNote, score $score%")
         survivors.forEach { logger.lifecycle("  survived  ${location(it)}  ${it[1]}") }
+        timedOut.forEach { logger.lifecycle("  timed out  ${location(it)}  ${it[1]}") }
         logger.lifecycle("mutakt: report at ${reportFile.toURI()}")
     }
 
