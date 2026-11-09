@@ -398,6 +398,33 @@ class TestTaskSettingsTest {
     }
 
     @Test
+    fun `tests the test filter leaves out run without the timeout of the test task`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // `test`는 SlowTest를 걸러 내 3초 안에 끝냄. `mutate`는 필터를 따르지 못해 SlowTest도 돌림.
+        val buildFile = File(dir, "build.gradle.kts")
+        buildFile.writeText(
+            "import java.time.Duration\n" + buildFile.readText() + "\n" +
+                "tasks.test { filter { excludeTestsMatching(\"SlowTest\") }; timeout.set(Duration.ofSeconds(3)) }\n",
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest { @Test fun adult() = assertTrue(isAdult(30)) }
+            class SlowTest { @Test fun slow() = Thread.sleep(4_000) }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertTrue("no time limit" in output, output)
+    }
+
+    @Test
     fun `tests come from the classes and classpath the test task points at`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         // JUnit도 이 소스 세트에만 있음. `test` 소스 세트만 보면 테스트도 JUnit도 찾지 못함.

@@ -127,7 +127,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     val testWorkingDirPath: Provider<String>
         get() = testWorkingDir.map { it.path }
 
-    /** `test` 태스크의 시간 제한. 기준 실행에만 [testMaxParallelForks]를 곱해 두고 값이 없으면 제한이 없음. 판정은 바꾸지 않아 입력으로 두지 않음. */
+    /**
+     * `test` 태스크의 시간 제한. 기준 실행에만 [testMaxParallelForks]를 곱해 둠. 값이 없거나 [ignoredTestFilterPatterns]가
+     * 있으면 제한이 없음. 판정은 바꾸지 않아 입력으로 두지 않음.
+     */
     @get:Internal
     abstract val testTimeout: Property<Duration>
 
@@ -208,6 +211,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val ignoredPatterns = ignoredTestFilterPatterns.get()
         if (ignoredPatterns.isNotEmpty()) {
             logger.warn("mutakt: the test filter of the test task is not applied, so tests it leaves out run too: $ignoredPatterns")
+            if (testTimeout.isPresent) {
+                logger.warn("mutakt: the timeout of the test task is not applied either, so the run without mutants has no time limit")
+            }
         }
         if (testForkEvery.get() > 0) {
             logger.warn("mutakt: forkEvery of the test task is not applied, so all test classes of a run share one JVM")
@@ -246,7 +252,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             )
             it.args(testFilterArgs.get())
             it.isIgnoreExitValue = true
-            testTimeout.orNull?.let { limit ->
+            // 필터가 빼던 테스트도 돌면 `test`의 시간 제한으로는 기준 실행이 얼마나 걸릴지 알 수 없어 넘기지 않음.
+            testTimeout.orNull?.takeIf { ignoredPatterns.isEmpty() }?.let { limit ->
                 it.args("--test-timeout-millis", limit.toMillis().toString())
                 it.args("--test-max-parallel-forks", testMaxParallelForks.get().toString())
             }

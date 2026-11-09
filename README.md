@@ -172,7 +172,7 @@ Not followed:
 
 | Setting | Effect, and what to do |
 |---|---|
-| `filter { includeTestsMatching(...) }` | The tests it leaves out run too. mutakt warns |
+| `filter { includeTestsMatching(...) }` | The tests it leaves out run too, so the run without mutants gets no time limit. mutakt warns |
 | `forkEvery`, `maxParallelForks` | All test classes of a run share one JVM. mutakt warns about `forkEvery` |
 | `doFirst`, `doLast` | Never run for `mutate`, so settings made inside `doFirst { }` do not reach the tests. Set them at configuration time |
 | `finalizedBy` | Add it to `mutate` too, for example to stop a test server: `tasks.named("mutate") { finalizedBy(stopServer) }` |
@@ -199,7 +199,7 @@ it the same way.
 
 | Run | Limit |
 |---|---|
-| Without mutants, first | Your `test` task's `timeout` × its `maxParallelForks`; none if unset |
+| Without mutants, first | Your `test` task's `timeout` × its `maxParallelForks`; none if unset or if it has a `filter` |
 | Mutant | L = 3 × the first run's time × `maxParallelForks` + 5 s |
 | Mutant again, after a timeout | 2 × L. Timing out again makes it `TIMED_OUT` |
 | Without mutants, after a run that timed out or ended without results | 2 × the limit of that run |
