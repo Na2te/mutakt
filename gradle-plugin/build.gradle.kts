@@ -6,6 +6,7 @@ plugins {
 dependencies {
     // Kotlin Gradle 플러그인은 API에만 의존함. 루트에 serialization만 둔 빌드 등에서는 mutakt에 API만 보임.
     // 그때 본체(kotlin-gradle-plugin) 클래스를 쓰면 변이 빌드가 NoClassDefFoundError로 멈춤.
+    // API도 배포 의존성에 넣지 않음. 넣으면 그 BOM이 사용자의 Kotlin 플러그인 버전을 말없이 올림.
     compileOnly(libs.kotlin.gradle.plugin.api)
 
     testImplementation(libs.kotlin.gradle.plugin.api)

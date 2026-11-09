@@ -1,6 +1,7 @@
 package dev.mutakt.gradle
 
 import org.gradle.api.GradleException
+import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
@@ -135,12 +136,40 @@ private val PLUGINS_AFTER_MUTAKT = listOf(
 private fun encodeOptionValue(value: String): String = URLEncoder.encode(value, Charsets.UTF_8)
 
 /**
- * mutakt Gradle 플러그인.
+ * mutakt Gradle 플러그인(`io.github.na2te.mutakt`)의 진입점. Kotlin Gradle 플러그인 API가 보이는지 확인하고
+ * [MutaktKotlinSupportPlugin]을 적용함.
+ *
+ * API는 mutakt가 의존하지 않고 사용자 빌드에 있는 것을 씀. 루트에 mutakt만 `apply false`로 두고 Kotlin 플러그인은 하위
+ * 모듈에만 적으면 루트 클래스로더에 올라간 mutakt에서 API가 안 보임. 그때 [MutaktKotlinSupportPlugin]을 바로 불러오면
+ * mutakt를 말하지 않는 `NoClassDefFoundError`로 멈춤. 그래서 이 클래스는 Gradle API만 쓰고 그 전에 고칠 곳을 알려 줌.
+ */
+class MutaktGradlePlugin : Plugin<Project> {
+    override fun apply(target: Project) {
+        try {
+            Class.forName(
+                "org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin",
+                false,
+                MutaktGradlePlugin::class.java.classLoader,
+            )
+        } catch (e: ClassNotFoundException) {
+            throw GradleException(
+                "mutakt cannot see the Kotlin Gradle plugin from ${target.displayName}. " +
+                    "Declare the Kotlin plugin in the same plugins { } block as mutakt, or in the root build file, " +
+                    "for example kotlin(\"jvm\") version \"$BUILT_FOR_KOTLIN\" apply false.",
+                e,
+            )
+        }
+        target.pluginManager.apply(MutaktKotlinSupportPlugin::class.java)
+    }
+}
+
+/**
+ * mutakt Gradle 플러그인의 본체. [MutaktGradlePlugin]이 적용함.
  *
  * Kotlin Gradle 플러그인이 제공하는 [KotlinCompilerPluginSupportPlugin]을 구현해, Kotlin 컴파일 태스크에
  * 컴파일러 플러그인 jar와 옵션을 넘김. 지금은 Kotlin/JVM 모듈의 `main` 소스만 변이함.
  */
-class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
+class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
     override fun apply(target: Project) {
         val extension = target.extensions.create("mutakt", MutaktExtension::class.java)
         extension.maxParallelForks.convention(1)
