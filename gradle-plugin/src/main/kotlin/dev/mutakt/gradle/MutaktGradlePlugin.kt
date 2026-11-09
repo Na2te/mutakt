@@ -154,6 +154,19 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
             declareCatalogOutput(target)
             registerMutateTask(target, extension)
         }
+        // Android·Kotlin Multiplatform 모듈은 변이 빌드도 변이체 없이 성공함. 알리지 않으면 변이한 줄 알게 됨.
+        // Kotlin/JVM 플러그인이 mutakt보다 나중에 적용될 수 있어(`subprojects {}`, 컨벤션 플러그인) 빌드 스크립트를 다 읽은
+        // 뒤에 봄.
+        if (target.mutantsEnabled) {
+            target.afterEvaluate {
+                if (!target.isKotlinJvm) {
+                    target.logger.warn(
+                        "mutakt: ${target.displayName} is not mutated " +
+                            "because only Kotlin/JVM modules (org.jetbrains.kotlin.jvm) are supported for now",
+                    )
+                }
+            }
+        }
     }
 
     /**
