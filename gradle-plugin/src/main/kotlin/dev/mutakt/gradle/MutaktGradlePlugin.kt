@@ -10,6 +10,7 @@ import org.gradle.api.services.BuildServiceParameters
 import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
+import org.gradle.util.GradleVersion
 import org.jetbrains.kotlin.gradle.plugin.KotlinBasePlugin
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
@@ -37,6 +38,24 @@ internal fun checkKotlinVersion(projectKotlin: String, builtFor: String = BUILT_
         throw GradleException(
             "mutakt $VERSION supports Kotlin $builtFor only, but this project uses Kotlin $projectKotlin. " +
                 "Use Kotlin $builtFor, or run without -Pmutakt=true.",
+        )
+    }
+}
+
+/** mutakt가 도는 가장 낮은 Gradle. 8.3에 생긴 `Project.getBuildTreePath()`를 씀. */
+internal val MINIMUM_GRADLE: GradleVersion = GradleVersion.version("8.3")
+
+/**
+ * 이 빌드의 Gradle이 [MINIMUM_GRADLE] 이상인지 확인함.
+ *
+ * 낮으면 변이 빌드가 없는 Gradle API를 부르다 메서드 시그니처 한 줄만 남기고 멈춤. 그래서 플러그인을 적용할 때 바로
+ * 멈추고 올릴 버전을 알려 줌. 평소 빌드도 멈춰서 mutakt를 넣자마자 알게 됨.
+ */
+internal fun checkGradleVersion(current: GradleVersion = GradleVersion.current()) {
+    if (current < MINIMUM_GRADLE) {
+        throw GradleException(
+            "mutakt $VERSION needs Gradle ${MINIMUM_GRADLE.version} or newer, but this build uses Gradle ${current.version}. " +
+                "Update the Gradle wrapper.",
         )
     }
 }
@@ -136,7 +155,7 @@ private val PLUGINS_AFTER_MUTAKT = listOf(
 private fun encodeOptionValue(value: String): String = URLEncoder.encode(value, Charsets.UTF_8)
 
 /**
- * mutakt Gradle 플러그인(`io.github.na2te.mutakt`)의 진입점. Kotlin Gradle 플러그인 API가 보이는지 확인하고
+ * mutakt Gradle 플러그인(`io.github.na2te.mutakt`)의 진입점. Gradle 버전과 Kotlin Gradle 플러그인 API를 확인하고
  * [MutaktKotlinSupportPlugin]을 적용함.
  *
  * API는 mutakt가 의존하지 않고 사용자 빌드에 있는 것을 씀. 루트에 mutakt만 `apply false`로 두고 Kotlin 플러그인은 하위
@@ -145,6 +164,7 @@ private fun encodeOptionValue(value: String): String = URLEncoder.encode(value, 
  */
 class MutaktGradlePlugin : Plugin<Project> {
     override fun apply(target: Project) {
+        checkGradleVersion()
         try {
             Class.forName(
                 "org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin",
