@@ -2,6 +2,7 @@ package dev.mutakt.gradle
 
 import org.gradle.testkit.runner.GradleRunner
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -45,6 +46,18 @@ class KotlinPluginVisibilityTest {
         val rows = catalog.readLines().drop(1).map { it.split('\t') }
         assertEquals(listOf("A.kt", "A.kt", "B.kt", "B.kt"), rows.map { File(it[2]).name }.sorted(), catalog.readText())
         assertEquals(4, rows.map { it[0] }.toSet().size, catalog.readText())
+    }
+
+    @Test
+    fun `a project where mutakt cannot see the Kotlin plugin is told where to declare it`(@TempDir dir: File) {
+        mutaktAtRoot(dir)
+
+        val output = gradle(dir, "help").buildAndFail().output
+
+        val message = "mutakt cannot see the Kotlin Gradle plugin from project ':app'. " +
+            "Declare the Kotlin plugin in the same plugins { } block as mutakt, or in the root build file, " +
+            "for example kotlin(\"jvm\") version \"$KOTLIN\" apply false."
+        assertTrue(message in output, output)
     }
 
     /**
