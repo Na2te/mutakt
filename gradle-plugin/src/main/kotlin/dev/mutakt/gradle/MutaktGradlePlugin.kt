@@ -161,9 +161,8 @@ private fun Test.removedEnvironment(): Set<String> = untrackedProcessEnvironment
  * 테스트 클래스패스에 있는 JUnit Platform 버전. JUnit 5면 1.x, JUnit 6이면 6.x이고, 없으면 `null`.
  *
  * Launcher를 이 버전으로 붙여야 사용자의 테스트 엔진을 띄울 수 있음. Launcher가 이미 있으면 그 버전을 씀.
- * `mutaktRunner`는 테스트 의존성과 같은 버전으로 맞춰 해석함. 그래서 Launcher를 엔진과 다른 버전으로 고정한
- * 프로젝트에서 엔진 버전을 요청하면 해석이 실패함. Gradle 9부터는 Launcher를 선언하지 않는 경우가 많아 그때는
- * 엔진 버전을 봄.
+ * Launcher를 엔진과 다른 버전으로 고정한 프로젝트도 그 선택을 따름. Gradle 9부터는 Launcher를 선언하지 않는
+ * 경우가 많아 그때는 엔진 버전을 봄.
  *
  * `test`의 클래스패스는 어느 구성에서 왔는지 알 수 없어 jar 이름으로 읽음. 받지 못한 의존성이 있으면 `null`임. 이 함수는
  * `mutaktRunner`를 해석할 때 불림. 여기서 던지면 빌드 전체가 태스크를 돌리기도 전에 멈춤. 받지 못한 의존성은 이 모듈의
@@ -439,9 +438,9 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         project.dependencies.add(runner.name, "$GROUP:mutakt-runner:$VERSION")
         val test = project.extensions.getByType(SourceSetContainer::class.java).getByName("test")
         val testRuntime = project.configurations.getByName(test.runtimeClasspathConfigurationName)
-        // 테스트 JVM에서는 러너와 사용자 테스트가 한 클래스패스에 놓이므로 겹치는 의존성(kotlin-stdlib·JUnit Platform 등)은
-        // 같은 버전으로 맞춤.
-        runner.shouldResolveConsistentlyWith(testRuntime)
+        // 기본 testRuntimeClasspath에 버전을 맞추지 않음. `test`가 다른 소스 세트를 가리켜도 기본 소스 세트의 JUnit이
+        // 아래에서 실제 클래스패스를 보고 고른 Launcher 버전을 덮어쓰기 때문임. 러너 JVM은 자기 의존성으로 돌고, 테스트 JVM은
+        // testClasspath가 runnerClasspath보다 앞에 놓여 사용자가 고른 라이브러리 버전을 씀(MutateTask).
         // `test` 태스크의 설정만 읽음. `testTask.map`으로 읽으면 Gradle이 의존 관계로 보고 `test`부터 돌림.
         val testTask = project.tasks.named(JavaPlugin.TEST_TASK_NAME, Test::class.java)
         val junitVersion = testTask.flatMap { test -> project.provider<String> { test.junitPlatformVersion() } }
