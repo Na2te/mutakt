@@ -1,5 +1,6 @@
 package dev.mutakt.compiler
 
+import dev.mutakt.runtime.MutantSwitch
 import org.jetbrains.kotlin.cli.common.ExitCode
 import org.jetbrains.kotlin.cli.jvm.K2JVMCompiler
 import java.io.ByteArrayOutputStream
@@ -9,6 +10,9 @@ import java.net.URLClassLoader
 import java.net.URLEncoder
 import java.nio.file.Files
 import java.nio.file.Path
+
+/** [compile]이 소스와 결과 클래스를 두는 디렉터리. */
+val compileRoot: Path = Path.of("build/tmp/compile").toAbsolutePath()
 
 /**
  * [source]를 mutakt 플러그인을 건 Kotlin 컴파일러로 컴파일하고, 결과 클래스를 읽는 클래스로더를 돌려줌.
@@ -21,9 +25,19 @@ import java.nio.file.Path
  *
  * @param catalog 주면 이 파일에 변이체 목록을 씀.
  * @param module 주면 변이체 번호 앞에 이 모듈 경로를 붙임.
+ * @param exclude 이 디렉터리들 아래의 소스는 변이하지 않게 함.
+ * @param output 주면 컴파일러가 낸 경고 등의 출력을 덧붙임.
+ * @param arguments 컴파일러에 덧붙일 인자. 예: `-Werror`
  */
-fun compile(source: String, catalog: File? = null, module: String? = null): ClassLoader {
-    val root = Files.createDirectories(Path.of("build/tmp/compile").toAbsolutePath())
+fun compile(
+    source: String,
+    catalog: File? = null,
+    module: String? = null,
+    exclude: List<File> = emptyList(),
+    output: StringBuilder? = null,
+    arguments: List<String> = emptyList(),
+): ClassLoader {
+    val root = Files.createDirectories(compileRoot)
     val work = Files.createTempDirectory(root, "source").toFile()
     val src = File(work, "Source.kt").apply { writeText(source) }
     val out = File(work, "out")
@@ -42,8 +56,11 @@ fun compile(source: String, catalog: File? = null, module: String? = null): Clas
         "-P", "plugin:$PLUGIN_ID:enabled=true",
         *catalog?.let { pluginOption("catalog", it.path) }.orEmpty(),
         *module?.let { pluginOption("module", it) }.orEmpty(),
+        *exclude.flatMap { pluginOption("exclude", it.path).asList() }.toTypedArray(),
+        *arguments.toTypedArray(),
     )
     check(exit == ExitCode.OK) { "Compilation failed:\n$log" }
+    output?.append(log.toString())
     return URLClassLoader(arrayOf(out.toURI().toURL()), Thread.currentThread().contextClassLoader)
 }
 
@@ -54,3 +71,8 @@ private fun pluginOption(name: String, value: String) =
 /** `Source.kt`의 최상위 함수 [name]을 부름. 최상위 함수는 `SourceKt` 클래스의 static 메서드로 컴파일됨. */
 fun ClassLoader.call(name: String, vararg args: Any?): Any? =
     loadClass("SourceKt").methods.single { it.name == name }.invoke(null, *args)
+
+/** 켜진 변이체. 런타임은 Java라 get·set static 메서드만 있어서, 테스트에서 프로퍼티처럼 쓰려고 감쌈. */
+var activeMutant: String
+    get() = MutantSwitch.getActiveMutant()
+    set(value) = MutantSwitch.setActiveMutant(value)
