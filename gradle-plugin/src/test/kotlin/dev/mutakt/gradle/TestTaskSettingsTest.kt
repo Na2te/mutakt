@@ -139,6 +139,68 @@ class TestTaskSettingsTest {
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
     }
 
+    @Test
+    fun `huge methods are JIT-compiled under test as under mutate, with the option given once`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // `MUTAKT_MUTANT`로 `test`를 돌려 본 판정이 `mutate`와 같으려면 두 JVM의 옵션이 같아야 함.
+        // Gradle 9의 `test`는 Launcher를 선언해야 돎.
+        File(dir, "build.gradle.kts").appendText("\ndependencies { testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\") }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/JitTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.lang.management.ManagementFactory
+
+            class JitTest {
+                private val jitArgs = ManagementFactory.getRuntimeMXBean().inputArguments.filter { "DontCompileHugeMethods" in it }
+                @Test fun jit() = assertEquals(listOf("-XX:-DontCompileHugeMethods"), jitArgs)
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("test", "mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
+    fun `huge methods stay interpreted when the JVM arguments of the test task say so`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // 사용자가 준 옵션은 mutakt가 넣은 옵션 뒤에 놓여 이김.
+        File(dir, "build.gradle.kts").appendText(
+            """
+
+            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            tasks.test { jvmArgs("-XX:+DontCompileHugeMethods") }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/JitTest.kt",
+            """
+            import com.sun.management.HotSpotDiagnosticMXBean
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.lang.management.ManagementFactory
+
+            class JitTest {
+                private val hotspot = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean::class.java)
+                @Test fun jit() = assertEquals("true", hotspot.getVMOption("DontCompileHugeMethods").value)
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("test", "mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
     @ParameterizedTest
     @ValueSource(strings = ["5.14.4", "6.1.3"])
     fun `tests excluded by tag stay out as they do under the test task`(junit: String, @TempDir dir: File) {
@@ -168,16 +230,21 @@ class TestTaskSettingsTest {
     @Test
     fun `test classes excluded by pattern stay out, and nested tests still run`(@TempDir dir: File) {
         val sample = SampleProject(dir)
-        File(dir, "build.gradle.kts").appendText("\ntasks.test { exclude(\"**/*IT*\") }\n")
+        // 패턴은 `AgeIT$Edge.class`에 맞지 않음. `test`는 @Nested 클래스를 바깥 클래스를 통해서만 돌려 함께 빠짐.
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { exclude(\"**/*IT.class\") }\n")
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
             "src/test/kotlin/AgeIT.kt",
             """
             import org.junit.jupiter.api.Assertions.fail
+            import org.junit.jupiter.api.Nested
             import org.junit.jupiter.api.Test
 
             class AgeIT {
                 @Test fun excluded() { fail<Unit>("excluded by the test task") }
+                @Nested inner class Edge {
+                    @Test fun excluded() { fail<Unit>("excluded by the test task") }
+                }
             }
             """,
         )
@@ -199,6 +266,104 @@ class TestTaskSettingsTest {
         sample.gradle("mutate", "-Pmutakt=true").build()
 
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
+    fun `JUnit 4 classes inside an Enclosed class excluded by pattern stay out`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // `test`는 Enclosed 안의 클래스를 바깥 클래스의 러너를 통해서만 돌림. 패턴에 맞지 않는 `AgeIT$Edge`도 함께 빠짐.
+        File(dir, "build.gradle.kts").appendText(
+            """
+
+            dependencies {
+                testImplementation("junit:junit:4.13.2")
+                testRuntimeOnly("org.junit.vintage:junit-vintage-engine")
+            }
+            tasks.test { exclude("**/*IT.class") }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeIT.kt",
+            """
+            import org.junit.Assert.fail
+            import org.junit.Test
+            import org.junit.experimental.runners.Enclosed
+            import org.junit.runner.RunWith
+
+            @RunWith(Enclosed::class)
+            class AgeIT {
+                class Edge {
+                    @Test fun excluded() { fail("excluded by the test task") }
+                }
+            }
+            """,
+        )
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
+    fun `TestNG inner classes of a class excluded by pattern still run`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // `useTestNG()`의 `test`는 안쪽 클래스도 따로 골라 돌림. 패턴에 맞지 않는 `AgeIT$Boundary`는 바깥 클래스가 빠져도 돎.
+        File(dir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                kotlin("jvm")
+                id("io.github.na2te.mutakt")
+            }
+            dependencies {
+                testImplementation("org.testng:testng:7.10.2")
+                testRuntimeOnly("org.junit.support:testng-engine:1.0.6")
+            }
+            tasks.test {
+                useTestNG()
+                exclude("**/*IT.class")
+            }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeIT.kt",
+            """
+            import org.testng.annotations.Test
+
+            class AgeIT {
+                @Test fun excluded() = check(false) { "excluded by the test task" }
+                inner class Boundary {
+                    @Test fun eighteen() = check(isAdult(18))
+                }
+            }
+            """,
+        )
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.testng.annotations.Test
+
+            class AgeTest {
+                @Test fun adult() = check(isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -550,6 +715,11 @@ class TestTaskSettingsTest {
         val output = sample.gradle("mutate", "-Pmutakt=true", "-PtestEnabled=false").build().output
         assertTrue("test task is disabled" in output, output)
         assertEquals(emptyList<String>(), statuses(dir))
+
+        // 바뀐 것이 없어 UP-TO-DATE여도 다시 알림.
+        val same = sample.gradle("mutate", "-Pmutakt=true", "-PtestEnabled=false").build()
+        assertEquals(TaskOutcome.UP_TO_DATE, same.task(":mutate")?.outcome, same.output)
+        assertTrue("test task is disabled" in same.output, same.output)
 
         // 다시 켜면 이전 결과를 재사용하지 않고 판정함.
         sample.gradle("mutate", "-Pmutakt=true", "-PtestEnabled=true").build()
