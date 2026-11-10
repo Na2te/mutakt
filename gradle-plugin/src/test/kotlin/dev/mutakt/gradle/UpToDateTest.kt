@@ -3,8 +3,11 @@ package dev.mutakt.gradle
 import org.gradle.testkit.runner.BuildResult
 import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 
 /** `test` 태스크의 환경이 바뀌면 `mutate`가 이전 판정을 재사용하지 않는지 봄. 재사용하면 틀린 점수가 조용히 남음. */
@@ -51,13 +54,43 @@ class UpToDateTest {
         assertRan(sample.gradle("mutate", "-Pmutakt=true", "-Pstrict=1").build(), dir, strong)
     }
 
-    @Test
-    fun `an environment variable of the shell`(@TempDir dir: File) {
-        val sample = project(dir, "System.getenv(\"STRICT\") == \"1\"")
-        val shell = System.getenv()
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `an environment variable of the shell`(configurationCache: Boolean, @TempDir dir: File) {
+        // `test`에서 정한 FIXED와 뺀 DROPPED는 셸 값보다 앞섬.
+        val sample = project(
+            dir,
+            "System.getenv(\"STRICT\") == \"1\" && System.getenv(\"FIXED\") == \"1\" && System.getenv(\"DROPPED\") == null",
+        )
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { environment(\"FIXED\", \"1\"); environment.remove(\"DROPPED\") }\n")
+        val shell = System.getenv() + mapOf("FIXED" to "0", "DROPPED" to "x")
 
-        assertRan(sample.gradle("mutate", "-Pmutakt=true").withEnvironment(shell + ("STRICT" to "0")).build(), dir, weak)
-        assertRan(sample.gradle("mutate", "-Pmutakt=true").withEnvironment(shell + ("STRICT" to "1")).build(), dir, strong)
+        assertRan(sample.gradle(*mutate(configurationCache)).withEnvironment(shell + ("STRICT" to "0")).build(), dir, weak)
+        val strict = sample.gradle(*mutate(configurationCache)).withEnvironment(shell + ("STRICT" to "1")).build()
+
+        // 구성 캐시를 다시 쓰는 빌드도 이번 셸의 값으로 판정함.
+        if (configurationCache) assertTrue("Reusing configuration cache" in strict.output, strict.output)
+        assertRan(strict, dir, strong)
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `shell variables that follow the directory or the terminal do not make it run again`(
+        configurationCache: Boolean,
+        @TempDir dir: File,
+    ) {
+        val sample = project(dir, "false")
+        val windows = System.getProperty("os.name").startsWith("Windows")
+        // `cd`, 하위 폴더 실행, 새 터미널 탭, 실패한 명령만으로 셸이 바꾸는 변수. `=`로 시작하는 이름은 Windows의 cmd.exe만 넣음.
+        fun shell(n: Int) = System.getenv() + mapOf(
+            "OLDPWD" to "/a$n", "PWD" to "/b$n", "SHLVL" to "$n", "_" to "/bin/c$n",
+            "WT_SESSION" to "$n", "TERM_SESSION_ID" to "$n", "ITERM_SESSION_ID" to "$n", "TMUX_PANE" to "%$n",
+        ) + if (windows) mapOf("=Q:" to "Q:\\$n", "=ExitCode" to "0000000$n") else emptyMap()
+
+        sample.gradle(*mutate(configurationCache)).withEnvironment(shell(1)).build()
+        val again = sample.gradle(*mutate(configurationCache)).withEnvironment(shell(2)).build()
+
+        assertEquals(TaskOutcome.UP_TO_DATE, again.task(":mutate")?.outcome, again.output)
     }
 
     @Test
@@ -93,6 +126,9 @@ class UpToDateTest {
         assertEquals(true, history.isNotEmpty(), "no execution history found")
         assertEquals(emptyList<File>(), history.filter { secret in it.readBytes().toString(Charsets.ISO_8859_1) })
     }
+
+    private fun mutate(configurationCache: Boolean) =
+        arrayOf("mutate", "-Pmutakt=true", if (configurationCache) "--configuration-cache" else "--no-configuration-cache")
 
     private fun statuses(projectDir: File) = File(projectDir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
 }
