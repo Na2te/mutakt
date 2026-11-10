@@ -92,7 +92,8 @@ mutakt: report at file:/home/me/app/build/mutakt/report.tsv
 `>=` into `>`, and no test checks `isAdult(18)`. A run takes about (mutants + 1) × (time of the test suite +
 about 1 s to start a JVM).
 
-Mutants are compiled in only with `-Pmutakt=true`, so regular builds are unaffected.
+Only builds with `-Pmutakt=true` compile mutants in. In them every task uses the mutated classes, `jar` included,
+so [do not ship](#mutated-builds-are-not-for-release) their output.
 
 ### Multi-module builds
 
@@ -104,6 +105,9 @@ plugins {  // root build.gradle.kts; modules then apply kotlin("jvm") and id("io
     id("io.github.na2te.mutakt") version "0.1.0-SNAPSHOT" apply false
 }
 ```
+
+To apply mutakt from a convention plugin in `build-logic` or `buildSrc`, give that build `mavenLocal()` and
+`implementation("io.github.na2te:mutakt-gradle-plugin:0.1.0-SNAPSHOT")`.
 
 `./gradlew mutate -Pmutakt=true` at the root runs the `mutate` task of every module, one module at a time.
 
@@ -327,38 +331,59 @@ Where they apply:
 | Mutated | Not mutated |
 |---|---|
 | Functions, lambdas, getters, constructors, default arguments | `const val` |
-| Property initializers, `init` blocks, arguments of enum entries with a body: `A(x > 0) { ... }` | Arguments of enum entries without a body: `A(x > 0)` |
-| `when` without a subject (`when { x == 1 -> ... }`), guard conditions, other `when (x)` branch checks (`limit ->`, a `Long` subject) | Code the compiler generates (data class members, the null checks of `?.` and `?:`), `when (x)` branch checks it turns into a switch (only constants: two or more `Int`, `Char` or `UInt` values, three or more `String`s) and enum `when (x)` checks against entries or properties |
+| Property initializers, `init` blocks, arguments of enum entries with a non-empty body: `A(x > 0) { ... }` | Arguments of other enum entries: `A(x > 0)`, `A(x > 0) {}` |
+| `when` without a subject (`when { x == 1 -> ... }`), guard conditions, other `when (x)` branch checks (`limit ->`, a `Long` subject) | Code the compiler generates (data class members, the null checks of `?.` and `?:`), `when (x)` branch checks it turns into a switch (only constants: two or more `Int`, `Char` or `UInt` values, three or more `String`s), `when (x)` branch checks on a `Double` or `Float` subject, and most enum `when (x)` checks against entries or properties |
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |
-| | Functions with more than 500 comparisons |
+| | Functions, classes and files marked `@Suppress("mutakt")`, with all they contain |
+| | Functions with more than 500 comparisons, or fewer if very long |
 
 A JVM method holds at most 64 KB of bytecode, so a function with more than 500 comparisons is not mutated, nor a
-long one with fewer. Neither are the property initializers and `init` blocks of one class, object or file when
-together they have more than 500. Lambdas that are not inlined and local classes count separately, since they
-compile to separate methods. The compiler then warns (`mutakt: function f not mutated: 1000 comparisons, ...`),
-and `-Werror` does not turn this into an error. The warning shows only when `compileKotlin` runs, not when it is
-up to date or from the build cache. An inline function is copied, mutants included, into each caller, so hundreds
-of calls in one function can still fail with `Method too large`.
+very long one with fewer. Neither are the property initializers and `init` blocks of one class, object or file when
+together they are too big, as they share one method. Lambdas that are not inlined, local functions and local classes
+count on their own, since they compile to separate methods. The compiler then warns (`mutakt: function f not
+mutated: 1000 comparisons, ...`, or `lambda not mutated`), and `-Werror` does not turn this into an error. The
+warning shows only when `compileKotlin` runs, not when it is up to date or from the build cache.
+
+`@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything
+inside and without a warning. It needs no dependency and does nothing on properties or expressions. It is also the
+way out when a mutated build fails with `Method too large`, which the size estimate can miss in long, call-heavy
+code. An inline function is copied, mutants included, into each caller, so if one causes it, mark the inline function.
 
 With `-Pmutakt=true`, mutakt runs before kotlinx.serialization, power-assert, Compose, atomicfu and parcelize,
 whatever the order in `plugins {}`, so code they copy carries the same mutants as your source. In exchange,
-power-assert messages of `main` code lose their operand values in mutated builds. A test that checks such a
-message passes under `test` but fails the run without mutants.
+power-assert diagrams of `main` code lose their operand values in mutated builds or show wrong ones, and
+`-Xcompiler-plugin-order` cannot change the order. A test that checks such a message passes under `test` but fails
+the run without mutants.
 
 ## Limits
+
+### Known limits
+
+| Limit | What to do |
+|---|---|
+| Some `test` settings are not applied, such as `forkEvery` and `doFirst` ([list](#how-mutate-runs-your-tests)) | Set what the tests need at configuration time |
+| Configuration cache reused: a variable that `test` set to the shell's own value when the entry was stored follows the shell later, and one it removed reaches the tests if the shell gained it since | Use `--no-configuration-cache` when that matters |
+| power-assert diagrams of `main` code are wrong in mutated builds ([why](#mutation-operators)) | Apply power-assert to test code only, or keep message checks out of mutated builds |
+| A process that detaches from the test JVM (`cmd /c start`, `nohup … &`, `setsid`) inherits `MUTAKT_MUTANT`, and mutakt cannot stop it if the mutant makes it hang | Start it with `-Dmutakt.mutant=`, or stop it in the test |
+| A rebuild during a run that deletes classes and writes the same bytes back goes unnoticed, so a mutant killed by the gap stays `KILLED` | Do not build the project while `mutate` runs |
+| Only Maven and Ivy publishing of mutated builds is refused, not their jars and distributions | [Do not ship them](#mutated-builds-are-not-for-release) |
+| A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until the next `mutate`, and for good after `clean` | Run `mutate` again before `clean` |
+| On Windows, a run's `java.io.tmpdir` that holds hard links to read-only files from before the run (a local `git clone`) stays | Clone with `--no-hardlinks`, or copy the files |
+| A kill by a flaky test looks like any other ([more](#flaky-tests)) | Run twice and compare |
 
 ### Mutated builds are not for release
 
 `mutakt=true` is a Gradle property, so it also comes from `gradle.properties`, `ORG_GRADLE_PROJECT_mutakt` or
 `-Dorg.gradle.project.mutakt`. Do not put it in `gradle.properties`. In such a build:
 
-- Classes, jars, `distZip` and `installDist` contain the mutants. `mutate` itself rewrites
+- Classes, jars, `distZip` and `installDist` contain the mutants, and nothing warns. `mutate` itself rewrites
   `build/libs/<name>.jar`, and the next regular build restores it. Do not ship files from `build/` in between.
 - `io.github.na2te:mutakt-runtime` (Java 8, no dependencies) is added to `implementation`. Your pinned
   kotlin-stdlib stays as it is.
 - Maven and Ivy publish tasks of modules that apply mutakt fail with `mutakt: refusing to publish because this
   build has mutakt=true ...`, unless they publish to a file repository inside the root project's build directory,
-  such as `build/repo` for tests. Files published there contain the mutants too. `mutate` fails when the `test`
+  such as `build/repo` at the root for tests. Files published there contain the mutants too, so do not let a
+  release tool upload what it staged there (JReleaser's `build/staging-deploy`). `mutate` fails when the `test`
   task depends on a refused one.
 
 ### Flaky tests
