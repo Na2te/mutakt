@@ -5,18 +5,20 @@ plugins {
     alias(libs.plugins.kotlin.jvm) apply false
 }
 
-// mutakt는 사용자의 Gradle·컴파일러·테스트 JVM에서 돎. Java 17 이상이면 어디서든 돌도록 Kotlin 모듈의 결과물을 17용으로 냄.
+// mutakt는 사용자의 Gradle·컴파일러·테스트 JVM에서 돎. Gradle과 Kotlin 컴파일러는 Java 17 이상에서 돌아서 Kotlin 모듈의
+// 결과물을 17용으로 냄. 러너만 사용자의 테스트 JVM에서 돌아서, 테스트를 Java 11에서 돌리는 모듈도 쓸 수 있게 11용으로 냄.
 // 사용자 앱에 들어가는 런타임은 Java 모듈이라 여기서 빠지고, 더 낮은 Java용으로 따로 냄(runtime/build.gradle.kts).
-// 빌드하는 JDK는 17 이상이면 무엇이든 됨. `-Xjdk-release`·`release`는 17에 없는 JDK API를 쓰면 컴파일 오류를 냄.
+// 빌드하는 JDK는 17 이상이면 무엇이든 됨. `-Xjdk-release`·`release`는 대상 Java에 없는 JDK API를 쓰면 컴파일 오류를 냄.
 subprojects {
+    val javaTarget = if (path == ":runner") 11 else 17
     plugins.withId("org.jetbrains.kotlin.jvm") {
         extensions.configure<KotlinJvmProjectExtension> {
             compilerOptions {
-                jvmTarget.set(JvmTarget.JVM_17)
-                freeCompilerArgs.add("-Xjdk-release=17")
+                jvmTarget.set(JvmTarget.fromTarget("$javaTarget"))
+                freeCompilerArgs.add("-Xjdk-release=$javaTarget")
             }
         }
-        tasks.withType<JavaCompile>().configureEach { options.release.set(17) }
+        tasks.withType<JavaCompile>().configureEach { options.release.set(javaTarget) }
     }
 }
 
