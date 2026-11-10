@@ -18,6 +18,9 @@ val MODULE_KEY = CompilerConfigurationKey<String>("mutakt module path")
 
 val CATALOG_KEY = CompilerConfigurationKey<String>("mutakt catalog path")
 
+/** `exclude` 옵션 값. 이 디렉터리들 아래의 소스 파일은 변이하지 않음. */
+val EXCLUDED_ROOTS_KEY = CompilerConfigurationKey<List<String>>("mutakt excluded roots")
+
 /**
  * 컴파일러 명령줄의 플러그인 옵션을 읽어 [CompilerConfiguration]에 옮김.
  *
@@ -31,6 +34,7 @@ class MutaktCommandLineProcessor : CommandLineProcessor {
         CliOption("enabled", "true|false", "Insert mutants into the compiled code", required = false),
         CliOption("module", "<path>", "Path of this module, the first part of its mutant ids", required = false),
         CliOption("catalog", "<path>", "File that lists every inserted mutant", required = false),
+        CliOption("exclude", "<dir>", "Directory whose sources are not mutated", required = false, allowMultipleOccurrences = true),
     )
 
     override fun processOption(option: AbstractCliOption, value: String, configuration: CompilerConfiguration) {
@@ -38,6 +42,7 @@ class MutaktCommandLineProcessor : CommandLineProcessor {
             "enabled" -> configuration.put(ENABLED_KEY, value.toBooleanStrict())
             "catalog" -> configuration.put(CATALOG_KEY, decodeOptionValue(value))
             "module" -> configuration.put(MODULE_KEY, asciiModulePath(decodeOptionValue(value)))
+            "exclude" -> configuration.appendList(EXCLUDED_ROOTS_KEY, decodeOptionValue(value))
             else -> error("Unknown mutakt option: ${option.optionName}")
         }
     }
