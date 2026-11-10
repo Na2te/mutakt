@@ -2,6 +2,7 @@ package dev.mutakt.runtime;
 
 import static dev.mutakt.runtime.MutantSwitch.NO_MUTANT;
 import static dev.mutakt.runtime.MutantSwitch.getActiveMutant;
+import static dev.mutakt.runtime.MutantSwitch.initialMutant;
 import static dev.mutakt.runtime.MutantSwitch.isMutantActive;
 import static dev.mutakt.runtime.MutantSwitch.setActiveMutant;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -36,5 +37,14 @@ class MutantSwitchTest {
         assertEquals(NO_MUTANT, getActiveMutant());
         setActiveMutant(":app#x");
         assertEquals(NO_MUTANT, getActiveMutant());
+    }
+
+    @Test
+    void theSystemPropertyComesBeforeTheEnvironmentVariable() {
+        assertEquals(":app#1", initialMutant(":app#1", ":app#3"));
+        // 테스트가 하위 프로세스에 빈 프로퍼티를 주면 물려받은 환경 변수가 있어도 변이체 없이 돎.
+        assertEquals(NO_MUTANT, initialMutant(NO_MUTANT, ":app#3"));
+        assertEquals(":app#3", initialMutant(null, ":app#3"));
+        assertEquals(NO_MUTANT, initialMutant(null, null));
     }
 }

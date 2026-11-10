@@ -72,8 +72,10 @@ tasks.processResources {
     filesMatching("mutakt.properties") { expand(coordinates) }
 }
 
-// 툴체인 호환 테스트에 쓸 JDK 17. 이 PC에 없으면 넘기지 않고, 그 테스트는 건너뜀.
-val jdk17 = javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) }
+// 툴체인 호환 테스트에 쓸 JDK 17·11. 이 PC에 없는 JDK는 넘기지 않고, 그 JDK의 테스트는 건너뜀.
+val testJdks = listOf(17, 11).associateWith { version ->
+    javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(version)) }
+}
 
 tasks.test {
     useJUnitPlatform()
@@ -88,7 +90,9 @@ tasks.test {
     systemProperty("mutakt.repo", rootProject.layout.buildDirectory.dir("repo").get().asFile.path)
     jvmArgumentProviders.add(
         CommandLineArgumentProvider {
-            runCatching { listOf("-Dmutakt.jdk17=${jdk17.get().metadata.installationPath.asFile.path}") }.getOrDefault(emptyList())
+            testJdks.mapNotNull { (version, jdk) ->
+                runCatching { "-Dmutakt.jdk$version=${jdk.get().metadata.installationPath.asFile.path}" }.getOrNull()
+            }
         },
     )
     // GradleCompatibilityTest의 build-logic이 받는 mutakt. 배포한 플러그인을 받을 때와 같은 클래스와 런타임 의존성임.

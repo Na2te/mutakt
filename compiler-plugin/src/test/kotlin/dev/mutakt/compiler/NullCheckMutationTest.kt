@@ -55,6 +55,7 @@ class NullCheckMutationTest {
         )
 
         val mutants = MutantCatalog.read(catalog)
+        // 5·6행 `when (x)`는 값이 하나뿐이거나 `Int?` 대상이라 switch가 되지 않아 `x == 1`·`x == null`도 변이함.
         assertEquals(mapOf(1 to 1, 2 to 1, 3 to 1, 4 to 2, 5 to 1, 6 to 1), mutants.groupingBy { it.line }.eachCount())
 
         // 사용자가 쓴 `== 1`만 뒤집힘. 널 검사는 그대로라 `null`을 넣어도 NPE가 나지 않음.
