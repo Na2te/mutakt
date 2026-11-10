@@ -1,7 +1,6 @@
 package dev.mutakt.compiler
 
-import dev.mutakt.runtime.NO_MUTANT
-import dev.mutakt.runtime.activeMutant
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
