@@ -7,10 +7,12 @@ import org.gradle.api.file.EmptyFileVisitor
 import org.gradle.api.file.FileVisitDetails
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.file.ReproducibleFileVisitor
+import org.gradle.api.logging.LogLevel
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
+import org.gradle.api.provider.SetProperty
 import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
@@ -25,15 +27,54 @@ import org.gradle.jvm.toolchain.JavaLauncher
 import org.gradle.process.ExecOperations
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.time.Duration
 import java.util.HexFormat
+import java.util.zip.ZipFile
 import javax.inject.Inject
 
 /** 익명 클래스의 이름(`Outer$1`). */
 private val ANONYMOUS_CLASS = Regex(""".*\$\d+""")
 
+/** `1 mutant`·`2 mutants`처럼 수에 맞춘 변이체 수. */
+private fun mutants(count: Int) = if (count == 1) "1 mutant" else "$count mutants"
+
+/** JUnit Platform Launcher가 테스트 엔진을 찾는 ServiceLoader 등록 파일. */
+private const val TEST_ENGINE_SERVICE = "META-INF/services/org.junit.platform.engine.TestEngine"
+
 /**
- * `mutate` 태스크. 변이를 넣어 컴파일한 코드에 러너를 돌리고 결과를 요약해 출력함.
+ * 클래스패스 항목 [entry]에 JUnit Platform 테스트 엔진이 등록되어 있는지. [entry]는 디렉터리나 jar임.
+ *
+ * Launcher나 엔진 API(`junit-platform-engine`)만 있으면 Launcher가 엔진을 찾지 못해 테스트를 하나도 돌리지 못함.
+ * Kotest처럼 JUnit 밖의 엔진도 이 파일로 등록함.
+ */
+private fun hasTestEngine(entry: File): Boolean = when {
+    entry.isDirectory -> File(entry, TEST_ENGINE_SERVICE).isFile
+    entry.isFile && entry.extension == "jar" -> try {
+        ZipFile(entry).use { it.getEntry(TEST_ENGINE_SERVICE) != null }
+    } catch (e: IOException) {
+        // Git LFS 포인터만 남은 jar처럼 zip이 아닌 jar는 테스트 JVM도 조용히 건너뜀. 엔진이 없는 것과 같음.
+        false
+    }
+    else -> false
+}
+
+/**
+ * 환경 변수 지문에서 빼는 변수. 셸과 터미널이 작업 폴더·셸 깊이·실행한 명령·세션에 따라 넣는 값이라 테스트 결과와 상관없음.
+ *
+ * 넣으면 `cd`, 새 터미널 탭, 실패한 명령 하나만으로 모든 변이체를 다시 판정함.
+ * 테스트의 작업 폴더는 [MutateTask.testWorkingDirPath]가 따로 봄.
+ *
+ * `=`로 시작하는 이름은 cmd.exe만 만드는 드라이브별 작업 폴더(`=C:`), 직전 명령의 종료 코드(`=ExitCode`·`=ExitCodeAscii`),
+ * `=::`임. POSIX 이름에는 `=`가 들어갈 수 없고 `set`으로도 만들 수 없어, 테스트가 읽는 변수는 빠지지 않음.
+ */
+private val SHELL_BOOKKEEPING = Regex("""OLDPWD|PWD|SHLVL|_|=.*|WT_SESSION|TERM_SESSION_ID|ITERM_SESSION_ID|TMUX_PANE""")
+
+/**
+ * `mutate` 태스크. 변이를 넣어 컴파일한 코드에 러너를 돌림. 결과 요약은 뒤이어 도는 [MutateSummaryTask]가 출력함.
  *
  * 러너는 Gradle과 다른 JVM에서 돌고, 테스트는 러너가 실행마다 새로 띄우는 JVM에서 돎.
  */
@@ -42,10 +83,6 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     /** 러너와 JUnit Launcher. 러너 JVM의 클래스패스이고, 테스트 JVM의 클래스패스에도 덧붙음. */
     @get:Classpath
     abstract val runnerClasspath: ConfigurableFileCollection
-
-    /** 테스트 클래스패스의 JUnit Platform 버전. 없으면 값이 없고, 돌릴 테스트가 있을 때 실패 이유가 됨. */
-    @get:Internal
-    abstract val junitPlatformVersion: Property<String>
 
     /** 대상 모듈·테스트·테스트 엔진. */
     @get:Classpath
@@ -65,32 +102,52 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:OutputFile
     abstract val report: RegularFileProperty
 
+    /**
+     * 판정하지 못한 변이체가 있을 때 그 까닭을 적는 파일. 없으면 파일도 없음.
+     *
+     * 경고는 [MutateSummaryTask]가 이 파일을 읽어 찍음. 로그로만 남기면 UP-TO-DATE로 건너뛴 다음 실행에서 사라짐.
+     */
+    @get:OutputFile
+    abstract val notJudged: RegularFileProperty
+
     /** 러너와 테스트를 돌릴 JVM. 기본값은 `test` 태스크의 JVM이라 툴체인 설정을 따름. */
     @get:Nested
     abstract val javaLauncher: Property<JavaLauncher>
+
+    /** Gradle이 테스트 의존성을 고를 때 맞추는 Java 버전. `targetCompatibility`나 툴체인에서 옴. 엔진 안내의 JUnit 버전을 고르는 데 씀. */
+    @get:Internal
+    abstract val testTargetJava: Property<Int>
 
     /** 테스트 JVM을 동시에 몇 개까지 띄울지. 기본값은 [MutaktExtension.maxParallelForks]를 따름. */
     @get:Input
     abstract val maxParallelForks: Property<Int>
 
-    /** `test` 태스크의 JVM 인자 전체(assertion·시스템 프로퍼티·힙 크기 포함). 평소 테스트와 같은 환경에서 판정하려고 그대로 넘김. */
+    /** `test` 태스크의 JVM 인자(assertion·시스템 프로퍼티·힙 크기 포함). 평소 테스트와 같은 환경에서 판정하려고 넘김. JaCoCo 에이전트는 뺌. */
     @get:Input
     abstract val testJvmArgs: ListProperty<String>
 
-    /** `test` 태스크의 환경 변수. */
+    /** Gradle 프로세스의 환경 변수. 실행할 때 읽어서 구성 캐시를 다시 쓰는 빌드에서도 이번 빌드의 값임. */
     @get:Internal
-    abstract val testEnvironment: MapProperty<String, Any>
+    abstract val processEnvironment: MapProperty<String, String>
+
+    /** 빌드가 `test` 태스크에 넣거나 값을 바꾼 환경 변수. 물려받은 나머지는 [processEnvironment]에서 옴. */
+    @get:Internal
+    abstract val testEnvironment: MapProperty<String, String>
+
+    /** 빌드가 `test` 태스크에서 뺀 환경 변수의 이름. */
+    @get:Internal
+    abstract val removedTestEnvironment: SetProperty<String>
 
     /**
-     * [testEnvironment]의 지문. 환경 변수에 따라 테스트 결과가 달라질 수 있어, 바뀌면 다시 돌도록 입력으로 둠.
+     * 테스트 JVM이 받는 환경 변수의 지문. 환경 변수에 따라 테스트 결과가 달라질 수 있어, 바뀌면 다시 돌도록 입력으로 둠.
      *
-     * 값을 그대로 입력으로 두면 토큰 같은 값이 Gradle 실행 기록(`.gradle`)에 평문으로 남음. 새 터미널처럼 세션 변수만
-     * 바뀌어도 다시 돌지만, 이전 점수가 틀린 채로 남는 것보다 나음.
+     * 값을 그대로 입력으로 두면 토큰 같은 값이 Gradle 실행 기록(`.gradle`)에 평문으로 남음. [SHELL_BOOKKEEPING]은 뺌.
      */
     @get:Input
     val testEnvironmentFingerprint: Provider<String>
-        get() = testEnvironment.map { environment ->
-            val text = environment.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" }
+        get() = processEnvironment.map { process ->
+            val tested = testJvmEnvironment(process).filterKeys { !SHELL_BOOKKEEPING.matches(it) }
+            val text = tested.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" }
             HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
         }
 
@@ -103,7 +160,18 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     val testWorkingDirPath: Provider<String>
         get() = testWorkingDir.map { it.path }
 
-    /** `test` 태스크의 JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮긴 것. */
+    /**
+     * `test` 태스크의 시간 제한. 기준 실행에만 [testMaxParallelForks]를 곱해 둠. 값이 없거나 [ignoredTestFilterPatterns]가
+     * 있으면 제한이 없음. 판정은 바꾸지 않아 입력으로 두지 않음.
+     */
+    @get:Internal
+    abstract val testTimeout: Property<Duration>
+
+    /** `test` 태스크의 `maxParallelForks`. 기준 실행의 시간 제한에만 씀. */
+    @get:Internal
+    abstract val testMaxParallelForks: Property<Int>
+
+    /** `test` 태스크의 JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮긴 것. `useTestNG()`이면 그 사실만 담음. */
     @get:Input
     abstract val testFilterArgs: ListProperty<String>
 
@@ -116,6 +184,18 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Internal
     abstract val ignoredTestFilterPatterns: ListProperty<String>
 
+    /** `test` 태스크의 `forkEvery`. 실행마다 모든 테스트 클래스를 JVM 하나에서 돌려 따르지 못함. 0보다 크면 경고함. */
+    @get:Internal
+    abstract val testForkEvery: Property<Long>
+
+    /** `test` 태스크가 켜져 있는지. 꺼져 있으면 `test`처럼 테스트를 돌리지 않음. 켜고 끌 때 다시 돌도록 입력으로 둠. */
+    @get:Input
+    abstract val testTaskEnabled: Property<Boolean>
+
+    /** 빌드의 루트 디렉터리. 러너는 테스트 클래스패스 중 이 안의 jar도 실행 중에 바뀌는지 지켜봄. */
+    @get:Internal
+    abstract val rootDir: Property<File>
+
     @TaskAction
     fun mutate() {
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
@@ -124,25 +204,43 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 목록 첫 줄은 머리글임(컴파일러 플러그인의 MutantCatalog 형식).
         val catalogFile = catalog.get().asFile
         val mutantCount = if (catalogFile.exists()) catalogFile.readLines().drop(1).count { it.isNotBlank() } else 0
-        // 이전 실행의 결과를 먼저 지움. 결과 파일에는 판정마다 한 줄씩 덧붙고, 변이 대상이 없어졌을 때 옛 판정이 남으면
-        // 안 됨.
+        // 이전 실행의 결과를 먼저 지움. 이번 실행이 도중에 실패하면 결과 파일이 없어야 옛 판정을 이번 판정으로 읽지 않음.
         val reportFile = report.get().asFile.apply { delete() }
+        val notJudgedFile = notJudged.get().asFile.apply { delete() }
         val classNames = testClassNames()
-        if (mutantCount == 0 || classNames.isEmpty()) {
+        if (mutantCount == 0 || classNames.isEmpty() || !testTaskEnabled.get()) {
             // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
             reportFile.parentFile.mkdirs()
             reportFile.writeText("")
+            val mutantsAre = if (mutantCount == 1) "1 mutant is" else "$mutantCount mutants are"
             if (mutantCount == 0) {
                 logger.lifecycle("mutakt: no mutation points found, nothing to test")
+            } else if (!testTaskEnabled.get()) {
+                // 꺼 둔 테스트는 평소 빌드에서도 돌지 않음. 기기가 있어야 도는 테스트처럼 여기서만 실패하거나 멈출 수 있음.
+                notJudgedFile.writeText("the test task is disabled, so its tests are not run and $mutantsAre not judged")
             } else {
                 // 실패나 0%로 남기지 않음. 다른 모듈의 테스트로 검증하는 코드일 수 있고, 멀티모듈 전체의 실행을 막게 됨.
-                logger.warn("mutakt: no test classes found, so $mutantCount mutants are not judged")
+                notJudgedFile.writeText("no test classes found, so $mutantsAre not judged")
             }
             return
         }
-        if (!junitPlatformVersion.isPresent) {
-            throw GradleException("mutakt: no JUnit Platform on the test runtime classpath; mutakt runs JUnit 5 or 6 tests")
+        if (testClasspath.none(::hasTestEngine)) {
+            // 러너는 JUnit Platform으로 테스트를 돌림. JUnit 4와 TestNG 테스트도 그 엔진만 더하면 돎.
+            // 붙여 넣으면 바로 받도록 버전까지 적음. 이런 모듈에는 버전을 정해 줄 JUnit BOM이 없고, testng-engine은 BOM에도 없음.
+            // JUnit 6은 Java 17 이상에서만 돎. Gradle도 테스트 의존성을 17보다 낮은 Java용으로 고르면 JUnit 6을 받지 않음.
+            // 그래서 테스트 JVM이나 그 Java가 17보다 낮으면 JUnit 5 버전을 적음.
+            val testJava = javaLauncher.get().metadata.languageVersion.asInt()
+            val junit = if (minOf(testJava, testTargetJava.getOrElse(testJava)) < 17) "5.14.4" else "6.1.3"
+            throw GradleException(
+                """
+                mutakt: no JUnit Platform test engine on the test runtime classpath. Add the engine for your tests:
+                  JUnit 5 or 6: testImplementation("org.junit.jupiter:junit-jupiter:$junit")
+                  JUnit 4, or kotlin("test") without useJUnitPlatform(): testRuntimeOnly("org.junit.vintage:junit-vintage-engine:$junit")
+                  TestNG: testRuntimeOnly("org.junit.support:testng-engine:1.0.6")
+                """.trimIndent(),
+            )
         }
+        javaLauncher.get().metadata.let { checkTestJavaVersion(it.languageVersion.asInt(), it.installationPath.asFile.path) }
         if (parallel > 1) {
             logger.warn(
                 "mutakt: running up to $parallel test JVMs at once. Tests that share files, ports or databases " +
@@ -152,6 +250,12 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val ignoredPatterns = ignoredTestFilterPatterns.get()
         if (ignoredPatterns.isNotEmpty()) {
             logger.warn("mutakt: the test filter of the test task is not applied, so tests it leaves out run too: $ignoredPatterns")
+            if (testTimeout.isPresent) {
+                logger.warn("mutakt: the timeout of the test task is not applied either, so the run without mutants has no time limit")
+            }
+        }
+        if (testForkEvery.get() > 0) {
+            logger.warn("mutakt: forkEvery of the test task is not applied, so all test classes of a run share one JVM")
         }
         val classNamesFile = File(temporaryDir, "test-class-names.txt").apply { writeText(classNames.joinToString("\n")) }
         // 테스트 JVM은 사용자 테스트 클래스패스에 러너(TestRunMain·JUnit Launcher)를 더해 띄움.
@@ -160,33 +264,52 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         }
         // 인자에는 줄바꿈이 들어갈 수 있어, 인자에 절대 들어갈 수 없는 NUL로 구분함.
         val jvmArgsFile = File(temporaryDir, "test-jvm-args.txt").apply { writeText(testJvmArgs.get().joinToString("\u0000")) }
+        // 러너는 판정마다 작업 파일에 한 줄씩 덧붙임. 실패하거나 취소된 실행이 일부 판정만 담은 결과 파일을 남기지 않게
+        // 다 판정한 뒤에만 결과 파일 자리로 옮김.
+        val workingReport = File(temporaryDir, "report.tsv").apply { delete() }
         val java = javaLauncher.get().executablePath.asFile
+        // 러너가 판정마다 표준 출력에 쓰는 진행 줄을 요약처럼 LIFECYCLE로 남김. 기본값 QUIET이면 `-q`에서도 보임.
+        logging.captureStandardOutput(LogLevel.LIFECYCLE)
+        logger.lifecycle("mutakt: judging ${mutants(mutantCount)}; the tests run once without mutants, then once per mutant")
         val result = exec.javaexec {
             it.executable = java.path
             // 테스트 JVM은 러너의 작업 디렉터리와 환경 변수를 물려받음.
             it.workingDir = testWorkingDir.get()
-            it.setEnvironment(testEnvironment.get())
+            it.setEnvironment(testJvmEnvironment(processEnvironment.get()))
             it.classpath = runnerClasspath
             it.mainClass.set("dev.mutakt.runner.MainKt")
             it.args(
                 "--catalog", catalogFile.path,
-                "--report", reportFile.path,
+                "--report", workingReport.path,
                 "--test-class-names-file", classNamesFile.path,
                 "--classpath-file", classpathFile.path,
                 "--jvm-args-file", jvmArgsFile.path,
                 "--java", java.path,
                 "--work-dir", temporaryDir.path,
+                "--root-dir", rootDir.get().path,
                 "--max-parallel-forks", parallel.toString(),
             )
             it.args(testFilterArgs.get())
             it.isIgnoreExitValue = true
+            // 필터가 빼던 테스트도 돌면 `test`의 시간 제한으로는 기준 실행이 얼마나 걸릴지 알 수 없어 넘기지 않음.
+            testTimeout.orNull?.takeIf { ignoredPatterns.isEmpty() }?.let { limit ->
+                it.args("--test-timeout-millis", limit.toMillis().toString())
+                it.args("--test-max-parallel-forks", testMaxParallelForks.get().toString())
+            }
         }
         if (result.exitValue != 0) throw GradleException("mutakt runner failed with exit code ${result.exitValue}")
-        summarize(reportFile, mutantCount)
+        // 러너가 정상 종료 코드로 끝났는데 판정이 모자라면 러너 JVM이 도중에 끝난 것임.
+        val judged = if (workingReport.exists()) workingReport.readLines().count { it.isNotBlank() } else 0
+        if (judged != mutantCount) {
+            throw GradleException("mutakt: the runner judged $judged of ${mutants(mutantCount)} and stopped")
+        }
+        Files.move(workingReport.toPath(), reportFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
     }
 
     /**
-     * 돌릴 테스트 클래스의 이름. 익명 클래스와 `module-info`는 `test` 태스크의 테스트 스캐너처럼 뺌.
+     * 돌릴 테스트 클래스의 이름. 익명 클래스와 `module-info`는 `test` 태스크의 테스트 스캐너처럼 뺌. `@Nested` 클래스처럼
+     * 바깥 클래스를 통해서만 도는 클래스는 테스트 JVM이 클래스를 읽어 뺌(러너의 `TestRunMain`). 조건은 Gradle이 JUnit
+     * Platform과 JUnit 4로 돌릴 때와 같음. `useTestNG()`의 `test`는 안쪽 클래스도 따로 돌려 빼지 않음.
      *
      * 순서도 그 스캐너와 같음. 디렉터리마다 파일을 하위 디렉터리보다 먼저 이름 순으로 훑어, 순서에 기대는 테스트도
      * `test`에서처럼 돎.
@@ -206,18 +329,81 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         return names
     }
 
-    private fun summarize(reportFile: File, mutantCount: Int) {
-        // 결과 파일의 열은 id·연산자·파일·줄·판정 순임(러너의 MutationReport 형식).
+    /** 테스트 JVM이 받는 환경 변수. Gradle 프로세스의 환경 변수 [process]에 빌드가 `test`에서 바꾼 것을 덧씌움. */
+    private fun testJvmEnvironment(process: Map<String, String>) =
+        process - removedTestEnvironment.get() + testEnvironment.get()
+}
+
+/**
+ * `mutate`의 결과 파일을 읽어 점수와 살아남은 변이체를, 판정하지 못했으면 그 까닭을 출력하는 태스크. `mutate`가 끝나면
+ * 뒤이어 돎.
+ *
+ * `mutate`가 UP-TO-DATE로 건너뛰어져도 지난 점수를 보여 주려고 `mutate`와 나눔. 출력을 선언하지 않아 UP-TO-DATE가 되지
+ * 않음. `mutate`를 `enabled`·`onlyIf`로 건너뛴 빌드에서는 돌지 않음([CurrentReports]).
+ */
+@DisableCachingByDefault(because = "Only prints the report of mutate")
+abstract class MutateSummaryTask : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val report: RegularFileProperty
+
+    /** 판정하지 못한 까닭을 적은 [MutateTask.notJudged]. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val notJudged: RegularFileProperty
+
+    /** 놓친 변이체를 찍을 때 소스 경로를 이 디렉터리 기준으로 줄임. */
+    @get:Internal
+    abstract val projectDir: Property<File>
+
+    @TaskAction
+    fun summarize() {
+        val reportFile = report.get().asFile
+        // 결과 파일의 열은 id·연산자·파일·줄·판정·열 번호 순임(러너의 MutationReport 형식).
         val rows = if (reportFile.exists()) reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
-        // 러너가 정상 종료 코드로 끝났는데 판정이 모자라면 러너 JVM이 도중에 끝난 것임.
-        if (rows.size != mutantCount) {
-            throw GradleException("mutakt: the runner judged ${rows.size} of $mutantCount mutants and stopped")
+        // 판정한 변이체가 없으면 점수도 없음. 판정하지 못한 변이체가 있으면 그 까닭을 매번 알림.
+        if (rows.isEmpty()) {
+            notJudged.get().asFile.takeIf { it.exists() }?.let { logger.warn("mutakt: ${it.readText()}") }
+            return
         }
         // 시간 초과도 잡은 것으로 셈.
         val survivors = rows.filter { it[4] == "SURVIVED" }
         val score = (rows.size - survivors.size) * 100 / rows.size
-        logger.lifecycle("mutakt: ${rows.size} mutants, ${survivors.size} survived, score $score%")
-        survivors.forEach { logger.lifecycle("  survived  ${File(it[2]).name}:${it[3]}  ${it[1]}") }
+        // 시간 초과는 바쁜 PC에서 CPU를 받지 못한 실행일 수도 있어 살아남은 변이체처럼 따로 보여 줌.
+        val timedOut = rows.filter { it[4] == "TIMED_OUT" }
+        val timedOutNote = if (timedOut.isEmpty()) "" else ", ${timedOut.size} timed out (counted as killed)"
+        logger.lifecycle("mutakt: ${mutants(rows.size)}, ${survivors.size} survived$timedOutNote, score $score%")
+        survivors.forEach { logger.lifecycle("  survived  ${location(it)}  ${it[1]}") }
+        timedOut.forEach { logger.lifecycle("  timed out  ${location(it)}  ${it[1]}") }
         logger.lifecycle("mutakt: report at ${reportFile.toURI()}")
+    }
+
+    /**
+     * 결과 파일의 한 줄 [row]가 가리키는 소스 위치. `src/main/kotlin/a/Util.kt:3:31`처럼 프로젝트 기준 경로·줄·열임.
+     *
+     * 경로는 `Util.kt`처럼 이름이 같은 파일을, 열은 한 줄에 있는 비교들을 가름. 다른 드라이브의 소스처럼 상대 경로로
+     * 바꿀 수 없는 파일은 절대 경로로 둠.
+     */
+    private fun location(row: List<String>): String {
+        val path = File(row[2]).relativeToOrSelf(projectDir.get()).invariantSeparatorsPath
+        return "$path:${row[3]}:${row[5]}"
+    }
+}
+
+/** 러너가 도는 가장 낮은 Java. 러너를 11용으로 컴파일함(루트 build.gradle.kts). */
+private const val RUNNER_MIN_JAVA = 11
+
+/**
+ * 테스트를 돌릴 JDK에서 러너가 도는지 확인함.
+ *
+ * 러너는 테스트 JVM과 같은 JDK에서 돎. 더 낮은 JDK는 러너 클래스를 읽지 못하고 `UnsupportedClassVersionError`와 종료
+ * 코드만 남겨서, 러너를 띄우기 전에 찾은 버전과 필요한 버전을 알리고 멈춤.
+ */
+internal fun checkTestJavaVersion(version: Int, javaHome: String) {
+    if (version < RUNNER_MIN_JAVA) {
+        throw GradleException(
+            "mutakt: the tests run on Java $version ($javaHome), but mutakt needs Java $RUNNER_MIN_JAVA or newer to run them. " +
+                "Give the test task or the mutate task a Java $RUNNER_MIN_JAVA or newer toolchain (javaLauncher).",
+        )
     }
 }
