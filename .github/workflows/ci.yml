@@ -27,12 +27,13 @@ jobs:
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          # 17은 툴체인 호환 테스트용. 마지막에 적은 21로 Gradle이 돎.
+          # 11·17은 툴체인 호환 테스트용. 마지막에 적은 21로 Gradle이 돎.
           java-version: |
+            11
             17
             21
       - uses: gradle/actions/setup-gradle@v6
-      - run: ./gradlew build --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
+      - run: ./gradlew build --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_11_X64
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
