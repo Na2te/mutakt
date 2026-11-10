@@ -106,6 +106,12 @@ object FakeRunner {
     }
 }
 
+/** [ForkedTestsTest]가 작업 디렉터리를 정해 띄우는 러너. 변이체 하나를 돌리고 그 결과를 찍음. */
+object FakeMutantRunner {
+    @JvmStatic
+    fun main(args: Array<String>) = print(forkedTests(File(args[0])).run("3", 30_000))
+}
+
 private fun forkedTests(workDir: File, maxParallelForks: Int = 1, jvmArgs: List<String> = emptyList()) = ForkedTests(
     java = File(ProcessHandle.current().info().command().get()),
     jvmArgs = jvmArgs,
@@ -179,8 +185,9 @@ class ForkedTestsTest {
     fun `a run's temp directory has a short name in the test task's temp directory`(@TempDir dir: File) {
         val systemTmp = runTmpDir(dir)
         assertEquals(File(System.getProperty("java.io.tmpdir")), systemTmp.parentFile)
-        // 이름이 길면 테스트가 그 안에 만드는 유닉스 도메인 소켓의 경로가 한도(100자 남짓)를 넘음.
-        assertTrue(systemTmp.name.length <= 8, "the temp directory name ${systemTmp.name} is too long")
+        // 이름이 길면 테스트가 그 안에 만드는 유닉스 도메인 소켓의 경로가 한도(100자 남짓)를 넘음. 길이는 실행마다 같고,
+        // 숫자로 시작해 Windows가 장치에 쓰는 이름(com1 등)이 되지 않음.
+        assertTrue(systemTmp.name.matches(Regex("[1-9][0-9a-z]{3}")), "unexpected temp directory name ${systemTmp.name}")
 
         // test 태스크가 정한 임시 디렉터리는 없으면 만들어서 씀.
         val userTmp = File(dir, "user tmp")
@@ -278,6 +285,24 @@ class ForkedTestsTest {
         val deep = File(dir, List(3) { "d".repeat(100) }.joinToString(File.separator)).apply { mkdirs() }
 
         assertEquals(RunResult.Finished(succeeded = 2, failed = 0), forkedTests(deep).run(NO_MUTANT, null))
+    }
+
+    @Test
+    fun `a mutant run starts when the runner's working directory is near the Windows path limit`(@TempDir dir: File) {
+        // 러너는 test 태스크의 workingDir(기본은 모듈 디렉터리)에서 돎. Windows에서 이 경로가 244자 이상이면
+        // Redirect.DISCARD로는 변이체 실행의 출력을 버리지 못함. 259자부터는 Windows가 그 디렉터리에서 프로세스를
+        // 띄우지 않아 그 사이 길이를 씀.
+        val workingDir = File(dir, "d".repeat(250 - dir.path.length - 1)).apply { mkdirs() }
+        val runner = ProcessBuilder(
+            ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
+            FakeMutantRunner::class.java.name, dir.path,
+        ).directory(workingDir).redirectErrorStream(true).start()
+        // 실패하면 러너가 던진 예외가 보임. 러너는 OS 기본 문자셋으로 찍음.
+        val output = runner.inputStream.reader(nativeCharset).use { it.readText() }
+        runner.waitFor()
+
+        // JVM이 JAVA_TOOL_OPTIONS 같은 환경 변수를 받으면 그 안내를 먼저 찍어 끝만 비교함.
+        assertTrue(output.endsWith(RunResult.Finished(succeeded = 1, failed = 1).toString()), output)
     }
 
     @Test
