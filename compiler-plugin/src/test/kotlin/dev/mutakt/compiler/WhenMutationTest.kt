@@ -28,30 +28,87 @@ class WhenMutationTest {
             fun booleans(x: Boolean, a: Int, b: Int) = when (x) { (a == b) -> 1; else -> 2 }
             fun noSubject(x: Int) = when { x == 1 -> "a"; else -> "b" }
             fun empty(x: Int) { when (x) {}; when {} }
+            fun mixedEntries(e: E, f: E) = when (e) { E.A -> 1; E.B if f == E.A -> 2; f -> 3; else -> 4 }
+            fun calledEntry(e: E) = when (e) { E.A -> 1; pick() -> 2; else -> 3 }
+            fun pick() = E.B
+            fun one(x: Int) = when (x) { 1 -> "a"; else -> "b" }
+            fun twoHashes(s: String) = when (s) { "Aa" -> 1; "BB" -> 2; "c" -> 3; else -> 4 }
             """.trimIndent(),
             catalog,
         )
 
         val mutantsPerLine = MutantCatalog.read(catalog).groupingBy { it.line }.eachCount()
-        // 3~8행은 백엔드가 switch나 `ordinal()` 비교로 바꿔 변이체가 없음. 9~14행은 평소 빌드도 if 사슬이라 모두 변이함.
-        assertEquals(mapOf(9 to 2, 10 to 1, 11 to 3, 12 to 1, 13 to 3, 14 to 2, 15 to 1), mutantsPerLine)
+        // 3~8행은 백엔드가 switch나 `ordinal()` 비교로 바꿔 변이체가 없음. 9·11~14행은 평소 빌드도 if 사슬이라 모두 변이함.
+        // 10행의 Double 대상은 널 동작을 지키려고 빼둠. 17행은 항목 비교만 빠져 guard와 `f`와의 비교가 남음. 18행은
+        // 호출과 비교하는 분기가 있어 백엔드가 바꾸지 않음. 20·21행은 값이 하나뿐이거나 String 해시가 둘뿐(`"Aa"`·`"BB"`는
+        // 해시가 같음)이라 백엔드가 if 사슬로 만듦.
+        assertEquals(
+            mapOf(9 to 2, 11 to 3, 12 to 1, 13 to 3, 14 to 2, 15 to 1, 17 to 2, 18 to 2, 20 to 1, 21 to 3),
+            mutantsPerLine,
+        )
     }
 
     @Test
-    fun `a null enum subject throws like the regular build`() {
+    fun `a Java @NotNull String subject throws on null like the regular build, also with one branch`() {
         val loader = compile(
             """
-            enum class E { A, B, C }
-            @Suppress("UNCHECKED_CAST") fun <T> nul(): T = null as T
             fun pick(): Any = try {
-                when (nul<E>()) { E.A -> 1; E.B -> 2; else -> 3 }
+                when (dev.mutakt.compiler.JavaStrings.lyingNotNull()) { "a" -> 1; else -> 2 }
             } catch (e: NullPointerException) {
                 "NPE"
             }
             """,
         )
 
-        // 평소 빌드는 enum `when`을 `ordinal()`로 고르는 switch로 만들어 널에서 NPE가 남. if 사슬이 되면 `else`로 빠짐.
+        // 분기가 적은 String `when`은 if 사슬이 되지만, Java가 `@NotNull`이라 한 대상은 하나여도 switch가 되어
+        // `hashCode()`에서 NPE가 남. 고치기 전에도 통과하는 검사로, 이 비교를 변이해 switch가 사라지지 않게 지킴.
         assertEquals("NPE", loader.call("pick"))
+    }
+
+    @Test
+    fun `a null enum subject behaves like the regular build`() {
+        val loader = compile(
+            """
+            enum class E { A, B, C }
+            @Suppress("UNCHECKED_CAST") fun <T> nul(): T = null as T
+            fun other() = E.B
+            inline fun npe(block: () -> Any): Any = try { block() } catch (e: NullPointerException) { "NPE" }
+            fun entries() = npe { when (nul<E>()) { E.A -> 1; E.B -> 2; else -> 3 } }
+            fun mixed() = npe { val f = other(); when (nul<E>()) { E.A -> 1; f -> 2; else -> 3 } }
+            fun called() = npe { when (nul<E>()) { E.A -> 1; other() -> 2; else -> 3 } }
+            fun less(n: Int) = npe { when (nul<E>()) { E.A -> 1; else if n < 5 -> 2; else -> 3 } }
+            fun range(n: Int) = npe { when (nul<E>()) { E.A -> 1; else if n in 1..5 -> 2; else -> 3 } }
+            const val BASE = 10
+            fun constant() = npe { when (nul<E>()) { E.A -> 1; else if BASE > 5 -> 2; else -> 3 } }
+            class Holder {
+                private val hidden = E.B
+                @JvmField val field = E.B
+                val open = E.B
+                private val ready = false
+                companion object { val SHARED = E.B }
+                fun hidden() = npe { when (nul<E>()) { E.A -> 1; hidden -> 2; else -> 3 } }
+                fun field() = npe { when (nul<E>()) { E.A -> 1; field -> 2; else -> 3 } }
+                fun shared() = npe { when (nul<E>()) { E.A -> 1; SHARED -> 2; else -> 3 } }
+                fun ready() = npe { when (nul<E>()) { E.A -> 1; else if ready -> 2; else -> 3 } }
+                fun open() = npe { when (nul<E>()) { E.A -> 1; open -> 2; else -> 3 } }
+            }
+            """,
+        )
+
+        // 평소 빌드는 enum `when`의 항목 비교를 분기 앞에서 읽은 `ordinal()`과의 비교로 바꿔 널에서 NPE가 남. 항목 비교를
+        // 변이하면 이 읽기가 빠져 `else`로 감. `other()`·`n < 5`·public 프로퍼티처럼 분기 조건에 호출이 남으면 평소 빌드도
+        // 바꾸지 않음. private·`@JvmField`·companion 프로퍼티와 `in 1..5`·상수 비교는 그 전에 백엔드가 필드 읽기나 비교,
+        // 상수로 바꿔 호출이 남지 않음.
+        assertEquals("NPE", loader.call("entries"))
+        assertEquals("NPE", loader.call("mixed"))
+        assertEquals(3, loader.call("called"))
+        assertEquals(3, loader.call("less", 7))
+        assertEquals("NPE", loader.call("range", 7))
+        assertEquals("NPE", loader.call("constant"))
+        val holder = loader.loadClass("Holder").getConstructor().newInstance()
+        for (name in listOf("hidden", "field", "shared", "ready")) {
+            assertEquals("NPE", holder.javaClass.getMethod(name).invoke(holder), name)
+        }
+        assertEquals(3, holder.javaClass.getMethod("open").invoke(holder))
     }
 }

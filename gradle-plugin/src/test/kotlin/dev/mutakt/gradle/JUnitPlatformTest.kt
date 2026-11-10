@@ -36,6 +36,47 @@ class JUnitPlatformTest {
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
     }
 
+    @ParameterizedTest
+    @CsvSource("6.1.3, 5.14.4", "5.14.4, 6.1.3")
+    fun `the launcher follows the test task classpath instead of the default source set`(
+        defaultJUnit: String,
+        actualJUnit: String,
+        @TempDir dir: File,
+    ) {
+        val sample = SampleProject(dir, defaultJUnit)
+        val buildFile = File(dir, "build.gradle.kts")
+        buildFile.appendText(
+            """
+
+            val other = sourceSets.create("other") {
+                compileClasspath += sourceSets["main"].output
+                runtimeClasspath += sourceSets["main"].output
+            }
+            dependencies {
+                "otherImplementation"(platform("org.junit:junit-bom:$actualJUnit"))
+                "otherImplementation"("org.junit.jupiter:junit-jupiter")
+                "otherRuntimeOnly"("org.junit.platform:junit-platform-launcher")
+            }
+            tasks.test {
+                testClassesDirs = other.output.classesDirs
+                classpath = other.runtimeClasspath
+            }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source("src/other/kotlin/AgeTest.kt", ageTest)
+
+        // 사용자가 Launcher를 선언한 경우 일반 테스트와 변이 테스트 모두 실제 소스 세트의 JUnit으로 돎.
+        sample.gradle("test").build()
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+
+        // 선언을 빼도 mutakt가 같은 소스 세트의 엔진 버전에 맞는 Launcher를 붙여야 함.
+        buildFile.writeText(buildFile.readLines().filterNot { "otherRuntimeOnly" in it }.joinToString("\n"))
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
     @Test
     fun `a JUnit that cannot be resolved is reported in Gradle's words, not as missing`(@TempDir dir: File) {
         // 없는 버전이라 JUnit을 선언했어도 받지 못함.
