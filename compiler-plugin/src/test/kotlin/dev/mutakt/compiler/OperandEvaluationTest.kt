@@ -73,6 +73,55 @@ class OperandEvaluationTest {
     }
 
     @Test
+    fun `a null from a Java @NotNull Double or Float throws before the right operand of == runs`() {
+        val loader = compile(
+            """
+            import dev.mutakt.compiler.JavaNumbers
+            val log = StringBuilder()
+            fun rightDouble(): Double { log.append("R"); return 1.0 }
+            fun rightFloat(): Float { log.append("R"); return 1f }
+            fun observe(compare: () -> Boolean): String {
+                log.clear()
+                val result = try { compare() } catch (e: NullPointerException) { "NPE" }
+                return log.toString() + result
+            }
+            fun doubleEqual() = observe { JavaNumbers.lyingNotNullDouble() == rightDouble() }
+            fun floatNotEqual() = observe { JavaNumbers.lyingNotNullFloat() != rightFloat() }
+            fun nullableEqual(x: Double?) = observe { x == rightDouble() }
+            """,
+        )
+
+        // 실수 `==`도 평소 빌드는 왼쪽 값을 계산 직후 `double`·`float`로 풀어 거기서 NPE가 남. 오른쪽은 돌지 않음.
+        assertEquals("NPE", loader.call("doubleEqual"))
+        assertEquals("NPE", loader.call("floatNotEqual"))
+        // 널일 수 있는 값은 평소 빌드도 풀지 않아 NPE 없이 false임. 고치기 전에도 통과하는 검사로, 풀지 않게 지킴.
+        assertEquals("Rfalse", loader.call("nullableEqual", null))
+    }
+
+    @Test
+    fun `a null Java @NotNull Double or Float subject of when throws before a branch value runs`() {
+        val loader = compile(
+            """
+            import dev.mutakt.compiler.JavaNumbers
+            val log = StringBuilder()
+            fun branchDouble(): Double { log.append("B"); return 1.0 }
+            fun branchFloat(): Float { log.append("B"); return 1f }
+            fun observe(classify: () -> String): String {
+                log.clear()
+                val result = try { classify() } catch (e: NullPointerException) { "NPE" }
+                return log.toString() + result
+            }
+            fun doubleSubject() = observe { when (JavaNumbers.lyingNotNullDouble()) { branchDouble() -> "on"; else -> "off" } }
+            fun floatSubject() = observe { when (JavaNumbers.lyingNotNullFloat()) { branchFloat() -> "on"; else -> "off" } }
+            """,
+        )
+
+        // 평소 빌드는 대상을 `double`·`float`로 풀 때 NPE가 남. 분기 값은 계산하지 않음.
+        assertEquals("NPE", loader.call("doubleSubject"))
+        assertEquals("NPE", loader.call("floatSubject"))
+    }
+
+    @Test
     fun `comparisons work wherever they can appear`() {
         val loader = compile(
             """
