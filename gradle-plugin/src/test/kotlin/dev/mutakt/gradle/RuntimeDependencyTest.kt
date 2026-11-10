@@ -5,6 +5,8 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 
 /** `-Pmutakt=true`가 사용자 모듈에 붙이는 런타임이 그 모듈의 Java 대상 버전·kotlin-stdlib 버전·잠금 파일과 부딪치지 않는지 봄. */
@@ -42,10 +44,11 @@ class RuntimeDependencyTest {
         assertEquals(listOf("KILLED", "SURVIVED"), statuses)
     }
 
-    @Test
-    fun `the kotlin-stdlib version the module pins stays in the mutation build`(@TempDir dir: File) {
+    @ParameterizedTest
+    @ValueSource(strings = ["1.7.22", "1.9.25"])
+    fun `the kotlin-stdlib version the module pins stays in the mutation build`(stdlib: String, @TempDir dir: File) {
         val sample = SampleProject(dir)
-        File(dir, "build.gradle.kts").appendText("\nkotlin { coreLibrariesVersion = \"1.9.25\" }\n")
+        File(dir, "build.gradle.kts").appendText("\nkotlin { coreLibrariesVersion = \"$stdlib\" }\n")
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         // 기준 실행과 변이체 실행 모두 고정한 stdlib에서 돌아야 함. 버전이 바뀌면 기준 실행이 실패함.
         sample.source(
@@ -56,7 +59,7 @@ class RuntimeDependencyTest {
             import org.junit.jupiter.api.Test
 
             class AgeTest {
-                @Test fun stdlib() = assertEquals(KotlinVersion(1, 9, 25), KotlinVersion.CURRENT)
+                @Test fun stdlib() = assertEquals("$stdlib", KotlinVersion.CURRENT.toString())
                 @Test fun adult() = assertTrue(isAdult(30))
             }
             """,
