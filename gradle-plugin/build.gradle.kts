@@ -1,9 +1,18 @@
+import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
+
 plugins {
     `java-gradle-plugin`
+    `maven-publish`
     alias(libs.plugins.kotlin.jvm)
 }
 
+// kotlin-stdlib은 컴파일에만 씀. 플러그인은 사용자의 Gradle에 든 표준 라이브러리로 돎. 배포 의존성에 넣으면
+// 사용자의 build-logic(kotlin-dsl)에서 표준 라이브러리가 더 새 버전으로 올라감. 그러면 Gradle에 든 Kotlin이 읽지 못해
+// 컴파일이 멈춤.
+extra["kotlin.stdlib.default.dependency"] = "false"
+
 dependencies {
+    compileOnly(kotlin("stdlib"))
     // Kotlin Gradle 플러그인은 API에만 의존함. 루트에 serialization만 둔 빌드 등에서는 mutakt에 API만 보임.
     // 그때 본체(kotlin-gradle-plugin) 클래스를 쓰면 변이 빌드가 NoClassDefFoundError로 멈춤.
     // API도 배포 의존성에 넣지 않음. 넣으면 그 BOM이 사용자의 Kotlin 플러그인 버전을 말없이 올림.
@@ -16,11 +25,29 @@ dependencies {
     testRuntimeOnly(libs.junit.launcher)
 }
 
+// build-logic(kotlin-dsl)은 Gradle에 든 Kotlin으로 이 플러그인을 읽어 컴파일함. 지원하는 가장 낮은 Gradle 8.3의
+// Kotlin 1.9도 읽도록 Kotlin 2.4.21이 받는 가장 낮은 2.0으로 냄. 지원 중단 경고가 나옴. Gradle 8.3의 표준 라이브러리도
+// 1.9라 2.0에 새로 생긴 API는 쓰지 않음. GradleCompatibilityTest가 Gradle 8.3에서 확인함.
+tasks.compileKotlin {
+    compilerOptions {
+        languageVersion.set(KotlinVersion.KOTLIN_2_0)
+        apiVersion.set(KotlinVersion.KOTLIN_2_0)
+    }
+}
+
 gradlePlugin {
     plugins.create("mutakt") {
         id = "io.github.na2te.mutakt"
         implementationClass = "dev.mutakt.gradle.MutaktGradlePlugin"
     }
+}
+
+// java-gradle-plugin은 maven-publish가 있어야 플러그인 jar와 marker의 publication을 만듦. 없으면 publish는 성공해도
+// 플러그인이 빠짐. marker는 Gradle이 `id(...) version ...`으로 적은 플러그인을 찾을 때 받는 POM임. jar의 좌표가 들어 있음.
+publishing {
+    // java-gradle-plugin이 이 이름의 publication에 jar를 넣음. 다른 세 모듈처럼 접두어를 붙임.
+    publications.create<MavenPublication>("pluginMaven") { artifactId = "mutakt-gradle-plugin" }
+    repositories.maven(rootProject.layout.buildDirectory.dir("repo")) { name = "local" }
 }
 
 // TestKit은 테스트 대상 플러그인을 따로 클래스로더에 올림. Kotlin Gradle 플러그인도 같은 클래스로더에 넣어야
@@ -45,8 +72,10 @@ tasks.processResources {
     filesMatching("mutakt.properties") { expand(coordinates) }
 }
 
-// 툴체인 호환 테스트에 쓸 JDK 17. 이 PC에 없으면 넘기지 않고, 그 테스트는 건너뜀.
-val jdk17 = javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) }
+// 툴체인 호환 테스트에 쓸 JDK 17·11. 이 PC에 없는 JDK는 넘기지 않고, 그 JDK의 테스트는 건너뜀.
+val testJdks = listOf(17, 11).associateWith { version ->
+    javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(version)) }
+}
 
 tasks.test {
     useJUnitPlatform()
@@ -56,10 +85,17 @@ tasks.test {
         dependsOn("$it:publishAllPublicationsToLocalRepository")
         inputs.files(project(it).tasks.named("jar")).withNormalizer(ClasspathNormalizer::class.java)
     }
+    // PublishedPluginTest는 이 플러그인도 그 저장소에서 ID와 버전으로 받음.
+    dependsOn("publishAllPublicationsToLocalRepository")
     systemProperty("mutakt.repo", rootProject.layout.buildDirectory.dir("repo").get().asFile.path)
     jvmArgumentProviders.add(
         CommandLineArgumentProvider {
-            runCatching { listOf("-Dmutakt.jdk17=${jdk17.get().metadata.installationPath.asFile.path}") }.getOrDefault(emptyList())
+            testJdks.mapNotNull { (version, jdk) ->
+                runCatching { "-Dmutakt.jdk$version=${jdk.get().metadata.installationPath.asFile.path}" }.getOrNull()
+            }
         },
     )
+    // GradleCompatibilityTest의 build-logic이 받는 mutakt. 배포한 플러그인을 받을 때와 같은 클래스와 런타임 의존성임.
+    val plugin = sourceSets.main.get().runtimeClasspath
+    jvmArgumentProviders.add(CommandLineArgumentProvider { listOf("-Dmutakt.plugin=${plugin.asPath}") })
 }
