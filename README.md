@@ -332,7 +332,7 @@ Where they apply:
 |---|---|
 | Functions, lambdas, getters, constructors, default arguments | `const val` |
 | Property initializers, `init` blocks, arguments of enum entries with a non-empty body: `A(x > 0) { ... }` | Arguments of other enum entries: `A(x > 0)`, `A(x > 0) {}` |
-| `when` without a subject (`when { x == 1 -> ... }`), guard conditions, other `when (x)` branch checks (`limit ->`, a `Long` subject) | Code the compiler generates (data class members, the null checks of `?.` and `?:`), `when (x)` branch checks it turns into a switch (only constants: two or more `Int`, `Char` or `UInt` values, three or more `String`s) and most enum `when (x)` checks against entries or properties |
+| `when` without a subject (`when { x == 1 -> ... }`), guard conditions, other `when (x)` branch checks (`limit ->`, a `Long` subject) | Code the compiler generates (data class members, the null checks of `?.` and `?:`), `when (x)` branch checks it turns into a switch (only constants: two or more `Int`, `Char` or `UInt` values, three or more `String`s), `when (x)` branch checks on a `Double` or `Float` subject, and most enum `when (x)` checks against entries or properties |
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |
 | | Functions, classes and files marked `@Suppress("mutakt")`, with all they contain |
 | | Functions with more than 500 comparisons, or fewer if very long |
@@ -364,7 +364,6 @@ the run without mutants.
 | Some `test` settings are not applied, such as `forkEvery` and `doFirst` ([list](#how-mutate-runs-your-tests)) | Set what the tests need at configuration time |
 | Configuration cache reused: a variable that `test` set to the shell's own value when the entry was stored follows the shell later, and one it removed reaches the tests if the shell gained it since | Use `--no-configuration-cache` when that matters |
 | power-assert diagrams of `main` code are wrong in mutated builds ([why](#mutation-operators)) | Apply power-assert to test code only, or keep message checks out of mutated builds |
-| A kotlin-stdlib pinned below 1.8 crashes the runner: `NoClassDefFoundError: kotlin/enums/EnumEntriesKt` | Pin 1.8.10 or newer |
 | A process that detaches from the test JVM (`cmd /c start`, `nohup … &`, `setsid`) inherits `MUTAKT_MUTANT`, and mutakt cannot stop it if the mutant makes it hang | Start it with `-Dmutakt.mutant=`, or stop it in the test |
 | A rebuild during a run that deletes classes and writes the same bytes back goes unnoticed, so a mutant killed by the gap stays `KILLED` | Do not build the project while `mutate` runs |
 | Only Maven and Ivy publishing of mutated builds is refused, not their jars and distributions | [Do not ship them](#mutated-builds-are-not-for-release) |

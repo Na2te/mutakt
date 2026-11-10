@@ -47,6 +47,8 @@ import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.getClass
 import org.jetbrains.kotlin.ir.types.isChar
+import org.jetbrains.kotlin.ir.types.isDouble
+import org.jetbrains.kotlin.ir.types.isFloat
 import org.jetbrains.kotlin.ir.types.isInt
 import org.jetbrains.kotlin.ir.types.isNullablePrimitiveType
 import org.jetbrains.kotlin.ir.types.isNullableString
@@ -333,13 +335,18 @@ class MutationTransformer(
      * `hashCode()`·`intValue()`를 바로 불러 런타임에 널이 든 대상이 NPE를 내는데, if 사슬은 `else`로 감. enum 대상은
      * [enumComparisons]임.
      *
-     * 그 밖의 `when`(Long·Double 대상, 변수와의 비교, `is`·`in`·guard가 섞인 분기)은 평소 빌드도 if 사슬이라 모두 변이함.
+     * Double·Float 대상은 switch가 되지 않아도 변이하지 않음. Java의 `@NotNull Double`처럼 널일 수 있는 값이 대상이면
+     * 대상이 박싱된 채 남고 비교할 때야 풀림. 널이면 평소 빌드는 대상을 읽는 순간 NPE가 나는데, 변이 빌드는 분기 값부터
+     * 계산한 뒤 NPE가 남.
+     *
+     * 그 밖의 `when`(Long 대상, 변수와의 비교, `is`·`in`·guard가 섞인 분기)은 평소 빌드도 if 사슬이라 모두 변이함.
      * Short·Byte 대상은 `x.toInt() == 값`으로 비교해서 switch가 되지 않음.
      */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun rewrittenComparisons(branches: List<IrBranch>, subject: IrVariable): List<IrCall> {
         val type = subject.type
         if (type.getClass()?.isEnumClass == true) return enumComparisons(branches, subject)
+        if (type.isDouble() || type.isFloat()) return branches.filterNot(::isElseBranch).flatMap { cases(it.condition, subject).orEmpty() }
         val switchable = type.isInt() || type.isChar() || type.isUInt() || type.isString() || type.isNullableString()
         if (!switchable) return emptyList()
         val cases = branches.filterNot(::isElseBranch).flatMap { cases(it.condition, subject) ?: return emptyList() }
