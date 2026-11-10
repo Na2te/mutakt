@@ -1,20 +1,33 @@
 package dev.mutakt.gradle
 
 import org.gradle.api.GradleException
+import org.gradle.api.Plugin
 import org.gradle.api.Project
-import org.gradle.api.artifacts.Configuration
+import org.gradle.api.Task
+import org.gradle.api.artifacts.ResolveException
+import org.gradle.api.attributes.java.TargetJvmVersion
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
+import org.gradle.api.publish.ivy.tasks.PublishToIvyRepository
+import org.gradle.api.publish.maven.tasks.AbstractPublishToMaven
+import org.gradle.api.publish.maven.tasks.PublishToMavenRepository
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
 import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
+import org.gradle.api.tasks.testing.testng.TestNGOptions
+import org.gradle.util.GradleVersion
 import org.jetbrains.kotlin.gradle.plugin.KotlinBasePlugin
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
 import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
 import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
-import org.jetbrains.kotlin.gradle.tasks.AbstractKotlinCompile
+import java.io.File
+import java.net.URI
+import java.net.URLEncoder
 import java.util.Properties
+import java.util.concurrent.ConcurrentHashMap
 
 /** 빌드가 `mutakt.properties`에 넣어 준 이 플러그인의 그룹·버전. 런타임·러너·컴파일러 플러그인도 같은 좌표로 받음. */
 private val COORDINATES = Properties().apply {
@@ -39,6 +52,22 @@ internal fun checkKotlinVersion(projectKotlin: String, builtFor: String = BUILT_
     }
 }
 
+/** mutakt가 도는 가장 낮은 Gradle. 8.3에 생긴 `Project.getBuildTreePath()`를 씀. */
+internal val MINIMUM_GRADLE: GradleVersion = GradleVersion.version("8.3")
+
+/**
+ * 이 빌드의 Gradle이 [MINIMUM_GRADLE]보다 낮으면 올릴 버전을 알리는 문장. 낮지 않으면 `null`.
+ *
+ * 낮은 Gradle에서 변이 빌드는 없는 Gradle API를 부르다 메서드 시그니처 한 줄만 남기고 멈춤. 그 전에 이 문장으로 알림.
+ */
+internal fun gradleVersionProblem(current: GradleVersion = GradleVersion.current()): String? =
+    if (current < MINIMUM_GRADLE) {
+        "mutakt $VERSION needs Gradle ${MINIMUM_GRADLE.version} or newer, but this build uses Gradle ${current.version}. " +
+            "Update the Gradle wrapper."
+    } else {
+        null
+    }
+
 /**
  * `-Pmutakt=true`로 빌드했는지 여부.
  *
@@ -47,13 +76,22 @@ internal fun checkKotlinVersion(projectKotlin: String, builtFor: String = BUILT_
 private val Project.mutantsEnabled: Boolean
     get() = providers.gradleProperty("mutakt").orNull == "true"
 
+/** Kotlin/JVM 모듈인지. 지금은 이런 모듈만 변이함. */
+private val Project.isKotlinJvm: Boolean
+    get() = plugins.hasPlugin("org.jetbrains.kotlin.jvm")
+
 /** 변이체 목록이 들어가는 디렉터리. */
 internal fun Project.catalogDir() = layout.buildDirectory.dir("mutakt/catalog")
 
 internal fun Project.catalogFile() = catalogDir().map { it.file("mutants.tsv") }
 
-/** JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮김. */
+private val JUNIT_LAUNCHER_JAR = Regex("""junit-platform-launcher-(.+)\.jar""")
+private val JUNIT_ENGINE_JAR = Regex("""junit-platform-engine-(.+)\.jar""")
+
+/** JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮김. `useTestNG()`이면 그 사실만 넘김. */
 private fun Test.platformFilterArgs(): List<String> {
+    // Gradle은 TestNG로 돌릴 때만 안쪽 클래스도 따로 골라 돌림. 테스트 JVM이 이 값을 보고 `test`처럼 고름.
+    if (options is TestNGOptions) return listOf("--test-framework", "testng")
     val platform = options as? JUnitPlatformOptions ?: return emptyList()
     return listOf(
         "--include-tags" to platform.includeTags,
@@ -63,26 +101,212 @@ private fun Test.platformFilterArgs(): List<String> {
     ).filter { (_, values) -> values.isNotEmpty() }.flatMap { (name, values) -> listOf(name, values.joinToString(",")) }
 }
 
-/** include·exclude를 적용하고 남은 테스트 클래스의 이름. 패턴이 없으면 `null`. */
-private fun Test.selectedClassNames(): List<String>? {
-    if (includes.isEmpty() && excludes.isEmpty()) return null
-    val names = mutableListOf<String>()
-    candidateClassFiles.visit { file ->
-        if (!file.isDirectory && file.name.endsWith(".class")) {
-            names += file.relativePath.pathString.removeSuffix(".class").replace('/', '.')
-        }
-    }
-    return names
+/**
+ * 테스트 JVM의 인자. 힙 크기가 없으면 Gradle처럼 `-Xmx512m`을 붙임.
+ *
+ * Gradle은 이 기본값을 테스트 JVM을 띄울 때 붙여서 `allJvmArgs`에는 없음. 빠지면 JVM 기본값(메모리의 1/4)으로 돌아
+ * 힙 한도에 기대는 테스트가 `test`와 다르게 판정됨. `maxHeapSize`나 `jvmArgumentProviders`로 준 `-Xmx`는 `allJvmArgs`에
+ * 들어 있음.
+ *
+ * `forkEvery`나 `maxParallelForks`로 클래스를 여러 JVM에 나눠 돌리는 `test`에는 붙이지 않음. 512MB는 클래스 일부만 도는
+ * JVM 하나의 한도인데 `mutate`는 모든 클래스를 JVM 하나에서 돌림. 붙이면 `test`는 통과하는 테스트가 기준 실행에서
+ * `OutOfMemoryError`로 멈출 수 있음.
+ */
+private fun Test.jvmArgsWithDefaultHeap(): List<String> {
+    val args = allJvmArgs
+    val splitsClasses = forkEvery > 0 || maxParallelForks > 1
+    return if (splitsClasses || args.any { it.startsWith("-Xmx") }) args else args + "-Xmx512m"
 }
 
 /**
- * mutakt Gradle 플러그인.
+ * JaCoCo 플러그인이 `test`에 붙이는 커버리지 에이전트(`-javaagent:…/jacocoagent.jar=…`)인지. `mutate`에는 넘기지 않음.
+ *
+ * 변이 테스트에는 커버리지가 필요 없음. 넘기면 변이체를 돌린 커버리지가 `test`의 `build/jacoco/test.exec`에 쌓임.
+ * 구성 캐시는 이 인자를 구성을 저장할 때 읽어 둠. 그 인자는 그때 빌드 디렉터리에 풀린 jar를 가리켜서 `clean` 뒤에는
+ * 테스트 JVM이 뜨지 못함.
+ *
+ * Mockito 같은 다른 에이전트는 테스트가 기댈 수 있어 그대로 넘김.
+ */
+private fun isJacocoAgent(jvmArg: String): Boolean =
+    jvmArg.startsWith("-javaagent:") &&
+        File(jvmArg.removePrefix("-javaagent:").substringBefore('=')).name == "jacocoagent.jar"
+
+/**
+ * Gradle 프로세스의 환경 변수. 구성 단계에 `test`에서 바꾼 변수를 가려낼 때만 씀.
+ *
+ * `System.getenv()`로 읽으면 구성 캐시가 읽은 변수를 모두 구성 입력으로 기록함. 그러면 `cd`처럼 셸 변수 하나만 바뀌어도
+ * 캐시를 버림. `ProcessBuilder`가 만든 사본은 기록하지 않음.
+ */
+private fun untrackedProcessEnvironment(): Map<String, String> = ProcessBuilder().environment()
+
+/**
+ * 빌드가 `test`에 넣거나 값을 바꾼 환경 변수. Gradle 프로세스와 값이 같으면 물려받은 것으로 봄.
+ *
+ * 그래서 셸과 같은 값을 넣은 변수는 구성 캐시를 다시 쓰는 빌드에서 셸의 새 값을 따름.
+ */
+private fun Test.changedEnvironment(): Map<String, String> {
+    val process = untrackedProcessEnvironment()
+    return environment.mapValues { it.value.toString() }.filter { (name, value) -> process[name] != value }
+}
+
+/**
+ * 빌드가 `test`에서 뺀 환경 변수. 구성할 때 Gradle 프로세스에 있던 이름만 가려냄.
+ *
+ * 그래서 구성 캐시를 다시 쓰는 빌드에서는 그 뒤 셸에 생긴 변수를 빼지 못함. `environment.clear()`나 `setEnvironment(...)`로
+ * 비운 `test`라도 그런 변수는 테스트 JVM에 감.
+ */
+private fun Test.removedEnvironment(): Set<String> = untrackedProcessEnvironment().keys - environment.keys
+
+/**
+ * 테스트 클래스패스에 있는 JUnit Platform 버전. JUnit 5면 1.x, JUnit 6이면 6.x이고, 없으면 `null`.
+ *
+ * Launcher를 이 버전으로 붙여야 사용자의 테스트 엔진을 띄울 수 있음. Launcher가 이미 있으면 그 버전을 씀.
+ * Launcher를 엔진과 다른 버전으로 고정한 프로젝트도 그 선택을 따름. Gradle 9부터는 Launcher를 선언하지 않는
+ * 경우가 많아 그때는 엔진 버전을 봄.
+ *
+ * `test`의 클래스패스는 어느 구성에서 왔는지 알 수 없어 jar 이름으로 읽음. 받지 못한 의존성이 있으면 `null`임. 이 함수는
+ * `mutaktRunner`를 해석할 때 불림. 여기서 던지면 빌드 전체가 태스크를 돌리기도 전에 멈춤. 받지 못한 의존성은 이 모듈의
+ * `mutate`를 실행할 때 Gradle이 해석 오류로 알림. JUnit이 없다는 안내는 그보다 뒤에 나가서 JUnit을 받지 못한 프로젝트에는
+ * 나가지 않음.
+ */
+private fun Test.junitPlatformVersion(): String? {
+    val jarNames = try {
+        classpath.map { it.name }
+    } catch (e: ResolveException) {
+        return null
+    }
+    fun versionOf(jar: Regex) = jarNames.firstNotNullOfOrNull { jar.matchEntire(it)?.groupValues?.get(1) }
+    return versionOf(JUNIT_LAUNCHER_JAR) ?: versionOf(JUNIT_ENGINE_JAR)
+}
+
+/**
+ * 빌드 하나에서 `mutate`가 한 번에 하나씩만 돌게 하는 자물쇠. 태스크는 쓴다고 선언만 함.
+ *
+ * 러너는 테스트 JVM 번호(`org.gradle.test.worker`)를 모듈마다 1부터 매김. `--parallel`이나 구성 캐시로 여러 모듈의
+ * `mutate`가 함께 돌면 같은 번호로 고른 포트·파일이 부딪침. 이 충돌로 변이체가 잘못 잡히거나 기준 실행이 실패함.
+ * 컴파일과 `test`는 이 자물쇠를 쓰지 않아 계속 병렬로 돎.
+ *
+ * `includeBuild`로 묶인 다른 빌드의 `mutate`와는 함께 돌 수 있음. 동시 사용 수 제한이 빌드마다 따로임.
+ */
+internal abstract class MutateLock : BuildService<BuildServiceParameters.None>
+
+/**
+ * 이번 빌드에서 돌았거나 UP-TO-DATE로 확인된 `mutate`의 결과 파일. 빌드마다 빈 채로 시작함.
+ *
+ * `mutate`를 `enabled = false`나 `onlyIf`로 건너뛰어도 마무리 태스크인 `mutateSummary`는 돎. 그때 남은 결과 파일은 지난
+ * 코드의 판정이라 요약은 여기 있는 결과 파일만 찍음. `--parallel`이면 여러 모듈이 함께 적어서 동시에 써도 되는 집합임.
+ */
+internal abstract class CurrentReports : BuildService<BuildServiceParameters.None> {
+    private val reports = ConcurrentHashMap.newKeySet<File>()
+
+    fun add(report: File) {
+        reports += report
+    }
+
+    operator fun contains(report: File) = report in reports
+}
+
+/**
+ * mutakt보다 나중에 돌게 하는 컴파일러 플러그인의 ID. IR 단계에서 사용자 코드를 고치거나 새 코드를 만드는 플러그인임.
+ *
+ * 순서를 정하지 않으면 컴파일러는 `plugins {}`에 적은 순서대로 돌림. 이들이 먼저 돌면 복사해 둔 코드에 변이가 빠지거나
+ * 복사본마다 따로 들어감. 그러면 소스를 고친 것과 판정이 달라짐. serialization은 `init` 블록·초기값·기본값을 생성 코드에
+ * 복사함. power-assert는 `||`의 오른쪽 식을 갈래마다 복사함. 대신 변이 빌드의 power-assert 실패 메시지에는 피연산자 값이 없음.
+ *
+ * 불러오지 않은 플러그인을 가리키는 순서는 컴파일러가 말없이 버림. 그래서 이 플러그인이 없는 프로젝트에도 그대로 넘김.
+ */
+private val PLUGINS_AFTER_MUTAKT = listOf(
+    "org.jetbrains.kotlinx.serialization",
+    "org.jetbrains.kotlin.powerassert",
+    "androidx.compose.compiler.plugins.kotlin",
+    "org.jetbrains.kotlinx.atomicfu",
+    "org.jetbrains.kotlin.parcelize",
+)
+
+/**
+ * 컴파일러 플러그인 옵션 값을 URL 인코딩함. 컴파일러 플러그인의 `MutaktCommandLineProcessor`가 되돌림.
+ *
+ * 컴파일러는 `-P` 값을 쉼표에서 나누고 쉼표를 넘길 방법이 없음. 인코딩하지 않으면 빌드 디렉터리나 모듈 경로에 쉼표가
+ * 있을 때 변이 빌드만 `Wrong plugin option format`으로 깨짐.
+ */
+private fun encodeOptionValue(value: String): String = URLEncoder.encode(value, Charsets.UTF_8)
+
+/**
+ * [url]이 [dir] 안을 가리키는 파일 주소인지. 원격 주소와 `null`은 안이 아님.
+ *
+ * 경로를 정규화해 `..`로 빠져나간 주소를 막음. 문자열이 아니라 디렉터리 단위로 비교해서 `build-old` 같은 옆 디렉터리도 막음.
+ */
+internal fun isFileInside(url: URI?, dir: File): Boolean = try {
+    url != null && File(url).toPath().normalize().startsWith(dir.toPath().normalize())
+} catch (e: IllegalArgumentException) {
+    // `File(URI)`는 `file:`이 아닌 주소에서, `toPath()`는 경로에 쓸 수 없는 글자에서 던짐.
+    false
+}
+
+/**
+ * mutakt Gradle 플러그인(`io.github.na2te.mutakt`)의 진입점. Gradle 버전과 Kotlin Gradle 플러그인 API를 확인하고
+ * [MutaktKotlinSupportPlugin]을 적용함.
+ *
+ * API는 mutakt가 의존하지 않고 사용자 빌드에 있는 것을 씀. 루트에 mutakt만 `apply false`로 두고 Kotlin 플러그인은 하위
+ * 모듈에만 적으면 루트 클래스로더에 올라간 mutakt에서 API가 안 보임. 그때 [MutaktKotlinSupportPlugin]을 바로 불러오면
+ * mutakt를 말하지 않는 `NoClassDefFoundError`로 멈춤. 그래서 이 클래스는 Gradle API만 쓰고 그 전에 고칠 곳을 알려 줌.
+ */
+class MutaktGradlePlugin : Plugin<Project> {
+    override fun apply(target: Project) {
+        val gradleProblem = gradleVersionProblem()
+        if (gradleProblem != null) {
+            skipOnOldGradle(target, gradleProblem)
+            return
+        }
+        try {
+            Class.forName(
+                "org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin",
+                false,
+                MutaktGradlePlugin::class.java.classLoader,
+            )
+        } catch (e: ClassNotFoundException) {
+            throw GradleException(
+                "mutakt cannot see the Kotlin Gradle plugin from ${target.displayName}. " +
+                    "Declare the Kotlin plugin in the same plugins { } block as mutakt, or in the root build file, " +
+                    "for example kotlin(\"jvm\") version \"$BUILT_FOR_KOTLIN\" apply false.",
+                e,
+            )
+        }
+        target.pluginManager.apply(MutaktKotlinSupportPlugin::class.java)
+    }
+
+    /**
+     * [MINIMUM_GRADLE]보다 낮은 Gradle에서 mutakt를 건너뜀. 평소 빌드는 mutakt 없이 돌고 [problem]을 경고로 한 번 찍음.
+     *
+     * 변이 빌드는 바로, `mutate`는 실행할 때 [problem]으로 멈춤. `tasks.named("mutate")`로 설정하는 빌드 스크립트도 돌도록
+     * `mutate`는 만들어 둠.
+     *
+     * `mutakt {}` 확장은 만들지 않음. build-logic(kotlin-dsl)은 확장의 접근자를 그 Gradle에 든 Kotlin으로 컴파일함.
+     * 8.1 이하에 든 Kotlin(1.8.10 이하)은 mutakt 클래스의 메타데이터(2.0)를 읽지 못해 평소 빌드도 멈춤.
+     * 대신 `mutakt {}` 블록을 적은 빌드 스크립트는 평소 빌드도 그 블록에서 멈춤.
+     */
+    private fun skipOnOldGradle(project: Project, problem: String) {
+        if (project.mutantsEnabled) throw GradleException(problem)
+        project.tasks.register("mutate") { task -> task.doFirst { throw GradleException(problem) } }
+        // 모듈마다 적용되어도 빌드에 한 번만 찍으려고 루트 프로젝트에 표시를 남김.
+        val extra = project.rootProject.extensions.extraProperties
+        val warned = "mutaktWarnedAboutOldGradle"
+        if (!extra.has(warned)) {
+            extra.set(warned, true)
+            project.logger.warn("$problem Until then mutakt does nothing.")
+        }
+    }
+}
+
+/**
+ * mutakt Gradle 플러그인의 본체. [MutaktGradlePlugin]이 적용함.
  *
  * Kotlin Gradle 플러그인이 제공하는 [KotlinCompilerPluginSupportPlugin]을 구현해, Kotlin 컴파일 태스크에
  * 컴파일러 플러그인 jar와 옵션을 넘김. 지금은 Kotlin/JVM 모듈의 `main` 소스만 변이함.
  */
-class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
+class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
     override fun apply(target: Project) {
+        excludeFromDependencyLocking(target)
         val extension = target.extensions.create("mutakt", MutaktExtension::class.java)
         extension.maxParallelForks.convention(1)
         target.plugins.withId("org.jetbrains.kotlin.jvm") { kotlinPlugin ->
@@ -91,8 +315,118 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 checkKotlinVersion((kotlinPlugin as KotlinBasePlugin).pluginVersion)
                 target.dependencies.add("implementation", "$GROUP:mutakt-runtime:$VERSION")
             }
+            declareCatalogOutput(target)
             registerMutateTask(target, extension)
         }
+        if (target.mutantsEnabled) refusePublishing(target)
+        if (target.mutantsEnabled) jitCompileHugeMethodsInTests(target)
+        // Android·Kotlin Multiplatform 모듈은 변이 빌드도 변이체 없이 성공함. 알리지 않으면 변이한 줄 알게 됨.
+        // Kotlin/JVM 플러그인이 mutakt보다 나중에 적용될 수 있어(`subprojects {}`, 컨벤션 플러그인) 빌드 스크립트를 다 읽은
+        // 뒤에 봄.
+        if (target.mutantsEnabled) {
+            target.afterEvaluate {
+                if (!target.isKotlinJvm) {
+                    target.logger.warn(
+                        "mutakt: ${target.displayName} is not mutated " +
+                            "because only Kotlin/JVM modules (org.jetbrains.kotlin.jvm) are supported for now",
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * mutakt 산출물을 의존성 잠금에서 뺌.
+     *
+     * 의존성 잠금은 해석 결과가 잠금 파일과 다르면 빌드를 멈춤. mutakt 런타임과 컴파일러 플러그인은 `-Pmutakt=true`일 때만
+     * 붙어서 잠금에서 뺌. `mutaktRunner`에는 평소 빌드에도 mutakt 산출물이 있어 이때도 빼야 변이 빌드와 잠금 파일이 같아짐.
+     *
+     * Gradle은 잠근 구성을 처음 해석할 때 `ignoredDependencies`를 굳힘. 그 뒤에 더하면 예외를 던짐. 구성을 해석한 뒤
+     * `apply(plugin = ...)`로 mutakt를 적용하는 빌드 스크립트가 그런 경우임. 이때는 빼지 않고 넘어감. 평소 빌드는 사용자
+     * 구성에 mutakt 산출물을 붙이지 않아 그대로 돎. 변이 빌드만 잠금 파일과 어긋날 수 있어 고칠 방법을 알림.
+     */
+    private fun excludeFromDependencyLocking(project: Project) {
+        val artifacts = "$GROUP:mutakt-*"
+        val ignored = project.dependencyLocking.ignoredDependencies
+        try {
+            ignored.add(artifacts)
+        } catch (e: IllegalStateException) {
+            // 사용자가 해석 전에 직접 뺐으면 알릴 것이 없음.
+            if (project.mutantsEnabled && artifacts !in ignored.get()) {
+                project.logger.warn(
+                    "mutakt: ${project.displayName} resolved a locked configuration before mutakt was applied, so " +
+                        "mutakt cannot leave its own artifacts out of the dependency locks. Regular builds and " +
+                        "-Pmutakt=true builds may then need different lockfiles. Apply mutakt in the plugins { } " +
+                        "block, or add dependencyLocking { ignoredDependencies.add(\"$artifacts\") } before the " +
+                        "configuration is resolved.",
+                )
+            }
+        }
+    }
+
+    /**
+     * 변이체 목록 디렉터리를 `main` 컴파일 태스크의 출력으로 선언함. 그래야 빌드 캐시에서 클래스를 꺼낼 때 목록도 함께 복원됨.
+     *
+     * 변이 빌드에서만 불리는 [applyToCompilation]이 아니라 여기서 모든 빌드에 똑같이 한 번 선언함. 그래야 평소 컴파일이
+     * 이전 변이 빌드의 목록을 지움. 목록이 남으면 `main` 소스를 모두 지운 뒤의 `mutate`가 그 목록을 믿고, 이미 없는
+     * 변이체를 모두 놓친 것으로 판정함. 변이 빌드에서만 선언하면 평소 빌드 뒤에 남은 파일을 Gradle이 누가 만들었는지 몰라,
+     * 다음 변이 컴파일의 빌드 캐시도 끔.
+     *
+     * 파일이 아니라 디렉터리로 선언함. Kotlin 컴파일 태스크는 비증분 빌드 때 출력을 모두 지우고 디렉터리로 다시 만들어서,
+     * 파일로 선언하면 그 경로에 빈 디렉터리가 생겨 컴파일러가 목록을 쓰지 못함.
+     */
+    private fun declareCatalogOutput(project: Project) {
+        project.tasks.named("compileKotlin") { task ->
+            task.outputs.dir(project.catalogDir()).withPropertyName("mutaktCatalog")
+        }
+    }
+
+    /**
+     * 변이 빌드에서 Maven·Ivy 배포 태스크를 실행하자마자 실패시킴. 변이 빌드는 클래스에 변이체를 넣고 POM에 `mutakt-runtime`을 더함.
+     *
+     * 루트 프로젝트의 빌드 디렉터리 안 파일 저장소는 받음. 테스트가 그곳에 먼저 배포하고 읽는 일이 흔함. `mutate`도
+     * `test`가 의존하는 배포를 돌려서 막으면 함께 멈춤. 그곳의 파일에는 빌드 디렉터리의 jar처럼 변이체가 들어 있음.
+     * `publishToMavenLocal`은 저장소 주소가 없어 늘 막음.
+     *
+     * 구성 캐시를 다시 쓰는 빌드는 구성 단계를 건너뛰어서 태스크 동작으로 막음. 이 동작도 구성 캐시에 저장되므로 `Project`를 쓰지 않음.
+     * 배포 태스크의 저장소는 구성 캐시에 저장되지 않아서 주소를 Provider로 넘겨 그 값을 저장하게 함.
+     */
+    private fun refusePublishing(project: Project) {
+        val buildDir = project.rootProject.layout.buildDirectory
+        fun refuseOutsideBuildDir(task: Task, url: Provider<URI>) {
+            task.doFirst {
+                val dir = buildDir.get().asFile
+                if (!isFileInside(url.orNull, dir)) {
+                    throw GradleException(
+                        "mutakt: refusing to publish because this build has mutakt=true, so its classes contain " +
+                            "mutants. Publish from a build without mutakt=true. It can come from -Pmutakt=true, " +
+                            "gradle.properties or ORG_GRADLE_PROJECT_mutakt. Tests can still publish to a file " +
+                            "repository inside $dir.",
+                    )
+                }
+            }
+        }
+        project.tasks.withType(AbstractPublishToMaven::class.java).configureEach { task ->
+            refuseOutsideBuildDir(task, project.provider { (task as? PublishToMavenRepository)?.repository?.url })
+        }
+        project.tasks.withType(PublishToIvyRepository::class.java).configureEach { task ->
+            refuseOutsideBuildDir(task, project.provider { task.repository?.url })
+        }
+    }
+
+    /**
+     * 변이 빌드의 모든 `Test` 태스크에 `-XX:-DontCompileHugeMethods`를 넣음. `mutate`의 테스트 JVM도 `test`의 JVM 인자로
+     * 이 옵션을 받아서 러너는 따로 넣지 않음.
+     *
+     * 변이를 넣은 메서드는 HotSpot이 JIT 컴파일하지 않는 크기(8000바이트)를 넘기 쉬움. 넘으면 인터프리터로만 돌아 열 배 넘게
+     * 느려짐. 그러면 시간 제한이 있는 테스트와 코드의 결과가 바뀜. `mutate`에만 넣으면 `MUTAKT_MUTANT`로 돌린 `test`의 판정이
+     * `mutate`와 달라짐.
+     *
+     * 플러그인을 적용할 때 등록해서 빌드 스크립트가 `jvmArgs(...)`로 준 인자보다 앞에 놓임. 같은 옵션을 사용자가 주면 뒤에 놓인
+     * 그 값이 이김. `jvmArgs = listOf(...)`처럼 인자를 통째로 바꾸면 이 옵션도 빠짐.
+     */
+    private fun jitCompileHugeMethodsInTests(project: Project) {
+        project.tasks.withType(Test::class.java).configureEach { it.jvmArgs("-XX:-DontCompileHugeMethods") }
     }
 
     /** `mutate` 태스크를 등록함. 러너는 `mutaktRunner` 구성으로 받아 테스트 클래스패스에 덧붙임. */
@@ -104,57 +438,100 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
         project.dependencies.add(runner.name, "$GROUP:mutakt-runner:$VERSION")
         val test = project.extensions.getByType(SourceSetContainer::class.java).getByName("test")
         val testRuntime = project.configurations.getByName(test.runtimeClasspathConfigurationName)
-        // 테스트 JVM에서는 러너와 사용자 테스트가 한 클래스패스에 놓이므로 겹치는 의존성(kotlin-stdlib·JUnit Platform 등)은
-        // 같은 버전으로 맞춤.
-        runner.shouldResolveConsistentlyWith(testRuntime)
-        val junitVersion = project.provider<String> { junitPlatformVersion(testRuntime) }
+        // 기본 testRuntimeClasspath에 버전을 맞추지 않음. `test`가 다른 소스 세트를 가리켜도 기본 소스 세트의 JUnit이
+        // 아래에서 실제 클래스패스를 보고 고른 Launcher 버전을 덮어쓰기 때문임. 러너 JVM은 자기 의존성으로 돌고, 테스트 JVM은
+        // testClasspath가 runnerClasspath보다 앞에 놓여 사용자가 고른 라이브러리 버전을 씀(MutateTask).
+        // `test` 태스크의 설정만 읽음. `testTask.map`으로 읽으면 Gradle이 의존 관계로 보고 `test`부터 돌림.
+        val testTask = project.tasks.named(JavaPlugin.TEST_TASK_NAME, Test::class.java)
+        val junitVersion = testTask.flatMap { test -> project.provider<String> { test.junitPlatformVersion() } }
         runner.withDependencies { dependencies ->
             // JUnit이 없어도 여기서 멈추지 않음. 변이체나 테스트가 없는 모듈에는 필요 없고, 필요할 때는 `mutate`가 실행 중에 알려 줌.
             junitVersion.orNull?.let { dependencies.add(project.dependencies.create("org.junit.platform:junit-platform-launcher:$it")) }
         }
+        // 모듈마다 부르지만 이름이 같으면 처음 등록한 것을 돌려줌. 빌드 안의 모든 `mutate`가 자물쇠 하나를 나눠 씀.
+        val lock = project.gradle.sharedServices.registerIfAbsent("mutaktMutateLock", MutateLock::class.java) { spec ->
+            spec.maxParallelUsages.set(1)
+        }
+        // 모듈마다 적은 플러그인 묶음이 다르면 mutakt가 모듈마다 다른 클래스로더에 올라감. 이름이 같으면 다른 클래스로더의
+        // 서비스를 받아 형 변환이 실패해서 이름에 클래스로더를 넣음. 자물쇠는 형 변환하지 않고 빌드에 하나여야 해서 그대로 둠.
+        val currentReports = project.gradle.sharedServices.registerIfAbsent(
+            "mutaktCurrentReports_${CurrentReports::class.java.classLoader.hashCode()}",
+            CurrentReports::class.java,
+        ) {}
+        val reportFile = project.layout.buildDirectory.file("mutakt/report.tsv")
 
-        project.tasks.register("mutate", MutateTask::class.java) { task ->
+        val mutate = project.tasks.register("mutate", MutateTask::class.java) { task ->
             task.group = "verification"
             task.description = "Runs the tests against every mutant (needs -Pmutakt=true)"
+            task.usesService(lock)
             task.runnerClasspath.from(runner)
-            task.junitPlatformVersion.set(junitVersion)
-            task.testClasspath.from(test.runtimeClasspath)
-            task.testClassesDirs.from(test.output.classesDirs)
-            // `test` 태스크의 설정만 읽음. `testTask.map`으로 읽으면 Gradle이 의존 관계로 보고 `test`부터 돌림.
-            val testTask = project.tasks.named(JavaPlugin.TEST_TASK_NAME, Test::class.java)
+            // `test`가 의존하는 태스크(테스트 데이터 준비 등)를 먼저 돌림. `finalizedBy`는 따르지 않음. 흔히 쓰는
+            // `finalizedBy(jacocoTestReport)`까지 따르면 변이 빌드로 커버리지 리포트와 `test`가 돌게 됨.
+            task.dependsOn(testTask.flatMap { test -> project.provider { test.taskDependencies } })
+            task.testClasspath.from(testTask.flatMap { test -> project.provider { test.classpath } })
             task.javaLauncher.convention(testTask.flatMap { it.javaLauncher })
-            task.testJvmArgs.set(testTask.flatMap { test -> project.provider { test.allJvmArgs } })
-            task.testEnvironment.set(testTask.flatMap { test -> project.provider { test.environment } })
+            task.testTargetJava.set(
+                project.provider { testRuntime.attributes.getAttribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE) },
+            )
+            task.testJvmArgs.set(
+                testTask.flatMap { test -> project.provider { test.jvmArgsWithDefaultHeap().filterNot(::isJacocoAgent) } },
+            )
+            // 환경 변수는 빌드가 `test`에서 바꾼 것만 구성 단계에 정하고 나머지는 실행할 때 읽음. `test.environment`를
+            // 통째로 넘기면 구성 캐시에 그때의 셸 환경이 굳음. 그러면 캐시를 다시 쓰는 빌드의 테스트가 이번 셸의 값을 보지 못함.
+            // `environmentVariablesPrefixedBy`는 ValueSource라 구성 캐시가 값 대신 읽는 방법을 저장함.
+            task.processEnvironment.set(project.providers.environmentVariablesPrefixedBy(""))
+            task.testEnvironment.set(testTask.flatMap { test -> project.provider { test.changedEnvironment() } })
+            task.removedTestEnvironment.set(testTask.flatMap { test -> project.provider { test.removedEnvironment() } })
             task.testWorkingDir.set(testTask.flatMap { test -> project.provider { test.workingDir } })
+            task.testTimeout.set(testTask.flatMap { it.timeout })
+            task.testMaxParallelForks.set(testTask.flatMap { test -> project.provider { test.maxParallelForks } })
             task.testFilterArgs.set(testTask.flatMap { test -> project.provider { test.platformFilterArgs() } })
-            task.testClassNames.set(testTask.flatMap { test -> project.provider<List<String>> { test.selectedClassNames() } })
+            // 클래스 목록은 `mutate`가 실행될 때 만듦. 구성 단계에서 만들면 구성 캐시에 그 목록이 굳어, 그 뒤에 컴파일한
+            // 테스트 클래스를 놓침.
+            task.candidateClassFiles.from(testTask.flatMap { test -> project.provider { test.candidateClassFiles } })
             task.ignoredTestFilterPatterns.set(
                 testTask.flatMap { test -> project.provider { test.filter.includePatterns + test.filter.excludePatterns } },
             )
+            task.testForkEvery.set(testTask.flatMap { test -> project.provider { test.forkEvery } })
+            task.testTaskEnabled.set(testTask.flatMap { test -> project.provider { test.enabled } })
             // `test`에 선언한 입력 파일(테스트 데이터 등)이 바뀌면 판정도 바뀔 수 있어 `mutate`의 입력에도 넣음.
             task.inputs.files(testTask.flatMap { test -> project.provider { test.inputs.files } }).withPropertyName("testTaskInputFiles")
             task.maxParallelForks.convention(extension.maxParallelForks)
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
-            task.report.set(project.layout.buildDirectory.file("mutakt/report.tsv"))
+            task.report.set(reportFile)
+            task.notJudged.set(project.layout.buildDirectory.file("mutakt/not-judged.txt"))
+            task.rootDir.set(project.rootDir)
+            // 요약이 찍어도 되는 결과 파일로 적음. Gradle은 `enabled`·`onlyIf`로 건너뛰지 않은 태스크에만 UP-TO-DATE인지
+            // 물음(`upToDateWhen`, 참을 돌려줘 판단은 바꾸지 않음). `--rerun-tasks`처럼 묻지 않고 돌릴 때는 `doFirst`에서
+            // 적음. 그래서 건너뛴 `mutate`의 결과 파일만 빠짐.
+            task.usesService(currentReports)
+            task.outputs.upToDateWhen { currentReports.get().add(reportFile.get().asFile); true }
+            task.doFirst { currentReports.get().add(reportFile.get().asFile) }
         }
+        // 마무리 태스크(finalizedBy)는 `mutate`가 실패해도 돎. 결과 파일을 `mutate`의 출력에서 받아 `mutate`에 의존하게
+        // 함. 그러면 `mutate`가 실패할 때 돌지 않아 남아 있는 지난 결과의 점수를 이번 결과처럼 찍지 않음.
+        val summary = project.tasks.register("mutateSummary", MutateSummaryTask::class.java) { task ->
+            task.description = "Prints the score of the last mutate run"
+            task.report.set(mutate.flatMap { it.report })
+            task.notJudged.set(mutate.flatMap { it.notJudged })
+            task.projectDir.set(project.projectDir)
+            task.usesService(currentReports)
+            task.onlyIf("mutate ran or was up to date") { reportFile.get().asFile in currentReports.get() }
+        }
+        mutate.configure { it.finalizedBy(summary) }
     }
 
     /**
-     * 사용자 테스트 클래스패스에 있는 JUnit Platform 버전. JUnit 5면 1.x, JUnit 6이면 6.x임.
+     * 컴파일마다 불림. `test` 소스는 변이하지 않음.
      *
-     * Launcher를 이 버전으로 붙여야 사용자의 테스트 엔진을 띄울 수 있음. Gradle 9부터는 사용자가 Launcher를
-     * 직접 선언하지 않는 경우가 많아, 있는지가 아니라 엔진 버전을 봄. 없으면 `null`.
+     * Kotlin Multiplatform 모듈의 타깃별 컴파일도 이름이 `main`임. 런타임 의존성은 Kotlin/JVM 모듈에만 붙음. 다른 모듈의
+     * 컴파일은 변이한 코드가 부를 `isMutantActive`가 없어 컴파일러 내부 오류로 멈춤.
      */
-    private fun junitPlatformVersion(testRuntime: Configuration): String? =
-        testRuntime.incoming.resolutionResult.allComponents
-            .mapNotNull { it.moduleVersion }
-            .firstOrNull { it.group == "org.junit.platform" && it.name == "junit-platform-engine" }
-            ?.version
-
-    /** 컴파일마다 불림. `test` 소스는 변이하지 않음. */
-    override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean =
-        kotlinCompilation.name == "main" && kotlinCompilation.target.project.mutantsEnabled
+    override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean {
+        val project = kotlinCompilation.target.project
+        return kotlinCompilation.name == "main" && project.mutantsEnabled && project.isKotlinJvm
+    }
 
     override fun getCompilerPluginId() = "dev.mutakt"
 
@@ -162,22 +539,26 @@ class MutaktGradlePlugin : KotlinCompilerPluginSupportPlugin {
 
     override fun applyToCompilation(kotlinCompilation: KotlinCompilation<*>): Provider<List<SubpluginOption>> {
         val project = kotlinCompilation.target.project
-        // 목록을 컴파일 태스크의 출력으로 선언함. 그래야 빌드 캐시에서 클래스를 꺼낼 때 목록도 함께 복원됨.
-        // 파일이 아니라 디렉터리로 선언함. Kotlin 컴파일 태스크는 비증분 빌드 때 출력을 모두 지우고 디렉터리로 다시
-        // 만들어서, 파일로 선언하면 그 경로에 빈 디렉터리가 생겨 컴파일러가 목록을 쓰지 못함.
         kotlinCompilation.compileTaskProvider.configure { task ->
-            task.outputs.dir(project.catalogDir())
             // 증분 컴파일은 바뀐 파일만 컴파일러에 넘김. 그러면 목록이 그 파일들의 변이체로 덮이고 번호도 처음부터
             // 다시 매겨져, 다시 컴파일하지 않은 파일의 변이체와 번호가 겹침. 변이 빌드에서만 끔.
-            (task as? AbstractKotlinCompile<*>)?.incremental = false
+            // 이 설정은 Kotlin Gradle 플러그인 본체의 `AbstractKotlinCompile`에만 있음. mutakt에서는 본체가 안 보일 때가 있어
+            // 리플렉션으로 부름. 세터가 없으면 예외로 멈춤. 삼키고 넘어가면 증분 컴파일이 켜진 채 목록이 말없이 틀어짐.
+            task.javaClass.getMethod("setIncremental", Boolean::class.javaPrimitiveType).invoke(task, false)
+            // `A>B`는 플러그인 A를 B보다 먼저 돌리라는 뜻임.
+            task.compilerOptions.freeCompilerArgs.addAll(
+                PLUGINS_AFTER_MUTAKT.map { "-Xcompiler-plugin-order=${getCompilerPluginId()}>$it" },
+            )
         }
         return project.catalogFile().map {
             listOf(
                 SubpluginOption("enabled", "true"),
-                SubpluginOption("catalog", it.asFile.path),
+                SubpluginOption("catalog", encodeOptionValue(it.asFile.path)),
                 // 테스트 JVM 하나에 의존 모듈들의 변이체가 함께 올라가므로 번호에 모듈 경로를 넣음. 이 경로는 `includeBuild`로
                 // 묶인 빌드까지 프로젝트마다 다름.
-                SubpluginOption("module", project.buildTreePath),
+                SubpluginOption("module", encodeOptionValue(project.buildTreePath)),
+                // KSP·kapt·Wire 같은 생성기는 빌드 디렉터리에 소스를 씀. 사용자가 고칠 수 없는 코드라 변이하면 점수만 흐림.
+                SubpluginOption("exclude", encodeOptionValue(project.layout.buildDirectory.get().asFile.path)),
             )
         }
     }
