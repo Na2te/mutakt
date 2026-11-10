@@ -99,6 +99,29 @@ class OperandEvaluationTest {
     }
 
     @Test
+    fun `a null Java @NotNull Double or Float subject of when throws before a branch value runs`() {
+        val loader = compile(
+            """
+            import dev.mutakt.compiler.JavaNumbers
+            val log = StringBuilder()
+            fun branchDouble(): Double { log.append("B"); return 1.0 }
+            fun branchFloat(): Float { log.append("B"); return 1f }
+            fun observe(classify: () -> String): String {
+                log.clear()
+                val result = try { classify() } catch (e: NullPointerException) { "NPE" }
+                return log.toString() + result
+            }
+            fun doubleSubject() = observe { when (JavaNumbers.lyingNotNullDouble()) { branchDouble() -> "on"; else -> "off" } }
+            fun floatSubject() = observe { when (JavaNumbers.lyingNotNullFloat()) { branchFloat() -> "on"; else -> "off" } }
+            """,
+        )
+
+        // 평소 빌드는 대상을 `double`·`float`로 풀 때 NPE가 남. 분기 값은 계산하지 않음.
+        assertEquals("NPE", loader.call("doubleSubject"))
+        assertEquals("NPE", loader.call("floatSubject"))
+    }
+
+    @Test
     fun `comparisons work wherever they can appear`() {
         val loader = compile(
             """

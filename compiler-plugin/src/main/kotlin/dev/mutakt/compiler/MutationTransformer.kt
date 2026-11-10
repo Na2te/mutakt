@@ -16,6 +16,7 @@ import org.jetbrains.kotlin.ir.builders.irIfThenElse
 import org.jetbrains.kotlin.ir.builders.irInt
 import org.jetbrains.kotlin.ir.builders.irString
 import org.jetbrains.kotlin.ir.builders.irTemporary
+import org.jetbrains.kotlin.ir.declarations.IrAnnotationContainer
 import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration
@@ -38,6 +39,7 @@ import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
+import org.jetbrains.kotlin.ir.expressions.IrVararg
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
@@ -45,6 +47,8 @@ import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.getClass
 import org.jetbrains.kotlin.ir.types.isChar
+import org.jetbrains.kotlin.ir.types.isDouble
+import org.jetbrains.kotlin.ir.types.isFloat
 import org.jetbrains.kotlin.ir.types.isInt
 import org.jetbrains.kotlin.ir.types.isNullablePrimitiveType
 import org.jetbrains.kotlin.ir.types.isNullableString
@@ -54,6 +58,7 @@ import org.jetbrains.kotlin.ir.types.isUInt
 import org.jetbrains.kotlin.ir.types.makeNotNull
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.functions
+import org.jetbrains.kotlin.ir.util.getAnnotation
 import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.implicitCastIfNeededTo
 import org.jetbrains.kotlin.ir.util.isElseBranch
@@ -77,6 +82,9 @@ private val IS_MUTANT_ACTIVE = Name.identifier("isMutantActive")
 
 /** 컴파일러가 상수로 계산해도 된다고 표시한 표준 라이브러리 연산(`Int.plus` 등)에 붙는 애너테이션. */
 private val INTRINSIC_CONST_EVALUATION = FqName("kotlin.internal.IntrinsicConstEvaluation")
+
+/** 사용자가 함수·클래스·파일을 변이에서 빼려고 `@Suppress("mutakt")`로 붙이는 애너테이션. */
+private val SUPPRESS = FqName("kotlin.Suppress")
 
 /**
  * 변이를 넣을 함수의 출처. 사용자가 직접 쓴 함수·지역 함수·람다만 해당함.
@@ -152,6 +160,7 @@ class MutationTransformer(
         // 생성기가 빌드 디렉터리에 쓴 소스처럼 사용자가 고칠 수 없는 파일은 건너뜀. 경로는 디렉터리 단위로 비교해서
         // `build`를 빼도 `build-logic`은 남음. Windows에서는 대소문자를 가리지 않음.
         if (excludedRoots.any { File(declaration.fileEntry.name).startsWith(it) }) return declaration
+        if (declaration.isSuppressed()) return declaration
         file = declaration
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
@@ -163,12 +172,13 @@ class MutationTransformer(
     }
 
     override fun visitClass(declaration: IrClass): IrStatement {
+        if (declaration.isSuppressed()) return declaration
         skipOversizedInitializers(declaration, declaration.name.asString())
         return super.visitClass(declaration)
     }
 
     override fun visitFunction(declaration: IrFunction): IrStatement {
-        if (declaration.origin !in MUTABLE_ORIGINS) return declaration
+        if (declaration.origin !in MUTABLE_ORIGINS || declaration.isSuppressed()) return declaration
         // 함수마다 자기 JVM 메서드에 들어갈 코드만 셈. 인라인 함수에 넘긴 람다는 바깥 함수와 함께 세어 이미 상한 안임.
         val lambda = declaration.origin == IrDeclarationOrigin.LOCAL_FUNCTION_FOR_LAMBDA
         val what = if (lambda) "lambda" else "function ${declaration.name}"
@@ -196,6 +206,16 @@ class MutationTransformer(
         } finally {
             owners.removeLast()
         }
+    }
+
+    /**
+     * `@Suppress("mutakt")`가 붙었는지. 붙은 함수·클래스·파일은 안쪽까지 통째로 변이하지 않고 경고도 하지 않음.
+     *
+     * 표준 라이브러리의 애너테이션이라 의존성 없이 씀. 컴파일러는 모르는 이름이어도 경고하지 않아 `-Werror`에도 안전함.
+     */
+    private fun IrAnnotationContainer.isSuppressed(): Boolean {
+        val names = getAnnotation(SUPPRESS)?.arguments?.firstOrNull() as? IrVararg ?: return false
+        return names.elements.any { (it as? IrConst)?.value == "mutakt" }
     }
 
     /**
@@ -315,13 +335,18 @@ class MutationTransformer(
      * `hashCode()`·`intValue()`를 바로 불러 런타임에 널이 든 대상이 NPE를 내는데, if 사슬은 `else`로 감. enum 대상은
      * [enumComparisons]임.
      *
-     * 그 밖의 `when`(Long·Double 대상, 변수와의 비교, `is`·`in`·guard가 섞인 분기)은 평소 빌드도 if 사슬이라 모두 변이함.
+     * Double·Float 대상은 switch가 되지 않아도 변이하지 않음. Java의 `@NotNull Double`처럼 널일 수 있는 값이 대상이면
+     * 대상이 박싱된 채 남고 비교할 때야 풀림. 널이면 평소 빌드는 대상을 읽는 순간 NPE가 나는데, 변이 빌드는 분기 값부터
+     * 계산한 뒤 NPE가 남.
+     *
+     * 그 밖의 `when`(Long 대상, 변수와의 비교, `is`·`in`·guard가 섞인 분기)은 평소 빌드도 if 사슬이라 모두 변이함.
      * Short·Byte 대상은 `x.toInt() == 값`으로 비교해서 switch가 되지 않음.
      */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun rewrittenComparisons(branches: List<IrBranch>, subject: IrVariable): List<IrCall> {
         val type = subject.type
         if (type.getClass()?.isEnumClass == true) return enumComparisons(branches, subject)
+        if (type.isDouble() || type.isFloat()) return branches.filterNot(::isElseBranch).flatMap { cases(it.condition, subject).orEmpty() }
         val switchable = type.isInt() || type.isChar() || type.isUInt() || type.isString() || type.isNullableString()
         if (!switchable) return emptyList()
         val cases = branches.filterNot(::isElseBranch).flatMap { cases(it.condition, subject) ?: return emptyList() }
