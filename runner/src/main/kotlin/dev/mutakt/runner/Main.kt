@@ -5,6 +5,8 @@ import java.io.FileDescriptor
 import java.io.FileOutputStream
 import java.io.PrintStream
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.nio.charset.Charset
 import kotlin.system.exitProcess
 
@@ -53,11 +55,14 @@ fun main(args: Array<String>) {
             testMaxParallelForks = options["--test-max-parallel-forks"]?.toInt() ?: 1,
             // 다 판정할 때까지 아무것도 찍지 않으면 긴 실행이 멈춘 것과 구별되지 않음. `mutate`가 이 줄을 Gradle 로그로 옮김.
             progress = { judged, total -> println("mutakt: judged $judged of $total ${if (total == 1) "mutant" else "mutants"}") },
+            warn = System.err::println,
+            // 판정 하나가 오래 걸려도 출력이 끊기지 않게 함. 진행 줄처럼 `mutate`가 Gradle 로그로 옮김.
+            stillRunning = ::println,
         ).run(mutants, File(options.getValue("--report")))
     } catch (e: IllegalStateException) {
         System.err.println(e.message)
         // 실패한 테스트는 기준 실행 출력의 끝에 있음. 로그를 열지 않아도 원인이 보이게 함.
-        logTail(tests.baselineLog, FAILURE_LINES_SHOWN).forEach(System.err::println)
+        logTail(tests.baselineLog, FAILURE_LINES_SHOWN, tests.testCharset).forEach(System.err::println)
         System.err.println("mutakt: full output of the test run without mutants: ${tests.baselineLog}")
         // `test`에서 통과하는 테스트가 여기서만 실패하는 흔한 이유임. 이 설정들은 `mutate`가 따르지 못함.
         // `forkEvery`·`maxParallelForks`로 여러 JVM에 나눠 돌던 클래스는 JVM 하나에 모여 정적 상태가 섞이거나 힙이 모자랄 수 있음.
@@ -76,24 +81,63 @@ fun main(args: Array<String>) {
 private const val FAILURE_LINES_SHOWN = 40
 
 /**
- * UTF-8 [log]의 마지막 [count]줄. 파일이 없으면 빈 목록임.
+ * [log]의 마지막 [count]줄. 파일이 없으면 빈 목록임.
  *
- * 로그 크기에는 제한이 없어서 끝의 [TAIL_BYTES]만 읽음. 전부 읽으면 큰 로그에서 메모리가 모자람. 그러면 실패한
- * 테스트도 로그 경로도 보여 주지 못함.
+ * 줄은 UTF-8로 읽고, UTF-8로 읽을 수 없는 줄은 [fallback]으로 읽음. 기준 실행 로그에는 테스트 JVM이 기본 인코딩으로
+ * 쓴 줄이 섞일 수 있음([ForkedTests.baselineLog]). MS949 등으로 쓴 한글 줄이 UTF-8로도 읽히는 일은 드묾.
+ *
+ * 로그 크기에는 제한이 없어서 끝에서부터 줄바꿈을 찾고 줄마다 앞의 [LINE_BYTES]만 읽음. 전부 읽으면 큰 로그에서
+ * 메모리가 모자람. 더 긴 줄은 잘랐다고 덧붙임. 긴 줄을 버리면 그 앞의 실패한 테스트 이름·메시지도 보이지 않음. 줄
+ * 전체는 뒤이어 경로를 알리는 로그 파일에 있음.
  */
-internal fun logTail(log: File, count: Int): List<String> {
+internal fun logTail(log: File, count: Int, fallback: Charset = Charsets.UTF_8): List<String> {
     if (!log.exists()) return emptyList()
     RandomAccessFile(log, "r").use { file ->
         val length = file.length()
-        val start = maxOf(0L, length - TAIL_BYTES)
-        val bytes = ByteArray((length - start).toInt())
-        file.seek(start)
-        file.readFully(bytes)
-        val lines = bytes.inputStream().reader(Charsets.UTF_8).readLines()
-        // 앞을 건너뛰었으면 중간부터 읽었을 수 있는 첫 줄을 버림.
-        return (if (start > 0) lines.drop(1) else lines).takeLast(count)
+        if (length == 0L) return emptyList()
+        // 파일 끝의 줄바꿈은 마지막 줄을 끝낼 뿐 그 뒤에 빈 줄을 만들지 않음.
+        file.seek(length - 1)
+        val end = if (file.read() == '\n'.code) length - 1 else length
+        // 줄의 시작 위치를 끝에서부터 모음. 긴 줄도 그 시작까지 훑기만 하고 담지 않아 메모리를 더 쓰지 않음.
+        val starts = ArrayDeque<Long>()
+        val chunk = ByteArray(64 * 1024)
+        var position = end
+        while (position > 0 && starts.size < count) {
+            val size = minOf(chunk.size.toLong(), position).toInt()
+            position -= size
+            file.seek(position)
+            file.readFully(chunk, 0, size)
+            for (i in size - 1 downTo 0) {
+                if (chunk[i] == '\n'.code.toByte() && starts.size < count) starts.addFirst(position + i + 1)
+            }
+        }
+        // 줄바꿈이 모자라면 파일의 첫 줄부터임.
+        if (starts.size < count) starts.addFirst(0)
+        // 줄은 다음 줄 바로 앞의 줄바꿈에서 끝남.
+        val ends = starts.drop(1).map { it - 1 } + end
+        return starts.zip(ends) { start, lineEnd -> lineHead(file, start, lineEnd, fallback) }
     }
 }
 
-/** [logTail]이 읽는 로그 끝의 크기. 긴 줄이 섞여도 보여 줄 줄이 대개 다 들어감. */
-private const val TAIL_BYTES = 1024L * 1024
+/** [file]의 [start]부터 [end] 앞까지인 줄. 앞의 [LINE_BYTES]만 읽고, 더 길면 잘랐다고 덧붙임. */
+private fun lineHead(file: RandomAccessFile, start: Long, end: Long, fallback: Charset): String {
+    val bytes = ByteArray(minOf(end - start, LINE_BYTES).toInt())
+    file.seek(start)
+    file.readFully(bytes)
+    // Windows의 테스트 JVM은 줄을 CRLF로 끝냄.
+    if (bytes.size.toLong() == end - start) return decodeLine(bytes, complete = true, fallback).removeSuffix("\r")
+    return decodeLine(bytes, complete = false, fallback) + "... (line cut)"
+}
+
+/**
+ * 로그 한 줄의 [bytes]를 읽은 글자. UTF-8로 읽을 수 없으면 [fallback]으로 읽음. 줄의 앞부분만이면([complete]가
+ * 거짓) 자른 자리에서 반만 들어온 끝 글자는 UTF-8 오류로 보지 않고 뺌. 깨진 글자(�)로 남기지 않음.
+ */
+private fun decodeLine(bytes: ByteArray, complete: Boolean, fallback: Charset): String {
+    val chars = CharBuffer.allocate(bytes.size)
+    val result = Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes), chars, complete)
+    return if (result.isError) String(bytes, fallback) else chars.flip().toString()
+}
+
+/** [logTail]이 줄마다 읽는 앞부분의 크기. 실패한 테스트의 예외와 메시지 앞부분이 들어감. 나머지는 로그 파일에 있음. */
+private const val LINE_BYTES = 8L * 1024

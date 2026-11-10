@@ -49,7 +49,16 @@ fun main(args: Array<String>) {
         .map { selectClass(it) }
     val request = LauncherDiscoveryRequestBuilder.request().selectors(selectors).filters(*filters(options)).build()
     val listener = SummaryGeneratingListener()
-    LauncherFactory.create().execute(request, listener)
+    try {
+        LauncherFactory.create().execute(request, listener)
+    } catch (e: Throwable) {
+        // JUnit은 OutOfMemoryError 같은 오류를 실패로 바꾸지 않고 다시 던짐. 그대로 두면 테스트가 남긴 일반 스레드 때문에
+        // JVM이 끝나지 않아, 시간 제한이 없는 기준 실행은 영영 기다림. 결과 파일 없이 끝내면 러너가 결과 없이 끝난 실행으로 판정함.
+        runCatching { e.printStackTrace(System.out) }
+        restoreSecurityManager()
+        endHelperProcesses()
+        Runtime.getRuntime().halt(UNRECOVERABLE_ERROR_EXIT)
+    }
     // 테스트가 둔 SecurityManager가 아래의 결과 쓰기와 `exit`을 막지 않게 함.
     restoreSecurityManager()
     // 실패한 테스트의 이름·메시지·스택을 표준 출력에 남김. 기준 실행에서는 이 출력이 로그 파일로 감. [ForkedTests]가
@@ -68,6 +77,9 @@ fun main(args: Array<String>) {
 
 /** 테스트 JVM을 끝낼 때 shutdown hook을 기다리는 시간. */
 private const val SHUTDOWN_LIMIT_MILLIS = 5_000L
+
+/** JUnit이 다시 던진 오류로 테스트 JVM을 끝낼 때의 종료 코드. 러너는 결과 파일이 없다는 것만 봄. */
+private const val UNRECOVERABLE_ERROR_EXIT = 3
 
 /** JVM이 시작할 때의 SecurityManager. `test` 태스크가 `-Djava.security.manager`로 두지 않았으면 null임. */
 @Suppress("DEPRECATION")
