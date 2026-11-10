@@ -14,6 +14,7 @@ import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.DosFileAttributeView
 import java.nio.file.attribute.FileAttribute
+import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -143,7 +144,7 @@ class ForkedTests(
             ) + testRunArgs,
         )
             .redirectErrorStream(true)
-            .redirectOutput(if (mutant == NO_MUTANT) Redirect.to(baselineLog) else Redirect.DISCARD)
+            .redirectOutput(if (mutant == NO_MUTANT) Redirect.to(baselineLog) else discardOutput)
             // 테스트가 띄운 하위 프로세스는 시스템 프로퍼티를 물려받지 못해 환경 변수로도 넘김. 기준 실행에도 빈 값을 넣어
             // 러너가 물려받은 번호로 변이체가 켜지지 않게 함.
             .apply { environment()[MUTANT_ENV] = mutant }
@@ -231,17 +232,33 @@ internal fun launcherPath(file: File): String {
     }
 }
 
+/**
+ * 변이체 실행의 출력을 버리는 곳.
+ *
+ * Windows의 `Redirect.DISCARD`는 상대 경로 `NUL`임. JDK는 작업 디렉터리와 합친 길이가 긴 상대 경로를 `\\?\`
+ * 형식으로 바꿔 엶. `NUL`은 이 형식에서 장치가 아닌 네트워크 경로가 됨. 그래서 러너의 작업 디렉터리(`test` 태스크의
+ * `workingDir`)가 244자 이상이면 테스트 JVM이 뜨지 못함. 장치 경로 `\\.\NUL`은 작업 디렉터리와 상관없이 열림.
+ */
+private val discardOutput: Redirect =
+    if (System.getProperty("os.name").startsWith("Windows")) Redirect.to(File("""\\.\NUL""")) else Redirect.DISCARD
+
 /** 인자 파일에 쓸 따옴표 문자열로 바꿈. 따옴표 안에서는 역슬래시가 이스케이프 문자임. */
 private fun quoted(arg: String): String =
     "\"" + arg.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") + "\""
 
 /**
- * [parent] 안에 이름이 8자 이하인 새 디렉터리를 만듦. 이미 있는 이름이면 다른 이름으로 다시 만들어서, 남이 만든
+ * [parent] 안에 이름이 4자인 새 디렉터리를 만듦. 이미 있는 이름이면 다른 이름으로 다시 만들어서, 남이 만든
  * 디렉터리를 쓰지 않음.
  *
- * 유닉스 도메인 소켓의 경로는 100자 남짓까지만 됨. `Files.createTempDirectory`는 20자 남짓한 이름을 붙여, 테스트가
- * 이 안에 만드는 소켓의 경로가 그만큼 한도에 가까워짐. 시스템 임시 디렉터리는 다른 사용자도 써서, POSIX에서는
- * `createTempDirectory`처럼 소유자만 들어갈 수 있게 만듦.
+ * 유닉스 도메인 소켓의 경로는 100자 남짓까지만 됨. 테스트가 이 안에 만드는 경로는 `test`에서보다 5자(구분자와
+ * 이름)만 길어짐. 길이가 실행마다 같아서, 한도에 걸리는 테스트는 변이체 없는 실행에서부터 실패하고 변이체를 잘못
+ * 잡지 않음.
+ *
+ * 이름을 더 줄이지 않음. 다른 프로그램과 같이 쓰는 디렉터리이고, 다 지우지 못한 실행의 디렉터리(바깥 파일의 하드
+ * 링크 등)도 실행마다 쌓일 수 있음. 이름이 모자라면 빈 이름을 찾느라 끝나지 않음. 강제로 끝난 실행의 것은 다음
+ * 러너가 기록한 이름으로 지워서, 이름이 적으면 그사이 남이 같은 이름으로 만든 것을 지울 수 있음.
+ *
+ * 시스템 임시 디렉터리는 다른 사용자도 써서, POSIX에서는 `createTempDirectory`처럼 소유자만 들어갈 수 있게 만듦.
  */
 private fun createShortTempDirectory(parent: Path): Path {
     val ownerOnly: Array<FileAttribute<*>> = if ("posix" in parent.fileSystem.supportedFileAttributeViews()) {
@@ -250,8 +267,10 @@ private fun createShortTempDirectory(parent: Path): Path {
         emptyArray()
     }
     while (true) {
+        // 36진수 네 자리 중 첫 자리가 1~9인 수(41만여 개). 숫자로 시작해 Windows가 장치에 쓰는 이름(`com1` 등)이 되지 않음.
+        val name = Random.nextInt(36 * 36 * 36, 10 * 36 * 36 * 36).toString(36)
         try {
-            return Files.createDirectory(parent.resolve("mt" + Random.nextInt(Int.MAX_VALUE).toString(36)), *ownerOnly)
+            return Files.createDirectory(parent.resolve(name), *ownerOnly)
         } catch (e: FileAlreadyExistsException) {
             // 다른 이름으로 다시 만듦.
         }
@@ -275,25 +294,34 @@ private fun deleteRunDir(runDir: Path) {
 }
 
 /**
- * [path]와 그 안을 지움. 링크(심볼릭 링크·Windows junction)는 따라 들어가지 않고 링크 자체만 지움. 읽기 전용
- * 파일은 속성을 풀고 지움. 다른 프로세스가 연 파일처럼 지우지 못한 것은 남겨 둠.
+ * [path]와 그 안을 지움. 링크(심볼릭 링크·Windows junction)는 따라 들어가지 않고 링크 자체만 지움. 다른 프로세스가
+ * 연 파일처럼 지우지 못한 것은 남겨 둠.
+ *
+ * Windows는 읽기 전용 속성이 붙은 것을 지우지 않음(Git이 객체 파일을 이렇게 만듦). [path]를 만든 뒤에 생긴 것만
+ * 속성을 풀고 다시 지움. 그 전부터 있던 파일은 테스트가 바깥 파일에 건 하드 링크(로컬 `git clone`의 객체 파일 등)일
+ * 수 있음. 속성은 이름이 아니라 파일에 붙어서, 풀면 바깥 파일의 속성도 바뀜.
+ *
+ * 하드 링크는 원래 파일의 만든 때를 보여 줘서 그것으로 가려냄. Java로는 Windows에서 하드 링크 수를 읽지 못해, 실행
+ * 중에 만든 바깥 파일에 건 링크는 가려내지 못함.
  *
  * `File.deleteRecursively`는 링크를 따라 들어가서, 테스트가 임시 디렉터리에 남긴 링크가 가리키는 바깥 파일까지 지움.
+ *
+ * @param since 이보다 나중에 생긴 것만 읽기 전용 속성을 풂. 비우면 [path]를 만든 때를 씀.
  */
-internal fun deleteWithoutFollowingLinks(path: Path) {
+internal fun deleteWithoutFollowingLinks(path: Path, since: FileTime? = null) {
     val attributes = runCatching {
         Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
     }.getOrNull() ?: return
+    val start = since ?: attributes.creationTime()
     // JDK는 Windows junction을 심볼릭 링크가 아니라 디렉터리이면서 isOther(재분석 지점)인 것으로 봄.
     val isLink = attributes.isSymbolicLink || attributes.isOther
     if (attributes.isDirectory && !isLink) {
         runCatching { Files.newDirectoryStream(path).use { it.toList() } }.getOrDefault(emptyList())
-            .forEach(::deleteWithoutFollowingLinks)
+            .forEach { deleteWithoutFollowingLinks(it, start) }
     }
     val deleted = runCatching { Files.delete(path) }
-    // Windows는 읽기 전용 속성이 붙은 것을 지우지 않음(Git이 객체 파일을 이렇게 만듦). 속성을 풀고 다시 지움.
-    // 링크는 속성을 바꾸지 않음.
-    if (deleted.exceptionOrNull() is AccessDeniedException && !isLink) {
+    // 읽기 전용이면 속성을 풀고 다시 지움. 링크와 start 전부터 있던 파일은 그대로 둠.
+    if (deleted.exceptionOrNull() is AccessDeniedException && !isLink && attributes.creationTime() > start) {
         runCatching {
             Files.getFileAttributeView(path, DosFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)?.setReadOnly(false)
             Files.delete(path)

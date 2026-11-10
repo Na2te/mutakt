@@ -2,6 +2,7 @@ package dev.mutakt.gradle
 
 import org.gradle.testkit.runner.GradleRunner
 import java.io.File
+import java.nio.charset.Charset
 
 /**
  * 테스트용 Kotlin/JVM 프로젝트. mutakt를 적용하고 빌드 안 저장소에서 산출물을 받음.
@@ -56,3 +57,12 @@ class SampleProject(val dir: File, private val junit: String = "6.1.3") {
         .withArguments(*args, "--stacktrace")
         .forwardOutput()
 }
+
+/**
+ * [SampleProject.gradle]의 출력에 보이는 [text]. 이 JVM의 기본 인코딩에 없는 글자는 `?`가 됨.
+ *
+ * TestKit의 Gradle은 이 JVM의 기본 인코딩으로 돌아서 러너가 그 인코딩으로 출력하고, TestKit도 그 인코딩으로 읽음.
+ * 이 저장소를 JDK 18 이상으로 빌드하면 UTF-8이라 그대로임. JDK 17로 빌드하면 플랫폼 인코딩(한국어 Windows는
+ * MS949)이라 é·😀이 `?`가 됨. Gradle을 JDK 17로 돌리는 사용자의 콘솔도 같음.
+ */
+fun shownByGradle(text: String): String = String(text.toByteArray(Charset.defaultCharset()), Charset.defaultCharset())
