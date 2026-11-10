@@ -144,7 +144,7 @@ class ForkedTests(
             ) + testRunArgs,
         )
             .redirectErrorStream(true)
-            .redirectOutput(if (mutant == NO_MUTANT) Redirect.to(baselineLog) else Redirect.DISCARD)
+            .redirectOutput(if (mutant == NO_MUTANT) Redirect.to(baselineLog) else discardOutput)
             // 테스트가 띄운 하위 프로세스는 시스템 프로퍼티를 물려받지 못해 환경 변수로도 넘김. 기준 실행에도 빈 값을 넣어
             // 러너가 물려받은 번호로 변이체가 켜지지 않게 함.
             .apply { environment()[MUTANT_ENV] = mutant }
@@ -231,6 +231,16 @@ internal fun launcherPath(file: File): String {
         else -> """\\?\""" + path
     }
 }
+
+/**
+ * 변이체 실행의 출력을 버리는 곳.
+ *
+ * Windows의 `Redirect.DISCARD`는 상대 경로 `NUL`임. JDK는 작업 디렉터리와 합친 길이가 긴 상대 경로를 `\\?\`
+ * 형식으로 바꿔 엶. `NUL`은 이 형식에서 장치가 아닌 네트워크 경로가 됨. 그래서 러너의 작업 디렉터리(`test` 태스크의
+ * `workingDir`)가 244자 이상이면 테스트 JVM이 뜨지 못함. 장치 경로 `\\.\NUL`은 작업 디렉터리와 상관없이 열림.
+ */
+private val discardOutput: Redirect =
+    if (System.getProperty("os.name").startsWith("Windows")) Redirect.to(File("""\\.\NUL""")) else Redirect.DISCARD
 
 /** 인자 파일에 쓸 따옴표 문자열로 바꿈. 따옴표 안에서는 역슬래시가 이스케이프 문자임. */
 private fun quoted(arg: String): String =
