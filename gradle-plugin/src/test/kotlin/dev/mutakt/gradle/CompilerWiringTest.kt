@@ -54,4 +54,27 @@ class CompilerWiringTest {
         assertEquals(listOf("A.kt", "A.kt", "B.kt", "B.kt"), rows.map { File(it[2]).name }.sorted())
         assertEquals(4, rows.map { it[0] }.toSet().size, catalog.readText())
     }
+
+    @Test
+    fun `sources generated into the build directory are not mutated`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // KSP·Wire처럼 빌드 디렉터리에 소스를 쓰는 생성기를 흉내 냄. 빌드 디렉터리를 옮겨서 `build`라는 이름이 아니라
+        // 실제 빌드 디렉터리를 빼는지 봄.
+        File(dir, "build.gradle.kts").appendText(
+            """
+
+            layout.buildDirectory = file("out")
+            kotlin.sourceSets.named("main") { kotlin.srcDir("out/generated") }
+            """.trimIndent(),
+        )
+        sample.source("out/generated/Gen.kt", "fun generated(x: Int) = x >= 1")
+        // 경로에 build·generated가 들어 있어도 직접 쓴 소스는 변이함.
+        sample.source("src/main/kotlin/build/generated/Keep.kt", "package build.generated\nfun keep(x: Int) = x > 0")
+
+        sample.gradle("compileKotlin", "-Pmutakt=true").build()
+
+        val catalog = File(dir, "out/mutakt/catalog/mutants.tsv")
+        val files = catalog.readLines().drop(1).map { File(it.split('\t')[2]).name }
+        assertEquals(listOf("Keep.kt", "Keep.kt"), files, catalog.readText())
+    }
 }

@@ -42,7 +42,9 @@ class ParallelRunsTest {
         val parallel = sample.gradle("mutate", "-Pmutakt=true").build().output
 
         assertEquals(sequential, report.readLines())
-        assertTrue(sequential.any { it.endsWith("KILLED") } && sequential.any { it.endsWith("SURVIVED") }, sequential.toString())
+        // 판정은 다섯째 열임. 맨 끝 열은 열 번호라 줄 끝으로 판정을 볼 수 없음.
+        val statuses = sequential.map { it.split('\t')[4] }
+        assertTrue("KILLED" in statuses && "SURVIVED" in statuses, sequential.toString())
         assertFalse("test JVMs at once" in oneAtATime, oneAtATime)
         assertTrue("running up to 3 test JVMs at once" in parallel, parallel)
     }
