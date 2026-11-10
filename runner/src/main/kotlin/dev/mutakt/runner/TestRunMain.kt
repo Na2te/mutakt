@@ -11,12 +11,13 @@ import org.junit.platform.launcher.core.LauncherFactory
 import org.junit.platform.launcher.listeners.SummaryGeneratingListener
 import java.io.File
 import java.io.PrintWriter
+import java.lang.reflect.Modifier
 import kotlin.streams.toList
 import kotlin.system.exitProcess
 
 /** 어떤 테스트를 돌릴지 고르는 옵션. 러너가 받은 그대로 테스트 JVM에 넘김. */
 internal val TEST_SELECTION_OPTIONS =
-    setOf("--include-tags", "--exclude-tags", "--include-engines", "--exclude-engines", "--test-class-names-file")
+    setOf("--include-tags", "--exclude-tags", "--include-engines", "--exclude-engines", "--test-class-names-file", "--test-framework")
 
 /**
  * 테스트를 한 번 돌리는 JVM의 진입점. [ForkedTests]가 실행마다 새로 띄움.
@@ -29,6 +30,7 @@ fun main(args: Array<String>) {
     // 러너가 먼저 끝나면(빌드 취소 등) 이 JVM도 끝냄. 아니면 주인 없는 테스트 JVM이 남아 계속 돎.
     ProcessHandle.current().parent().ifPresent {
         it.onExit().thenRun {
+            restoreSecurityManager()
             endHelperProcesses()
             Runtime.getRuntime().halt(1)
         }
@@ -39,14 +41,29 @@ fun main(args: Array<String>) {
 
     // `mutate`가 `test` 태스크처럼 고른 클래스를 그 순서대로 돌림. 클래스패스 루트로 넘기면 JUnit이 순서를 정하고,
     // 클래스를 하나씩 받아야 테스트를 찾는 엔진(Kotest 6.0~6.1.7)은 테스트를 찾지 못함.
+    val loader = Thread.currentThread().contextClassLoader
+    // `useTestNG()`의 `test`는 안쪽 클래스도 따로 돌려 빼지 않음.
+    val testNg = options["--test-framework"] == "testng"
     val selectors = File(options.getValue("--test-class-names-file")).readLines()
-        .filter { it.isNotBlank() }
+        .filter { it.isNotBlank() && (testNg || !runsOnlyThroughEnclosingClass(it, loader)) }
         .map { selectClass(it) }
     val request = LauncherDiscoveryRequestBuilder.request().selectors(selectors).filters(*filters(options)).build()
     val listener = SummaryGeneratingListener()
-    LauncherFactory.create().execute(request, listener)
-    // 실패한 테스트의 이름·메시지·스택을 표준 출력에 남김. 기준 실행에서는 이 출력이 로그 파일로 감.
-    listener.summary.printFailuresTo(PrintWriter(System.out, true))
+    try {
+        LauncherFactory.create().execute(request, listener)
+    } catch (e: Throwable) {
+        // JUnit은 OutOfMemoryError 같은 오류를 실패로 바꾸지 않고 다시 던짐. 그대로 두면 테스트가 남긴 일반 스레드 때문에
+        // JVM이 끝나지 않아, 시간 제한이 없는 기준 실행은 영영 기다림. 결과 파일 없이 끝내면 러너가 결과 없이 끝난 실행으로 판정함.
+        runCatching { e.printStackTrace(System.out) }
+        restoreSecurityManager()
+        endHelperProcesses()
+        Runtime.getRuntime().halt(UNRECOVERABLE_ERROR_EXIT)
+    }
+    // 테스트가 둔 SecurityManager가 아래의 결과 쓰기와 `exit`을 막지 않게 함.
+    restoreSecurityManager()
+    // 실패한 테스트의 이름·메시지·스택을 표준 출력에 남김. 기준 실행에서는 이 출력이 로그 파일로 감. [ForkedTests]가
+    // 표준 출력을 UTF-8로 두어 같은 인코딩으로 씀. JDK 17의 `PrintWriter(System.out)`은 `file.encoding`으로 씀.
+    listener.summary.printFailuresTo(PrintWriter(System.out, true, Charsets.UTF_8))
     // 실패 수에는 테스트 클래스 초기화(@BeforeAll 등) 실패도 들어감.
     File(options.getValue("--result")).writeText("${listener.summary.testsSucceededCount} ${listener.summary.totalFailureCount}")
     // 판정은 이미 결과 파일에 있음. 테스트가 등록한 hook이 끝나지 않으면 강제로 끝냄. 아니면 시간 초과로 잘못 판정됨.
@@ -61,6 +78,30 @@ fun main(args: Array<String>) {
 /** 테스트 JVM을 끝낼 때 shutdown hook을 기다리는 시간. */
 private const val SHUTDOWN_LIMIT_MILLIS = 5_000L
 
+/** JUnit이 다시 던진 오류로 테스트 JVM을 끝낼 때의 종료 코드. 러너는 결과 파일이 없다는 것만 봄. */
+private const val UNRECOVERABLE_ERROR_EXIT = 3
+
+/** JVM이 시작할 때의 SecurityManager. `test` 태스크가 `-Djava.security.manager`로 두지 않았으면 null임. */
+@Suppress("DEPRECATION")
+private val startupSecurityManager: SecurityManager? = System.getSecurityManager()
+
+/**
+ * 테스트가 바꾼 SecurityManager를 JVM이 시작할 때의 것으로 되돌림. Gradle의 `test` 태스크도 테스트를 마치면 이렇게 함.
+ *
+ * `System.exit`을 막는 SecurityManager가 남으면 이 JVM의 `exit`·`halt`도 막힘. 그러면 테스트가 남긴 일반 스레드 때문에
+ * 결과를 쓰고도 끝나지 않음. JDK 24부터는 SecurityManager를 둘 수 없어 늘 null이므로 아무것도 하지 않음.
+ */
+@Suppress("DEPRECATION")
+private fun restoreSecurityManager() {
+    if (System.getSecurityManager() === startupSecurityManager) return
+    try {
+        System.setSecurityManager(startupSecurityManager)
+    } catch (e: SecurityException) {
+        // 되돌리기까지 막는 SecurityManager이면 방법이 없음. JVM이 끝나지 않는 까닭을 로그에 남김.
+        System.err.println("mutakt: cannot remove the SecurityManager a test installed, so this JVM may not end: $e")
+    }
+}
+
 /**
  * 테스트가 띄우고 끝내지 않은 프로세스를 끝냄. 남으면 포트나 파일을 쥔 채로 다음 실행의 판정을 흐림.
  *
@@ -72,6 +113,47 @@ private fun endHelperProcesses() {
             process.info().command().map { it.endsWith("conhost.exe", ignoreCase = true) }.orElse(false)
         },
     )
+}
+
+/**
+ * `test` 태스크가 따로 고르지 않고 바깥 클래스를 통해서만 돌리는 클래스인지. Gradle이 `useJUnitPlatform()`과
+ * `useJUnit()`으로 돌릴 때와 같은 조건임. `useTestNG()`이면 Gradle이 안쪽 클래스도 따로 돌려 이 조건을 쓰지 않음.
+ *
+ * 안쪽 클래스(`inner class`, JUnit 5의 `@Nested`)와 JUnit 4 `@RunWith(Enclosed::class)` 안의 클래스가 그럼. 이
+ * 클래스의 파일은 `*IT.class`처럼 바깥 클래스만 빼는 패턴에 맞지 않음. 따로 고르면 `test`가 빼는 테스트가 돌아
+ * 변이체를 잘못 잡거나 기준 실행이 실패함. 그 밖의 정적 중첩 클래스(`inner` 없는 중첩 클래스)는 `test`처럼 따로 돎.
+ *
+ * `test`처럼 클래스를 초기화하지 않고 읽음. 읽지 못하는 클래스는 그대로 고름. 그 오류는 JUnit이 알림.
+ */
+private fun runsOnlyThroughEnclosingClass(name: String, loader: ClassLoader): Boolean = try {
+    val testClass = Class.forName(name, false, loader)
+    when {
+        testClass.enclosingClass == null -> false
+        !Modifier.isStatic(testClass.modifiers) -> true
+        else -> isInsideEnclosedRunner(testClass, loader)
+    }
+} catch (e: ReflectiveOperationException) {
+    false
+} catch (e: LinkageError) {
+    false
+}
+
+/**
+ * [testClass]의 가장 바깥 클래스에 JUnit 4의 `@RunWith(Enclosed::class)`가 붙었는지. Gradle의 JUnit Platform 실행기처럼
+ * Vintage 엔진이 있을 때만 봄. 엔진이 없으면 JUnit 4 테스트가 돌지 않아 고르든 빼든 같음. 러너는 JUnit 4 없이 컴파일해서
+ * 이름으로 찾음.
+ */
+private fun isInsideEnclosedRunner(testClass: Class<*>, loader: ClassLoader): Boolean {
+    val runWith = try {
+        Class.forName("org.junit.vintage.engine.VintageTestEngine", false, loader)
+        Class.forName("org.junit.runner.RunWith", false, loader)
+    } catch (e: ClassNotFoundException) {
+        return false
+    }
+    val outermost = generateSequence(testClass) { it.enclosingClass }.last()
+    val annotation = outermost.annotations.firstOrNull(runWith::isInstance) ?: return false
+    val runner = runWith.getMethod("value").invoke(annotation) as Class<*>
+    return runner.name == "org.junit.experimental.runners.Enclosed"
 }
 
 /** 태그·엔진 옵션을 JUnit Platform 필터로 바꿈. 값은 쉼표로 이어져 있음(태그와 엔진 ID에는 쉼표를 쓸 수 없음). */

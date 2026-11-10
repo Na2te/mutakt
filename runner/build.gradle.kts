@@ -3,6 +3,8 @@ plugins {
 }
 
 dependencies {
+    // POM에 들어가는 의존성은 사용자 테스트 JVM의 클래스패스에도 덧붙음(MutateTask). 컴파일러 플러그인을 넣으면
+    // 사용자 테스트의 ServiceLoader가 그 등록 파일(META-INF/services)까지 찾음.
     implementation(project(":runtime"))
     // Launcher는 사용자 프로젝트의 JUnit 버전을 써야 테스트 엔진과 맞음. 그래서 POM에 넣지 않고,
     // Gradle 플러그인이 사용자 테스트의 Launcher나 엔진과 같은 버전으로 붙여 줌. JUnit 5(Platform 1.x)와 6 양쪽에서 돎.
