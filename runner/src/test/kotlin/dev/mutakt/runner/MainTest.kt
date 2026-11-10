@@ -8,6 +8,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.lang.ProcessBuilder.Redirect
 import java.nio.ByteBuffer
+import java.nio.charset.Charset
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.SPARSE
@@ -114,6 +115,17 @@ class MainTest {
         val cut = tail[2]
         assertTrue(cut.startsWith("    => AssertionFailedError: expected: <가가") && cut.length < 10_000, cut.take(100))
         assertTrue(cut.endsWith("가... (line cut)"), cut.takeLast(100))
+    }
+
+    @Test
+    fun `lines the test JVM wrote in its default charset are read in that charset`(@TempDir dir: File) {
+        // 표준 출력은 UTF-8임. JDK 17의 JUL·PrintWriter(System.out)과 charset을 정하지 않은 logback은 테스트 JVM의
+        // 기본 인코딩으로 씀. 한국어 Windows에서 Gradle이 JDK 17로 돌면 MS949임.
+        val ms949 = Charset.forName("x-windows-949")
+        val log = File(dir, "baseline.log")
+        log.writeBytes("표준 출력 한글 é 😀\r\n".toByteArray() + "경고: JUL 한글 줄\r\n".toByteArray(ms949))
+
+        assertEquals(listOf("표준 출력 한글 é 😀", "경고: JUL 한글 줄"), logTail(log, 40, ms949))
     }
 
     private fun runnerArgs(dir: File, marker: File): List<String> {
