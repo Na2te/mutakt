@@ -1,6 +1,13 @@
 package dev.mutakt.runner
 
 import java.io.File
+import java.io.FileDescriptor
+import java.io.FileOutputStream
+import java.io.PrintStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.Charset
 import kotlin.system.exitProcess
 
 /**
@@ -8,10 +15,26 @@ import kotlin.system.exitProcess
  *
  * 인자는 `--catalog <목록 파일> --report <결과 파일>
  * --classpath-file <파일> --jvm-args-file <파일> --java <java 실행 파일> --work-dir <작업 디렉터리>
- * [--max-parallel-forks <수>]`와 [TEST_SELECTION_OPTIONS]임. 클래스패스 파일에는 테스트 JVM의 클래스패스를 한 줄에
- * 하나씩, JVM 인자 파일에는 테스트 JVM의 인자를 NUL로 구분해 적음. 동시 실행 수는 주지 않으면 1임.
+ * --root-dir <빌드 루트 디렉터리> [--max-parallel-forks <수>] [--test-timeout-millis <밀리초>
+ * --test-max-parallel-forks <수>]`와 [TEST_SELECTION_OPTIONS]임. 클래스패스 파일에는 테스트 JVM의 클래스패스를 한 줄에
+ * 하나씩, JVM 인자 파일에는 테스트 JVM의 인자를 NUL로 구분해 적음. 동시 실행 수는 주지 않으면 1임. `test` 태스크의 시간
+ * 제한을 주지 않으면 기준 실행에 제한이 없음.
  */
 fun main(args: Array<String>) {
+    // Gradle 데몬이 러너를 끝내지 못하고 사라지면(강제 종료·충돌) 러너도 끝냄. 아니면 주인 없는 러너가 남은 변이체를
+    // 계속 돌리며 다음 `mutate`의 결과 파일에 판정을 덧붙임. 기준 실행 중에 사라지는 경우까지 잡으려고 맨 먼저 둠.
+    ProcessHandle.current().parent().ifPresent { gradle ->
+        gradle.onExit().thenRun {
+            // 테스트 JVM도 러너를 지켜보지만 막 뜨는 JVM은 아직 지켜보기 전이라 직접 끝냄. 끝나기를 기다리지는 않음.
+            // 기다리는 동안 실행 스레드가 결과 없이 끝난 테스트 JVM을 보고 새 JVM을 띄울 수 있음.
+            ProcessHandle.current().descendants().forEach { it.destroyForcibly() }
+            Runtime.getRuntime().halt(1)
+        }
+    }
+    // 표준 오류를 Gradle이 읽는 인코딩으로 씀. Gradle은 러너의 출력을 자기 기본 인코딩으로 읽고 그 인코딩을
+    // `-Dfile.encoding`으로 넘김. System.err는 JDK 19부터 플랫폼 인코딩(한국어 Windows는 MS949)으로 씀. Gradle이
+    // UTF-8로 돌면 한글이 되살릴 수 없게 깨짐.
+    System.setErr(PrintStream(FileOutputStream(FileDescriptor.err), true, Charset.defaultCharset()))
     val options = args.toList().chunked(2).associate { (name, value) -> name to value }
     val maxParallelForks = options["--max-parallel-forks"]?.toInt() ?: 1
     val tests = ForkedTests(
@@ -20,23 +43,35 @@ fun main(args: Array<String>) {
         jvmArgs = File(options.getValue("--jvm-args-file")).readText().split('\u0000').filter { it.isNotEmpty() },
         testRunArgs = options.filterKeys { it in TEST_SELECTION_OPTIONS }.flatMap { (name, value) -> listOf(name, value) },
         workDir = File(options.getValue("--work-dir")),
+        rootDir = File(options.getValue("--root-dir")),
         maxParallelForks = maxParallelForks,
     )
     val mutants = MutantCatalog.read(File(options.getValue("--catalog")))
     try {
-        MutationRunner(tests::run, maxParallelForks = maxParallelForks).run(mutants, File(options.getValue("--report")))
+        MutationRunner(
+            tests::run,
+            maxParallelForks = maxParallelForks,
+            testTimeoutMillis = options["--test-timeout-millis"]?.toLong(),
+            testMaxParallelForks = options["--test-max-parallel-forks"]?.toInt() ?: 1,
+            // 다 판정할 때까지 아무것도 찍지 않으면 긴 실행이 멈춘 것과 구별되지 않음. `mutate`가 이 줄을 Gradle 로그로 옮김.
+            progress = { judged, total -> println("mutakt: judged $judged of $total ${if (total == 1) "mutant" else "mutants"}") },
+            warn = System.err::println,
+            // 판정 하나가 오래 걸려도 출력이 끊기지 않게 함. 진행 줄처럼 `mutate`가 Gradle 로그로 옮김.
+            stillRunning = ::println,
+        ).run(mutants, File(options.getValue("--report")))
     } catch (e: IllegalStateException) {
         System.err.println(e.message)
         // 실패한 테스트는 기준 실행 출력의 끝에 있음. 로그를 열지 않아도 원인이 보이게 함.
-        tests.baselineLog.takeIf { it.exists() }
-            ?.readLines(nativeCharset)
-            ?.takeLast(FAILURE_LINES_SHOWN)
-            ?.forEach(System.err::println)
+        logTail(tests.baselineLog, FAILURE_LINES_SHOWN, tests.testCharset).forEach(System.err::println)
         System.err.println("mutakt: full output of the test run without mutants: ${tests.baselineLog}")
         // `test`에서 통과하는 테스트가 여기서만 실패하는 흔한 이유임. 이 설정들은 `mutate`가 따르지 못함.
+        // `forkEvery`·`maxParallelForks`로 여러 JVM에 나눠 돌던 클래스는 JVM 하나에 모여 정적 상태가 섞이거나 힙이 모자랄 수 있음.
         // 기준 실행이 이미 통과한 뒤의 실패(강제로 끝난 실행 뒤의 확인 등)에는 맞지 않아 붙이지 않음.
         if (e is BaselineFailedException) {
-            System.err.println("mutakt: if the tests pass under the test task, check its forkEvery, doFirst and doLast; mutate does not apply them")
+            System.err.println(
+                "mutakt: if the tests pass under the test task, check its forkEvery, maxParallelForks, doFirst and doLast; " +
+                    "mutate does not apply them",
+            )
         }
         exitProcess(1)
     }
@@ -44,3 +79,65 @@ fun main(args: Array<String>) {
 
 /** 기준 실행이 실패했을 때 Gradle 출력에 보여 줄 로그 줄 수. */
 private const val FAILURE_LINES_SHOWN = 40
+
+/**
+ * [log]의 마지막 [count]줄. 파일이 없으면 빈 목록임.
+ *
+ * 줄은 UTF-8로 읽고, UTF-8로 읽을 수 없는 줄은 [fallback]으로 읽음. 기준 실행 로그에는 테스트 JVM이 기본 인코딩으로
+ * 쓴 줄이 섞일 수 있음([ForkedTests.baselineLog]). MS949 등으로 쓴 한글 줄이 UTF-8로도 읽히는 일은 드묾.
+ *
+ * 로그 크기에는 제한이 없어서 끝에서부터 줄바꿈을 찾고 줄마다 앞의 [LINE_BYTES]만 읽음. 전부 읽으면 큰 로그에서
+ * 메모리가 모자람. 더 긴 줄은 잘랐다고 덧붙임. 긴 줄을 버리면 그 앞의 실패한 테스트 이름·메시지도 보이지 않음. 줄
+ * 전체는 뒤이어 경로를 알리는 로그 파일에 있음.
+ */
+internal fun logTail(log: File, count: Int, fallback: Charset = Charsets.UTF_8): List<String> {
+    if (!log.exists()) return emptyList()
+    RandomAccessFile(log, "r").use { file ->
+        val length = file.length()
+        if (length == 0L) return emptyList()
+        // 파일 끝의 줄바꿈은 마지막 줄을 끝낼 뿐 그 뒤에 빈 줄을 만들지 않음.
+        file.seek(length - 1)
+        val end = if (file.read() == '\n'.code) length - 1 else length
+        // 줄의 시작 위치를 끝에서부터 모음. 긴 줄도 그 시작까지 훑기만 하고 담지 않아 메모리를 더 쓰지 않음.
+        val starts = ArrayDeque<Long>()
+        val chunk = ByteArray(64 * 1024)
+        var position = end
+        while (position > 0 && starts.size < count) {
+            val size = minOf(chunk.size.toLong(), position).toInt()
+            position -= size
+            file.seek(position)
+            file.readFully(chunk, 0, size)
+            for (i in size - 1 downTo 0) {
+                if (chunk[i] == '\n'.code.toByte() && starts.size < count) starts.addFirst(position + i + 1)
+            }
+        }
+        // 줄바꿈이 모자라면 파일의 첫 줄부터임.
+        if (starts.size < count) starts.addFirst(0)
+        // 줄은 다음 줄 바로 앞의 줄바꿈에서 끝남.
+        val ends = starts.drop(1).map { it - 1 } + end
+        return starts.zip(ends) { start, lineEnd -> lineHead(file, start, lineEnd, fallback) }
+    }
+}
+
+/** [file]의 [start]부터 [end] 앞까지인 줄. 앞의 [LINE_BYTES]만 읽고, 더 길면 잘랐다고 덧붙임. */
+private fun lineHead(file: RandomAccessFile, start: Long, end: Long, fallback: Charset): String {
+    val bytes = ByteArray(minOf(end - start, LINE_BYTES).toInt())
+    file.seek(start)
+    file.readFully(bytes)
+    // Windows의 테스트 JVM은 줄을 CRLF로 끝냄.
+    if (bytes.size.toLong() == end - start) return decodeLine(bytes, complete = true, fallback).removeSuffix("\r")
+    return decodeLine(bytes, complete = false, fallback) + "... (line cut)"
+}
+
+/**
+ * 로그 한 줄의 [bytes]를 읽은 글자. UTF-8로 읽을 수 없으면 [fallback]으로 읽음. 줄의 앞부분만이면([complete]가
+ * 거짓) 자른 자리에서 반만 들어온 끝 글자는 UTF-8 오류로 보지 않고 뺌. 깨진 글자(�)로 남기지 않음.
+ */
+private fun decodeLine(bytes: ByteArray, complete: Boolean, fallback: Charset): String {
+    val chars = CharBuffer.allocate(bytes.size)
+    val result = Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes), chars, complete)
+    return if (result.isError) String(bytes, fallback) else chars.flip().toString()
+}
+
+/** [logTail]이 줄마다 읽는 앞부분의 크기. 실패한 테스트의 예외와 메시지 앞부분이 들어감. 나머지는 로그 파일에 있음. */
+private const val LINE_BYTES = 8L * 1024
