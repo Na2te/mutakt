@@ -1,6 +1,5 @@
 package dev.mutakt.runner
 
-import dev.mutakt.compiler.Mutant
 import java.io.File
 
 /**
@@ -18,20 +17,23 @@ data class MutantResult(val mutant: Mutant, val status: Status) {
 /**
  * 판정 결과 파일. 러너가 쓰고 Gradle 플러그인이 읽어 요약함.
  *
- * 변이체 하나를 판정할 때마다 탭 구분 한 줄을 덧붙임. 열은 id·연산자·파일·줄·판정 순이고 머리글은 없음.
+ * 변이체 하나를 판정할 때마다 탭 구분 한 줄을 덧붙임. 열은 id·연산자·파일·줄·판정·열 번호 순이고 머리글은 없음.
+ *
+ * 열 번호는 맨 끝에 두어 앞 열의 자리를 지킴. 판정을 다섯째 열로 읽는 스크립트가 그대로 돎.
  */
 object MutationReport {
     fun append(report: File, mutant: Mutant, status: Status) {
         report.parentFile?.mkdirs()
-        report.appendText("${mutant.id}\t${mutant.operator}\t${mutant.file}\t${mutant.line}\t$status\n")
+        report.appendText("${mutant.id}\t${mutant.operator}\t${mutant.file}\t${mutant.line}\t$status\t${mutant.column}\n")
     }
 
     /** 파일이 없으면 빈 목록. */
     fun read(report: File): List<MutantResult> {
         if (!report.exists()) return emptyList()
         return report.readLines().filter { it.isNotBlank() }.map { line ->
-            val (id, operator, file, number, status) = line.split('\t')
-            MutantResult(Mutant(id, operator, file, number.toInt()), Status.valueOf(status))
+            val fields = line.split('\t')
+            val (id, operator, file, number, status) = fields
+            MutantResult(Mutant(id, operator, file, number.toInt(), fields[5].toInt()), Status.valueOf(status))
         }
     }
 }
