@@ -3,6 +3,7 @@ package dev.mutakt.gradle
 import org.gradle.testkit.runner.BuildResult
 import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
@@ -53,13 +54,23 @@ class UpToDateTest {
         assertRan(sample.gradle("mutate", "-Pmutakt=true", "-Pstrict=1").build(), dir, strong)
     }
 
-    @Test
-    fun `an environment variable of the shell`(@TempDir dir: File) {
-        val sample = project(dir, "System.getenv(\"STRICT\") == \"1\"")
-        val shell = System.getenv()
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `an environment variable of the shell`(configurationCache: Boolean, @TempDir dir: File) {
+        // `test`에서 정한 FIXED와 뺀 DROPPED는 셸 값보다 앞섬.
+        val sample = project(
+            dir,
+            "System.getenv(\"STRICT\") == \"1\" && System.getenv(\"FIXED\") == \"1\" && System.getenv(\"DROPPED\") == null",
+        )
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { environment(\"FIXED\", \"1\"); environment.remove(\"DROPPED\") }\n")
+        val shell = System.getenv() + mapOf("FIXED" to "0", "DROPPED" to "x")
 
-        assertRan(sample.gradle("mutate", "-Pmutakt=true").withEnvironment(shell + ("STRICT" to "0")).build(), dir, weak)
-        assertRan(sample.gradle("mutate", "-Pmutakt=true").withEnvironment(shell + ("STRICT" to "1")).build(), dir, strong)
+        assertRan(sample.gradle(*mutate(configurationCache)).withEnvironment(shell + ("STRICT" to "0")).build(), dir, weak)
+        val strict = sample.gradle(*mutate(configurationCache)).withEnvironment(shell + ("STRICT" to "1")).build()
+
+        // 구성 캐시를 다시 쓰는 빌드도 이번 셸의 값으로 판정함.
+        if (configurationCache) assertTrue("Reusing configuration cache" in strict.output, strict.output)
+        assertRan(strict, dir, strong)
     }
 
     @ParameterizedTest
