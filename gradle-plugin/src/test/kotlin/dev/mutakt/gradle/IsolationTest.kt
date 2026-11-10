@@ -1,9 +1,13 @@
 package dev.mutakt.gradle
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assumptions.abort
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.nio.charset.Charset
 
 /** 테스트를 실행마다 새 JVM에서 돌려, JVM에 남는 상태나 라이브러리 구성이 판정을 흐리지 않는지 봄. */
 class IsolationTest {
@@ -108,6 +112,44 @@ class IsolationTest {
         sample.gradle("mutate", "-Pmutakt=true").build()
 
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(project))
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a temp folder path the code page cannot write works as it does under the test task`(@TempDir dir: File) {
+        // Windows의 JVM은 java.io.tmpdir을 환경 변수 TMP·TEMP로 정하고, 러너도 test 태스크의 환경 변수로 뜸.
+        // é는 한국어 Windows(MS949)에, 한은 영어 Windows(windows-1252)에 없음.
+        val encoding = Charset.forName(System.getProperty("native.encoding"))
+        val letter = listOf("é", "한").firstOrNull { !encoding.newEncoder().canEncode(it) }
+            ?: abort("$encoding can write all the candidate letters")
+        File(dir, "tmp-$letter").mkdirs()
+        val sample = SampleProject(dir)
+        // `test`로도 돌려 같은 환경에서 통과함을 보임. Gradle 9의 `test`는 Launcher를 선언해야 돎.
+        File(dir, "build.gradle.kts").appendText(
+            "\ndependencies { testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\") }\n" +
+                "tasks.test { listOf(\"TMP\", \"TEMP\").forEach { environment(it, file(\"tmp-$letter\").path) } }\n",
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        // 임시 파일을 만들지 않아도 JUnit 6의 Launcher가 Flight Recorder 이벤트를 등록하며 임시 디렉터리를 읽음.
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.io.File
+
+            class AgeTest {
+                @Test fun adult() {
+                    File.createTempFile("age", null).delete()
+                    assertTrue(isAdult(30))
+                }
+            }
+            """,
+        )
+
+        sample.gradle("test", "mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
     }
 
     @Test
