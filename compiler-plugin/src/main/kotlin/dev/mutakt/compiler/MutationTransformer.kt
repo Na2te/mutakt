@@ -16,6 +16,7 @@ import org.jetbrains.kotlin.ir.builders.irIfThenElse
 import org.jetbrains.kotlin.ir.builders.irInt
 import org.jetbrains.kotlin.ir.builders.irString
 import org.jetbrains.kotlin.ir.builders.irTemporary
+import org.jetbrains.kotlin.ir.declarations.IrAnnotationContainer
 import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration
@@ -28,21 +29,48 @@ import org.jetbrains.kotlin.ir.declarations.IrProperty
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.declarations.name
 import org.jetbrains.kotlin.ir.expressions.IrBlock
+import org.jetbrains.kotlin.ir.expressions.IrBranch
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
+import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
+import org.jetbrains.kotlin.ir.expressions.IrVararg
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.types.getClass
+import org.jetbrains.kotlin.ir.types.isChar
+import org.jetbrains.kotlin.ir.types.isDouble
+import org.jetbrains.kotlin.ir.types.isFloat
+import org.jetbrains.kotlin.ir.types.isInt
+import org.jetbrains.kotlin.ir.types.isNullablePrimitiveType
+import org.jetbrains.kotlin.ir.types.isNullableString
+import org.jetbrains.kotlin.ir.types.isPrimitiveType
+import org.jetbrains.kotlin.ir.types.isString
+import org.jetbrains.kotlin.ir.types.isUInt
+import org.jetbrains.kotlin.ir.types.makeNotNull
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.functions
+import org.jetbrains.kotlin.ir.util.getAnnotation
+import org.jetbrains.kotlin.ir.util.hasAnnotation
+import org.jetbrains.kotlin.ir.util.implicitCastIfNeededTo
+import org.jetbrains.kotlin.ir.util.isElseBranch
+import org.jetbrains.kotlin.ir.util.isEnumClass
+import org.jetbrains.kotlin.ir.util.isInlineParameter
+import org.jetbrains.kotlin.ir.util.isNullConst
+import org.jetbrains.kotlin.ir.util.isNullable
+import org.jetbrains.kotlin.ir.util.isTrueConst
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
-import org.jetbrains.kotlin.ir.visitors.acceptVoid
+import org.jetbrains.kotlin.load.java.JvmAnnotationNames
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
@@ -51,6 +79,12 @@ import java.io.File
 /** 런타임 모듈의 Java 클래스 `dev.mutakt.runtime.MutantSwitch`. 변이 지점마다 이 클래스의 [IS_MUTANT_ACTIVE]를 부르는 코드를 넣음. */
 private val MUTANT_SWITCH = ClassId(FqName("dev.mutakt.runtime"), Name.identifier("MutantSwitch"))
 private val IS_MUTANT_ACTIVE = Name.identifier("isMutantActive")
+
+/** 컴파일러가 상수로 계산해도 된다고 표시한 표준 라이브러리 연산(`Int.plus` 등)에 붙는 애너테이션. */
+private val INTRINSIC_CONST_EVALUATION = FqName("kotlin.internal.IntrinsicConstEvaluation")
+
+/** 사용자가 함수·클래스·파일을 변이에서 빼려고 `@Suppress("mutakt")`로 붙이는 애너테이션. */
+private val SUPPRESS = FqName("kotlin.Suppress")
 
 /**
  * 변이를 넣을 함수의 출처. 사용자가 직접 쓴 함수·지역 함수·람다만 해당함.
@@ -67,10 +101,24 @@ private val MUTABLE_ORIGINS = setOf(
 /**
  * JVM 메서드 하나가 될 코드에 넣는 변이 지점 수의 상한. 넘으면 그 코드는 통째로 변이하지 않음.
  *
- * JVM은 메서드 하나의 바이트코드를 64KB까지만 받음. 넘으면 컴파일이 `Method too large`로 실패함. 변이 지점 하나는
- * 바이트코드를 많게는 70바이트쯤 늘려서 500개면 약 34KB임. 나머지는 원래 코드 몫으로 남김.
+ * JVM은 메서드 하나의 바이트코드를 [MAX_METHOD_BYTES]까지만 받음. 넘으면 컴파일이 `Method too large`로 실패함. 변이 지점
+ * 하나는 바이트코드를 많게는 [BYTES_PER_POINT]바이트쯤 늘려서 500개면 약 34KB임. 원래 코드가 나머지보다 크면 상한을 낮춤.
  */
 private const val MAX_POINTS_PER_METHOD = 500
+
+/** JVM 메서드 하나의 바이트코드 상한(64KB). */
+private const val MAX_METHOD_BYTES = 65_535
+
+/** 변이 지점 하나가 늘리는 바이트코드의 최댓값쯤. */
+private const val BYTES_PER_POINT = 70
+
+/**
+ * 원래 코드의 IR 노드 하나가 되는 바이트코드의 어림값.
+ *
+ * 계산 위주의 코드는 1~2바이트임. 호출·객체 생성·인라인 함수가 많은 코드는 3~6바이트라 실제보다 작게 어림함. 그래도 상한이
+ * [MAX_POINTS_PER_METHOD]보다 커지지는 않음.
+ */
+private const val BYTES_PER_NODE = 2
 
 /**
  * IR 트리를 돌며 변이 대상 호출을 `if (isMutantActive(id)) 바꾼 식 else 원래 식`으로 바꿔 넣음.
@@ -81,7 +129,8 @@ private const val MAX_POINTS_PER_METHOD = 500
  * 번호는 `<모듈 경로>#<순번>` 꼴이고 순번은 모듈 안에서 방문 순서대로 매김. 같은 소스를 다시 컴파일하면 같은 번호가
  * 나옴. 테스트 JVM 하나에 여러 모듈의 변이체가 함께 올라가므로, Gradle 플러그인이 모듈마다 고유한 경로를 [module]로 줌.
  *
- * 변이 지점이 [MAX_POINTS_PER_METHOD]보다 많은 함수와 초기값은 변이하지 않고 [messages]로 경고함.
+ * 변이 지점이 [MAX_POINTS_PER_METHOD]보다 많거나 원래 코드와 합쳐 64KB를 넘을 함수와 초기값은 변이하지 않고 [messages]로
+ * 경고함.
  */
 class MutationTransformer(
     private val context: IrPluginContext,
@@ -99,8 +148,8 @@ class MutationTransformer(
     // 지금 방문 중인 함수·프로퍼티 초기값·`init` 블록. 람다 안이면 람다가 맨 위임. 새로 만든 식과 임시 변수의 소속으로 씀.
     private val owners = ArrayDeque<IrSymbol>()
 
-    // 컴파일러가 만든 비교. `?.`·`?:`를 풀며 넣은 널 검사와 `when (x)`의 `x == 값`임. 소스 위치는 있지만 사용자가 쓴
-    // 비교가 아니라 변이하지 않음.
+    // 컴파일러가 만든 비교. `?.`·`?:`를 풀며 넣은 널 검사와, 백엔드가 switch 등으로 바꿔 쓰는 `when (x)`의 `x == 값`과
+    // 그 판단에 걸린 조건임. 소스 위치는 있지만 사용자가 쓴 비교가 아니라 변이하지 않음.
     private val generatedComparisons = mutableSetOf<IrExpression>()
 
     // 변이 지점이 너무 많아 통째로 건너뛰는 프로퍼티 초기값과 `init` 블록.
@@ -111,6 +160,7 @@ class MutationTransformer(
         // 생성기가 빌드 디렉터리에 쓴 소스처럼 사용자가 고칠 수 없는 파일은 건너뜀. 경로는 디렉터리 단위로 비교해서
         // `build`를 빼도 `build-logic`은 남음. Windows에서는 대소문자를 가리지 않음.
         if (excludedRoots.any { File(declaration.fileEntry.name).startsWith(it) }) return declaration
+        if (declaration.isSuppressed()) return declaration
         file = declaration
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
@@ -122,14 +172,17 @@ class MutationTransformer(
     }
 
     override fun visitClass(declaration: IrClass): IrStatement {
+        if (declaration.isSuppressed()) return declaration
         skipOversizedInitializers(declaration, declaration.name.asString())
         return super.visitClass(declaration)
     }
 
     override fun visitFunction(declaration: IrFunction): IrStatement {
-        if (declaration.origin !in MUTABLE_ORIGINS) return declaration
-        // 바깥 함수에서 안쪽 람다·지역 함수까지 함께 셈. 인라인 함수에 넘긴 람다는 바깥 함수의 메서드 안에 펼쳐짐.
-        if (owners.isEmpty() && tooLargeToMutate(listOf(declaration), "function ${declaration.name}")) return declaration
+        if (declaration.origin !in MUTABLE_ORIGINS || declaration.isSuppressed()) return declaration
+        // 함수마다 자기 JVM 메서드에 들어갈 코드만 셈. 인라인 함수에 넘긴 람다는 바깥 함수와 함께 세어 이미 상한 안임.
+        val lambda = declaration.origin == IrDeclarationOrigin.LOCAL_FUNCTION_FOR_LAMBDA
+        val what = if (lambda) "lambda" else "function ${declaration.name}"
+        if (tooLargeToMutate(listOf(declaration), what)) return declaration
         return inside(declaration.symbol) { super.visitFunction(declaration) }
     }
 
@@ -156,6 +209,16 @@ class MutationTransformer(
     }
 
     /**
+     * `@Suppress("mutakt")`가 붙었는지. 붙은 함수·클래스·파일은 안쪽까지 통째로 변이하지 않고 경고도 하지 않음.
+     *
+     * 표준 라이브러리의 애너테이션이라 의존성 없이 씀. 컴파일러는 모르는 이름이어도 경고하지 않아 `-Werror`에도 안전함.
+     */
+    private fun IrAnnotationContainer.isSuppressed(): Boolean {
+        val names = getAnnotation(SUPPRESS)?.arguments?.firstOrNull() as? IrVararg ?: return false
+        return names.elements.any { (it as? IrConst)?.value == "mutakt" }
+    }
+
+    /**
      * [container]의 프로퍼티 초기값과 `init` 블록을 함께 세어 상한을 넘으면 모두 건너뛰게 함.
      *
      * 클래스의 것은 생성자에, 파일과 `object`의 것은 static 초기화 메서드에 모두 함께 들어가서 하나씩 세면 안 됨.
@@ -174,14 +237,17 @@ class MutationTransformer(
 
     /** [code]의 변이 지점이 상한을 넘으면 [what]을 변이하지 않는다고 첫 선언의 위치에 경고하고 `true`를 돌려줌. */
     private fun tooLargeToMutate(code: List<IrElement>, what: String): Boolean {
-        val points = code.sumOf(::mutationPointsIn)
-        if (points <= MAX_POINTS_PER_METHOD) return false
+        val sizes = code.map(::sizeOf)
+        val points = sizes.sumOf { it.points }
+        val originalBytes = sizes.sumOf { it.nodes } * BYTES_PER_NODE
+        val limit = minOf(MAX_POINTS_PER_METHOD, (MAX_METHOD_BYTES - originalBytes) / BYTES_PER_POINT).coerceAtLeast(0)
+        if (points <= limit) return false
         val start = code.first().startOffset
         messages.report(
             // -Werror(allWarningsAsErrors)도 오류로 바꾸지 않는 경고임. WARNING이면 이 경고 하나로 그런 빌드의 컴파일이 실패함.
             CompilerMessageSeverity.FIXED_WARNING,
             "mutakt: $what not mutated: $points comparisons, " +
-                "more than the $MAX_POINTS_PER_METHOD that fit safely in one JVM method",
+                "more than the $limit that fit safely in its JVM method",
             CompilerMessageLocation.create(
                 file.fileEntry.name,
                 file.fileEntry.getLineNumber(start) + 1,
@@ -192,11 +258,41 @@ class MutationTransformer(
         return true
     }
 
-    /** [element] 안에서 [isMutationPoint]인 호출의 수. 안쪽 람다와 클래스까지 셈. */
-    private fun mutationPointsIn(element: IrElement): Int {
+    /** JVM 메서드 하나에 들어갈 코드의 크기. [points]는 변이 지점, [nodes]는 IR 노드의 수임. */
+    private class CodeSize(val points: Int, val nodes: Int)
+
+    /**
+     * [element]와 같은 JVM 메서드에 들어갈 코드의 크기. 변이 지점은 [isMutationPoint]인 호출임.
+     *
+     * 인라인 함수에 넘긴 람다는 부른 쪽 메서드 안에 펼쳐져서 함께 셈. 다른 람다와 지역 함수는 따로 메서드가, 지역·익명
+     * 클래스는 따로 클래스가 되어 뺌. 이들은 [visitFunction]과 [visitClass]에서 따로 셈.
+     */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun sizeOf(element: IrElement): CodeSize {
         var points = 0
-        element.acceptVoid(object : IrVisitorVoid() {
-            override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+        var nodes = 0
+        val inlinedLambdas = mutableSetOf<IrFunction>()
+        element.acceptChildrenVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                nodes++
+                element.acceptChildrenVoid(this)
+            }
+
+            override fun visitFunction(declaration: IrFunction) {
+                if (declaration in inlinedLambdas) super.visitFunction(declaration)
+            }
+
+            override fun visitClass(declaration: IrClass) = Unit
+
+            override fun visitFunctionAccess(expression: IrFunctionAccessExpression) {
+                // `forEach { }`나 `IntArray(n) { }`의 람다처럼 인라인 매개변수에 바로 넘긴 람다만 펼쳐짐.
+                for ((parameter, argument) in expression.symbol.owner.parameters.zip(expression.arguments)) {
+                    if (argument is IrFunctionExpression && parameter.isInlineParameter()) {
+                        inlinedLambdas += argument.function
+                    }
+                }
+                super.visitFunctionAccess(expression)
+            }
 
             override fun visitBlock(expression: IrBlock) {
                 // 변환보다 먼저 세므로 `when (x)`의 비교 같은 것을 여기서 표시해야 빠짐.
@@ -209,7 +305,7 @@ class MutationTransformer(
                 super.visitCall(expression)
             }
         })
-        return points
+        return CodeSize(points, nodes)
     }
 
     override fun visitBlock(expression: IrBlock): IrExpression {
@@ -217,42 +313,139 @@ class MutationTransformer(
         return super.visitBlock(expression)
     }
 
-    /** [expression]이 `?.`·`?:`·`when (x)`를 풀어 쓴 블록이면 컴파일러가 넣은 비교를 [generatedComparisons]에 넣음. */
+    /** [expression]이 `?.`·`?:`·`when (x)`를 풀어 쓴 블록이면 변이하지 않을 비교를 [generatedComparisons]에 넣음. */
     private fun markGeneratedComparisons(expression: IrBlock) {
         if (expression.origin == IrStatementOrigin.SAFE_CALL || expression.origin == IrStatementOrigin.ELVIS) {
             // 모양은 `{ val tmp = 왼쪽; when { tmp == null -> ...; else -> ... } }`임.
             (expression.statements.last() as? IrWhen)?.branches?.first()?.let { generatedComparisons += it.condition }
         }
         val subject = expression.statements.firstOrNull() as? IrVariable
-        if (expression.origin == IrStatementOrigin.WHEN && subject != null) {
+        val branches = (expression.statements.lastOrNull() as? IrWhen)?.branches
+        if (expression.origin == IrStatementOrigin.WHEN && subject != null && branches != null) {
             // 모양은 `{ val subject = x; when { subject == 1 -> ...; else -> ... } }`임. 분기가 없으면 `when`이 빠짐.
-            (expression.statements.last() as? IrWhen)?.branches?.forEach { markSubjectEquality(it.condition, subject) }
+            generatedComparisons += rewrittenComparisons(branches, subject)
         }
     }
 
     /**
-     * `when (x)` 분기 조건 [condition]에서 컴파일러가 만든 `subject == 값`을 [generatedComparisons]에 넣음.
+     * `when (x)`의 `x == 값` 중 JVM 백엔드가 다른 코드로 바꿔 쓰는 것. 백엔드의 규칙(SwitchGenerator)을 따름.
      *
-     * 이 비교를 변이하면 JVM 백엔드가 `when`을 switch가 아닌 if 사슬로 만듦. 변이체를 켜지 않아도 느려지고 메서드가
-     * JIT 컴파일 한도를 넘기도 함. 널이 든 enum 대상이 NPE 대신 `else`로 가는 등 평소 빌드와 동작도 달라짐.
+     * Int·Char·UInt·String 대상은 분기가 모두 상수와의 비교면 switch가 될 수 있음([becomesSwitch]). 이 비교를 변이하면
+     * 백엔드가 if 사슬을 만들어 변이체를 켜지 않아도 느려지고 메서드가 JIT 컴파일 한도를 넘기도 함. switch는 대상의
+     * `hashCode()`·`intValue()`를 바로 불러 런타임에 널이 든 대상이 NPE를 내는데, if 사슬은 `else`로 감. enum 대상은
+     * [enumComparisons]임.
      *
-     * `1, 2 ->`는 `||`로, guard가 붙은 `1 if ok ->`는 `&&`로 이어져 있음. guard `ok`와 `else if ok ->`의 `ok`는
-     * 사용자가 쓴 조건이라 고르지 않음. 다만 `when (val y = x)`의 `else if y == 1 ->`은 컴파일러가 만든 비교와 모양이
-     * 같아 함께 빠짐.
+     * Double·Float 대상은 switch가 되지 않아도 변이하지 않음. Java의 `@NotNull Double`처럼 널일 수 있는 값이 대상이면
+     * 대상이 박싱된 채 남고 비교할 때야 풀림. 널이면 평소 빌드는 대상을 읽는 순간 NPE가 나는데, 변이 빌드는 분기 값부터
+     * 계산한 뒤 NPE가 남.
+     *
+     * 그 밖의 `when`(Long 대상, 변수와의 비교, `is`·`in`·guard가 섞인 분기)은 평소 빌드도 if 사슬이라 모두 변이함.
+     * Short·Byte 대상은 `x.toInt() == 값`으로 비교해서 switch가 되지 않음.
      */
-    private fun markSubjectEquality(condition: IrExpression, subject: IrVariable) {
-        when {
-            condition is IrWhen && condition.origin == IrStatementOrigin.OROR -> condition.branches.forEach {
-                markSubjectEquality(it.condition, subject)
-                markSubjectEquality(it.result, subject)
-            }
-            condition is IrWhen && condition.origin == IrStatementOrigin.ANDAND ->
-                markSubjectEquality(condition.branches.first().condition, subject)
-            condition is IrCall && condition.origin == IrStatementOrigin.EQEQ &&
-                (condition.arguments[0] as? IrGetValue)?.symbol == subject.symbol -> generatedComparisons += condition
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun rewrittenComparisons(branches: List<IrBranch>, subject: IrVariable): List<IrCall> {
+        val type = subject.type
+        if (type.getClass()?.isEnumClass == true) return enumComparisons(branches, subject)
+        if (type.isDouble() || type.isFloat()) return branches.filterNot(::isElseBranch).flatMap { cases(it.condition, subject).orEmpty() }
+        val switchable = type.isInt() || type.isChar() || type.isUInt() || type.isString() || type.isNullableString()
+        if (!switchable) return emptyList()
+        val cases = branches.filterNot(::isElseBranch).flatMap { cases(it.condition, subject) ?: return emptyList() }
+        return if (becomesSwitch(type, cases.map { it.arguments[1]!! })) cases else emptyList()
+    }
+
+    /**
+     * 대상 타입이 [type]이고 분기 값이 [operands]인 `when`을 백엔드가 switch로 만드는지.
+     *
+     * 값은 모두 상수여야 함. 값이 하나뿐이거나 String의 해시가 둘 이하면 if가 더 작아서 switch를 만들지 않음. 다만 Java가
+     * `@NotNull`이라고 한 String은 널에서 NPE가 나게 하려고 하나여도 만듦. `BASE + 1`처럼 아직 접히지 않은 상수는 값을
+     * 몰라 switch가 된다고 봄.
+     */
+    private fun becomesSwitch(type: IrType, operands: List<IrExpression>): Boolean {
+        if (!operands.all { it.isConstant() }) return false
+        val values = operands.map { (it as? IrConst ?: return true).value }.distinct()
+        if (!type.isString() && !type.isNullableString()) return values.size > 1
+        val hashes = values.filterNotNull().map { it.hashCode() }.distinct().size
+        return hashes > 2 || (hashes > 0 && type.hasAnnotation(JvmAnnotationNames.ENHANCED_NULLABILITY_ANNOTATION))
+    }
+
+    /**
+     * enum 대상 `when`에서 변이하지 않을 비교. 백엔드가 바꿔 쓰는 `x == 항목`·`x == null`과 바꿀지를 가르는 조건 일부임.
+     *
+     * 백엔드(EnumWhenLowering)는 분기 앞에서 `x.ordinal()`을 읽고 항목 비교를 그 값과의 비교로 바꿈. switch가 안 되는
+     * `when`도 그래서 널이 든 대상은 NPE를 냄. 항목 비교를 변이하면 이 읽기가 빠져 `else`로 감.
+     *
+     * 백엔드는 분기 조건을 하나씩 통째로만 봄. `==`가 아닌 호출이나 대상과 호출을 비교하는 `==`인 조건이 있으면 바꾸지
+     * 않음. 이런 조건을 변이하면 변이 빌드에서만 바꾸게 됨. 그래서 `x == f()`·`else if a < b ->`가 있으면 항목 비교까지
+     * 모두 변이함. `E.A if a < b ->`는 `&&`로 이은 조건이라 guard 안은 보지 않고 바꿈.
+     *
+     * 프로퍼티 읽기는 이 판단 전에 백엔드가 필드 읽기로 바꾸기도 함. `in 1..5`도 비교로 풀림. 그래서 프로퍼티와의 비교와
+     * 변이하지 않는 조건(`in`, `!ok`)은 그대로 두고 항목 비교도 뺌. 두 빌드가 같은 판단을 받음. 상수 식(`BASE > 5`)은
+     * 먼저 상수로 접혀 막지 않음. 변수와의 비교(`f ->`)처럼 판단에 들지 않아 변이함.
+     */
+    private fun enumComparisons(branches: List<IrBranch>, subject: IrVariable): List<IrCall> {
+        val kept = mutableListOf<IrCall>()
+        for (branch in branches) {
+            val condition = branch.condition as? IrCall ?: continue
+            // 백엔드가 이 `when`을 바꾸지 못하게 막는 호출. `==`면 대상의 상대 쪽, 아니면 조건 전체임.
+            val stopper =
+                if (condition.symbol == context.irBuiltIns.eqeqSymbol) condition.otherThan(subject) else condition
+            if (stopper !is IrCall || stopper.isConstant()) continue
+            if (isMutationPoint(condition) && !stopper.isPropertyRead()) return emptyList()
+            kept += condition
+        }
+        return kept + branches.flatMap { branch ->
+            cases(branch.condition.withoutGuard(), subject).orEmpty()
+                .filter { it.arguments[1] is IrGetEnumValue || it.arguments[1]!!.isNullConst() }
         }
     }
 
+    /** guard가 붙은 분기 조건 `E.A if ok`는 `when { E.A -> ok; else -> false }`라서 그 왼쪽 조건. 아니면 그대로. */
+    private fun IrExpression.withoutGuard() =
+        if (this is IrWhen && origin == IrStatementOrigin.ANDAND) branches[0].condition else this
+
+    /**
+     * 분기 조건 [condition]이 `x == 값`이거나 그것을 `||`로 이은 `1, 2 ->`이면 그 비교들. 다른 모양이면 null.
+     *
+     * `when (val y = x)`의 `else if y == 1 ->`도 모양이 같아 함께 들어감. 백엔드도 이것을 switch의 한 갈래로 씀.
+     */
+    private fun cases(condition: IrExpression, subject: IrVariable): List<IrCall>? = when {
+        // `a || b`는 `when { a -> true; else -> b }`임.
+        condition is IrWhen && condition.origin == IrStatementOrigin.OROR ->
+            condition.branches.flatMap { listOf(it.condition, it.result) }.filterNot { it.isTrueConst() }
+                .flatMap { cases(it, subject) ?: return null }
+        condition is IrCall && condition.origin == IrStatementOrigin.EQEQ && condition.arguments[0].reads(subject) ->
+            listOf(condition)
+        else -> null
+    }
+
+    /** 이 식이 [variable]을 그대로 읽는지. */
+    private fun IrExpression?.reads(variable: IrVariable) = (this as? IrGetValue)?.symbol == variable.symbol
+
+    /** 이 `==`의 한쪽이 [subject]를 그대로 읽으면 다른 쪽. 대상이 오른쪽에 있어도 됨. 아니면 null. */
+    private fun IrCall.otherThan(subject: IrVariable) = when {
+        arguments[0].reads(subject) -> arguments[1]
+        arguments[1].reads(subject) -> arguments[0]
+        else -> null
+    }
+
+    /** 프로퍼티의 getter를 부르는지. */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun IrCall.isPropertyRead() = symbol.owner.correspondingPropertySymbol != null
+
+    /**
+     * 백엔드가 상수로 접는 식인지. 리터럴과 `const val`은 이미 상수임. `BASE + 1`·`"a" + KS`처럼 상수에
+     * `@IntrinsicConstEvaluation`이 붙은 연산을 쓴 식은 변이가 끝난 뒤 백엔드가 접음.
+     */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun IrExpression.isConstant(): Boolean = when (this) {
+        is IrConst -> true
+        is IrStringConcatenation -> arguments.all { it.isConstant() }
+        is IrCall -> symbol.owner.hasAnnotation(INTRINSIC_CONST_EVALUATION) &&
+            arguments.all { it?.isConstant() == true }
+        else -> false
+    }
+
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
     override fun visitCall(expression: IrCall): IrExpression {
         // 안쪽 호출부터 바꿈. `f(a < b)`라면 `a < b`가 먼저 바뀌고, 그 결과가 `f` 호출의 인자가 됨.
         expression.transformChildrenVoid()
@@ -265,14 +458,17 @@ class MutationTransformer(
         return builder.irBlock(resultType = expression.type) {
             // 피연산자를 임시 변수에 한 번만 계산하고 비교만 갈래로 나눔. 갈래마다 피연산자를 복사하면 비교가 중첩될 때
             // 코드가 갈래 수의 거듭제곱으로 불어남.
-            val reads = expression.arguments.map { readOnce(it!!) }
+            val parameters = expression.symbol.owner.parameters
+            val reads = expression.arguments.mapIndexed { i, argument -> readOnce(argument!!, parameters[i].type) }
             reads.forEachIndexed { index, read -> expression.arguments[index] = read() }
             // 연산자 여럿이 같은 호출을 바꾸면 `if`가 겹겹이 쌓임. 바깥 `if`일수록 나중 연산자이고 순번이 큼.
             +targeting.fold<MutationOperator, IrExpression>(expression) { current, operator ->
                 val mutated = with(operator) { mutate(expression) { reads[it]() } }
-                // getLineNumber는 0부터 셈.
+                // getLineNumber·getColumnNumber는 0부터 셈. 줄·열은 연산자가 아니라 비교 식이 시작하는 자리임. 여러 줄에
+                // 걸친 호출 사슬 끝의 비교는 사슬의 첫 줄이 됨. 컴파일러가 바이트코드에 적는 줄 번호와 같음.
                 val line = file.fileEntry.getLineNumber(expression.startOffset) + 1
-                mutants += Mutant("$module#$nextIndex", operator.toString(), file.fileEntry.name, line)
+                val column = file.fileEntry.getColumnNumber(expression.startOffset) + 1
+                mutants += Mutant("$module#$nextIndex", operator.toString(), file.fileEntry.name, line, column)
                 irIfThenElse(
                     expression.type,
                     irCall(isMutantActive).apply {
@@ -291,10 +487,25 @@ class MutationTransformer(
         call.startOffset != UNDEFINED_OFFSET && call !in generatedComparisons &&
             operators.any { it.targets(call, context.irBuiltIns) }
 
-    /** [value]를 한 번만 계산해 두고, 그 값을 읽는 새 식을 만드는 함수를 돌려줌. 상수는 변수 없이 복사함. */
-    private fun IrStatementsBuilder<*>.readOnce(value: IrExpression): () -> IrExpression {
+    /**
+     * [value]를 한 번만 계산해 두고, 그 값을 읽는 새 식을 만드는 함수를 돌려줌. 상수는 변수 없이 복사함.
+     *
+     * 임시 변수는 [parameterType]이 `Int` 같은 기본 타입이면 그 타입으로 둠. 실수 `==`의 `Double?`처럼 널도 받는
+     * 기본 타입이면 값이 널일 수 없을 때만 `?`를 뗀 타입으로 둠. 그 밖에 `==`처럼 널도 받는 매개변수면 값의 타입을
+     * 그대로 씀.
+     *
+     * Java가 돌려준 `Integer`는 원래 코드에서 계산 직후 `int`로 풀림. 널이면 거기서 NPE가 나고 다음 피연산자는
+     * 돌지 않음. `@NotNull`이 붙은 `Integer`는 IR 타입이 `Int`여도 JVM에서는 박싱된 채임. 그래서 값의 타입으로는
+     * 가를 수 없음. 실수 `==`는 백엔드가 널일 수 없는 피연산자만 이렇게 풀어서 `@NotNull`이 붙은 `Double`도 같음.
+     */
+    private fun IrStatementsBuilder<*>.readOnce(value: IrExpression, parameterType: IrType): () -> IrExpression {
         if (value is IrConst) return { value.deepCopyWithSymbols() }
-        val temporary = irTemporary(value)
+        val type = when {
+            parameterType.isPrimitiveType() -> parameterType
+            parameterType.isNullablePrimitiveType() && !value.type.isNullable() -> parameterType.makeNotNull()
+            else -> value.type
+        }
+        val temporary = irTemporary(value.implicitCastIfNeededTo(type), irType = type)
         return { irGet(temporary) }
     }
 }
