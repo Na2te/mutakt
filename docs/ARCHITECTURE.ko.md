@@ -78,7 +78,7 @@ Gradle 데몬 → 러너 JVM(Main.kt) → 테스트 JVM(TestRunMain.kt, 실행�
 | `-Pmutakt=true`일 때만 변이 | 평소 빌드와 배포 산출물에 변이체가 섞이지 않게 함. 변이 빌드의 Maven·Ivy 배포는 거부함(구성 캐시 포함). 테스트가 읽는 루트 빌드 디렉터리 안 파일 저장소만 받음. jar 등 다른 산출물에는 변이체가 들어 있음 |
 | `report.tsv`는 다 판정한 뒤에만 옮김, 요약은 별도 태스크 | 도중에 멈춘 실행이 일부만 담은 결과를 완성된 것처럼 남기지 않음. 요약을 나눠서 UP-TO-DATE여도 점수가 보이고, 실패하면 지난 점수가 보이지 않음 |
 | runtime은 의존성 없는 Java 8 라이브러리 | 사용자 모듈 클래스패스에 들어감. Kotlin으로 쓰면 kotlin-stdlib이 따라 들어가 고정한 버전을 올리고, Java 17용이면 Java 8·11 대상 모듈이 받지 못함 |
-| runner는 Java 11, 컴파일러 플러그인에 의존하지 않음 | 러너는 사용자 테스트 JVM과 같은 JDK에서 돌고, 그 jar와 의존성은 테스트 JVM 클래스패스에도 붙음. 컴파일러 플러그인은 Java 17용이고, 테스트 JVM에 올라가면 사용자 테스트의 ServiceLoader가 그 등록 파일을 찾음. 그래서 목록 파일을 직접 읽음. 겹치는 의존성은 테스트 쪽 버전으로 맞춰서, kotlin-stdlib을 1.8보다 낮게 고정한 프로젝트에서는 러너가 돌지 못함 |
+| runner는 Java 11, 컴파일러 플러그인에 의존하지 않음 | 러너는 사용자 테스트 JVM과 같은 JDK에서 자기 의존성으로 돌고, 그 jar와 의존성은 테스트 JVM 클래스패스에도 붙음. 테스트 JVM에서는 실제 test 태스크의 클래스패스가 먼저라 사용자가 고른 라이브러리 버전을 씀. Launcher도 그 클래스패스의 버전으로 고름. 기본 testRuntimeClasspath에 맞추면 다른 소스 세트의 JUnit 버전을 덮어씀. 컴파일러 플러그인은 Java 17용이고, 테스트 JVM에 올라가면 사용자 테스트의 ServiceLoader가 그 등록 파일을 찾음. 그래서 목록 파일을 직접 읽음 |
 | gradle-plugin은 Kotlin Gradle 플러그인 API에만 compileOnly로 의존 | 루트에 serialization만 둔 빌드 등에서는 mutakt에 API만 보임. 본체에만 있는 증분 컴파일 설정은 리플렉션으로 부르고, 세터가 없으면 예외로 멈춤. API를 배포 의존성에 넣으면 그 BOM이 사용자의 Kotlin 플러그인 버전을 말없이 올림 |
 | gradle-plugin은 Kotlin 언어·API 2.0으로 내고 kotlin-stdlib을 배포 의존성에서 뺌 | build-logic(kotlin-dsl)은 Gradle에 든 Kotlin(8.3은 1.9)으로 이 플러그인을 읽고, 그 표준 라이브러리로 돌림. 그래서 지원하는 가장 낮은 Gradle 8.3에서도 컨벤션 플러그인으로 쓸 수 있음 |
 

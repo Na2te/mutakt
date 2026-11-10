@@ -364,7 +364,6 @@ the run without mutants.
 | Some `test` settings are not applied, such as `forkEvery` and `doFirst` ([list](#how-mutate-runs-your-tests)) | Set what the tests need at configuration time |
 | Configuration cache reused: a variable that `test` set to the shell's own value when the entry was stored follows the shell later, and one it removed reaches the tests if the shell gained it since | Use `--no-configuration-cache` when that matters |
 | power-assert diagrams of `main` code are wrong in mutated builds ([why](#mutation-operators)) | Apply power-assert to test code only, or keep message checks out of mutated builds |
-| A kotlin-stdlib pinned below 1.8 crashes the runner: `NoClassDefFoundError: kotlin/enums/EnumEntriesKt` | Pin 1.8.10 or newer |
 | A process that detaches from the test JVM (`cmd /c start`, `nohup … &`, `setsid`) inherits `MUTAKT_MUTANT`, and mutakt cannot stop it if the mutant makes it hang | Start it with `-Dmutakt.mutant=`, or stop it in the test |
 | A rebuild during a run that deletes classes and writes the same bytes back goes unnoticed, so a mutant killed by the gap stays `KILLED` | Do not build the project while `mutate` runs |
 | Only Maven and Ivy publishing of mutated builds is refused, not their jars and distributions | [Do not ship them](#mutated-builds-are-not-for-release) |
