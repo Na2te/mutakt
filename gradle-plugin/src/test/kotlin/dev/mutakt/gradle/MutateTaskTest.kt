@@ -311,7 +311,8 @@ class MutateTaskTest {
 
         val failure = "expected: <가나다> but was: <라마바 é 😀>"
         val log = File(project, "build/tmp/mutate/baseline.log")
-        assertTrue("한글 이름" in output && failure in output && log.canonicalPath in output, output)
+        // Gradle의 출력에는 Gradle의 인코딩에 있는 글자만 보임. 로그에는 모두 남음.
+        assertTrue(shownByGradle("한글 이름") in output && shownByGradle(failure) in output && log.canonicalPath in output, output)
         assertTrue(failure in log.readText(), log.readText())
     }
 
@@ -396,6 +397,34 @@ class MutateTaskTest {
         assertTrue(positions.first() >= 0 && positions == positions.sorted(), output)
         // 진행 줄도 요약처럼 `-q`에서는 보이지 않음.
         assertFalse("mutakt: judged" in quiet, quiet)
+    }
+
+    @Test
+    fun `a single mutant is counted in the singular`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // `==` 하나는 변이체를 하나만 만듦.
+        sample.source("src/main/kotlin/Zero.kt", "fun isZero(x: Int) = x == 0")
+        val notJudged = sample.gradle("mutate", "-Pmutakt=true").build().output
+        sample.source(
+            "src/test/kotlin/ZeroTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class ZeroTest {
+                @Test fun zero() = assertTrue(isZero(0))
+            }
+            """,
+        )
+        val judged = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        assertTrue("mutakt: no test classes found, so 1 mutant is not judged" in notJudged.lines(), notJudged)
+        val lines = listOf(
+            "mutakt: judging 1 mutant; the tests run once without mutants, then once per mutant",
+            "mutakt: judged 1 of 1 mutant",
+            "mutakt: 1 mutant, 0 survived, score 100%",
+        )
+        assertTrue(judged.lines().containsAll(lines), judged)
     }
 
     @Test
