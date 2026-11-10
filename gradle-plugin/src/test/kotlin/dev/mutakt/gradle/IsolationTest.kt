@@ -1,9 +1,13 @@
 package dev.mutakt.gradle
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assumptions.abort
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.nio.charset.Charset
 
 /** 테스트를 실행마다 새 JVM에서 돌려, JVM에 남는 상태나 라이브러리 구성이 판정을 흐리지 않는지 봄. */
 class IsolationTest {
@@ -21,6 +25,35 @@ class IsolationTest {
             class SubjectTest {
                 @Test fun members() = assertTrue(Subject::class.members.any { it.name == "isAdult" })
                 @Test fun adult() = assertTrue(Subject().isAdult(30))
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+    }
+
+    @Test
+    fun `tests do not see the compiler plugin`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        // 컴파일러 플러그인을 만드는 프로젝트는 등록된 플러그인을 ServiceLoader로 확인함. 테스트 JVM에 mutakt
+        // 컴파일러 플러그인이 있으면 그 테스트가 기준 실행부터 실패함. 컴파일러 API를 받지 않으려고 등록 파일만 찾음.
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertNull
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun noCompilerPlugin() {
+                    val services = "META-INF/services/org.jetbrains.kotlin.compiler.plugin."
+                    assertNull(javaClass.classLoader.getResource(services + "CompilerPluginRegistrar"))
+                    assertNull(javaClass.classLoader.getResource(services + "CommandLineProcessor"))
+                }
+                @Test fun adult() = assertTrue(isAdult(30))
             }
             """,
         )
@@ -59,9 +92,9 @@ class IsolationTest {
     }
 
     @Test
-    fun `a project path with Korean letters and spaces works`(@TempDir dir: File) {
+    fun `a project path with non-ASCII letters and spaces works`(@TempDir dir: File) {
         // 테스트 JVM의 클래스패스를 인자 파일로 넘기는데, java가 그 파일을 플랫폼 기본 인코딩으로 읽음.
-        val project = File(dir, "한글 경로").apply { mkdirs() }
+        val project = File(dir, nonAsciiName()).apply { mkdirs() }
         val sample = SampleProject(project)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
@@ -79,6 +112,44 @@ class IsolationTest {
         sample.gradle("mutate", "-Pmutakt=true").build()
 
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(project))
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a temp folder path the code page cannot write works as it does under the test task`(@TempDir dir: File) {
+        // Windows의 JVM은 java.io.tmpdir을 환경 변수 TMP·TEMP로 정하고, 러너도 test 태스크의 환경 변수로 뜸.
+        // é는 한국어 Windows(MS949)에, 한은 영어 Windows(windows-1252)에 없음.
+        val encoding = Charset.forName(System.getProperty("native.encoding"))
+        val letter = listOf("é", "한").firstOrNull { !encoding.newEncoder().canEncode(it) }
+            ?: abort("$encoding can write all the candidate letters")
+        File(dir, "tmp-$letter").mkdirs()
+        val sample = SampleProject(dir)
+        // `test`로도 돌려 같은 환경에서 통과함을 보임. Gradle 9의 `test`는 Launcher를 선언해야 돎.
+        File(dir, "build.gradle.kts").appendText(
+            "\ndependencies { testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\") }\n" +
+                "tasks.test { listOf(\"TMP\", \"TEMP\").forEach { environment(it, file(\"tmp-$letter\").path) } }\n",
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        // 임시 파일을 만들지 않아도 JUnit 6의 Launcher가 Flight Recorder 이벤트를 등록하며 임시 디렉터리를 읽음.
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.io.File
+
+            class AgeTest {
+                @Test fun adult() {
+                    File.createTempFile("age", null).delete()
+                    assertTrue(isAdult(30))
+                }
+            }
+            """,
+        )
+
+        sample.gradle("test", "mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
     }
 
     @Test

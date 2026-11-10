@@ -26,8 +26,17 @@ val compileRoot: Path = Path.of("build/tmp/compile").toAbsolutePath()
  * @param catalog 주면 이 파일에 변이체 목록을 씀.
  * @param module 주면 변이체 번호 앞에 이 모듈 경로를 붙임.
  * @param exclude 이 디렉터리들 아래의 소스는 변이하지 않게 함.
+ * @param output 주면 컴파일러가 낸 경고 등의 출력을 덧붙임.
+ * @param arguments 컴파일러에 덧붙일 인자. 예: `-Werror`
  */
-fun compile(source: String, catalog: File? = null, module: String? = null, exclude: List<File> = emptyList()): ClassLoader {
+fun compile(
+    source: String,
+    catalog: File? = null,
+    module: String? = null,
+    exclude: List<File> = emptyList(),
+    output: StringBuilder? = null,
+    arguments: List<String> = emptyList(),
+): ClassLoader {
     val root = Files.createDirectories(compileRoot)
     val work = Files.createTempDirectory(root, "source").toFile()
     val src = File(work, "Source.kt").apply { writeText(source) }
@@ -48,8 +57,10 @@ fun compile(source: String, catalog: File? = null, module: String? = null, exclu
         *catalog?.let { pluginOption("catalog", it.path) }.orEmpty(),
         *module?.let { pluginOption("module", it) }.orEmpty(),
         *exclude.flatMap { pluginOption("exclude", it.path).asList() }.toTypedArray(),
+        *arguments.toTypedArray(),
     )
     check(exit == ExitCode.OK) { "Compilation failed:\n$log" }
+    output?.append(log.toString())
     return URLClassLoader(arrayOf(out.toURI().toURL()), Thread.currentThread().contextClassLoader)
 }
 

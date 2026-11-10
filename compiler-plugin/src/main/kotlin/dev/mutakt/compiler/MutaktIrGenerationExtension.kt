@@ -2,6 +2,7 @@ package dev.mutakt.compiler
 
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
+import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.visitors.transformChildrenVoid
 import java.io.File
@@ -15,15 +16,17 @@ import java.io.File
  * @param catalog 변이체 목록을 쓸 파일. `null`이면 쓰지 않음.
  * @param module 변이체 번호 앞에 붙는 모듈 경로.
  * @param excludedRoots 이 디렉터리들 아래의 소스 파일은 변이하지 않음.
+ * @param messages 컴파일러 출력. 너무 커서 변이하지 않은 코드를 여기에 경고로 알림.
  */
 class MutaktIrGenerationExtension(
     private val catalog: File?,
     private val module: String = "",
     private val excludedRoots: List<File> = emptyList(),
+    private val messages: MessageCollector,
 ) : IrGenerationExtension {
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
         val operators = listOf(NegateComparison, ConditionalBoundary, NegateEquality)
-        val transformer = MutationTransformer(pluginContext, operators, module, excludedRoots)
+        val transformer = MutationTransformer(pluginContext, operators, module, excludedRoots, messages)
         moduleFragment.transformChildrenVoid(transformer)
         catalog?.let { MutantCatalog.write(it, transformer.mutants) }
     }
