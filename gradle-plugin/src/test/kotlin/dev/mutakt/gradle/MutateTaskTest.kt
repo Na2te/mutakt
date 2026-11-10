@@ -1,5 +1,6 @@
 package dev.mutakt.gradle
 
+import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -231,6 +232,42 @@ class MutateTaskTest {
     }
 
     @Test
+    fun `a run that stops part way leaves no report that looks complete`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        // 테스트 JVM의 부모는 러너 JVM임. 두 번째 변이체(:#1)를 돌릴 때 러너를 끝내 도중에 멈춘 실행을 흉내 냄.
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() {
+                    if (System.getProperty("mutakt.mutant") == ":#1") {
+                        ProcessHandle.current().parent().ifPresent { it.destroyForcibly() }
+                        Thread.sleep(10_000)
+                    }
+                    assertTrue(isAdult(30))
+                }
+            }
+            """,
+        )
+        // 러너를 강제로 끝내면 그 실행의 임시 디렉터리가 남음. 러너는 그 디렉터리를 `test` 태스크의 `java.io.tmpdir`
+        // 아래에 만들어서, 시스템 임시 디렉터리에 쌓이지 않게 그 값을 프로젝트 안으로 정함.
+        File(dir, "build.gradle.kts").appendText(
+            "\ntasks.test { systemProperty(\"java.io.tmpdir\", file(\"build/test-tmp\").path) }\n",
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+
+        assertTrue("mutakt runner failed" in output, output)
+        assertFalse(File(dir, "build/mutakt/report.tsv").exists())
+        // 그때까지 내린 판정은 작업 파일에 남아 원인을 찾을 때 볼 수 있음.
+        assertEquals(1, File(dir, "build/tmp/mutate/report.tsv").readLines().size)
+    }
+
+    @Test
     fun `a module without main sources finishes normally`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source(
@@ -253,9 +290,9 @@ class MutateTaskTest {
     @ParameterizedTest
     @ValueSource(strings = ["5.14.4", "6.1.3"])
     fun `tests failing without mutants show which test failed and why`(junit: String, @TempDir dir: File) {
-        // 경로·이름·메시지에 한글을, 메시지에는 MS949(한국어 Windows의 플랫폼 인코딩)에 없는 글자도 넣음.
-        // 플랫폼 인코딩을 거치면 깨지거나 `?`가 됨.
-        val project = File(dir, "한글 경로").apply { mkdirs() }
+        // 이름·메시지에 한글을, 메시지에는 MS949(한국어 Windows의 플랫폼 인코딩)에 없는 글자도 넣음.
+        // 플랫폼 인코딩을 거치면 깨지거나 `?`가 됨. 경로는 러너의 명령줄을 거쳐서 플랫폼 인코딩에 있는 글자로 고름.
+        val project = File(dir, nonAsciiName()).apply { mkdirs() }
         val sample = SampleProject(project, junit)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
@@ -274,7 +311,8 @@ class MutateTaskTest {
 
         val failure = "expected: <가나다> but was: <라마바 é 😀>"
         val log = File(project, "build/tmp/mutate/baseline.log")
-        assertTrue("한글 이름" in output && failure in output && log.canonicalPath in output, output)
+        // Gradle의 출력에는 Gradle의 인코딩에 있는 글자만 보임. 로그에는 모두 남음.
+        assertTrue(shownByGradle("한글 이름") in output && shownByGradle(failure) in output && log.canonicalPath in output, output)
         assertTrue(failure in log.readText(), log.readText())
     }
 
@@ -362,6 +400,34 @@ class MutateTaskTest {
     }
 
     @Test
+    fun `a single mutant is counted in the singular`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // `==` 하나는 변이체를 하나만 만듦.
+        sample.source("src/main/kotlin/Zero.kt", "fun isZero(x: Int) = x == 0")
+        val notJudged = sample.gradle("mutate", "-Pmutakt=true").build().output
+        sample.source(
+            "src/test/kotlin/ZeroTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class ZeroTest {
+                @Test fun zero() = assertTrue(isZero(0))
+            }
+            """,
+        )
+        val judged = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        assertTrue("mutakt: no test classes found, so 1 mutant is not judged" in notJudged.lines(), notJudged)
+        val lines = listOf(
+            "mutakt: judging 1 mutant; the tests run once without mutants, then once per mutant",
+            "mutakt: judged 1 of 1 mutant",
+            "mutakt: 1 mutant, 0 survived, score 100%",
+        )
+        assertTrue(judged.lines().containsAll(lines), judged)
+    }
+
+    @Test
     fun `the summary shows which mutants timed out`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
@@ -385,6 +451,81 @@ class MutateTaskTest {
 
         assertTrue("mutakt: 2 mutants, 0 survived, 1 timed out (counted as killed), score 100%" in output, output)
         assertTrue("  timed out  src/main/kotlin/Age.kt:1:25  ConditionalBoundary" in output, output)
+    }
+
+    @Test
+    fun `the score is printed again when nothing changed, but not after a failed run`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        val same = sample.gradle("mutate", "-Pmutakt=true").build()
+        val failed = sample.gradle("mutate").buildAndFail().output
+
+        // 변이체를 다시 돌리지 않고 지난 결과에서 점수를 읽음.
+        assertEquals(TaskOutcome.UP_TO_DATE, same.task(":mutate")?.outcome, same.output)
+        assertTrue("mutakt: 2 mutants, 1 survived, score 50%" in same.output, same.output)
+        assertTrue("survived  src/main/kotlin/Age.kt:1:25  ConditionalBoundary" in same.output, same.output)
+        // 지난 결과 파일은 남아 있지만 그 점수를 실패한 이번 실행의 결과처럼 찍지 않음.
+        assertFalse("score 50%" in failed, failed)
+    }
+
+    @Test
+    fun `a skipped mutate does not print the score of an earlier run`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+        sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+        // 저장한 구성을 다시 쓰는 빌드도 UP-TO-DATE인 `mutate`의 점수는 다시 찍음.
+        val same = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build().output
+        assertTrue("Reusing configuration cache" in same && "score 50%" in same, same)
+
+        // 건너뛰는 동안 경계값을 확인하는 테스트가 생김. 남은 결과 파일의 50%는 지금 코드의 점수가 아님.
+        sample.source(
+            "src/test/kotlin/AgeEdgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeEdgeTest {
+                @Test fun edge() = assertTrue(isAdult(18))
+            }
+            """,
+        )
+        val buildFile = File(dir, "build.gradle.kts")
+        val script = buildFile.readText()
+        for (skip in listOf("enabled = false", "onlyIf { false }")) {
+            buildFile.writeText("$script\ntasks.named(\"mutate\") { $skip }\n")
+            val skipped = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+            assertEquals(TaskOutcome.SKIPPED, skipped.task(":mutate")?.outcome, skipped.output)
+            assertFalse("score" in skipped.output, skipped.output)
+        }
+
+        // 다시 켜면 지금 코드로 판정한 점수를 찍음. `--rerun-tasks`는 UP-TO-DATE인지 묻지 않고 태스크를 돌림.
+        buildFile.writeText(script)
+        val rerun = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache", "--rerun-tasks").build().output
+        assertTrue("score 100%" in rerun, rerun)
     }
 
     @Test
