@@ -1,7 +1,6 @@
 package dev.mutakt.compiler
 
-import dev.mutakt.runtime.NO_MUTANT
-import dev.mutakt.runtime.activeMutant
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
@@ -46,6 +45,80 @@ class OperandEvaluationTest {
         assertEquals("LRfalse", loader.call("compare"))
         activeMutant = "#2"
         assertEquals(false, loader.call("sameVariable"))
+    }
+
+    @Test
+    fun `a null Java Integer throws before the right operand runs`() {
+        // 설정하지 않은 시스템 프로퍼티라 `Integer.getInteger`가 null을 돌려줌.
+        val loader = compile(
+            """
+            val log = StringBuilder()
+            fun right(): Int { log.append("R"); return 1 }
+            fun compare(): String {
+                val result = try {
+                    Integer.getInteger("mutakt.unset") < right()
+                } catch (e: NullPointerException) {
+                    "NPE"
+                }
+                return log.toString() + result
+            }
+            fun equal() = Integer.getInteger("mutakt.unset") == right()
+            """,
+        )
+
+        // 평소 빌드처럼 왼쪽 값을 `int`로 풀 때 NPE가 남. 오른쪽은 돌지 않음.
+        assertEquals("NPE", loader.call("compare"))
+        // `==`는 널도 받는 비교라 NPE 없이 false임. 고치기 전에도 통과하는 검사로, `==`의 피연산자는 풀지 않게 지킴.
+        assertEquals(false, loader.call("equal"))
+    }
+
+    @Test
+    fun `a null from a Java @NotNull Double or Float throws before the right operand of == runs`() {
+        val loader = compile(
+            """
+            import dev.mutakt.compiler.JavaNumbers
+            val log = StringBuilder()
+            fun rightDouble(): Double { log.append("R"); return 1.0 }
+            fun rightFloat(): Float { log.append("R"); return 1f }
+            fun observe(compare: () -> Boolean): String {
+                log.clear()
+                val result = try { compare() } catch (e: NullPointerException) { "NPE" }
+                return log.toString() + result
+            }
+            fun doubleEqual() = observe { JavaNumbers.lyingNotNullDouble() == rightDouble() }
+            fun floatNotEqual() = observe { JavaNumbers.lyingNotNullFloat() != rightFloat() }
+            fun nullableEqual(x: Double?) = observe { x == rightDouble() }
+            """,
+        )
+
+        // 실수 `==`도 평소 빌드는 왼쪽 값을 계산 직후 `double`·`float`로 풀어 거기서 NPE가 남. 오른쪽은 돌지 않음.
+        assertEquals("NPE", loader.call("doubleEqual"))
+        assertEquals("NPE", loader.call("floatNotEqual"))
+        // 널일 수 있는 값은 평소 빌드도 풀지 않아 NPE 없이 false임. 고치기 전에도 통과하는 검사로, 풀지 않게 지킴.
+        assertEquals("Rfalse", loader.call("nullableEqual", null))
+    }
+
+    @Test
+    fun `a null Java @NotNull Double or Float subject of when throws before a branch value runs`() {
+        val loader = compile(
+            """
+            import dev.mutakt.compiler.JavaNumbers
+            val log = StringBuilder()
+            fun branchDouble(): Double { log.append("B"); return 1.0 }
+            fun branchFloat(): Float { log.append("B"); return 1f }
+            fun observe(classify: () -> String): String {
+                log.clear()
+                val result = try { classify() } catch (e: NullPointerException) { "NPE" }
+                return log.toString() + result
+            }
+            fun doubleSubject() = observe { when (JavaNumbers.lyingNotNullDouble()) { branchDouble() -> "on"; else -> "off" } }
+            fun floatSubject() = observe { when (JavaNumbers.lyingNotNullFloat()) { branchFloat() -> "on"; else -> "off" } }
+            """,
+        )
+
+        // 평소 빌드는 대상을 `double`·`float`로 풀 때 NPE가 남. 분기 값은 계산하지 않음.
+        assertEquals("NPE", loader.call("doubleSubject"))
+        assertEquals("NPE", loader.call("floatSubject"))
     }
 
     @Test
