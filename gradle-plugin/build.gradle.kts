@@ -2,6 +2,7 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
 
 plugins {
     `java-gradle-plugin`
+    `maven-publish`
     alias(libs.plugins.kotlin.jvm)
 }
 
@@ -41,6 +42,14 @@ gradlePlugin {
     }
 }
 
+// java-gradle-plugin은 maven-publish가 있어야 플러그인 jar와 marker의 publication을 만듦. 없으면 publish는 성공해도
+// 플러그인이 빠짐. marker는 Gradle이 `id(...) version ...`으로 적은 플러그인을 찾을 때 받는 POM임. jar의 좌표가 들어 있음.
+publishing {
+    // java-gradle-plugin이 이 이름의 publication에 jar를 넣음. 다른 세 모듈처럼 접두어를 붙임.
+    publications.create<MavenPublication>("pluginMaven") { artifactId = "mutakt-gradle-plugin" }
+    repositories.maven(rootProject.layout.buildDirectory.dir("repo")) { name = "local" }
+}
+
 // TestKit은 테스트 대상 플러그인을 따로 클래스로더에 올림. Kotlin Gradle 플러그인도 같은 클래스로더에 넣어야
 // 샘플 프로젝트의 Kotlin 플러그인과 이 플러그인이 같은 API 클래스를 봄. 아니면 클래스가 서로 달라 적용이 실패함.
 val testKotlinPlugin = configurations.create("testKotlinPlugin")
@@ -63,8 +72,10 @@ tasks.processResources {
     filesMatching("mutakt.properties") { expand(coordinates) }
 }
 
-// 툴체인 호환 테스트에 쓸 JDK 17. 이 PC에 없으면 넘기지 않고, 그 테스트는 건너뜀.
-val jdk17 = javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) }
+// 툴체인 호환 테스트에 쓸 JDK 17·11. 이 PC에 없는 JDK는 넘기지 않고, 그 JDK의 테스트는 건너뜀.
+val testJdks = listOf(17, 11).associateWith { version ->
+    javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(version)) }
+}
 
 tasks.test {
     useJUnitPlatform()
@@ -74,10 +85,14 @@ tasks.test {
         dependsOn("$it:publishAllPublicationsToLocalRepository")
         inputs.files(project(it).tasks.named("jar")).withNormalizer(ClasspathNormalizer::class.java)
     }
+    // PublishedPluginTest는 이 플러그인도 그 저장소에서 ID와 버전으로 받음.
+    dependsOn("publishAllPublicationsToLocalRepository")
     systemProperty("mutakt.repo", rootProject.layout.buildDirectory.dir("repo").get().asFile.path)
     jvmArgumentProviders.add(
         CommandLineArgumentProvider {
-            runCatching { listOf("-Dmutakt.jdk17=${jdk17.get().metadata.installationPath.asFile.path}") }.getOrDefault(emptyList())
+            testJdks.mapNotNull { (version, jdk) ->
+                runCatching { "-Dmutakt.jdk$version=${jdk.get().metadata.installationPath.asFile.path}" }.getOrNull()
+            }
         },
     )
     // GradleCompatibilityTest의 build-logic이 받는 mutakt. 배포한 플러그인을 받을 때와 같은 클래스와 런타임 의존성임.
