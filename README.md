@@ -92,7 +92,8 @@ mutakt: report at file:/home/me/app/build/mutakt/report.tsv
 `>=` into `>`, and no test checks `isAdult(18)`. A run takes about (mutants + 1) × (time of the test suite +
 about 1 s to start a JVM).
 
-Mutants are compiled in only with `-Pmutakt=true`, so regular builds are unaffected.
+Only builds with `-Pmutakt=true` compile mutants in. In them every task uses the mutated classes, `jar` included,
+so [do not ship](#mutated-builds-are-not-for-release) their output.
 
 ### Multi-module builds
 
@@ -104,6 +105,9 @@ plugins {  // root build.gradle.kts; modules then apply kotlin("jvm") and id("io
     id("io.github.na2te.mutakt") version "0.1.0-SNAPSHOT" apply false
 }
 ```
+
+To apply mutakt from a convention plugin in `build-logic` or `buildSrc`, give that build `mavenLocal()` and
+`implementation("io.github.na2te:mutakt-gradle-plugin:0.1.0-SNAPSHOT")`.
 
 `./gradlew mutate -Pmutakt=true` at the root runs the `mutate` task of every module, one module at a time.
 
@@ -144,8 +148,13 @@ four hex digits (`:café` → `:caf%00E9`).
 
 - A run deletes the report before judging and writes it after the last verdict. A run that fails or is
   cancelled leaves none; the verdicts it reached are in `build/tmp/mutate/report.tsv`.
-- When nothing changed, `mutate` is `UP-TO-DATE` and `mutateSummary` prints the last summary again.
+- When nothing changed, `mutate` is `UP-TO-DATE` and `mutateSummary` prints the last summary again, or why the
+  mutants were not judged. If `mutate` is skipped (`enabled = false`, `onlyIf`), `mutateSummary` prints nothing.
   `./gradlew mutate --rerun -Pmutakt=true` judges everything again.
+- A changed environment variable that the tests see, also one from your shell, makes `mutate` judge everything again.
+  Variables that shells and terminals set per folder, session or command do not count: `PWD`, `OLDPWD`, `SHLVL`, `_`,
+  `WT_SESSION`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `TMUX_PANE` and names starting with `=` (cmd.exe's `=C:`,
+  `=ExitCode`). Other variables count, so switching between an IDE and a terminal can judge everything again.
 - To see which test kills a mutant, run `test` with that mutant on:
   `MUTAKT_MUTANT=':app#3' ./gradlew :app:test --rerun -Pmutakt=true`
 
@@ -157,44 +166,87 @@ from one run into the next, but files and databases on disk do. That JVM uses th
 | Setting | Example |
 |---|---|
 | JDK | `kotlin { jvmToolchain(17) }` |
-| JVM arguments, heap size, assertions | `jvmArgs(...)`, `maxHeapSize`, `enableAssertions` |
+| JVM arguments, heap size, assertions | `jvmArgs(...)`, also `jvmArgs("@jvm.args")`; `maxHeapSize` (512 MB if unset, as under `test`, or the JVM's default if `forkEvery` or `maxParallelForks` splits the classes); `enableAssertions` |
 | System properties | `systemProperty("mode", "x")` |
-| Environment variables | `environment("MODE", "x")` |
+| Environment variables | `environment("MODE", "x")`, applied to the current build's environment, also when the configuration cache is reused |
 | Working directory | `workingDir = file("work")` |
 | Tags and engines | `useJUnitPlatform { excludeTags("slow") }` |
-| Test class patterns | `exclude("**/*IT*")` |
+| Test class patterns and order | `exclude("**/*IT*")`; classes run in the order `test` uses |
 | Classpath and test classes | `classpath += files("extra")`, `testClassesDirs = ...` |
 | Tasks it depends on | `dependsOn(prepareTestData)` |
+| Timeout | `timeout = Duration.ofMinutes(10)`, for the run without mutants only ([time limits](#time-limits)) |
+| Enabled | `enabled = false` makes `mutate` skip the module with a warning |
 
-`filter { includeTestsMatching(...) }` is not applied. mutakt prints a warning, and the tests the
-filter leaves out run too.
+Not followed:
 
-`finalizedBy`, `doFirst` and `doLast` of `test` are not followed either. If your tests need them, for example
-to stop a test server, add them to `mutate` as well: `tasks.named("mutate") { finalizedBy(stopServer) }`.
+| Setting | Effect, and what to do |
+|---|---|
+| `filter { includeTestsMatching(...) }` | The tests it leaves out run too, so the run without mutants gets no time limit. mutakt warns |
+| `forkEvery`, `maxParallelForks` | All test classes of a run share one JVM and its heap ([more heap](#troubleshooting)). mutakt warns about `forkEvery` |
+| `doFirst`, `doLast` | Never run for `mutate`, so settings made inside `doFirst { }` do not reach the tests. Set them at configuration time |
+| `finalizedBy` | Add it to `mutate` too, for example to stop a test server: `tasks.named("mutate") { finalizedBy(stopServer) }` |
+| `onlyIf { }` | Cannot be read. To skip the module, also disable `mutate`: `tasks.named("mutate") { enabled = false }` |
+| JUnit 4 categories, TestNG groups | Not applied, and no warning |
+| JaCoCo agent (`jacoco` plugin) | Left out, so `build/jacoco/test.exec` keeps what `test` wrote. Other `-javaagent`s, such as Mockito's, still apply |
+
+If the run without mutants fails, `mutate` stops, shows the end of `build/tmp/mutate/baseline.log` and points at
+`forkEvery`, `maxParallelForks`, `doFirst` and `doLast`. Lines over 8 KiB are cut there (`... (line cut)`), not in the log.
+
+mutakt adds to every test JVM (its `-D` values come after yours and win):
+
+- the mutant, as `-Dmutakt.mutant=<id>` and as the environment variable `MUTAKT_MUTANT`, empty without a mutant
+- `-Dmutakt.worker` and `-Dorg.gradle.test.worker`, 1 unless runs are [parallel](#parallel-runs-opt-in)
+- a new, empty `java.io.tmpdir`, deleted after the run: a folder with a 4-character name in the one your `test` task
+  sets (or the system temp directory), so paths there are 5 characters longer than under `test` (mind Unix socket paths,
+  at most about 100). If that parent has characters outside the Windows code page, the folder goes in `build/tmp/mutate`
+- UTF-8 standard output and error. Standard input is closed, as under `test`
+- `-XX:-DontCompileHugeMethods` before your JVM arguments, so mutated methods over 8000 bytes still get JIT-compiled.
+  `-Pmutakt=true` adds it to the `Test` tasks of every module that applies mutakt, so `test` gets it too.
+  `jvmArgs = listOf(...)` removes it; add arguments with `jvmArgs(...)` instead
+
+The test JVMs load classes straight from the build directories. If those class files, or jars inside the build's
+root directory, change during the run, `mutate` stops with `mutakt: classes the tests load changed during the run`.
+Do not build the project meanwhile. A test that starts a nested build of the project (such as `@QuarkusTest`) stops
+it the same way.
 
 ### Time limits
 
 | Run | Limit |
 |---|---|
-| Without mutants, first | The `timeout` of your `test` task; none if unset |
-| Mutant | L = 3 × the first run's time × `maxParallelForks` + 5 s |
+| Without mutants, first | Your `test` task's `timeout` × its `maxParallelForks`; none if unset or if it has a `filter` |
+| Mutant | L = 3 × the first run's time × `mutakt { maxParallelForks }` + 5 s |
 | Mutant again, after a timeout | 2 × L. Timing out again makes it `TIMED_OUT` |
 | Without mutants, after a run that timed out or ended without results | 2 × the limit of that run |
 
 A run over its limit is killed, so its `@AfterEach` methods, `finally` blocks and shutdown hooks do not run. The
-extra run without mutants checks that nothing it left behind breaks the tests. If they fail, `mutate` stops with
-`mutakt: tests no longer pass without any mutant after the test JVM of mutant :#3 was killed ...`. Let fixtures
-tolerate leftovers (delete before create, `DROP TABLE IF EXISTS`), or keep their files under `@TempDir` or
-`java.io.tmpdir`.
+extra run without mutants checks that nothing it left behind breaks the tests. If they fail twice in a row, `mutate`
+stops with `mutakt: tests no longer pass without any mutant after the test JVM of mutant :#3 was killed ...`. If
+they fail only once, `mutate` warns that a test may be flaky and goes on. Let fixtures tolerate leftovers (delete
+before create, `DROP TABLE IF EXISTS`), or keep their files under `@TempDir` or `java.io.tmpdir`.
 
 The retry absorbs short CPU stalls, for example from an antivirus. If the machine stays too busy, the extra run
 times out and `mutate` stops with `... The machine may be too busy, or state it left behind, such as a lock file,
 makes a test hang.` Run it again when the machine is quiet. A mutant that never ends costs about 3 × L plus two
 runs without mutants.
 
-If the first run exceeds the `test` task's `timeout`, `mutate` stops with `mutakt: tests did not finish within the
-timeout of the test task (10m) even without any mutant; a test may hang`. That run puts all test classes in one
-JVM, so it can be slower than a `test` task with `maxParallelForks`.
+The first run puts all test classes in one JVM, one after another, while `test` can spread them over
+`maxParallelForks` JVMs at once, hence the factor. If it still runs over, `mutate` stops with `mutakt: tests did not
+finish within 20m even without any mutant; a test may hang. The limit is the timeout of the test task (10m) times its
+maxParallelForks (2)`.
+
+While one run takes longer than a minute, `mutate` prints a line every minute, such as `mutakt: mutant :#3 is still
+running after 2m (time limit 3m 17s)`, so CI jobs that stop silent builds keep going. Runs without mutants show as
+`the test run without mutants`, with `no time limit` if they have none.
+
+### Child processes
+
+Processes your tests start get the mutant through `MUTAKT_MUTANT`, so a test that runs your code in a child JVM
+can kill its mutants. Code runs without the mutant where the variable cannot reach: a child started with a
+cleared environment, a container, another machine. Mutants that only such tests could kill show as `SURVIVED`.
+
+- To run one child without the mutant, give it `-Dmutakt.mutant=`. The property beats the variable.
+- With `MUTAKT_MUTANT` exported in your shell, every `test -Pmutakt=true` runs with that mutant on. `mutate` is
+  not affected.
 
 ## Parallel runs (opt-in)
 
@@ -219,26 +271,34 @@ Each of these can make verdicts wrong. Turn parallel runs on only if your tests 
 |---|---|---|
 | Tests use a fixed file, directory or database (a file under the project directory, a SQLite file, a shared dev database) | Runs overwrite or lock each other | **KILLED** by a failure the mutant did not cause, so the score is too high. Rarely **SURVIVED** because a run read another run's data |
 | Tests open a fixed network port | Only one JVM can bind it | **KILLED** |
-| CPU contention | Runs get slower than the run without mutants, which runs alone. mutakt multiplies the time limit by `maxParallelForks`, but a busy machine can still exceed it | **TIMED_OUT**, which counts as killed |
-| Memory | Up to `maxParallelForks` JVMs run at once. A JVM that runs out of memory ends without results | **KILLED** |
+| CPU contention | Runs get slower than the run without mutants, which runs alone. mutakt multiplies the time limit by `maxParallelForks` and retries a timeout, but a busy machine can still exceed it | **TIMED_OUT**, which counts as killed |
+| Memory | Up to `maxParallelForks` JVMs run at once, each with the heap described [above](#how-mutate-runs-your-tests) (the JVM's default is a quarter of the RAM). A JVM that runs out of memory ends without results | **KILLED** |
 | Timing-sensitive tests | They fail more often under load | **KILLED** |
 
 ### What mutakt does about it
 
-- The run without mutants always runs alone.
+- The run without mutants always runs alone, and so does the extra run after a run that did not finish.
 - The time limit is multiplied by `maxParallelForks`, so a mutant that never finishes is detected that much later.
+  A slow mutant can finish within the longer limit and be `KILLED` or `SURVIVED` instead of `TIMED_OUT`.
 - Every test run gets a new, empty `java.io.tmpdir`, deleted when the run ends. Links inside it
   (symbolic links, Windows junctions) are removed without following them, so their targets are never touched.
 - Each JVM running at the same time gets a number from 1 to `maxParallelForks` in the system properties
   `mutakt.worker` and `org.gradle.test.worker`. Gradle's `test` task sets the latter too, so tests that
   already pick ports or paths from it keep working.
+- The `mutate` tasks of different modules run one after another, also with `--parallel` or the configuration
+  cache. A `test` task in the same invocation, or another Gradle invocation, can still overlap: run `mutate` alone.
 - A warning is printed whenever more than one test JVM may run at once.
 
 ### How to decide
 
-Run `mutate` once with `maxParallelForks = 1` and once with the value you want, and compare the two
-`build/mutakt/report.tsv` files. If they differ, some tests are affected: keep `1`, or make those tests
-pick their ports and paths from `mutakt.worker`.
+1. Run `./gradlew mutate --rerun -Pmutakt=true` twice with `maxParallelForks = 1`, copying
+   `build/mutakt/report.tsv` after each run. If the two differ, the suite is [flaky](#flaky-tests) and step 2
+   tells you nothing.
+2. Run with the value you want and compare. Ignore rows that are `TIMED_OUT` with 1, because the parallel run has
+   a longer time limit. Any other difference means some tests collide: keep `1`, or make those tests pick their
+   ports and paths from `mutakt.worker`.
+
+The comparison cannot show state that leaks the same way in both modes.
 
 ## Compatibility
 
@@ -248,10 +308,10 @@ pick their ports and paths from `mutakt.worker`.
 | Java | 17 or newer for Gradle, 11 or newer for tests (JUnit 6 itself needs 17, so use JUnit 5 there); your code may target Java 8 or newer |
 | Kotlin | 2.4.21 only — compiler plugins are tied to one Kotlin version; `-Pmutakt=true` builds on other versions stop with a message |
 | JUnit | 5 and 6 (runs on your project's JUnit Platform version); Kotest, JUnit 4 and TestNG through their engines |
-| Gradle | 8.3 or newer, tested with 8.3 and 9.8.2. On older versions every build that applies mutakt stops |
+| Gradle | 8.3 or newer, tested with 8.3 and 9.8.2. On older versions mutakt does nothing but warn; `-Pmutakt=true` builds, `mutate` and build scripts with a `mutakt { }` block stop |
 
 For JUnit 4 or TestNG, keep `useJUnit()` or `useTestNG()` and add the engine. `mutate` prints these lines when it
-finds no engine:
+finds no engine, with 5.14.4 instead of 6.1.3 when the tests use a Java older than 17:
 
 ```kotlin
 testRuntimeOnly("org.junit.vintage:junit-vintage-engine:6.1.3")  // JUnit 4, or kotlin("test") without useJUnitPlatform()
@@ -271,31 +331,68 @@ Where they apply:
 | Mutated | Not mutated |
 |---|---|
 | Functions, lambdas, getters, constructors, default arguments | `const val` |
-| Property initializers, `init` blocks, arguments of enum entries with a body: `A(x > 0) { ... }` | Arguments of enum entries without a body: `A(x > 0)` |
-| `when` without a subject (`when { x == 1 -> ... }`) and guard conditions | Code the compiler generates (data class members, the null checks of `?.` and `?:`, the branch checks of `when (x) { 1 -> ... }`) |
+| Property initializers, `init` blocks, arguments of enum entries with a non-empty body: `A(x > 0) { ... }` | Arguments of other enum entries: `A(x > 0)`, `A(x > 0) {}` |
+| `when` without a subject (`when { x == 1 -> ... }`), guard conditions, other `when (x)` branch checks (`limit ->`, a `Long` subject) | Code the compiler generates (data class members, the null checks of `?.` and `?:`), `when (x)` branch checks it turns into a switch (only constants: two or more `Int`, `Char` or `UInt` values, three or more `String`s), `when (x)` branch checks on a `Double` or `Float` subject, and most enum `when (x)` checks against entries or properties |
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |
-| | Functions with more than 500 comparisons |
+| | Functions, classes and files marked `@Suppress("mutakt")`, with all they contain |
+| | Functions with more than 500 comparisons, or fewer if very long |
 
-A JVM method holds at most 64 KB of bytecode, so a function with more than 500 comparisons is not mutated. Neither
-are the property initializers and `init` blocks of one class, object or file when together they have more than
-500. The compiler then warns (`mutakt: function f not mutated: 1000 comparisons, ...`), and `-Werror` does not turn
-this into an error. The warning shows only when `compileKotlin` runs, not when it is up to date or from the build
-cache. An inline function is copied, mutants included, into each caller, so hundreds of calls in one function can
-still fail with `Method too large`.
+A JVM method holds at most 64 KB of bytecode, so a function with more than 500 comparisons is not mutated, nor a
+very long one with fewer. Neither are the property initializers and `init` blocks of one class, object or file when
+together they are too big, as they share one method. Lambdas that are not inlined, local functions and local classes
+count on their own, since they compile to separate methods. The compiler then warns (`mutakt: function f not
+mutated: 1000 comparisons, ...`, or `lambda not mutated`), and `-Werror` does not turn this into an error. The
+warning shows only when `compileKotlin` runs, not when it is up to date or from the build cache.
+
+`@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything
+inside and without a warning. It needs no dependency and does nothing on properties or expressions. It is also the
+way out when a mutated build fails with `Method too large`, which the size estimate can miss in long, call-heavy
+code. An inline function is copied, mutants included, into each caller, so if one causes it, mark the inline function.
 
 With `-Pmutakt=true`, mutakt runs before kotlinx.serialization, power-assert, Compose, atomicfu and parcelize,
 whatever the order in `plugins {}`, so code they copy carries the same mutants as your source. In exchange,
-power-assert messages of `main` code lose their operand values in mutated builds. A test that checks such a
-message passes under `test` but fails the run without mutants.
+power-assert diagrams of `main` code lose their operand values in mutated builds or show wrong ones, and
+`-Xcompiler-plugin-order` cannot change the order. A test that checks such a message passes under `test` but fails
+the run without mutants.
 
 ## Limits
 
+### Known limits
+
+| Limit | What to do |
+|---|---|
+| Some `test` settings are not applied, such as `forkEvery` and `doFirst` ([list](#how-mutate-runs-your-tests)) | Set what the tests need at configuration time |
+| Configuration cache reused: a variable that `test` set to the shell's own value when the entry was stored follows the shell later, and one it removed reaches the tests if the shell gained it since | Use `--no-configuration-cache` when that matters |
+| power-assert diagrams of `main` code are wrong in mutated builds ([why](#mutation-operators)) | Apply power-assert to test code only, or keep message checks out of mutated builds |
+| A process that detaches from the test JVM (`cmd /c start`, `nohup … &`, `setsid`) inherits `MUTAKT_MUTANT`, and mutakt cannot stop it if the mutant makes it hang | Start it with `-Dmutakt.mutant=`, or stop it in the test |
+| A rebuild during a run that deletes classes and writes the same bytes back goes unnoticed, so a mutant killed by the gap stays `KILLED` | Do not build the project while `mutate` runs |
+| Only Maven and Ivy publishing of mutated builds is refused, not their jars and distributions | [Do not ship them](#mutated-builds-are-not-for-release) |
+| A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until the next `mutate`, and for good after `clean` | Run `mutate` again before `clean` |
+| On Windows, a run's `java.io.tmpdir` that holds hard links to read-only files from before the run (a local `git clone`) stays | Clone with `--no-hardlinks`, or copy the files |
+| A kill by a flaky test looks like any other ([more](#flaky-tests)) | Run twice and compare |
+
+### Mutated builds are not for release
+
+`mutakt=true` is a Gradle property, so it also comes from `gradle.properties`, `ORG_GRADLE_PROJECT_mutakt` or
+`-Dorg.gradle.project.mutakt`. Do not put it in `gradle.properties`. In such a build:
+
+- Classes, jars, `distZip` and `installDist` contain the mutants, and nothing warns. `mutate` itself rewrites
+  `build/libs/<name>.jar`, and the next regular build restores it. Do not ship files from `build/` in between.
+- `io.github.na2te:mutakt-runtime` (Java 8, no dependencies) is added to `implementation`. Your pinned
+  kotlin-stdlib stays as it is.
+- Maven and Ivy publish tasks of modules that apply mutakt fail with `mutakt: refusing to publish because this
+  build has mutakt=true ...`, unless they publish to a file repository inside the root project's build directory,
+  such as `build/repo` at the root for tests. Files published there contain the mutants too, so do not let a
+  release tool upload what it staged there (JReleaser's `build/staging-deploy`). `mutate` fails when the `test`
+  task depends on a refused one.
+
 ### Flaky tests
 
-Each mutant runs once against the whole test suite. Any failing test makes it `KILLED`, including a flaky test
-that fails by chance, even for a mutant in code no test reaches. A flaky suite inflates the score and changes it
-from run to run. The output of mutant runs is not kept; re-check a suspicious mutant with `MUTAKT_MUTANT`
-([reading the results](#reading-the-results)).
+Each mutant runs the whole test suite, once unless it times out. Any failing test makes it `KILLED`, including a
+flaky test that fails by chance, even for a mutant in code no test reaches. A flaky suite inflates the score and
+changes it from run to run. The report does not name the failing test, and the output of mutant runs is not kept;
+re-check a suspicious mutant with `MUTAKT_MUTANT` ([reading the results](#reading-the-results)). A flaky failure in
+the first run without mutants stops `mutate`; one in an extra run only [warns](#time-limits).
 
 ### Architecture rules (ArchUnit)
 
@@ -312,6 +409,33 @@ tasks.test {
     }
 }
 ```
+
+### Dependency locking
+
+One lockfile serves regular and `-Pmutakt=true` builds, because mutakt keeps `io.github.na2te:mutakt-*` out of
+the lock state. If you set `dependencyLocking.ignoredDependencies` yourself, use `add(...)`, not `set(...)`. A
+module that does not apply mutakt but depends on one that does gets `mutakt-runtime` in `-Pmutakt=true` builds;
+if it locks its configurations, resolve them only in regular builds.
+
+mutakt can keep its artifacts out only if it is applied before any locked configuration is resolved, as with
+`plugins { }`. Otherwise add `ignoredDependencies.add("io.github.na2te:mutakt-*")` to `dependencyLocking { }`
+before that resolution. Until you do, `-Pmutakt=true` builds print a warning.
+
+### Composite builds
+
+The `mutate` tasks of one build take turns, but those of builds joined with `includeBuild` can run at once and
+collide. Run each build's `mutate` in its own Gradle invocation. Jars of included builds outside the root
+directory are not checked for changes during a run.
+
+### Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `mutakt: tests fail without any mutant` | Usual causes: settings in `doFirst`, `forkEvery` or `maxParallelForks`, power-assert message checks, architecture rules, tight time limits |
+| `mutakt: the test JVM ended without reporting results` and an `OutOfMemoryError` in the log | `mutate` runs all test classes in one JVM, so a heap sized for part of them can run out. Raise it for `mutate` alone: `tasks.named<dev.mutakt.gradle.MutateTask>("mutate") { testJvmArgs.add("-Xmx2g") }` |
+| Tests with `@Timeout`, `withTimeout` or deadlines fail only under `mutate` | Mutated code is slower even with no mutant on, about 10× in comparison-heavy code. Raise the limits or leave those tests out by tag |
+| `mutakt runner failed` with a `FileNotFoundException` that shows `?` (Windows) | The project path has characters outside the Windows code page. Gradle's `test` has the same limit |
+| `Cannot access ... it is internal` in `compileTestKotlin` | The build directory path contains a comma. A Kotlin limit, with or without mutakt: move `layout.buildDirectory` |
 
 ## Modules
 
