@@ -9,8 +9,9 @@ import java.io.File
  * @property operator 변이체를 만든 연산자 이름(`NegateComparison` 등).
  * @property file 소스 파일의 절대 경로.
  * @property line 1부터 세는 줄 번호.
+ * @property column 1부터 세는 열 번호.
  */
-data class Mutant(val id: String, val operator: String, val file: String, val line: Int)
+data class Mutant(val id: String, val operator: String, val file: String, val line: Int, val column: Int)
 
 /**
  * 컴파일러 플러그인이 쓴 변이체 목록 파일. 첫 줄은 머리글, 그 뒤로 변이체 하나당 한 줄의 탭 구분 텍스트임.
@@ -20,7 +21,7 @@ data class Mutant(val id: String, val operator: String, val file: String, val li
  */
 object MutantCatalog {
     fun read(source: File): List<Mutant> = source.readLines().drop(1).filter { it.isNotBlank() }.map { line ->
-        val (id, operator, file, number) = line.split('\t')
-        Mutant(id, operator, file, number.toInt())
+        val (id, operator, file, number, column) = line.split('\t')
+        Mutant(id, operator, file, number.toInt(), column.toInt())
     }
 }
