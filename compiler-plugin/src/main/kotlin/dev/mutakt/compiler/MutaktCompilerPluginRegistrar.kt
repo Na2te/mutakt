@@ -3,6 +3,8 @@ package dev.mutakt.compiler
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.config.MessageCollectorAccess
+import org.jetbrains.kotlin.config.messageCollector
 import java.io.File
 
 /**
@@ -16,12 +18,14 @@ class MutaktCompilerPluginRegistrar : CompilerPluginRegistrar() {
     // K2(새 컴파일러 프런트엔드)에서 돌 수 있다고 알림. false면 K2 컴파일러가 이 플러그인을 거부함.
     override val supportsK2 = true
 
+    @OptIn(MessageCollectorAccess::class)
     override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
         if (configuration.get(ENABLED_KEY) != true) return
         val catalog = configuration.get(CATALOG_KEY)?.let(::File)
         val excludedRoots = configuration.getList(EXCLUDED_ROOTS_KEY).map(::File)
+        val module = configuration.get(MODULE_KEY) ?: ""
         IrGenerationExtension.registerExtension(
-            MutaktIrGenerationExtension(catalog, configuration.get(MODULE_KEY) ?: "", excludedRoots),
+            MutaktIrGenerationExtension(catalog, module, excludedRoots, configuration.messageCollector),
         )
     }
 }

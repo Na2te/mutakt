@@ -10,11 +10,15 @@ public final class MutantSwitch {
     /** JVM 시작 때 켤 변이체 번호를 받는 시스템 프로퍼티 이름. */
     public static final String MUTANT_PROPERTY = "mutakt.mutant";
 
+    /** 켤 변이체 번호를 받는 환경 변수 이름. 시스템 프로퍼티와 달리 테스트가 띄운 하위 프로세스에도 이어짐. */
+    public static final String MUTANT_ENV = "MUTAKT_MUTANT";
+
     /** 아무 변이체도 켜지 않았을 때의 {@link #getActiveMutant()} 값. */
     public static final String NO_MUTANT = "";
 
     /** 켜진 변이체. 없으면 {@code null}. */
-    private static volatile ActiveMutant active = parse(System.getProperty(MUTANT_PROPERTY, NO_MUTANT));
+    private static volatile ActiveMutant active =
+        parse(initialMutant(System.getProperty(MUTANT_PROPERTY), System.getenv(MUTANT_ENV)));
 
     private MutantSwitch() {
     }
@@ -22,8 +26,8 @@ public final class MutantSwitch {
     /**
      * 지금 켜진 변이체 번호. {@code <모듈 경로>#<모듈 안 순번>} 꼴임({@code :app#3}).
      *
-     * <p>러너는 실행마다 테스트 JVM을 새로 띄우며 {@link #MUTANT_PROPERTY}로 번호를 넘기고, JVM이 시작할 때 그 번호가
-     * 이 값이 됨.
+     * <p>러너는 실행마다 테스트 JVM을 새로 띄우며 {@link #MUTANT_PROPERTY}와 {@link #MUTANT_ENV}로 번호를 넘기고, JVM이
+     * 시작할 때 그 번호가 이 값이 됨.
      */
     public static String getActiveMutant() {
         ActiveMutant current = active;
@@ -49,6 +53,16 @@ public final class MutantSwitch {
     public static boolean isMutantActive(String module, int index) {
         ActiveMutant current = active;
         return current != null && current.index == index && current.module.equals(module);
+    }
+
+    /**
+     * JVM 시작 때 켤 변이체 번호. 시스템 프로퍼티가 없을 때만 환경 변수를 봄.
+     *
+     * <p>프로퍼티가 먼저라서 테스트가 하위 프로세스에 {@code -Dmutakt.mutant=}를 주면 그 프로세스만 변이체 없이 돎.
+     */
+    static String initialMutant(String property, String environment) {
+        if (property != null) return property;
+        return environment == null ? NO_MUTANT : environment;
     }
 
     private static ActiveMutant parse(String id) {
