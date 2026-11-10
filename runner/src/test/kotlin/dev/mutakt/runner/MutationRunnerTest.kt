@@ -139,6 +139,55 @@ class MutationRunnerTest {
     }
 
     @Test
+    fun `a recheck with no passing tests stops judging after a crash or timeout`(@TempDir dir: File) {
+        listOf(RunResult.Crashed(exitCode = 2), RunResult.TimedOut).forEachIndexed { index, stopped ->
+            val report = File(dir, "report-$index.tsv")
+            var runsWithoutMutants = 0
+            val runTests = { mutant: String, _: Long? ->
+                when {
+                    mutant != NO_MUTANT -> stopped
+                    ++runsWithoutMutants == 1 -> passing
+                    // 남은 상태 때문에 assumption이 실패해 테스트가 모두 중단됨.
+                    else -> RunResult.Finished(succeeded = 0, failed = 0)
+                }
+            }
+
+            val error = assertThrows<IllegalStateException> {
+                MutationRunner(runTests).run(mutants.take(1), report)
+            }
+
+            assertTrue("mutant #0" in error.message!!, error.message)
+            assertTrue("No test passed" in error.message!!, error.message)
+            assertFalse(error is BaselineFailedException)
+            assertEquals(3, runsWithoutMutants)
+            assertFalse(report.exists(), "a failed recheck must not produce a mutant verdict")
+        }
+    }
+
+    @Test
+    fun `an empty recheck that passes on retry warns and judging goes on`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        val warnings = mutableListOf<String>()
+        var runsWithoutMutants = 0
+        val runTests = { mutant: String, _: Long? ->
+            when {
+                mutant == "#1" -> RunResult.Crashed(exitCode = 2)
+                mutant == NO_MUTANT && ++runsWithoutMutants == 2 -> RunResult.Finished(succeeded = 0, failed = 0)
+                else -> passing
+            }
+        }
+
+        MutationRunner(runTests, warn = { warnings += it }).run(mutants, report)
+
+        assertEquals(
+            listOf(Status.SURVIVED, Status.KILLED, Status.SURVIVED, Status.SURVIVED),
+            MutationReport.read(report).map { it.status },
+        )
+        assertEquals(3, runsWithoutMutants)
+        assertTrue(warnings.single().let { "mutant #1" in it && "flaky" in it }, warnings.toString())
+    }
+
+    @Test
     fun `a stopped run that leaves state behind stops judging instead of killing the next mutant`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
         var leftover = false
