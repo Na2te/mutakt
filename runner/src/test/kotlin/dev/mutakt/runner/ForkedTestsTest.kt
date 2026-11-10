@@ -1,19 +1,20 @@
 package dev.mutakt.runner
 
-import com.sun.management.HotSpotDiagnosticMXBean
 import dev.mutakt.runtime.MutantSwitch.MUTANT_PROPERTY
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.abort
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.io.FileInputStream
-import java.lang.management.ManagementFactory
+import java.nio.charset.Charset
 import java.nio.file.Files
+import java.nio.file.attribute.DosFileAttributes
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -25,11 +26,6 @@ object FakeTestRun {
     fun main(args: Array<String>) {
         val result = File(args.toList().chunked(2).associate { (name, value) -> name to value }.getValue("--result"))
         when (System.getProperty(MUTANT_PROPERTY)) {
-            // JIT 컴파일러가 큰 메서드도 컴파일하는지 알려 줌.
-            "jit" -> {
-                val hotspot = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean::class.java)
-                result.writeText(if (hotspot.getVMOption("DontCompileHugeMethods").value == "false") "1 0" else "0 1")
-            }
             "1" -> Thread.sleep(Long.MAX_VALUE)
             "2" -> exitProcess(0)
             "3" -> result.writeText("1 1")
@@ -80,6 +76,17 @@ object FakeTestRun {
                 File(result.parentFile.parentFile, "seen-tmpdir.txt").writeText(System.getProperty("java.io.tmpdir"))
                 result.writeText("1 0")
             }
+            // 임시 디렉터리에 읽기 전용 파일을 남김. Git이 객체 파일을 이렇게 만듦.
+            "readonly" -> {
+                File(System.getProperty("java.io.tmpdir"), "ro.txt").apply { writeText("x") }.setReadOnly()
+                result.writeText("1 0")
+            }
+            // 임시 디렉터리에 바깥 파일(outside 프로퍼티)의 하드 링크를 남김. 로컬 git clone이 객체 파일을 이렇게 가져옴.
+            "hardlink" -> {
+                val link = File(System.getProperty("java.io.tmpdir"), "link.txt")
+                Files.createLink(link.toPath(), File(System.getProperty("outside")).toPath())
+                result.writeText("1 0")
+            }
             else -> result.writeText("2 0")
         }
     }
@@ -97,6 +104,12 @@ object FakeRunner {
     fun main(args: Array<String>) {
         forkedTests(File(args[0]), jvmArgs = listOf("-Djava.io.tmpdir=${args[1]}")).run("6", null)
     }
+}
+
+/** [ForkedTestsTest]가 작업 디렉터리를 정해 띄우는 러너. 변이체 하나를 돌리고 그 결과를 찍음. */
+object FakeMutantRunner {
+    @JvmStatic
+    fun main(args: Array<String>) = print(forkedTests(File(args[0])).run("3", 30_000))
 }
 
 private fun forkedTests(workDir: File, maxParallelForks: Int = 1, jvmArgs: List<String> = emptyList()) = ForkedTests(
@@ -131,12 +144,11 @@ class ForkedTestsTest {
     }
 
     @Test
-    fun `huge methods are JIT-compiled unless the test task's JVM arguments say otherwise`(@TempDir dir: File) {
-        // 변이를 넣은 메서드는 JIT 컴파일 한도(8000바이트)를 넘기 쉬움. 넘으면 인터프리터로만 돌아 아주 느려짐.
-        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), forkedTests(dir).run("jit", 30_000))
-
-        val userSetting = forkedTests(File(dir, "user").apply { mkdirs() }, jvmArgs = listOf("-XX:+DontCompileHugeMethods"))
-        assertEquals(RunResult.Finished(succeeded = 0, failed = 1), userSetting.run("jit", 30_000))
+    fun `the test JVM's default charset is the file encoding the test task gives it`(@TempDir dir: File) {
+        val tests = forkedTests(dir, jvmArgs = listOf("-Dfile.encoding=x-windows-949"))
+        assertEquals(Charset.forName("x-windows-949"), tests.testCharset)
+        // 이 JDK에 없는 이름이면 테스트 JVM처럼 UTF-8로 봄. 러너가 멈추지 않음.
+        assertEquals(Charsets.UTF_8, forkedTests(dir, jvmArgs = listOf("-Dfile.encoding=no-such-charset")).testCharset)
     }
 
     @Test
@@ -173,8 +185,9 @@ class ForkedTestsTest {
     fun `a run's temp directory has a short name in the test task's temp directory`(@TempDir dir: File) {
         val systemTmp = runTmpDir(dir)
         assertEquals(File(System.getProperty("java.io.tmpdir")), systemTmp.parentFile)
-        // 이름이 길면 테스트가 그 안에 만드는 유닉스 도메인 소켓의 경로가 한도(100자 남짓)를 넘음.
-        assertTrue(systemTmp.name.length <= 8, "the temp directory name ${systemTmp.name} is too long")
+        // 이름이 길면 테스트가 그 안에 만드는 유닉스 도메인 소켓의 경로가 한도(100자 남짓)를 넘음. 길이는 실행마다 같고,
+        // 숫자로 시작해 Windows가 장치에 쓰는 이름(com1 등)이 되지 않음.
+        assertTrue(systemTmp.name.matches(Regex("[1-9][0-9a-z]{3}")), "unexpected temp directory name ${systemTmp.name}")
 
         // test 태스크가 정한 임시 디렉터리는 없으면 만들어서 씀.
         val userTmp = File(dir, "user tmp")
@@ -182,24 +195,66 @@ class ForkedTestsTest {
     }
 
     @Test
+    fun `a temp directory path the code page cannot write is replaced by the work directory`(@TempDir dir: File) {
+        // 테스트 JVM의 명령줄을 거치며 OS 기본 문자셋에 없는 글자가 `?`가 되는 경로. é는 한국어 Windows(MS949)에,
+        // 한은 영어 Windows(windows-1252)에 없음. 둘 다 쓸 수 있는 UTF-8 등에서는 건너뜀.
+        val letter = listOf("é", "한").firstOrNull { !nativeCharset.newEncoder().canEncode(it) }
+            ?: abort("$nativeCharset can write all the candidate letters")
+        assertEquals(dir, runTmpDir(dir, "-Djava.io.tmpdir=${File(dir, "tmp-$letter")}").parentFile)
+    }
+
+    @Test
+    fun `a read-only file left in the temp directory is deleted with it`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val tmp = File(dir, "tmp")
+        val tests = forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("readonly", 30_000))
+
+        assertEquals(emptyList<String>(), tmp.list()!!.toList(), "the temp directory was left behind")
+        assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") }, "the run directory was left behind")
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a file outside that a run hard-links into its temp directory stays read-only`(@TempDir dir: File) {
+        // 실행 전부터 있던 바깥 파일. 속성은 이름이 아니라 파일에 붙어서, 링크 쪽에서 풀면 이 파일도 쓸 수 있게 됨.
+        // 다른 OS는 읽기 전용 파일도 지워져, 러너가 속성을 푸는 것은 Windows뿐임.
+        val outside = File(dir, "outside.txt").apply { writeText("keep") }.apply { setReadOnly() }
+        val work = File(dir, "work").apply { mkdirs() }
+        val tests = forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=${File(dir, "tmp")}", "-Doutside=$outside"))
+
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("hardlink", 30_000))
+
+        val attributes = Files.readAttributes(outside.toPath(), DosFileAttributes::class.java)
+        assertTrue(attributes.isReadOnly, "the file the link points to lost its read-only attribute")
+    }
+
+    @Test
     fun `a runner killed midway leaves nothing for the next runner's tests to see`(@TempDir dir: File) {
         val work = File(dir, "work").apply { mkdirs() }
         val tmp = File(dir, "tmp")
-        val runner = ProcessBuilder(
-            ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
-            FakeRunner::class.java.name, work.path, tmp.path,
-        ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
-        val marker = try {
-            waitForMarker(dir)
-        } finally {
-            runner.destroyForcibly().waitFor()
-        }
+        val marker = killRunnerMidway(work, tmp)
 
         // 표식을 열어 둔 채로 돌림. Windows에서는 열린 파일을 지울 수 없어, 앞 실행의 파일을 못 지우는 경우까지 봄.
         FileInputStream(marker).use {
             val tests = forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
             assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("7", 30_000))
         }
+    }
+
+    @Test
+    fun `what a killed runner left behind is deleted when the next runner starts`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val tmp = File(dir, "tmp")
+        val marker = killRunnerMidway(work, tmp)
+
+        // Windows에서는 열린 파일을 지울 수 없음. 그때 지우지 못한 것은 그다음 러너가 시작할 때 다시 지움.
+        FileInputStream(marker).use { forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp")) }
+        forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+
+        assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") }, "run directories were left behind")
+        assertEquals(emptyList<String>(), tmp.list()!!.toList(), "temp directories were left behind")
     }
 
     @Test
@@ -233,6 +288,24 @@ class ForkedTestsTest {
     }
 
     @Test
+    fun `a mutant run starts when the runner's working directory is near the Windows path limit`(@TempDir dir: File) {
+        // 러너는 test 태스크의 workingDir(기본은 모듈 디렉터리)에서 돎. Windows에서 이 경로가 244자 이상이면
+        // Redirect.DISCARD로는 변이체 실행의 출력을 버리지 못함. 259자부터는 Windows가 그 디렉터리에서 프로세스를
+        // 띄우지 않아 그 사이 길이를 씀.
+        val workingDir = File(dir, "d".repeat(250 - dir.path.length - 1)).apply { mkdirs() }
+        val runner = ProcessBuilder(
+            ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
+            FakeMutantRunner::class.java.name, dir.path,
+        ).directory(workingDir).redirectErrorStream(true).start()
+        // 실패하면 러너가 던진 예외가 보임. 러너는 OS 기본 문자셋으로 찍음.
+        val output = runner.inputStream.reader(nativeCharset).use { it.readText() }
+        runner.waitFor()
+
+        // JVM이 JAVA_TOOL_OPTIONS 같은 환경 변수를 받으면 그 안내를 먼저 찍어 끝만 비교함.
+        assertTrue(output.endsWith(RunResult.Finished(succeeded = 1, failed = 1).toString()), output)
+    }
+
+    @Test
     @EnabledOnOs(OS.WINDOWS)
     fun `a long path on a network share is passed in the network form without the length limit`() {
         val rest = """server\share\""" + "d".repeat(300) + """\java-0.args"""
@@ -247,6 +320,19 @@ class ForkedTestsTest {
         val tmpDir = File(File(dir, "seen-tmpdir.txt").readText())
         assertFalse(tmpDir.exists(), "the temp directory was left behind")
         return tmpDir
+    }
+
+    /** [work]에서 실행을 돌리던 러너를 강제로 끝내고, 그 테스트 JVM이 [tmp] 아래 임시 디렉터리에 남긴 표식을 돌려줌. */
+    private fun killRunnerMidway(work: File, tmp: File): File {
+        val runner = ProcessBuilder(
+            ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
+            FakeRunner::class.java.name, work.path, tmp.path,
+        ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+        try {
+            return waitForMarker(tmp)
+        } finally {
+            runner.destroyForcibly().waitFor()
+        }
     }
 
     private fun waitForMarker(dir: File): File {

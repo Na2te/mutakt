@@ -1,11 +1,18 @@
 package dev.mutakt.runner
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.lang.ProcessBuilder.Redirect
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.SPARSE
+import java.nio.file.StandardOpenOption.WRITE
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlin.streams.toList
@@ -56,6 +63,69 @@ class MainTest {
         val left = started.filter { it.isAlive }
         destroyAll(left)
         assertEquals(emptyList<ProcessHandle>(), left, "the runner or its test JVM kept running after Gradle ended")
+    }
+
+    @Test
+    fun `the end of a log too big for memory is still shown`(@TempDir dir: File) {
+        val log = File(dir, "baseline.log")
+        // 힙보다 긴 한 줄 뒤에 실패한 테스트가 남은 로그. 앞부분은 비워 둔 sparse 파일이라 디스크를 거의 차지하지 않음.
+        Files.newByteChannel(log.toPath(), CREATE_NEW, WRITE, SPARSE).use {
+            it.position(Runtime.getRuntime().maxMemory()).write(ByteBuffer.wrap("\nAgeTest > adult() FAILED\n".toByteArray()))
+        }
+
+        val tail = logTail(log, 40)
+
+        // 힙보다 긴 줄도 버리지 않고 앞부분만 보여 줌.
+        assertEquals("AgeTest > adult() FAILED", tail.last())
+        assertTrue(tail.size == 2 && tail.first().length < 10_000 && tail.first().endsWith("... (line cut)"), "${tail.size}")
+    }
+
+    @Test
+    fun `the tail of an ordinary log is its last lines`(@TempDir dir: File) {
+        // Windows의 테스트 JVM은 줄을 CRLF로 끝냄. 10줄은 40줄보다 짧아 첫 줄도 나와야 함. 200,000줄은 [logTail]이
+        // 읽는 범위보다 큼.
+        for (lines in listOf(10, 100, 200_000)) {
+            val log = File(dir, "baseline.log")
+            log.writeText((1..lines).joinToString("\r\n", postfix = "\r\n") { "줄 $it" })
+            assertEquals((1..lines).map { "줄 $it" }.takeLast(40), logTail(log, 40))
+        }
+        // 빈 줄이 있거나 줄바꿈으로 끝나지 않은 로그와 빈 로그도 `readLines`처럼 나눔.
+        val other = File(dir, "other.log").apply { writeText("\n첫 줄\n\n마지막 줄") }
+        assertEquals(listOf("", "첫 줄", "", "마지막 줄"), logTail(other, 40))
+        assertEquals(emptyList<String>(), logTail(other.apply { writeText("") }, 40))
+        assertEquals(emptyList<String>(), logTail(File(dir, "missing.log"), 40))
+    }
+
+    @Test
+    fun `a line too long to show is cut, and the failing test's name before it still shows`(@TempDir dir: File) {
+        // 큰 JSON을 비교하는 테스트처럼 실패 메시지가 1 MiB를 넘는 한 줄임. 한글은 UTF-8로 3바이트라 자르는 자리에서
+        // 글자가 반으로 갈릴 수 있음.
+        val message = "    => AssertionFailedError: expected: <${"가".repeat(200_000)}> but was: <${"나".repeat(200_000)}>"
+        val log = File(dir, "baseline.log")
+        log.writeText(
+            listOf("Failures (1):", "  JUnit Jupiter:AgeTest:adult()", message, "       AgeTest.adult(AgeTest.kt:14)")
+                .joinToString("\r\n", postfix = "\r\n"),
+        )
+
+        val tail = logTail(log, 40)
+
+        assertEquals(listOf("Failures (1):", "  JUnit Jupiter:AgeTest:adult()"), tail.take(2))
+        assertEquals("       AgeTest.adult(AgeTest.kt:14)", tail.last())
+        // 반쪽 글자는 깨진 글자(�)로 남기지 않고 뺌.
+        val cut = tail[2]
+        assertTrue(cut.startsWith("    => AssertionFailedError: expected: <가가") && cut.length < 10_000, cut.take(100))
+        assertTrue(cut.endsWith("가... (line cut)"), cut.takeLast(100))
+    }
+
+    @Test
+    fun `lines the test JVM wrote in its default charset are read in that charset`(@TempDir dir: File) {
+        // 표준 출력은 UTF-8임. JDK 17의 JUL·PrintWriter(System.out)과 charset을 정하지 않은 logback은 테스트 JVM의
+        // 기본 인코딩으로 씀. 한국어 Windows에서 Gradle이 JDK 17로 돌면 MS949임.
+        val ms949 = Charset.forName("x-windows-949")
+        val log = File(dir, "baseline.log")
+        log.writeBytes("표준 출력 한글 é 😀\r\n".toByteArray() + "경고: JUL 한글 줄\r\n".toByteArray(ms949))
+
+        assertEquals(listOf("표준 출력 한글 é 😀", "경고: JUL 한글 줄"), logTail(log, 40, ms949))
     }
 
     private fun runnerArgs(dir: File, marker: File): List<String> {
