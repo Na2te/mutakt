@@ -64,7 +64,9 @@ jobs:
             21
       - uses: gradle/actions/setup-gradle@v6
       - name: Prepare Android SDK
-        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
       - name: Verify Android variants and artifact isolation
         run: ./gradlew :gradle-plugin:test -PandroidTests=true --tests dev.mutakt.gradle.AndroidMutationTest --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
       - uses: actions/upload-artifact@v7
