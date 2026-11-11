@@ -113,9 +113,8 @@ class TestTaskSettingsTest {
 
     @ParameterizedTest
     @ValueSource(strings = ["forkEvery = 1", "maxParallelForks = 3"])
-    fun `without a heap size, tests get the JVM's default if the test task splits classes`(split: String, @TempDir dir: File) {
-        val sample = SampleProject(dir)
-        // 512MB는 클래스 일부만 도는 `test`의 JVM 하나에 맞춘 한도임. `mutate`는 모든 클래스를 JVM 하나에서 돌림.
+    fun `split test workers use Gradle's default heap size`(split: String, @TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
         File(dir, "build.gradle.kts").appendText("\ntasks.test { $split }\n")
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
@@ -128,7 +127,7 @@ class TestTaskSettingsTest {
 
             class HeapTest {
                 private val heapArgs = ManagementFactory.getRuntimeMXBean().inputArguments.filter { it.startsWith("-Xmx") }
-                @Test fun heap() = assertEquals(emptyList<String>(), heapArgs)
+                @Test fun heap() = assertEquals(listOf("-Xmx512m"), heapArgs)
                 @Test fun adult() = assertTrue(isAdult(30))
             }
             """,
@@ -540,13 +539,13 @@ class TestTaskSettingsTest {
     }
 
     @Test
-    fun `the run without mutants may take the timeout of the test task times its maxParallelForks`(@TempDir dir: File) {
-        val sample = SampleProject(dir)
-        // `test`는 두 클래스를 JVM 둘에서 함께 돌려 3초 남짓에 끝냄. 기준 실행은 JVM 하나에서 차례로 돌려 6초 넘게 걸림.
+    fun `parallel test workers keep the task timeout during mutation testing`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        // 순차 실행하면 12초가 걸리지만 Gradle이 두 클래스를 별도 JVM에서 함께 실행함.
         val buildFile = File(dir, "build.gradle.kts")
         buildFile.writeText(
             "import java.time.Duration\n" + buildFile.readText() + "\n" +
-                "tasks.test { maxParallelForks = 2; timeout.set(Duration.ofSeconds(5)) }\n",
+                "tasks.test { maxParallelForks = 2; timeout.set(Duration.ofSeconds(10)) }\n",
         )
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
@@ -555,8 +554,8 @@ class TestTaskSettingsTest {
             import org.junit.jupiter.api.Assertions.assertTrue
             import org.junit.jupiter.api.Test
 
-            class AdultTest { @Test fun adult() { Thread.sleep(3_000); assertTrue(isAdult(30)) } }
-            class ChildTest { @Test fun child() { Thread.sleep(3_000); assertTrue(!isAdult(10)) } }
+            class AdultTest { @Test fun adult() { Thread.sleep(6_000); assertTrue(isAdult(30)) } }
+            class ChildTest { @Test fun child() { Thread.sleep(6_000); assertTrue(!isAdult(10)) } }
             """,
         )
 
@@ -730,9 +729,9 @@ class TestTaskSettingsTest {
     }
 
     @Test
-    fun `a forkEvery that is not applied is reported`(@TempDir dir: File) {
+    fun `opting into direct JUnit execution reports that forkEvery is not applied`(@TempDir dir: File) {
         val sample = SampleProject(dir)
-        File(dir, "build.gradle.kts").appendText("\ntasks.test { forkEvery = 1 }\n")
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { forkEvery = 1 }\nmutakt { testExecution.set(\"junit\") }\n")
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
             "src/test/kotlin/AgeTest.kt",
@@ -752,9 +751,8 @@ class TestTaskSettingsTest {
     }
 
     @Test
-    fun `tests failing without mutants point at doFirst of the test task, which is not run`(@TempDir dir: File) {
-        val sample = SampleProject(dir)
-        // doFirst는 `test`가 돌 때만 실행되어 `mutate`의 테스트 JVM에는 이 프로퍼티가 없음.
+    fun `test doFirst supplies system properties in every mutation run`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
         File(dir, "build.gradle.kts").appendText("\ntasks.test { doFirst { systemProperty(\"db.url\", \"x\") } }\n")
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
@@ -769,16 +767,14 @@ class TestTaskSettingsTest {
             """,
         )
 
-        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
-
-        assertTrue("doFirst" in output, output)
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals(listOf("SURVIVED", "SURVIVED"), statuses(dir))
     }
 
     @Test
-    fun `tests running out of memory in one JVM point at maxParallelForks of the test task`(@TempDir dir: File) {
-        val sample = SampleProject(dir)
-        // `test`는 두 클래스를 JVM 둘에 하나씩 돌려 JVM마다 160MB만 붙잡음. `mutate`는 둘을 256MB인 JVM 하나에서 돌려
-        // 메모리가 모자람. Gradle 9의 `test`는 Launcher를 선언해야 돎.
+    fun `parallel test classes keep their separate heap during mutation testing`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        // 두 클래스를 256MB인 JVM 하나에서 돌리면 메모리가 모자라므로 실제 분할 실행을 검증함.
         File(dir, "build.gradle.kts").appendText(
             """
 
@@ -803,10 +799,10 @@ class TestTaskSettingsTest {
             """,
         )
 
-        val result = sample.gradle("test", "mutate", "-Pmutakt=true").buildAndFail()
+        val result = sample.gradle("test", "mutate", "-Pmutakt=true").build()
 
         assertEquals(TaskOutcome.SUCCESS, result.task(":test")?.outcome, result.output)
-        assertTrue("run out of memory" in result.output && "maxParallelForks" in result.output, result.output)
+        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
     }
 
     private fun statuses(projectDir: File) = File(projectDir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }

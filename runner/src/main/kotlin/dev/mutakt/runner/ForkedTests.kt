@@ -18,6 +18,7 @@ import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 import kotlin.streams.toList
@@ -55,12 +56,17 @@ class ForkedTests(
     rootDir: File,
     maxParallelForks: Int = 1,
     private val mainClass: String = "dev.mutakt.runner.TestRunMain",
+    private val commandFactory: ((File, Path, Int, String) -> List<String>)? = null,
 ) {
     private val classes = ClassFingerprint(classpath, rootDir)
 
     // 클래스패스와 JVM 인자는 인자 파일로 넘김. 명령줄로 넘기면 Windows의 명령줄 길이 제한에 걸릴 수 있음.
     private val classpathAndJvmArgs = writeArgFiles(listOf("-cp", classpath.joinToString(File.pathSeparator)) + jvmArgs, workDir)
     private val freeWorkers = LinkedBlockingQueue((1..maxParallelForks).toList())
+    private val interruptedTests = ConcurrentHashMap<String, List<String>>()
+
+    /** 실패 요약 없이 끝난 실행에서 마지막 체크포인트에 실행 중이던 테스트. 직접 원인이라는 뜻은 아님. */
+    fun testsRunningWhenInterrupted(mutant: String): List<String> = interruptedTests[mutant].orEmpty()
 
     // 실행마다 만드는 임시 디렉터리를 둘 곳. `test` 태스크의 JVM이 임시 파일을 두는 곳과 같음. JVM 인자의
     // `java.io.tmpdir`이 가리키는 디렉터리(아직 없으면 만듦)이고, 그 인자가 없으면 시스템 임시 디렉터리임. 러너는
@@ -119,7 +125,11 @@ class ForkedTests(
             val tmpDir = createShortTempDirectory(tmpBase)
             // 러너가 강제로 끝나 finally가 돌지 못하면 다음 러너가 이 기록을 보고 임시 디렉터리를 지움.
             Files.writeString(runDir.resolve(TMP_DIR_RECORD), tmpDir.toString())
-            return runIn(runDir, tmpDir, worker, mutant, timeoutMillis)
+            return runIn(runDir, tmpDir, worker, mutant, timeoutMillis).also { result ->
+                val running = runDir.resolve("running-tests.txt").toFile()
+                interruptedTests[mutant] = if (result is RunResult.Finished || !running.exists()) emptyList()
+                else running.readLines().filter { it.isNotBlank() }.map { "running at last checkpoint: ${unescapeField(it)}" }
+            }
         } finally {
             deleteRunDir(runDir)
         }
@@ -127,7 +137,7 @@ class ForkedTests(
 
     private fun runIn(runDir: Path, tmpDir: Path, worker: Int, mutant: String, timeoutMillis: Long?): RunResult {
         val result = runDir.resolve("result.txt").toFile()
-        val process = ProcessBuilder(
+        val command =
             listOf(java.path) + classpathAndJvmArgs + listOf(
                 "-D$MUTANT_PROPERTY=$mutant",
                 // 동시에 도는 JVM끼리 겹치지 않는 번호. Gradle의 test 태스크도 org.gradle.test.worker를 줘서, 이 번호로
@@ -142,33 +152,31 @@ class ForkedTests(
                 "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
                 "-Dsun.stdout.encoding=UTF-8", "-Dsun.stderr.encoding=UTF-8",
                 mainClass, "--result", result.path,
-            ) + testRunArgs,
-        )
-            .redirectErrorStream(true)
-            .redirectOutput(if (mutant == NO_MUTANT) Redirect.to(baselineLog) else discardOutput)
+            ) + testRunArgs
             // 테스트가 띄운 하위 프로세스는 시스템 프로퍼티를 물려받지 못해 환경 변수로도 넘김. 기준 실행에도 빈 값을 넣어
             // 러너가 물려받은 번호로 변이체가 켜지지 않게 함.
-            .apply { environment()[MUTANT_ENV] = mutant }
-            .start()
+        val selectedCommand = commandFactory?.invoke(result, tmpDir, worker, mutant) ?: command
+        val tree = ProcessTree.start(java, selectedCommand, runDir,
+            if (mutant == NO_MUTANT) Redirect.to(baselineLog) else discardOutput, mapOf(MUTANT_ENV to mutant))
+        val process = tree.process
         try {
-            // 테스트 JVM과 그 하위 프로세스가 표준 입력을 읽으면 `test` 태스크에서처럼 바로 입력 끝을 받게 함.
-            // 닫지 않으면 읽기가 끝나지 않음. 시간 제한이 없는 기준 실행은 멈추고 변이체는 시간 초과로 잘못 잡힘.
-            // NUL로 돌리지 않음. Windows의 JDK 17·21에서는 `System.in.available()`이 `test`와 달리 예외를 던짐.
-            process.outputStream.close()
             val finished = when (timeoutMillis) {
                 null -> process.waitFor().let { true }
                 else -> process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)
             }
             if (!finished) return RunResult.TimedOut
-            if (!result.exists()) return RunResult.Crashed(process.exitValue())
+            if (!result.exists()) return RunResult.Crashed(
+                runDir.resolve("exit-code.txt").toFile().takeIf { it.exists() }?.readText()?.toInt() ?: process.exitValue(),
+            )
             val reported = result.readText()
             if (reported == NO_TEST_CLASSES_RESULT) return RunResult.NoTestClasses
-            val (succeeded, failed) = reported.split(' ').map(String::toLong)
-            return RunResult.Finished(succeeded, failed)
+            val lines = reported.lines()
+            val (succeeded, failed) = lines.first().split(' ').map(String::toLong)
+            return RunResult.Finished(succeeded, failed, lines.drop(1).filter { it.isNotBlank() }.map(::unescapeField))
         } finally {
             // 시간 초과이거나 기다리던 스레드가 중단돼 나온 경우에도 테스트 JVM과 그 하위 프로세스를 남기지 않음.
-            // 테스트 JVM이 끝난 뒤에는 하위 프로세스를 찾을 수 없어 함께 모아 끝냄.
-            if (process.isAlive) destroyAll(process.descendants().toList() + process.toHandle())
+            // 테스트 JVM이 이미 끝나도 OS 그룹에는 그 자식들이 남아 있어 함께 끝낼 수 있음.
+            tree.close()
         }
     }
 }
@@ -197,7 +205,7 @@ internal val nativeCharset: Charset =
  *
  * `java`는 인자 파일을 플랫폼 기본 인코딩으로 읽어서, 한글 경로가 깨지지 않게 같은 인코딩으로 씀.
  */
-private fun writeArgFiles(args: List<String>, dir: File): List<String> {
+internal fun writeArgFiles(args: List<String>, dir: File): List<String> {
     val commandLine = mutableListOf<String>()
     val part = mutableListOf<String>()
     var files = 0

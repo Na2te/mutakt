@@ -33,6 +33,7 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.HexFormat
+import java.util.Properties
 import java.util.zip.ZipFile
 import javax.inject.Inject
 
@@ -122,9 +123,33 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     abstract val maxParallelForks: Property<Int>
 
-    /** `test` 태스크의 JVM 인자(assertion·시스템 프로퍼티·힙 크기 포함). 평소 테스트와 같은 환경에서 판정하려고 넘김. JaCoCo 에이전트는 뺌. */
+    @get:Input
+    abstract val logCharset: Property<String>
+
+    @get:Input
+    abstract val useGradleTest: Property<Boolean>
+
+    @get:Internal
+    abstract val gradleTestSettings: MapProperty<String, String>
+
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val gradleBuildFiles: ConfigurableFileCollection
+
+    @get:Input
+    val gradleTestSettingsFingerprint: String
+        get() = MessageDigest.getInstance("SHA-256").digest(
+            gradleTestSettings.get().toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" }.toByteArray(),
+        ).let { HexFormat.of().formatHex(it) }
+
+    /** `test` 태스크의 JVM 인자. JaCoCo만 별도의 출력 없는 에이전트로 바꾸고 나머지는 그대로 넘김. */
     @get:Input
     abstract val testJvmArgs: ListProperty<String>
+
+    /** 일반 test의 커버리지 출력과 분리한 JaCoCo 에이전트. */
+    @get:Optional
+    @get:Classpath
+    abstract val jacocoAgent: RegularFileProperty
 
     /** Gradle 프로세스의 환경 변수. 실행할 때 읽어서 구성 캐시를 다시 쓰는 빌드에서도 이번 빌드의 값임. */
     @get:Internal
@@ -225,7 +250,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             }
             return
         }
-        if (testClasspath.none(::hasTestEngine)) {
+        if (!useGradleTest.get() && testClasspath.none(::hasTestEngine)) {
             // 러너는 JUnit Platform으로 테스트를 돌림. JUnit 4와 TestNG 테스트도 그 엔진만 더하면 돎.
             // 붙여 넣으면 바로 받도록 버전까지 적음. 이런 모듈에는 버전을 정해 줄 JUnit BOM이 없고, testng-engine은 BOM에도 없음.
             // JUnit 6은 Java 17 이상에서만 돎. Gradle도 테스트 의존성을 17보다 낮은 Java용으로 고르면 JUnit 6을 받지 않음.
@@ -249,13 +274,13 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             )
         }
         val ignoredPatterns = ignoredTestFilterPatterns.get()
-        if (ignoredPatterns.isNotEmpty()) {
+        if (ignoredPatterns.isNotEmpty() && !useGradleTest.get()) {
             logger.warn("mutakt: the test filter of the test task is not applied, so tests it leaves out run too: $ignoredPatterns")
             if (testTimeout.isPresent) {
                 logger.warn("mutakt: the run without mutants gets 10 times the test timeout because tests excluded by the filter run too")
             }
         }
-        if (testForkEvery.get() > 0) {
+        if (testForkEvery.get() > 0 && !useGradleTest.get()) {
             logger.warn("mutakt: forkEvery of the test task is not applied, so all test classes of a run share one JVM")
         }
         val classNamesFile = File(temporaryDir, "test-class-names.txt").apply { writeText(classNames.joinToString("\n")) }
@@ -264,7 +289,32 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             writeText((testClasspath.files + runnerClasspath.files).joinToString("\n"))
         }
         // 인자에는 줄바꿈이 들어갈 수 있어, 인자에 절대 들어갈 수 없는 NUL로 구분함.
-        val jvmArgsFile = File(temporaryDir, "test-jvm-args.txt").apply { writeText(testJvmArgs.get().joinToString("\u0000")) }
+        val isolatedJvmArgs = testJvmArgs.get().map { arg ->
+            if (!isJacocoAgent(arg)) arg else {
+                val path = jacocoAgent.orNull?.asFile?.path ?: arg.removePrefix("-javaagent:").substringBefore('=')
+                val options = arg.substringAfter('=', "").split(',').filter { option ->
+                    option.isNotEmpty() && option.substringBefore('=') !in setOf("destfile", "output", "dumponexit", "classdumpdir")
+                }
+                "-javaagent:$path=" + (options + listOf("output=none", "dumponexit=false")).joinToString(",")
+            }
+        }
+        val jvmArgsFile = File(temporaryDir, "test-jvm-args.txt").apply { writeText(isolatedJvmArgs.joinToString("\u0000")) }
+        val gradleConfiguration = if (useGradleTest.get()) File(temporaryDir, "gradle-test.properties").also { file ->
+            val properties = Properties().apply {
+                putAll(gradleTestSettings.get())
+                fun entries(name: String, values: List<String>) {
+                    setProperty("$name.count", values.size.toString())
+                    values.forEachIndexed { index, value -> setProperty("$name.$index", value) }
+                }
+                entries("jvmArg", isolatedJvmArgs)
+                entries("runnerClasspath", runnerClasspath.files.map { it.path })
+                entries("testClasspath", testClasspath.files.map { it.path })
+                entries("environment", testJvmEnvironment(processEnvironment.get()).map { (key, value) -> "$key=$value" })
+                setProperty("testJava", javaLauncher.get().executablePath.asFile.path)
+                setProperty("testWorkingDir", testWorkingDir.get().path)
+            }
+            file.outputStream().use { properties.store(it, "mutakt Gradle Test settings") }
+        } else null
         // 러너는 판정마다 작업 파일에 한 줄씩 덧붙임. 실패하거나 취소된 실행이 일부 판정만 담은 결과 파일을 남기지 않게
         // 다 판정한 뒤에만 결과 파일 자리로 옮김.
         val workingReport = File(temporaryDir, "report.tsv").apply { delete() }
@@ -276,7 +326,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             it.executable = java.path
             // 테스트 JVM은 러너의 작업 디렉터리와 환경 변수를 물려받음.
             it.workingDir = testWorkingDir.get()
-            it.setEnvironment(testJvmEnvironment(processEnvironment.get()))
+            it.setEnvironment(if (gradleConfiguration != null) processEnvironment.get() else testJvmEnvironment(processEnvironment.get()))
             it.classpath = runnerClasspath
             it.mainClass.set("dev.mutakt.runner.MainKt")
             it.args(
@@ -290,10 +340,12 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--work-dir", temporaryDir.path,
                 "--root-dir", rootDir.get().path,
                 "--max-parallel-forks", parallel.toString(),
+                "--log-charset", logCharset.get(),
             )
             it.args(testFilterArgs.get())
+            gradleConfiguration?.let { config -> it.args("--gradle-test-configuration", config.path) }
             it.isIgnoreExitValue = true
-            testTimeout.orNull?.let { limit ->
+            testTimeout.orNull?.takeUnless { useGradleTest.get() }?.let { limit ->
                 val millis = try { limit.toMillis() } catch (_: ArithmeticException) { Long.MAX_VALUE }
                 it.args("--test-timeout-millis", millis.toString())
                 it.args("--test-max-parallel-forks", testMaxParallelForks.get().toString())

@@ -1,0 +1,95 @@
+// Values arrive through Properties, never as generated Groovy source.
+def config = new Properties()
+new File(System.getProperty('mutakt.test.configuration')).withInputStream { config.load(it) }
+def entries = { name ->
+    (0..<config.getProperty(name + '.count', '0').toInteger()).collect { config.getProperty(name + '.' + it) }
+}
+
+gradle.projectsEvaluated {
+    // Coverage finalizers must not replace reports from ordinary tests with a mutation run's output.
+    gradle.allprojects { project ->
+        project.tasks.withType(org.gradle.testing.jacoco.tasks.JacocoReportBase).configureEach { enabled = false }
+    }
+    def task = gradle.rootProject.tasks.getByPath(config.getProperty('testTask'))
+    if (!(task instanceof org.gradle.api.tasks.testing.Test)) {
+        throw new GradleException('mutakt: expected a Test task at ' + config.getProperty('testTask'))
+    }
+    def resultFile = new File(config.getProperty('result'))
+    def runDir = new File(config.getProperty('run'))
+    def successes = new java.util.concurrent.atomic.AtomicLong()
+    def failures = new java.util.concurrent.atomic.AtomicLong()
+    def failedTests = java.util.Collections.synchronizedList([])
+    def runningTests = [:]
+    def ran = new java.util.concurrent.atomic.AtomicBoolean()
+    def completed = new java.util.concurrent.atomic.AtomicBoolean()
+    def escape = { value -> value.replace('\\', '\\\\').replace('\t', '\\t').replace('\r', '\\r').replace('\n', '\\n') }
+    def checkpoint = { descriptor, started ->
+        synchronized (runningTests) {
+            if (started) runningTests[descriptor] = escape(descriptor.className + '#' + descriptor.name + ' ' + descriptor.displayName)
+            else runningTests.remove(descriptor)
+            def staging = new File(runDir, 'running-tests.tmp').toPath()
+            java.nio.file.Files.writeString(staging, runningTests.values().join('\n'))
+            java.nio.file.Files.move(staging, new File(runDir, 'running-tests.txt').toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        }
+    }
+    task.ignoreFailures = true
+    task.outputs.upToDateWhen { false }
+    task.outputs.cacheIf { false }
+    task.reports.html.required = false
+    task.reports.junitXml.outputLocation = new File(runDir, 'test-results')
+    task.binaryResultsDirectory = new File(runDir, 'test-binary-results')
+    task.classpath = gradle.rootProject.files(entries('testClasspath') + entries('runnerClasspath'))
+    task.workingDir = new File(config.getProperty('testWorkingDir'))
+
+    // Start with mutate's configured JVM settings; the task's own doFirst actions can still update them.
+    task.jvmArgumentProviders.clear()
+    task.allJvmArgs = entries('jvmArg')
+    task.executable = config.getProperty('testJava')
+    task.setEnvironment(entries('environment').collectEntries { entry ->
+        def split = entry.indexOf('=')
+        [(entry.substring(0, split)): entry.substring(split + 1)]
+    })
+    task.systemProperty('mutakt.mutant', config.getProperty('mutant'))
+    task.systemProperty('mutakt.worker', config.getProperty('worker'))
+    task.systemProperty('java.io.tmpdir', config.getProperty('tmp'))
+    ['stdout.encoding', 'stderr.encoding', 'sun.stdout.encoding', 'sun.stderr.encoding'].each {
+        task.systemProperty(it, 'UTF-8')
+    }
+    task.environment('MUTAKT_MUTANT', config.getProperty('mutant'))
+    def jacoco = task.extensions.findByName('jacoco')
+    if (jacoco != null) {
+        // Also prevents the original JaCoCo doFirst action from deleting the ordinary test.exec file.
+        jacoco.output = Enum.valueOf(jacoco.output.class, 'NONE')
+        jacoco.dumpOnExit = false
+    }
+    task.addTestListener(new org.gradle.api.tasks.testing.TestListener() {
+        void beforeSuite(org.gradle.api.tasks.testing.TestDescriptor descriptor) { ran.set(true) }
+        void afterSuite(org.gradle.api.tasks.testing.TestDescriptor descriptor, org.gradle.api.tasks.testing.TestResult result) {
+            if (descriptor.parent == null) {
+                successes.set(result.successfulTestCount)
+                failures.set(result.failedTestCount)
+            }
+        }
+        void beforeTest(org.gradle.api.tasks.testing.TestDescriptor descriptor) {
+            ran.set(true)
+            checkpoint(descriptor, true)
+        }
+        void afterTest(org.gradle.api.tasks.testing.TestDescriptor descriptor, org.gradle.api.tasks.testing.TestResult result) {
+            if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
+                failedTests.add(escape(descriptor.className + '#' + descriptor.name + ' ' + descriptor.displayName))
+            }
+            checkpoint(descriptor, false)
+        }
+    })
+    gradle.taskGraph.afterTask { executed, state ->
+        if (executed == task) completed.set(state.failure == null)
+    }
+    gradle.buildFinished { build ->
+        if (build.failure == null && completed.get()) {
+            resultFile.text = ran.get() ?
+                ([successes.get().toString() + ' ' + failures.get().toString()] + failedTests.unique()).join('\n') :
+                'no-test-classes'
+        }
+    }
+}

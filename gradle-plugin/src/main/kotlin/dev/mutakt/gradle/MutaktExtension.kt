@@ -4,6 +4,12 @@ import org.gradle.api.provider.Property
 
 /** 빌드 스크립트의 `mutakt { … }` 설정. */
 abstract class MutaktExtension {
+    /** auto: 훅/클래스 분할에 Gradle Test 사용. gradle: 항상 실제 Test 실행. junit: 직접 Launcher 실행. */
+    abstract val testExecution: Property<String>
+
+    /** 기준 실행 로그 표시용 문자셋. auto는 UTF-8 우선 혼합 해석, 이름을 주면 그 문자셋으로 읽음. 원본 로그는 그대로 남음. */
+    abstract val logCharset: Property<String>
+
     /**
      * 테스트 JVM을 동시에 몇 개까지 띄울지. 기본값은 1(한 번에 하나).
      *

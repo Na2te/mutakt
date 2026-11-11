@@ -5,7 +5,7 @@ sealed interface RunResult {
     /** 바깥 클래스를 통해서만 도는 중첩 클래스를 빼고 나니 선택할 테스트 클래스가 없음. */
     data object NoTestClasses : RunResult
     /** 끝까지 돌았음. 건너뛰거나 중단된 테스트는 어느 쪽에도 세지 않음. */
-    data class Finished(val succeeded: Long, val failed: Long) : RunResult
+    data class Finished(val succeeded: Long, val failed: Long, val failedTests: List<String> = emptyList()) : RunResult
 
     /** 시간 제한을 넘겨 멈춤. */
     data object TimedOut : RunResult

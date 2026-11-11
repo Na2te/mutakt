@@ -68,9 +68,28 @@ class UpToDateTest {
         assertRan(sample.gradle(*mutate(configurationCache)).withEnvironment(shell + ("STRICT" to "0")).build(), dir, weak)
         val strict = sample.gradle(*mutate(configurationCache)).withEnvironment(shell + ("STRICT" to "1")).build()
 
-        // 구성 캐시를 다시 쓰는 빌드도 이번 셸의 값으로 판정함.
-        if (configurationCache) assertTrue("Reusing configuration cache" in strict.output, strict.output)
+        // 부모 환경이 바뀌면 구성을 다시 계산해 명시적 값/삭제와 물려받은 값을 구별함.
         assertRan(strict, dir, strong)
+    }
+
+    @Test
+    fun `an explicitly assigned shell value survives a parent environment change`(@TempDir dir: File) {
+        val sample = project(dir, "System.getenv(\"FIXED\") == \"1\"")
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { environment(\"FIXED\", \"1\") }\n")
+        sample.gradle(*mutate(true)).withEnvironment(System.getenv() + ("FIXED" to "1")).build()
+        val changed = sample.gradle(*mutate(true)).withEnvironment(System.getenv() + ("FIXED" to "0")).build()
+        assertEquals(strong, statuses(dir), changed.output)
+        assertEquals(TaskOutcome.UP_TO_DATE, changed.task(":mutate")?.outcome, changed.output)
+    }
+
+    @Test
+    fun `a newly inherited variable is still removed when reconfiguring a cached build`(@TempDir dir: File) {
+        val sample = project(dir, "System.getenv(\"DROPPED\") == null")
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { environment.remove(\"DROPPED\") }\n")
+        sample.gradle(*mutate(true)).withEnvironment(System.getenv() - "DROPPED").build()
+        val changed = sample.gradle(*mutate(true)).withEnvironment(System.getenv() + ("DROPPED" to "new")).build()
+        assertEquals(strong, statuses(dir), changed.output)
+        assertEquals(TaskOutcome.UP_TO_DATE, changed.task(":mutate")?.outcome, changed.output)
     }
 
     @ParameterizedTest

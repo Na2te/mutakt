@@ -86,7 +86,7 @@ class KotlinJvmOnlyTest {
         )
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
 
-        val output = sample.gradle("compileKotlin", "-Pmutakt=true").build().output
+        val output = sample.gradle("compileMutaktKotlin", "-Pmutakt=true").build().output
 
         val catalog = File(dir, "build/mutakt/catalog/mutants.tsv")
         assertEquals(3, catalog.readLines().size, catalog.readText())

@@ -38,7 +38,12 @@ fun main(args: Array<String>) {
     // UTF-8로 돌면 한글이 되살릴 수 없게 깨짐.
     System.setErr(PrintStream(FileOutputStream(FileDescriptor.err), true, Charset.defaultCharset()))
     val options = args.toList().chunked(2).associate { (name, value) -> name to value }
+    val logCharset = options["--log-charset"]?.takeUnless { it == "auto" }?.let(Charset::forName)
+    require(logCharset == null || "\n".toByteArray(logCharset).contentEquals(byteArrayOf(10))) {
+        "mutakt: logCharset must use ASCII-compatible line breaks (for example UTF-8, MS949 or windows-1252)"
+    }
     val maxParallelForks = options["--max-parallel-forks"]?.toInt() ?: 1
+    val gradle = options["--gradle-test-configuration"]?.let { GradleTestCommand(File(it)) }
     val tests = ForkedTests(
         java = File(options.getValue("--java")),
         classpath = File(options.getValue("--classpath-file")).readLines().filter { it.isNotBlank() }.map(::File),
@@ -47,6 +52,7 @@ fun main(args: Array<String>) {
         workDir = File(options.getValue("--work-dir")),
         rootDir = File(options.getValue("--root-dir")),
         maxParallelForks = maxParallelForks,
+        commandFactory = gradle?.let { it::command },
     )
     val mutants = MutantCatalog.read(File(options.getValue("--catalog")))
     try {
@@ -61,6 +67,7 @@ fun main(args: Array<String>) {
             warn = System.err::println,
             // 판정 하나가 오래 걸려도 출력이 끊기지 않게 함. 진행 줄처럼 `mutate`가 Gradle 로그로 옮김.
             stillRunning = ::println,
+            testsRunningWhenInterrupted = tests::testsRunningWhenInterrupted,
         ).run(mutants, File(options.getValue("--report")))
     } catch (_: NoTestClassesException) {
         val reason = "no test classes found, so ${mutants.size} ${if (mutants.size == 1) "mutant is" else "mutants are"} not judged"
@@ -72,12 +79,12 @@ fun main(args: Array<String>) {
     } catch (e: IllegalStateException) {
         System.err.println(e.message)
         // 실패한 테스트는 기준 실행 출력의 끝에 있음. 로그를 열지 않아도 원인이 보이게 함.
-        logTail(tests.baselineLog, FAILURE_LINES_SHOWN, tests.testCharset).forEach(System.err::println)
+        logTail(tests.baselineLog, FAILURE_LINES_SHOWN, tests.testCharset, logCharset).forEach(System.err::println)
         System.err.println("mutakt: full output of the test run without mutants: ${tests.baselineLog}")
         // `test`에서 통과하는 테스트가 여기서만 실패하는 흔한 이유임. 이 설정들은 `mutate`가 따르지 못함.
         // `forkEvery`·`maxParallelForks`로 여러 JVM에 나눠 돌던 클래스는 JVM 하나에 모여 정적 상태가 섞이거나 힙이 모자랄 수 있음.
         // 기준 실행이 이미 통과한 뒤의 실패(강제로 끝난 실행 뒤의 확인 등)에는 맞지 않아 붙이지 않음.
-        if (e is BaselineFailedException) {
+        if (e is BaselineFailedException && gradle == null) {
             System.err.println(
                 "mutakt: if the tests pass under the test task, check its forkEvery, maxParallelForks, doFirst and doLast; " +
                     "mutate does not apply them",
@@ -100,7 +107,7 @@ private const val FAILURE_LINES_SHOWN = 40
  * 메모리가 모자람. 더 긴 줄은 잘랐다고 덧붙임. 긴 줄을 버리면 그 앞의 실패한 테스트 이름·메시지도 보이지 않음. 줄
  * 전체는 뒤이어 경로를 알리는 로그 파일에 있음.
  */
-internal fun logTail(log: File, count: Int, fallback: Charset = Charsets.UTF_8): List<String> {
+internal fun logTail(log: File, count: Int, fallback: Charset = Charsets.UTF_8, explicitCharset: Charset? = null): List<String> {
     if (!log.exists()) return emptyList()
     RandomAccessFile(log, "r").use { file ->
         val length = file.length()
@@ -125,18 +132,19 @@ internal fun logTail(log: File, count: Int, fallback: Charset = Charsets.UTF_8):
         if (starts.size < count) starts.addFirst(0)
         // 줄은 다음 줄 바로 앞의 줄바꿈에서 끝남.
         val ends = starts.drop(1).map { it - 1 } + end
-        return starts.zip(ends) { start, lineEnd -> lineHead(file, start, lineEnd, fallback) }
+        return starts.zip(ends) { start, lineEnd -> lineHead(file, start, lineEnd, fallback, explicitCharset) }
     }
 }
 
 /** [file]의 [start]부터 [end] 앞까지인 줄. 앞의 [LINE_BYTES]만 읽고, 더 길면 잘랐다고 덧붙임. */
-private fun lineHead(file: RandomAccessFile, start: Long, end: Long, fallback: Charset): String {
+private fun lineHead(file: RandomAccessFile, start: Long, end: Long, fallback: Charset, explicitCharset: Charset?): String {
     val bytes = ByteArray(minOf(end - start, LINE_BYTES).toInt())
     file.seek(start)
     file.readFully(bytes)
     // Windows의 테스트 JVM은 줄을 CRLF로 끝냄.
-    if (bytes.size.toLong() == end - start) return decodeLine(bytes, complete = true, fallback).removeSuffix("\r")
-    return decodeLine(bytes, complete = false, fallback) + "... (line cut)"
+    val complete = bytes.size.toLong() == end - start
+    val decoded = explicitCharset?.let { bytes.toString(it) } ?: decodeLine(bytes, complete, fallback)
+    return if (complete) decoded.removeSuffix("\r") else decoded + "... (line cut)"
 }
 
 /**

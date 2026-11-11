@@ -23,12 +23,14 @@ class MutationRunnerTest {
     fun `tests that fail under a mutant kill it`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
 
-        MutationRunner(runTests = { mutant, _ -> if (mutant == "#1") failing else passing }).run(mutants, report)
+        val failure = failing.copy(failedTests = listOf("[class:AgeTest]/[method:boundary()] boundary"))
+        MutationRunner(runTests = { mutant, _ -> if (mutant == "#1") failure else passing }).run(mutants, report)
 
         assertEquals(
             listOf(Status.SURVIVED, Status.KILLED, Status.SURVIVED, Status.SURVIVED),
             MutationReport.read(report).map { it.status },
         )
+        assertEquals(failure.failedTests, MutationReport.read(report)[1].killedBy)
     }
 
     @Test

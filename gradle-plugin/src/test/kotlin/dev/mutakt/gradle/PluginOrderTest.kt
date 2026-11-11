@@ -8,6 +8,48 @@ import java.io.File
 /** `plugins {}`에서 사용자 코드를 복사하는 IR 플러그인을 mutakt보다 먼저 적어도 변이체와 판정이 그대로인지 봄. */
 class PluginOrderTest {
     @Test
+    fun `power assert baseline diagnostics are identical to an ordinary build`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").writeText("""
+            plugins {
+                kotlin("jvm")
+                kotlin("plugin.power-assert")
+                id("io.github.na2te.mutakt")
+            }
+            @OptIn(org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class)
+            powerAssert {
+                functions.set(listOf("kotlin.require"))
+                compilationFilter.set(org.jetbrains.kotlin.powerassert.gradle.PowerAssertCompilationFilter.ALL)
+            }
+            dependencies {
+                testImplementation(platform("org.junit:junit-bom:6.1.3"))
+                testImplementation("org.junit.jupiter:junit-jupiter")
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            tasks.test {
+                useJUnitPlatform()
+                systemProperty("capture", providers.gradleProperty("capture").getOrElse("false"))
+            }
+        """.trimIndent())
+        sample.source("src/main/kotlin/Check.kt", "fun validate(x: Int, y: Int) = require(x > 0 && y == 1 || x < -5)")
+        sample.source("src/test/kotlin/CheckTest.kt", """
+            import org.junit.jupiter.api.Test
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import java.io.File
+            class CheckTest {
+                @Test fun message() {
+                    val actual = runCatching { validate(-1, 2) }.exceptionOrNull()?.message ?: "no failure"
+                    if (System.getProperty("capture") == "true") File("expected.txt").writeText(actual)
+                    else assertEquals(File("expected.txt").readText(), actual)
+                }
+            }
+        """)
+        sample.gradle("test", "-Pcapture=true").build()
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals(5, File(dir, "build/mutakt/report.tsv").readLines().size)
+    }
+
+    @Test
     fun `serialization applied before mutakt gives the verdicts of a mutated source`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         File(dir, "build.gradle.kts").writeText(
@@ -86,7 +128,7 @@ class PluginOrderTest {
         // power-assert는 `||`의 오른쪽 식을 갈래마다 복사함. 복사본마다 변이하면 `x < -5`의 변이체가 두 벌 생김.
         sample.source("src/main/kotlin/Check.kt", "fun validate(x: Int, y: Int) = require(x > 0 && y == 1 || x < -5)")
 
-        sample.gradle("compileKotlin", "-Pmutakt=true").build()
+        sample.gradle("compileMutaktKotlin", "-Pmutakt=true").build()
 
         val catalog = File(dir, "build/mutakt/catalog/mutants.tsv")
         assertEquals(

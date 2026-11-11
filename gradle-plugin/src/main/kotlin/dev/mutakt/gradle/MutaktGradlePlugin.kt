@@ -23,6 +23,8 @@ import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
 import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
 import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
+import org.jetbrains.kotlin.gradle.dsl.KotlinJvmExtension
+import org.jetbrains.kotlin.gradle.dsl.KotlinJvmCompilerOptions
 import java.io.File
 import java.net.URI
 import java.net.URLEncoder
@@ -124,43 +126,28 @@ private fun hugeMethodJvmArgs(args: List<String>): List<String> =
     else listOf("-XX:-DontCompileHugeMethods") + args
 
 /**
- * JaCoCo 플러그인이 `test`에 붙이는 커버리지 에이전트(`-javaagent:…/jacocoagent.jar=…`)인지. `mutate`에는 넘기지 않음.
- *
- * 변이 테스트에는 커버리지가 필요 없음. 넘기면 변이체를 돌린 커버리지가 `test`의 `build/jacoco/test.exec`에 쌓임.
- * 구성 캐시는 이 인자를 구성을 저장할 때 읽어 둠. 그 인자는 그때 빌드 디렉터리에 풀린 jar를 가리켜서 `clean` 뒤에는
- * 테스트 JVM이 뜨지 못함.
- *
- * Mockito 같은 다른 에이전트는 테스트가 기댈 수 있어 그대로 넘김.
+ * JaCoCo 플러그인의 에이전트인지. MutateTask가 실행용으로 꺼낸 jar와 output=none으로 바꾸어 런타임 API는 살리고
+ * 일반 커버리지 출력은 건드리지 않음. Mockito 같은 다른 에이전트의 인자는 그대로 넘김.
  */
-private fun isJacocoAgent(jvmArg: String): Boolean =
+internal fun isJacocoAgent(jvmArg: String): Boolean =
     jvmArg.startsWith("-javaagent:") &&
         File(jvmArg.removePrefix("-javaagent:").substringBefore('=')).name == "jacocoagent.jar"
 
 /**
- * Gradle 프로세스의 환경 변수. 구성 단계에 `test`에서 바꾼 변수를 가려낼 때만 씀.
- *
- * `System.getenv()`로 읽으면 구성 캐시가 읽은 변수를 모두 구성 입력으로 기록함. 그러면 `cd`처럼 셸 변수 하나만 바뀌어도
- * 캐시를 버림. `ProcessBuilder`가 만든 사본은 기록하지 않음.
- */
-private fun untrackedProcessEnvironment(): Map<String, String> = ProcessBuilder().environment()
-
-/**
  * 빌드가 `test`에 넣거나 값을 바꾼 환경 변수. Gradle 프로세스와 값이 같으면 물려받은 것으로 봄.
  *
- * 그래서 셸과 같은 값을 넣은 변수는 구성 캐시를 다시 쓰는 빌드에서 셸의 새 값을 따름.
+ * 부모 환경을 구성 캐시 입력으로 읽어, 셸과 같은 값을 명시한 경우도 다음 구성에서 다시 구별함.
  */
-private fun Test.changedEnvironment(): Map<String, String> {
-    val process = untrackedProcessEnvironment()
+private fun Test.changedEnvironment(process: Map<String, String>): Map<String, String> {
     return environment.mapValues { it.value.toString() }.filter { (name, value) -> process[name] != value }
 }
 
 /**
  * 빌드가 `test`에서 뺀 환경 변수. 구성할 때 Gradle 프로세스에 있던 이름만 가려냄.
  *
- * 그래서 구성 캐시를 다시 쓰는 빌드에서는 그 뒤 셸에 생긴 변수를 빼지 못함. `environment.clear()`나 `setEnvironment(...)`로
- * 비운 `test`라도 그런 변수는 테스트 JVM에 감.
+ * 셸에 이름이 추가되면 구성을 다시 계산하므로 `environment.clear()`·`setEnvironment(...)`도 그대로 적용됨.
  */
-private fun Test.removedEnvironment(): Set<String> = untrackedProcessEnvironment().keys - environment.keys
+private fun Test.removedEnvironment(process: Map<String, String>): Set<String> = process.keys - environment.keys
 
 /**
  * 테스트 클래스패스에 있는 JUnit Platform 버전. JUnit 5면 1.x, JUnit 6이면 6.x이고, 없으면 `null`.
@@ -216,13 +203,12 @@ internal abstract class CurrentReports : BuildService<BuildServiceParameters.Non
  *
  * 순서를 정하지 않으면 컴파일러는 `plugins {}`에 적은 순서대로 돌림. 이들이 먼저 돌면 복사해 둔 코드에 변이가 빠지거나
  * 복사본마다 따로 들어감. 그러면 소스를 고친 것과 판정이 달라짐. serialization은 `init` 블록·초기값·기본값을 생성 코드에
- * 복사함. power-assert는 `||`의 오른쪽 식을 갈래마다 복사함. 대신 변이 빌드의 power-assert 실패 메시지에는 피연산자 값이 없음.
+ * 복사함. power-assert는 먼저 돌리고, 복사한 비교의 소스 위치를 기준으로 같은 변이체 번호를 공유함.
  *
  * 불러오지 않은 플러그인을 가리키는 순서는 컴파일러가 말없이 버림. 그래서 이 플러그인이 없는 프로젝트에도 그대로 넘김.
  */
 private val PLUGINS_AFTER_MUTAKT = listOf(
     "org.jetbrains.kotlinx.serialization",
-    "org.jetbrains.kotlin.powerassert",
     "androidx.compose.compiler.plugins.kotlin",
     "org.jetbrains.kotlinx.atomicfu",
     "org.jetbrains.kotlin.parcelize",
@@ -314,13 +300,14 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         excludeFromDependencyLocking(target)
         val extension = target.extensions.create("mutakt", MutaktExtension::class.java)
         extension.maxParallelForks.convention(1)
+        extension.logCharset.convention("auto")
+        extension.testExecution.convention("auto")
         target.plugins.withId("org.jetbrains.kotlin.jvm") { kotlinPlugin ->
             // 변이를 넣은 코드가 `isMutantActive`를 부르므로 런타임이 필요함.
             if (target.mutantsEnabled) {
                 checkKotlinVersion((kotlinPlugin as KotlinBasePlugin).pluginVersion)
-                target.dependencies.add("implementation", "$GROUP:mutakt-runtime:$VERSION")
+                createMutantCompilation(target)
             }
-            declareCatalogOutput(target)
             registerMutateTask(target, extension)
         }
         if (target.mutantsEnabled) refusePublishing(target)
@@ -337,6 +324,61 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
                     )
                 }
             }
+        }
+    }
+
+    /** 일반 classes/jar/distribution은 원본을 쓰고, 테스트에만 별도 컴파일한 변이 클래스를 앞세움. */
+    private fun createMutantCompilation(project: Project) {
+        val kotlin = project.extensions.getByType(KotlinJvmExtension::class.java)
+        val main = kotlin.target.compilations.getByName("main")
+        val mutants = kotlin.target.compilations.create("mutakt")
+        mutants.defaultSourceSet.dependsOn(main.defaultSourceSet)
+        mutants.associateWith(main)
+        project.dependencies.add(mutants.defaultSourceSet.implementationConfigurationName, "$GROUP:mutakt-runtime:$VERSION")
+        project.dependencies.add("testRuntimeOnly", "$GROUP:mutakt-runtime:$VERSION")
+        mutants.compileTaskProvider.configure { task ->
+            task.outputs.dir(project.catalogDir()).withPropertyName("mutaktCatalog")
+            val original = main.compileTaskProvider.get().compilerOptions as KotlinJvmCompilerOptions
+            val options = task.compilerOptions as KotlinJvmCompilerOptions
+            // internal 멤버의 JVM 이름과 컴파일 모드를 원본에 맞춤. test는 원본 ABI로 컴파일됨.
+            options.moduleName.set(original.moduleName)
+            options.jvmTarget.set(original.jvmTarget)
+            options.jvmDefault.set(original.jvmDefault)
+            options.javaParameters.set(original.javaParameters)
+            options.noJdk.set(original.noJdk)
+            options.apiVersion.set(original.apiVersion)
+            options.languageVersion.set(original.languageVersion)
+            options.optIn.set(original.optIn)
+            options.progressiveMode.set(original.progressiveMode)
+            options.freeCompilerArgs.addAll(original.freeCompilerArgs)
+        }
+        project.afterEvaluate {
+            // 이 컴파일의 전용 구성은 평소 빌드에 없으므로 잠금 파일에 새 이름을 남기지 않음.
+            // 실제 라이브러리 버전은 원본 구성의 해석 결과(잠금 포함)를 따라야 함.
+            val originals = mapOf(
+                "mutaktCompileClasspath" to "compileClasspath",
+                "mutaktRuntimeClasspath" to "runtimeClasspath",
+                "kotlinCompilerPluginClasspathMutakt" to "kotlinCompilerPluginClasspathMain",
+                "mutaktAnnotationProcessor" to "annotationProcessor",
+                "mutaktImplementationDependenciesMetadata" to "implementationDependenciesMetadata",
+                "mutaktKotlinScriptDefExtensions" to "kotlinScriptDefExtensions",
+            )
+            project.configurations.configureEach { configuration ->
+                originals[configuration.name]?.let { name ->
+                    configuration.resolutionStrategy.deactivateDependencyLocking()
+                    val original = project.configurations.getByName(name)
+                    if (configuration.isCanBeResolved && original.isCanBeResolved) {
+                        configuration.shouldResolveConsistentlyWith(original)
+                    }
+                }
+            }
+            project.tasks.withType(Test::class.java).configureEach { test ->
+                test.classpath = mutants.output.classesDirs + test.classpath
+            }
+            val tests = kotlin.target.compilations.getByName("test")
+            tests.associateWith(mutants)
+            // inline 함수는 테스트 컴파일 때 복사되므로 런타임 클래스패스만 바꾸면 변이가 빠짐.
+            tests.compileDependencyFiles = mutants.output.classesDirs + tests.compileDependencyFiles
         }
     }
 
@@ -370,27 +412,10 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
     }
 
     /**
-     * 변이체 목록 디렉터리를 `main` 컴파일 태스크의 출력으로 선언함. 그래야 빌드 캐시에서 클래스를 꺼낼 때 목록도 함께 복원됨.
-     *
-     * 변이 빌드에서만 불리는 [applyToCompilation]이 아니라 여기서 모든 빌드에 똑같이 한 번 선언함. 그래야 평소 컴파일이
-     * 이전 변이 빌드의 목록을 지움. 목록이 남으면 `main` 소스를 모두 지운 뒤의 `mutate`가 그 목록을 믿고, 이미 없는
-     * 변이체를 모두 놓친 것으로 판정함. 변이 빌드에서만 선언하면 평소 빌드 뒤에 남은 파일을 Gradle이 누가 만들었는지 몰라,
-     * 다음 변이 컴파일의 빌드 캐시도 끔.
-     *
-     * 파일이 아니라 디렉터리로 선언함. Kotlin 컴파일 태스크는 비증분 빌드 때 출력을 모두 지우고 디렉터리로 다시 만들어서,
-     * 파일로 선언하면 그 경로에 빈 디렉터리가 생겨 컴파일러가 목록을 쓰지 못함.
-     */
-    private fun declareCatalogOutput(project: Project) {
-        project.tasks.named("compileKotlin") { task ->
-            task.outputs.dir(project.catalogDir()).withPropertyName("mutaktCatalog")
-        }
-    }
-
-    /**
-     * 변이 빌드에서 Maven·Ivy 배포 태스크를 실행하자마자 실패시킴. 변이 빌드는 클래스에 변이체를 넣고 POM에 `mutakt-runtime`을 더함.
+     * 변이 빌드에서 외부 Maven·Ivy 배포를 막는 추가 보호. 기본 JAR는 원본이지만 사용자 정의 publication은 변이 출력을 담을 수 있음.
      *
      * 루트 프로젝트의 빌드 디렉터리 안 파일 저장소는 받음. 테스트가 그곳에 먼저 배포하고 읽는 일이 흔함. `mutate`도
-     * `test`가 의존하는 배포를 돌려서 막으면 함께 멈춤. 그곳의 파일에는 빌드 디렉터리의 jar처럼 변이체가 들어 있음.
+     * `test`가 의존하는 배포를 돌려서 막으면 함께 멈춤.
      * `publishToMavenLocal`은 저장소 주소가 없어 늘 막음.
      *
      * 구성 캐시를 다시 쓰는 빌드는 구성 단계를 건너뛰어서 태스크 동작으로 막음. 이 동작도 구성 캐시에 저장되므로 `Project`를 쓰지 않음.
@@ -403,8 +428,8 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
                 val dir = buildDir.get().asFile
                 if (!isFileInside(url.orNull, dir)) {
                     throw GradleException(
-                        "mutakt: refusing to publish because this build has mutakt=true, so its classes contain " +
-                            "mutants. Publish from a build without mutakt=true. It can come from -Pmutakt=true, " +
+                        "mutakt: refusing to publish because this build has mutakt=true; custom publications may contain " +
+                            "test-only mutants. Publish from a build without mutakt=true. It can come from -Pmutakt=true, " +
                             "gradle.properties or ORG_GRADLE_PROJECT_mutakt. Tests can still publish to a file " +
                             "repository inside $dir.",
                     )
@@ -476,21 +501,23 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.runnerClasspath.from(runner)
             // `test`가 의존하는 태스크(테스트 데이터 준비 등)를 먼저 돌림. `finalizedBy`는 따르지 않음. 흔히 쓰는
             // `finalizedBy(jacocoTestReport)`까지 따르면 변이 빌드로 커버리지 리포트와 `test`가 돌게 됨.
-            task.dependsOn(testTask.flatMap { test -> project.provider { test.taskDependencies } })
+            task.dependsOn(testTask.flatMap { test -> project.provider<Any> {
+                if (task.useGradleTest.get()) listOf(test.classpath, test.testClassesDirs) else test.taskDependencies
+            } })
             task.testClasspath.from(testTask.flatMap { test -> project.provider { test.classpath } })
             task.javaLauncher.convention(testTask.flatMap { it.javaLauncher })
             task.testTargetJava.set(
                 project.provider { testRuntime.attributes.getAttribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE) },
             )
             task.testJvmArgs.set(
-                testTask.flatMap { test -> project.provider { test.jvmArgsWithDefaultHeap().filterNot(::isJacocoAgent) } },
+                testTask.flatMap { test -> project.provider { test.jvmArgsWithDefaultHeap() } },
             )
             // 환경 변수는 빌드가 `test`에서 바꾼 것만 구성 단계에 정하고 나머지는 실행할 때 읽음. `test.environment`를
             // 통째로 넘기면 구성 캐시에 그때의 셸 환경이 굳음. 그러면 캐시를 다시 쓰는 빌드의 테스트가 이번 셸의 값을 보지 못함.
             // `environmentVariablesPrefixedBy`는 ValueSource라 구성 캐시가 값 대신 읽는 방법을 저장함.
             task.processEnvironment.set(project.providers.environmentVariablesPrefixedBy(""))
-            task.testEnvironment.set(testTask.flatMap { test -> project.provider { test.changedEnvironment() } })
-            task.removedTestEnvironment.set(testTask.flatMap { test -> project.provider { test.removedEnvironment() } })
+            task.testEnvironment.convention(emptyMap())
+            task.removedTestEnvironment.convention(emptySet())
             task.testWorkingDir.set(testTask.flatMap { test -> project.provider { test.workingDir } })
             task.testTimeout.set(testTask.flatMap { it.timeout })
             task.testMaxParallelForks.set(testTask.flatMap { test -> project.provider { test.maxParallelForks } })
@@ -506,6 +533,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             // `test`에 선언한 입력 파일(테스트 데이터 등)이 바뀌면 판정도 바뀔 수 있어 `mutate`의 입력에도 넣음.
             task.inputs.files(testTask.flatMap { test -> project.provider { test.inputs.files } }).withPropertyName("testTaskInputFiles")
             task.maxParallelForks.convention(extension.maxParallelForks)
+            task.logCharset.convention(extension.logCharset)
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.catalogFile())
             task.report.set(reportFile)
@@ -517,6 +545,23 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.usesService(currentReports)
             task.outputs.upToDateWhen { currentReports.get().add(reportFile.get().asFile); true }
             task.doFirst { currentReports.get().add(reportFile.get().asFile) }
+        }
+        configureGradleTestExecution(project, mutate, testTask, extension)
+        if (project.mutantsEnabled) project.afterEvaluate {
+            // 저장 단계의 늦은 읽기가 아니라 구성 중에 읽음. 뒤에 새로 생긴 변수도 캐시 입력으로 추적함.
+            val process = project.providers.environmentVariablesPrefixedBy("").get()
+            val configured = testTask.get()
+            mutate.configure { task ->
+                task.testEnvironment.set(configured.changedEnvironment(process))
+                task.removedTestEnvironment.set(configured.removedEnvironment(process))
+            }
+        }
+        project.plugins.withId("jacoco") {
+            val prepare = project.tasks.register("prepareMutaktJacoco", PrepareJacocoAgent::class.java) { task ->
+                task.distribution.from(project.configurations.getByName("jacocoAgent"))
+                task.agent.set(project.layout.buildDirectory.file("mutakt/jacoco/jacocoagent.jar"))
+            }
+            mutate.configure { task -> task.jacocoAgent.set(prepare.flatMap { it.agent }) }
         }
         // 마무리 태스크(finalizedBy)는 `mutate`가 실패해도 돎. 결과 파일을 `mutate`의 출력에서 받아 `mutate`에 의존하게
         // 함. 그러면 `mutate`가 실패할 때 돌지 않아 남아 있는 지난 결과의 점수를 이번 결과처럼 찍지 않음.
@@ -539,7 +584,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
      */
     override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean {
         val project = kotlinCompilation.target.project
-        return kotlinCompilation.name == "main" && project.mutantsEnabled && project.isKotlinJvm
+        return kotlinCompilation.name == "mutakt" && project.mutantsEnabled && project.isKotlinJvm
     }
 
     override fun getCompilerPluginId() = "dev.mutakt"
@@ -558,8 +603,10 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.compilerOptions.freeCompilerArgs.addAll(
                 PLUGINS_AFTER_MUTAKT.map { "-Xcompiler-plugin-order=${getCompilerPluginId()}>$it" },
             )
+            task.compilerOptions.freeCompilerArgs.add("-Xcompiler-plugin-order=org.jetbrains.kotlin.powerassert>${getCompilerPluginId()}")
         }
         return project.catalogFile().map {
+            val originals = project.extensions.getByType(KotlinJvmExtension::class.java).target.compilations.getByName("main").output.classesDirs
             listOf(
                 SubpluginOption("enabled", "true"),
                 SubpluginOption("catalog", encodeOptionValue(it.asFile.path)),
@@ -568,7 +615,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
                 SubpluginOption("module", encodeOptionValue(project.buildTreePath)),
                 // KSP·kapt·Wire 같은 생성기는 빌드 디렉터리에 소스를 씀. 사용자가 고칠 수 없는 코드라 변이하면 점수만 흐림.
                 SubpluginOption("exclude", encodeOptionValue(project.layout.buildDirectory.get().asFile.path)),
-            )
+            ) + originals.files.map { original -> SubpluginOption("original-classes", encodeOptionValue(original.path)) }
         }
     }
 }

@@ -28,4 +28,15 @@ class MutationReportTest {
         MutationReport.append(report, Mutant("#0", "NegateComparison", "A.kt", 3, 5), Status.SURVIVED)
         assertEquals(listOf("#0\tNegateComparison\tA.kt\t3\tSURVIVED\t5"), report.readLines())
     }
+
+    @Test
+    fun `failing test names round trip without changing existing columns`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        val mutant = Mutant("#0", "NegateComparison", "A.kt", 3, 5)
+        val killedBy = listOf("[test:one] 한글\tline\nnext\\n", "[test:two] another")
+        MutationReport.append(report, mutant, Status.KILLED, killedBy)
+        assertEquals(1, report.readLines().size)
+        assertEquals("KILLED", report.readLines().single().split('\t')[4])
+        assertEquals(listOf(MutantResult(mutant, Status.KILLED, killedBy)), MutationReport.read(report))
+    }
 }
