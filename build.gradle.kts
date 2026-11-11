@@ -1,8 +1,18 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
+import org.gradle.external.javadoc.StandardJavadocDocletOptions
+import org.gradle.plugins.signing.SigningExtension
 
 plugins {
     alias(libs.plugins.kotlin.jvm) apply false
+}
+
+val releaseVersion = providers.gradleProperty("releaseVersion")
+val unsignedRelease = providers.gradleProperty("unsignedRelease").map(String::toBoolean).orElse(false)
+if (releaseVersion.isPresent) {
+    require(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?").matches(releaseVersion.get()) &&
+        !releaseVersion.get().endsWith("-SNAPSHOT")) { "releaseVersion must be a release version, such as 0.1.0; received '${releaseVersion.get()}'" }
+    allprojects { version = releaseVersion.get() }
 }
 
 // mutakt는 사용자의 Gradle·컴파일러·테스트 JVM에서 돎. Gradle과 Kotlin 컴파일러는 Java 17 이상에서 돌아서 Kotlin 모듈의
@@ -10,6 +20,39 @@ plugins {
 // 사용자 앱에 들어가는 런타임은 Java 모듈이라 여기서 빠지고, 더 낮은 Java용으로 따로 냄(runtime/build.gradle.kts).
 // 빌드하는 JDK는 17 이상이면 무엇이든 됨. `-Xjdk-release`·`release`는 대상 Java에 없는 JDK API를 쓰면 컴파일 오류를 냄.
 subprojects {
+    plugins.withId("java") {
+        extensions.configure<JavaPluginExtension> { withJavadocJar() }
+        tasks.named<Jar>("javadocJar") { from(rootProject.file("README.md"), rootProject.file("LICENSE")) }
+        tasks.withType<Javadoc>().configureEach { (options as StandardJavadocDocletOptions).encoding = "UTF-8" }
+    }
+    plugins.withId("maven-publish") {
+        val publishing = extensions.getByType<PublishingExtension>()
+        publishing.repositories.maven(rootProject.layout.buildDirectory.dir("release-repository")) { name = "release" }
+        publishing.publications.withType<MavenPublication>().configureEach {
+            pom {
+                name.set("mutakt ${project.name}")
+                description.set("Mutation testing for Kotlin with an opt-in compiler plugin and isolated test runs")
+                url.set("https://github.com/Na2te/mutakt")
+                licenses { license { name.set("Apache License, Version 2.0"); url.set("https://www.apache.org/licenses/LICENSE-2.0.txt") } }
+                developers { developer { id.set("Na2te"); name.set("Na2te"); url.set("https://github.com/Na2te") } }
+                scm {
+                    connection.set("scm:git:https://github.com/Na2te/mutakt.git")
+                    developerConnection.set("scm:git:ssh://git@github.com/Na2te/mutakt.git")
+                    url.set("https://github.com/Na2te/mutakt")
+                    tag.set(releaseVersion.map { "v$it" }.orElse("HEAD"))
+                }
+            }
+        }
+        if (releaseVersion.isPresent) {
+            apply(plugin = "signing")
+            extensions.configure<SigningExtension> {
+                isRequired = !unsignedRelease.get()
+                val key = providers.environmentVariable("SIGNING_KEY")
+                if (key.isPresent) useInMemoryPgpKeys(key.get(), providers.environmentVariable("SIGNING_PASSWORD").orElse("").get())
+                sign(publishing.publications)
+            }
+        }
+    }
     val javaTarget = if (path == ":runner") 11 else 17
     plugins.withId("org.jetbrains.kotlin.jvm") {
         extensions.configure<KotlinJvmProjectExtension> {
@@ -20,6 +63,18 @@ subprojects {
         }
         tasks.withType<JavaCompile>().configureEach { options.release.set(javaTarget) }
     }
+}
+
+tasks.register<Zip>("releaseBundle") {
+    group = "publishing"
+    description = "Builds a signed Maven Central bundle; unsignedRelease is for local verification only"
+    dependsOn(subprojects.map { "${it.path}:publishAllPublicationsToReleaseRepository" })
+    archiveFileName.set(releaseVersion.map { "mutakt-$it-central.zip" })
+    destinationDirectory.set(layout.buildDirectory.dir("release"))
+    from(layout.buildDirectory.dir("release-repository")) { include("**/${releaseVersion.orNull}/*") }
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+    doFirst { check(releaseVersion.isPresent) { "Supply -PreleaseVersion=0.1.0 (and signing credentials)" } }
 }
 
 /** 빌드 디렉터리 안의 Maven 저장소. Gradle 플러그인 테스트가 여기서 mutakt 산출물을 받아 씀. */

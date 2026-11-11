@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (without v or SNAPSHOT)
+        required: true
+        default: '0.1.0'
+      publish:
+        description: Publish publicly to Maven Central after validation
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: central-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: true
+      - name: Require successful CI for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success --limit 1 --json headSha > ci-result.json
+          node -e 'const r = require("./ci-result.json"); if (!r.some(x => x.headSha === process.env.GITHUB_SHA)) throw Error("Run CI successfully for this commit first")'
+      - name: Build local candidate
+        run: ./gradlew releaseBundle "-PreleaseVersion=$VERSION" -PunsignedRelease=true --no-configuration-cache
+      - name: Validate metadata and independent installation
+        run: |
+          node scripts/verify-release.mjs build/release-repository "$VERSION" --unsigned
+          node scripts/release-smoke.mjs prepare "$RUNNER_TEMP/local-install"
+          "$RUNNER_TEMP/local-install/gradlew" -p "$RUNNER_TEMP/local-install" test jar "-PmutaktVersion=$VERSION" "-PmutaktRepository=file://$GITHUB_WORKSPACE/build/release-repository" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
+          "$RUNNER_TEMP/local-install/gradlew" -p "$RUNNER_TEMP/local-install" mutate jar -Pmutakt=true "-PmutaktVersion=$VERSION" "-PmutaktRepository=file://$GITHUB_WORKSPACE/build/release-repository" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
+          node scripts/release-smoke.mjs verify "$RUNNER_TEMP/local-install"
+      - name: Build signed bundle
+        if: inputs.publish
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          test -n "$SIGNING_KEY"
+          ./gradlew releaseBundle "-PreleaseVersion=$VERSION" --no-configuration-cache
+          node scripts/verify-release.mjs build/release-repository "$VERSION"
+      - name: Publish to Maven Central
+        if: inputs.publish
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+        run: node scripts/publish-central.mjs "build/release/mutakt-$VERSION-central.zip" "$VERSION"
+      - name: Install exclusively from public repositories
+        if: inputs.publish
+        run: |
+          node scripts/release-smoke.mjs prepare "$RUNNER_TEMP/public-install"
+          export GRADLE_USER_HOME="$RUNNER_TEMP/public-gradle-home"
+          "$RUNNER_TEMP/public-install/gradlew" -p "$RUNNER_TEMP/public-install" test jar "-PmutaktVersion=$VERSION" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
+          "$RUNNER_TEMP/public-install/gradlew" -p "$RUNNER_TEMP/public-install" mutate jar -Pmutakt=true "-PmutaktVersion=$VERSION" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
+          node scripts/release-smoke.mjs verify "$RUNNER_TEMP/public-install"
+      - name: Record release
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$VERSION" "build/release/mutakt-$VERSION-central.zip" --target "$GITHUB_SHA" --title "mutakt $VERSION" --notes-file RELEASE_NOTES.md
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: release-candidate
+          path: build/release/

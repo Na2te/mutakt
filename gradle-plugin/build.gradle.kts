@@ -39,8 +39,12 @@ gradlePlugin {
     plugins.create("mutakt") {
         id = "io.github.na2te.mutakt"
         implementationClass = "dev.mutakt.gradle.MutaktGradlePlugin"
+        displayName = "mutakt"
+        description = "Mutation testing for Kotlin"
     }
 }
+
+java { withSourcesJar() }
 
 // java-gradle-plugin은 maven-publish가 있어야 플러그인 jar와 marker의 publication을 만듦. 없으면 publish는 성공해도
 // 플러그인이 빠짐. marker는 Gradle이 `id(...) version ...`으로 적은 플러그인을 찾을 때 받는 POM임. jar의 좌표가 들어 있음.
