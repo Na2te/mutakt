@@ -22,12 +22,15 @@ recompilation per mutant.
 
 ## Status
 
-Early development. Not published yet. Kotlin/JVM modules with JUnit Platform tests
-work. Android and Kotlin Multiplatform modules are not mutated yet; Android is next.
+Early development. Not published yet. Kotlin/JVM modules work with direct JUnit Platform execution or their
+Gradle `test` task. Android and Kotlin Multiplatform modules are not mutated yet; Android is next.
+
+The [release procedure](RELEASING.md) publishes all artifacts and the plugin marker to Maven Central.
+The [standalone example](examples/jvm) is ready for installation checks once that release is published.
 
 ## Usage
 
-You need a Kotlin/JVM module whose tests run on the JUnit Platform, and Gradle 8.3 or newer running on Java 17
+You need a Kotlin/JVM module with tests, and Gradle 8.3 or newer running on Java 17
 or newer ([compatibility](#compatibility)).
 
 **1. Get mutakt.** Until the first release, run `./gradlew publishToMavenLocal` in a mutakt checkout. It puts the

@@ -28,6 +28,7 @@ public final class MutantSwitch {
      *
      * <p>러너는 실행마다 테스트 JVM을 새로 띄우며 {@link #MUTANT_PROPERTY}와 {@link #MUTANT_ENV}로 번호를 넘기고, JVM이
      * 시작할 때 그 번호가 이 값이 됨.
+     * @return 활성 변이체 번호. 켜진 변이체가 없으면 빈 문자열
      */
     public static String getActiveMutant() {
         ActiveMutant current = active;
@@ -38,6 +39,7 @@ public final class MutantSwitch {
      * 켤 변이체를 바꿈. {@link #getActiveMutant()}의 꼴이 아니면 아무것도 켜지 않음.
      *
      * <p>운영 코드는 부르지 않음. JVM 하나에서 변이체를 바꿔 가며 확인하는 테스트 때문에 열어 둠.
+     * @param id 켤 변이체 번호 또는 아무것도 켜지 않을 때 빈 문자열
      */
     public static void setActiveMutant(String id) {
         active = parse(id);
@@ -49,6 +51,9 @@ public final class MutantSwitch {
      * <p>컴파일러 플러그인이 변이 지점을 {@code if (isMutantActive(module, index)) 변이된 식 else 원래 식}으로 바꾸며
      * 이 메서드를 부르게 함. 패키지·클래스·메서드 이름을 바꾸면 컴파일러 플러그인이 찾지 못해 컴파일이 실패함. 변이 지점은
      * 반복문 안에서 아주 자주 불릴 수 있어, 순번을 먼저 비교해 문자열 비교를 줄임.
+     * @param module 변이체가 속한 모듈의 식별자
+     * @param index 모듈 안에서 매긴 변이체 순번
+     * @return 해당 모듈과 순번의 변이체가 현재 켜져 있으면 참
      */
     public static boolean isMutantActive(String module, int index) {
         ActiveMutant current = active;

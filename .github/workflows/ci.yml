@@ -34,6 +34,17 @@ jobs:
             21
       - uses: gradle/actions/setup-gradle@v6
       - run: ./gradlew build --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_11_X64
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Verify release packaging and isolated installation
+        run: |
+          ./gradlew releaseBundle -PreleaseVersion=0.0.0-ci -PunsignedRelease=true --no-configuration-cache
+          node scripts/verify-release.mjs build/release-repository 0.0.0-ci --unsigned
+          node scripts/release-smoke.mjs prepare "$RUNNER_TEMP/mutakt-install"
+          "$RUNNER_TEMP/mutakt-install/gradlew" -p "$RUNNER_TEMP/mutakt-install" test jar -PmutaktVersion=0.0.0-ci "-PmutaktRepository=file://$GITHUB_WORKSPACE/build/release-repository" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
+          "$RUNNER_TEMP/mutakt-install/gradlew" -p "$RUNNER_TEMP/mutakt-install" mutate jar -Pmutakt=true -PmutaktVersion=0.0.0-ci "-PmutaktRepository=file://$GITHUB_WORKSPACE/build/release-repository" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
+          node scripts/release-smoke.mjs verify "$RUNNER_TEMP/mutakt-install"
       - uses: actions/upload-artifact@v7
         if: failure()
         with:

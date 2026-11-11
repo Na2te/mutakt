@@ -1,0 +1,77 @@
+# Releasing mutakt
+
+The publication route is Maven Central for all four artifacts and the Gradle plugin marker. Consumers add
+`mavenCentral()` to `pluginManagement.repositories` as well as dependency repositories. A Plugin Portal account
+is not required for this route. Publishing does not change the GitHub repository's visibility.
+
+| Artifact | Coordinates |
+|---|---|
+| Gradle plugin | `io.github.na2te:mutakt-gradle-plugin` |
+| Plugin marker | `io.github.na2te.mutakt:io.github.na2te.mutakt.gradle.plugin` |
+| Compiler plugin | `io.github.na2te:mutakt-compiler-plugin` |
+| Runner | `io.github.na2te:mutakt-runner` |
+| Runtime | `io.github.na2te:mutakt-runtime` |
+
+All artifacts share one version. Releases use `MAJOR.MINOR.PATCH`, optionally with a prerelease suffix such as
+`-rc.1`. Development remains `0.1.0-SNAPSHOT`. The compiler plugin currently requires Kotlin 2.4.21 exactly;
+changing Kotlin compatibility requires a new mutakt release and updated examples. Published versions are
+immutable: corrections use a new version.
+
+## One-time publishing setup
+
+1. Verify the `io.github.na2te` namespace in the [Central Portal](https://central.sonatype.org/register/namespace/).
+2. Generate a [Portal user token](https://central.sonatype.org/publish/generate-portal-token/).
+3. Prepare a release signing key and make its public key discoverable as described in
+   [Central's signing instructions](https://central.sonatype.org/publish/requirements/gpg/).
+4. Set `CENTRAL_USERNAME`, `CENTRAL_PASSWORD`, `SIGNING_KEY` (ASCII-armored private key), and `SIGNING_PASSWORD`
+   as GitHub Actions secrets in the repository or its `release` environment. Leave the password empty only for
+   an unprotected key. Do not commit credentials or put them in workflow inputs.
+
+The local verification key used during development is not a release identity and must never be used for a
+public release. The signed bundle contains detached signatures, not the private key.
+
+The project release public key is committed at `keys/mutakt-release.asc` and published at
+`keyserver.ubuntu.com`. Its fingerprint is `0AD7 D101 9ADE D724 C590 96C0 E16C 1912 1B35 B0B3`,
+with validity through 2028-11-10. The signed-bundle verifier uses `gpgv` to check all signatures against
+this key. Set `GPGV` to its executable path when it is not on PATH (for example Git for Windows' `usr/bin/gpgv.exe`).
+
+## Release procedure
+
+1. Merge the reviewed changes and wait for `CI` to pass for that exact `main` commit. Update `RELEASE_NOTES.md`.
+2. Run the `Release` workflow on `main` with the intended version and **publish unchecked**. This builds the
+   candidate and checks installation in a separate project using only repository artifacts. It does not upload
+   to Central. Review the `release-candidate` artifact.
+3. Run the same workflow and version with **publish checked**. It repeats local verification, signs and verifies
+   all publications, uploads a user-managed deployment, waits for Central validation, and publishes it.
+4. The workflow then installs from public repositories with a new Gradle user home and no local repository. It
+   verifies normal tests, `KILLED`/`SURVIVED` results and an unmutated JAR. Only after that does it create tag
+   `vVERSION` and the GitHub release. Mark issue #35 complete only after this public installation succeeds.
+
+Central credentials and signing credentials are supplied only to the steps that need them. Configuration
+caching is disabled for signing. CI and dry runs need no publishing secrets.
+
+If publication times out, inspect the deployment ID in the log or `deployment.json` from the workflow artifact
+before retrying. A successful Central publication cannot be overwritten. If Central succeeded but the public
+installation or GitHub release step failed, rerun the installation check against that published version and
+record the release against the original commit; do not publish a second bundle for the same version.
+
+## Local candidate verification
+
+Use Java 17 or newer to build. On PowerShell, quote `-P` arguments containing versions or paths.
+
+```sh
+./gradlew releaseBundle -PreleaseVersion=0.1.0 -PunsignedRelease=true
+node scripts/verify-release.mjs build/release-repository 0.1.0 --unsigned
+node scripts/release-smoke.mjs prepare /tmp/mutakt-install
+/tmp/mutakt-install/gradlew -p /tmp/mutakt-install test jar -PmutaktVersion=0.1.0 -PmutaktRepository=file:///absolute/path/to/build/release-repository
+/tmp/mutakt-install/gradlew -p /tmp/mutakt-install mutate jar -Pmutakt=true -PmutaktVersion=0.1.0 -PmutaktRepository=file:///absolute/path/to/build/release-repository
+node scripts/release-smoke.mjs verify /tmp/mutakt-install
+```
+
+For signing, set `SIGNING_KEY` and `SIGNING_PASSWORD` in the environment, omit `unsignedRelease`, and run the
+verifier without `--unsigned`. Runtime Javadoc includes its Java API; Kotlin implementation documentation JARs
+contain the project usage guide and license. Sources are included for all implementation artifacts. Marker
+publications are POM-only. The verifier checks metadata, checksums, companion JARs and cryptographic signatures;
+Central performs the publishing validation. See [Central's requirements](https://central.sonatype.org/publish/requirements/).
+
+A local installation check is not evidence that the artifacts are publicly available.
