@@ -565,13 +565,14 @@ class TestTaskSettingsTest {
     }
 
     @Test
-    fun `tests the test filter leaves out get an extended but bounded timeout`(@TempDir dir: File) {
+    fun `forced direct execution extends the timeout for tests the filter leaves out`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         // `test`는 SlowTest를 걸러 내 3초 안에 끝냄. `mutate`는 필터를 따르지 못해 SlowTest도 돌림.
         val buildFile = File(dir, "build.gradle.kts")
         buildFile.writeText(
             "import java.time.Duration\n" + buildFile.readText() + "\n" +
-                "tasks.test { filter { excludeTestsMatching(\"SlowTest\") }; timeout.set(Duration.ofSeconds(3)) }\n",
+                "tasks.test { filter { excludeTestsMatching(\"SlowTest\") }; timeout.set(Duration.ofSeconds(3)) }\n" +
+                "mutakt { testExecution.set(\"junit\") }\n",
         )
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
@@ -676,9 +677,9 @@ class TestTaskSettingsTest {
     }
 
     @Test
-    fun `a test filter that is not applied is reported`(@TempDir dir: File) {
+    fun `forced direct execution reports that the test filter is not applied`(@TempDir dir: File) {
         val sample = SampleProject(dir)
-        File(dir, "build.gradle.kts").appendText("\ntasks.test { filter { includeTestsMatching(\"*AgeTest\") } }\n")
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { filter { includeTestsMatching(\"*AgeTest\") } }\nmutakt { testExecution.set(\"junit\") }\n")
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
             "src/test/kotlin/AgeTest.kt",

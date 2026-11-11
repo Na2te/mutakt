@@ -12,8 +12,40 @@ import java.io.File
 
 class GradleTestExecutionTest {
     @ParameterizedTest
+    @ValueSource(strings = ["includeTestsMatching(\"AgeTest.adult\")", "excludeTestsMatching(\"AgeTest.filteredOut\")"])
+    fun `auto execution preserves method filters with configuration cache`(filter: String, @TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        File(dir, "build.gradle.kts").appendText("""
+            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            tasks.test { filter { $filter } }
+        """)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source("src/test/kotlin/AgeTest.kt", """
+            import org.junit.jupiter.api.Test
+            import org.junit.jupiter.api.Assertions.assertTrue
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+                @Test fun filteredOut() { error("excluded by the original method filter") }
+            }
+        """)
+        sample.gradle("test").build()
+        val ordinaryReport = File(dir, "build/test-results/test/TEST-AgeTest.xml")
+        val original = ordinaryReport.readText()
+        val first = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+        assertTrue("score 50%" in first.output, first.output)
+        val report = File(dir, "build/mutakt/report.tsv")
+        val verdicts = report.readLines().map { it.split('\t')[4] }
+        assertEquals(listOf("KILLED", "SURVIVED"), verdicts)
+        report.delete()
+        val rerun = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+        assertTrue("Configuration cache entry reused" in rerun.output, rerun.output)
+        assertEquals(verdicts, report.readLines().map { it.split('\t')[4] })
+        assertEquals(original, ordinaryReport.readText())
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = ["8.3", "current"])
-    fun `Gradle execution keeps native JUnit 4 and method filters without a Platform engine`(version: String, @TempDir dir: File) {
+    fun `auto execution keeps native JUnit 4 and method filters without a Platform engine`(version: String, @TempDir dir: File) {
         val sample = SampleProject(dir, published = true)
         if (version == "8.3") {
             val jdk17 = System.getProperty("mutakt.jdk17")
@@ -25,7 +57,6 @@ class GradleTestExecutionTest {
             "testImplementation(\"junit:junit:4.13.2\")") + """
 
             tasks.test { useJUnit(); filter { includeTestsMatching("AgeTest.adult") } }
-            mutakt { testExecution.set("gradle") }
         """)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source("src/test/kotlin/AgeTest.kt", """

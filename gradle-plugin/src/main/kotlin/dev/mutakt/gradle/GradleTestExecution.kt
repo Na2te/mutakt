@@ -6,7 +6,7 @@ import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.testing.Test
 import java.io.File
 
-/** 훅/클래스 분할이 있으면 실제 Test 태스크를 돌리고, 단순한 스위트에는 빠른 Launcher 실행을 유지함. */
+/** 필터/훅/클래스 분할이 있으면 실제 Test 태스크를 돌리고, 단순한 스위트에는 빠른 Launcher 실행을 유지함. */
 internal fun configureGradleTestExecution(
     project: Project,
     mutate: TaskProvider<MutateTask>,
@@ -22,7 +22,9 @@ internal fun configureGradleTestExecution(
             when (val mode = extension.testExecution.get()) {
                 "gradle" -> true
                 "junit" -> false
-                "auto" -> preferGradle || test.forkEvery > 0 || test.maxParallelForks > 1 || test.actions.size > knownActions
+                "auto" -> preferGradle || test.forkEvery > 0 || test.maxParallelForks > 1 ||
+                    test.actions.size > knownActions || test.filter.includePatterns.isNotEmpty() ||
+                    test.filter.excludePatterns.isNotEmpty()
                 else -> error("mutakt: testExecution must be auto, gradle or junit, but was $mode")
             }
         })

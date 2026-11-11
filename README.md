@@ -172,7 +172,8 @@ four hex digits (`:café` → `:caf%00E9`).
 
 Every test run (once without mutants, then once per mutant) starts fresh JVMs, so state in memory never leaks
 from one run into the next, but files and databases on disk do. By default, mutakt uses the JUnit Platform
-Launcher directly for simple suites. When `test` has `forkEvery`, `maxParallelForks > 1`, or extra task actions
+Launcher directly for simple suites. When `test` has include/exclude method filters, `forkEvery`,
+`maxParallelForks > 1`, or extra task actions
 such as `doFirst`/`doLast`, it runs the actual Gradle `test` task in a separate build for each run. This preserves
 class splitting, per-worker heaps, hooks, task dependencies and finalizers, at the cost of Gradle startup time.
 
@@ -404,7 +405,7 @@ source comparison then share the same mutant ID. This order is independent of th
 
 | Limit | What to do |
 |---|---|
-| Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; hooks and class splitting select it automatically |
+| Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters, hooks and class splitting select it automatically |
 | A POSIX process that explicitly creates a new session (`setsid`) can escape the test's process group | Stop it in the test; ordinary children and Windows Job descendants are terminated automatically |
 | A rebuild during a run that deletes classes and writes the same bytes back goes unnoticed, so a mutant killed by the gap stays `KILLED` | Do not build the project while `mutate` runs |
 | A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until the next `mutate`, and for good after `clean` | Run `mutate` again before `clean` |
