@@ -43,6 +43,7 @@ fun main(args: Array<String>) {
         "mutakt: logCharset must use ASCII-compatible line breaks (for example UTF-8, MS949 or windows-1252)"
     }
     val maxParallelForks = options["--max-parallel-forks"]?.toInt() ?: 1
+    val gradle = options["--gradle-test-configuration"]?.let { GradleTestCommand(File(it)) }
     val tests = ForkedTests(
         java = File(options.getValue("--java")),
         classpath = File(options.getValue("--classpath-file")).readLines().filter { it.isNotBlank() }.map(::File),
@@ -51,6 +52,7 @@ fun main(args: Array<String>) {
         workDir = File(options.getValue("--work-dir")),
         rootDir = File(options.getValue("--root-dir")),
         maxParallelForks = maxParallelForks,
+        commandFactory = gradle?.let { it::command },
     )
     val mutants = MutantCatalog.read(File(options.getValue("--catalog")))
     try {
@@ -82,7 +84,7 @@ fun main(args: Array<String>) {
         // `test`에서 통과하는 테스트가 여기서만 실패하는 흔한 이유임. 이 설정들은 `mutate`가 따르지 못함.
         // `forkEvery`·`maxParallelForks`로 여러 JVM에 나눠 돌던 클래스는 JVM 하나에 모여 정적 상태가 섞이거나 힙이 모자랄 수 있음.
         // 기준 실행이 이미 통과한 뒤의 실패(강제로 끝난 실행 뒤의 확인 등)에는 맞지 않아 붙이지 않음.
-        if (e is BaselineFailedException) {
+        if (e is BaselineFailedException && gradle == null) {
             System.err.println(
                 "mutakt: if the tests pass under the test task, check its forkEvery, maxParallelForks, doFirst and doLast; " +
                     "mutate does not apply them",

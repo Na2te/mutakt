@@ -3,17 +3,28 @@ package dev.mutakt.gradle
 import org.gradle.testkit.runner.GradleRunner
 import java.io.File
 import java.nio.charset.Charset
+import java.util.Properties
 
 /**
  * 테스트용 Kotlin/JVM 프로젝트. mutakt를 적용하고 빌드 안 저장소에서 산출물을 받음.
  *
  * @param junit 샘플이 쓰는 JUnit 버전. Launcher는 일부러 선언하지 않음(mutakt가 붙여야 함).
  */
-class SampleProject(val dir: File, private val junit: String = "6.1.3") {
+class SampleProject(val dir: File, private val junit: String = "6.1.3", private val published: Boolean = false) {
+    private val coordinates = Properties().apply {
+        SampleProject::class.java.getResourceAsStream("/mutakt.properties")!!.use(::load)
+    }
     init {
         val repo = System.getProperty("mutakt.repo").replace('\\', '/')
         File(dir, "settings.gradle.kts").writeText(
-            """
+            (if (published) """
+            pluginManagement {
+                repositories {
+                    maven(url = uri("file:///$repo"))
+                    gradlePluginPortal()
+                }
+            }
+            """.trimIndent() + "\n" else "") + """
             dependencyResolutionManagement {
                 repositories {
                     maven(url = uri("file:///$repo"))
@@ -34,8 +45,8 @@ class SampleProject(val dir: File, private val junit: String = "6.1.3") {
     private fun buildScript(dependencies: List<String> = emptyList()) = (
         listOf(
             "plugins {",
-            "    kotlin(\"jvm\")",
-            "    id(\"io.github.na2te.mutakt\")",
+            "    kotlin(\"jvm\")" + if (published) " version \"${coordinates.getProperty("kotlin")}\"" else "",
+            "    id(\"io.github.na2te.mutakt\")" + if (published) " version \"${coordinates.getProperty("version")}\"" else "",
             "}",
             "dependencies {",
         ) + dependencies.map { "    $it" } + listOf(
@@ -53,7 +64,7 @@ class SampleProject(val dir: File, private val junit: String = "6.1.3") {
 
     fun gradle(vararg args: String) = GradleRunner.create()
         .withProjectDir(dir)
-        .withPluginClasspath()
+        .apply { if (!published) withPluginClasspath() }
         .withArguments(*args, "--stacktrace")
         .forwardOutput()
 }

@@ -301,6 +301,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         val extension = target.extensions.create("mutakt", MutaktExtension::class.java)
         extension.maxParallelForks.convention(1)
         extension.logCharset.convention("auto")
+        extension.testExecution.convention("auto")
         target.plugins.withId("org.jetbrains.kotlin.jvm") { kotlinPlugin ->
             // 변이를 넣은 코드가 `isMutantActive`를 부르므로 런타임이 필요함.
             if (target.mutantsEnabled) {
@@ -500,7 +501,9 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.runnerClasspath.from(runner)
             // `test`가 의존하는 태스크(테스트 데이터 준비 등)를 먼저 돌림. `finalizedBy`는 따르지 않음. 흔히 쓰는
             // `finalizedBy(jacocoTestReport)`까지 따르면 변이 빌드로 커버리지 리포트와 `test`가 돌게 됨.
-            task.dependsOn(testTask.flatMap { test -> project.provider { test.taskDependencies } })
+            task.dependsOn(testTask.flatMap { test -> project.provider<Any> {
+                if (task.useGradleTest.get()) listOf(test.classpath, test.testClassesDirs) else test.taskDependencies
+            } })
             task.testClasspath.from(testTask.flatMap { test -> project.provider { test.classpath } })
             task.javaLauncher.convention(testTask.flatMap { it.javaLauncher })
             task.testTargetJava.set(
@@ -543,6 +546,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.outputs.upToDateWhen { currentReports.get().add(reportFile.get().asFile); true }
             task.doFirst { currentReports.get().add(reportFile.get().asFile) }
         }
+        configureGradleTestExecution(project, mutate, testTask, extension)
         if (project.mutantsEnabled) project.afterEvaluate {
             // 저장 단계의 늦은 읽기가 아니라 구성 중에 읽음. 뒤에 새로 생긴 변수도 캐시 입력으로 추적함.
             val process = project.providers.environmentVariablesPrefixedBy("").get()

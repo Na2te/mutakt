@@ -10,6 +10,8 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 import java.io.FileInputStream
 import java.nio.charset.Charset
@@ -56,13 +58,16 @@ object FakeTestRun {
             // 임시 디렉터리가 비어 있었는지 알려 줌.
             "7" -> result.writeText(if (File(System.getProperty("java.io.tmpdir")).list()!!.isEmpty()) "1 0" else "0 1")
             // 하위 프로세스를 띄워 번호를 작업 디렉터리에 남기고 기다림.
-            "8", "halt-with-helper" -> {
+            "8", "halt-with-helper", "halt-detached", "timeout-detached" -> {
+                val mutant = System.getProperty(MUTANT_PROPERTY)
+                val ready = File(result.parentFile, "detached-ready")
                 val helper = ProcessBuilder(
-                    ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
-                    FakeHelper::class.java.name,
+                    listOf(ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
+                    FakeHelper::class.java.name) + if (mutant.endsWith("-detached")) listOf(ready.path) else emptyList(),
                 ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
                 File(result.parentFile.parentFile, "helper.pid").writeText(helper.pid().toString())
-                if (System.getProperty(MUTANT_PROPERTY) == "halt-with-helper") Runtime.getRuntime().halt(23)
+                if (mutant.endsWith("-detached")) while (!ready.exists()) Thread.sleep(5)
+                if (mutant.startsWith("halt-")) Runtime.getRuntime().halt(23)
                 Thread.sleep(Long.MAX_VALUE)
             }
             // `test` 태스크에서처럼 표준 입력의 `available()`이 0이고 읽으면 바로 입력 끝이 오는지 알려 줌.
@@ -102,7 +107,13 @@ object FakeTestRun {
 /** [FakeTestRun]이 띄우는 하위 프로세스. 누가 끝낼 때까지 기다림. */
 object FakeHelper {
     @JvmStatic
-    fun main(args: Array<String>) = Thread.sleep(Long.MAX_VALUE)
+    fun main(args: Array<String>) {
+        if (args.isNotEmpty()) {
+            check(PosixProcesses.instance.setsid() > 0)
+            File(args[0]).writeText("ready")
+        }
+        Thread.sleep(Long.MAX_VALUE)
+    }
 }
 
 /** [ForkedTestsTest]가 띄웠다가 강제로 끝내는 러너. 테스트 JVM을 띄우고 그 실행이 끝나기를 기다림. */
@@ -304,6 +315,22 @@ class ForkedTestsTest {
             assertEquals(RunResult.Crashed(23), forkedTests(dir).run("halt-with-helper", 30_000))
             val helper = ProcessHandle.of(File(dir, "helper.pid").readText().toLong())
             assertFalse(helper.map { it.isAlive }.orElse(false), "Runtime.halt orphaned the helper")
+        } finally {
+            File(dir, "helper.pid").takeIf { it.exists() }?.readText()?.toLong()?.let { pid ->
+                ProcessHandle.of(pid).ifPresent { destroyAll(listOf(it)) }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["halt-detached", "timeout-detached"])
+    @EnabledOnOs(OS.LINUX)
+    fun `detached helpers are reaped after a halt or timeout`(mutant: String, @TempDir dir: File) {
+        try {
+            val expected = if (mutant.startsWith("halt-")) RunResult.Crashed(23) else RunResult.TimedOut
+            assertEquals(expected, forkedTests(dir).run(mutant, 5_000))
+            val helper = ProcessHandle.of(File(dir, "helper.pid").readText().toLong())
+            assertFalse(helper.map { it.isAlive }.orElse(false), "a detached helper survived cleanup")
         } finally {
             File(dir, "helper.pid").takeIf { it.exists() }?.readText()?.toLong()?.let { pid ->
                 ProcessHandle.of(pid).ifPresent { destroyAll(listOf(it)) }

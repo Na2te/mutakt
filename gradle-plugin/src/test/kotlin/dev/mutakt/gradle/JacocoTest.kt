@@ -2,15 +2,17 @@ package dev.mutakt.gradle
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
-import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 
-/** JaCoCo 플러그인을 쓰는 프로젝트에서 `mutate`의 테스트 JVM이 JaCoCo 에이전트 없이 도는지 봄. */
+/** JaCoCo 런타임은 제공하면서 일반 커버리지 출력은 보존하는지 봄. */
 class JacocoTest {
-    @Test
-    fun `JaCoCo runtime works after clean without touching normal coverage, other agents reach the tests`(@TempDir dir: File) {
-        val sample = SampleProject(dir)
+    @ParameterizedTest
+    @ValueSource(strings = ["junit", "gradle"])
+    fun `JaCoCo runtime works after clean without touching normal coverage, other agents reach the tests`(mode: String, @TempDir dir: File) {
+        val sample = SampleProject(dir, published = mode == "gradle")
         // 다른 에이전트는 Mockito 안내처럼 `jvmArgs`로 넣음.
         File(dir, "build.gradle.kts").appendText(
             """
@@ -18,7 +20,8 @@ class JacocoTest {
             apply(plugin = "jacoco")
             val agent = configurations.create("agent")
             dependencies { "agent"("net.bytebuddy:byte-buddy-agent:1.17.8") }
-            tasks.test { jvmArgs("-javaagent:" + agent.asPath) }
+            tasks.test { jvmArgs("-javaagent:" + agent.asPath); finalizedBy("jacocoTestReport") }
+            mutakt { testExecution.set("$mode") }
             """.trimIndent(),
         )
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
