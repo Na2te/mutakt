@@ -1,0 +1,40 @@
+package dev.mutakt.runner
+
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty
+import org.junit.jupiter.api.io.TempDir
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.PrintStream
+
+@EnabledIfSystemProperty(named = "mutakt.test.replaceOutput", matches = "true")
+class ReplacesOutputBeforeFailure {
+    @Test
+    fun fail() {
+        System.setOut(PrintStream(ByteArrayOutputStream()))
+        throw AssertionError("failure after replacing System.out")
+    }
+}
+
+class TestRunMainDiagnosticsTest {
+    @Test
+    fun `failure diagnostics use the original output even if a test replaces System out`(@TempDir dir: File) {
+        val names = File(dir, "names.txt").apply { writeText(ReplacesOutputBeforeFailure::class.java.name) }
+        val tests = ForkedTests(
+            java = File(ProcessHandle.current().info().command().get()),
+            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+            jvmArgs = listOf("-Dmutakt.test.replaceOutput=true"),
+            testRunArgs = listOf("--test-class-names-file", names.path),
+            workDir = dir,
+            rootDir = dir,
+        )
+
+        assertEquals(RunResult.Finished(0, 1), tests.run(NO_MUTANT, 30_000))
+        val output = tests.baselineLog.readText()
+        assertTrue("failure after replacing System.out" in output, output)
+        assertTrue("ReplacesOutputBeforeFailure" in output, output)
+    }
+}

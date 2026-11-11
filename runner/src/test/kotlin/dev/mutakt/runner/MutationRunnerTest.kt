@@ -324,6 +324,38 @@ class MutationRunnerTest {
     }
 
     @Test
+    fun `very large baseline time limits saturate instead of overflowing`(@TempDir dir: File) {
+        val limits = mutableListOf<Long?>()
+        val runner = MutationRunner(
+            runTests = { _, limit -> limits += limit; RunResult.TimedOut },
+            testTimeoutMillis = Long.MAX_VALUE / 2 + 1,
+            testMaxParallelForks = 2,
+        )
+
+        assertThrows<IllegalStateException> { runner.run(mutants.take(1), File(dir, "report.tsv")) }
+        assertEquals(listOf(Long.MAX_VALUE), limits)
+    }
+
+    @Test
+    fun `large mutant and retry limits stay positive and saturate`(@TempDir dir: File) {
+        val limits = mutableListOf<Long?>()
+        var attempts = 0
+        val runner = MutationRunner(
+            runTests = { mutant, limit ->
+                limits += limit
+                if (mutant != NO_MUTANT && ++attempts == 1) RunResult.TimedOut else passing
+            },
+            timeoutFloorMillis = Long.MAX_VALUE,
+            maxParallelForks = 2,
+        )
+
+        runner.run(mutants.take(1), File(dir, "report.tsv"))
+
+        assertEquals(Long.MAX_VALUE, runner.timeoutFor(Long.MAX_VALUE))
+        assertEquals(listOf(null, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE), limits)
+    }
+
+    @Test
     fun `parallel runs overlap but the report keeps the catalog order`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
         val running = AtomicInteger()

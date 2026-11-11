@@ -181,7 +181,7 @@ Not followed:
 
 | Setting | Effect, and what to do |
 |---|---|
-| `filter { includeTestsMatching(...) }` | The tests it leaves out run too, so the run without mutants gets no time limit. mutakt warns |
+| `filter { includeTestsMatching(...) }` | The tests it leaves out run too. mutakt warns and multiplies the first run's configured time limit by 10 |
 | `forkEvery`, `maxParallelForks` | All test classes of a run share one JVM and its heap ([more heap](#troubleshooting)). mutakt warns about `forkEvery` |
 | `doFirst`, `doLast` | Never run for `mutate`, so settings made inside `doFirst { }` do not reach the tests. Set them at configuration time |
 | `finalizedBy` | Add it to `mutate` too, for example to stop a test server: `tasks.named("mutate") { finalizedBy(stopServer) }` |
@@ -198,11 +198,12 @@ mutakt adds to every test JVM (its `-D` values come after yours and win):
 - `-Dmutakt.worker` and `-Dorg.gradle.test.worker`, 1 unless runs are [parallel](#parallel-runs-opt-in)
 - a new, empty `java.io.tmpdir`, deleted after the run: a folder with a 4-character name in the one your `test` task
   sets (or the system temp directory), so paths there are 5 characters longer than under `test` (mind Unix socket paths,
-  at most about 100). If that parent has characters outside the Windows code page, the folder goes in `build/tmp/mutate`
+  at most about 100). The property ends in a directory separator. If that parent has characters outside the Windows
+  code page, the folder goes in `build/tmp/mutate`
 - UTF-8 standard output and error. Standard input is closed, as under `test`
-- `-XX:-DontCompileHugeMethods` before your JVM arguments, so mutated methods over 8000 bytes still get JIT-compiled.
+- `-XX:-DontCompileHugeMethods` by default, so mutated methods over 8000 bytes still get JIT-compiled.
   `-Pmutakt=true` adds it to the `Test` tasks of every module that applies mutakt, so `test` gets it too.
-  `jvmArgs = listOf(...)` removes it; add arguments with `jvmArgs(...)` instead
+  Replacing `jvmArgs` keeps the default; an explicit `-XX:+DontCompileHugeMethods` overrides it
 
 The test JVMs load classes straight from the build directories. If those class files, or jars inside the build's
 root directory, change during the run, `mutate` stops with `mutakt: classes the tests load changed during the run`.
@@ -213,7 +214,7 @@ it the same way.
 
 | Run | Limit |
 |---|---|
-| Without mutants, first | Your `test` task's `timeout` × its `maxParallelForks`; none if unset or if it has a `filter` |
+| Without mutants, first | Your `test` task's `timeout` × its `maxParallelForks`, multiplied by 10 if it has a `filter`; none if `timeout` is unset |
 | Mutant | L = 3 × the first run's time × `mutakt { maxParallelForks }` + 5 s |
 | Mutant again, after a timeout | 2 × L. Timing out again makes it `TIMED_OUT` |
 | Without mutants, after a run that timed out or ended without results | 2 × the limit of that run |
@@ -340,7 +341,8 @@ Where they apply:
 A JVM method holds at most 64 KB of bytecode, so a function with more than 500 comparisons is not mutated, nor a
 very long one with fewer. Neither are the property initializers and `init` blocks of one class, object or file when
 together they are too big, as they share one method. Lambdas that are not inlined, local functions and local classes
-count on their own, since they compile to separate methods. The compiler then warns (`mutakt: function f not
+count on their own, since they compile to separate methods. Inlined lambdas count each copy made by an inline
+function whose body is available; constant expressions that fold to one value count as one node. The compiler then warns (`mutakt: function f not
 mutated: 1000 comparisons, ...`, or `lambda not mutated`), and `-Werror` does not turn this into an error. The
 warning shows only when `compileKotlin` runs, not when it is up to date or from the build cache.
 

@@ -81,6 +81,12 @@ object FakeTestRun {
                 File(System.getProperty("java.io.tmpdir"), "ro.txt").apply { writeText("x") }.setReadOnly()
                 result.writeText("1 0")
             }
+            "readonly-directory" -> {
+                val tmp = File(System.getProperty("java.io.tmpdir"))
+                File(tmp, "marker").writeText("left behind")
+                tmp.setReadOnly()
+                result.writeText("1 0")
+            }
             // 임시 디렉터리에 바깥 파일(outside 프로퍼티)의 하드 링크를 남김. 로컬 git clone이 객체 파일을 이렇게 가져옴.
             "hardlink" -> {
                 val link = File(System.getProperty("java.io.tmpdir"), "link.txt")
@@ -195,6 +201,14 @@ class ForkedTestsTest {
     }
 
     @Test
+    fun `the temp directory property ends with a separator for code that appends a filename`(@TempDir dir: File) {
+        runTmpDir(dir)
+        val path = File(dir, "seen-tmpdir.txt").readText()
+        assertTrue(path.endsWith(File.separator), "java.io.tmpdir must end with a separator: $path")
+        assertEquals(File(path), File(path + "marker").parentFile)
+    }
+
+    @Test
     fun `a temp directory path the code page cannot write is replaced by the work directory`(@TempDir dir: File) {
         // 테스트 JVM의 명령줄을 거치며 OS 기본 문자셋에 없는 글자가 `?`가 되는 경로. é는 한국어 Windows(MS949)에,
         // 한은 영어 Windows(windows-1252)에 없음. 둘 다 쓸 수 있는 UTF-8 등에서는 건너뜀.
@@ -213,6 +227,22 @@ class ForkedTestsTest {
 
         assertEquals(emptyList<String>(), tmp.list()!!.toList(), "the temp directory was left behind")
         assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") }, "the run directory was left behind")
+    }
+
+    @Test
+    fun `a run making its temp directory read-only leaves no files behind`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val tmp = File(dir, "tmp")
+        val tests = forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+
+        try {
+            assertEquals(RunResult.Finished(1, 0), tests.run("readonly-directory", 30_000))
+            assertEquals(emptyList<String>(), tmp.list()!!.toList(), "the temp directory was left behind")
+            assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") })
+        } finally {
+            // 수정 전 실패를 재현해도 @TempDir가 그 뒤에 정리할 수 있게 함.
+            tmp.listFiles().orEmpty().forEach { it.setWritable(true) }
+        }
     }
 
     @Test
@@ -265,6 +295,27 @@ class ForkedTestsTest {
         val alive = helper.map { it.isAlive }.orElse(false)
         helper.ifPresent { it.destroyForcibly() }
         assertFalse(alive, "the helper process is still running")
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `cleanup waits briefly for a file handle left by an exiting JVM`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val oldRun = File(work, "run-old").apply { mkdirs() }
+        val tmp = File(dir, "old-tmp").apply { mkdirs() }
+        File(oldRun, "tmpdir.txt").writeText(tmp.absolutePath)
+        val locked = File(tmp, "bootstrap.jar").apply { writeText("still open") }
+        val input = FileInputStream(locked)
+        val release = Thread { Thread.sleep(500); input.close() }.apply { start() }
+
+        try {
+            forkedTests(work)
+            assertFalse(tmp.exists(), "cleanup returned before the exiting JVM released its file")
+            assertFalse(oldRun.exists())
+        } finally {
+            input.close()
+            release.join()
+        }
     }
 
     @Test

@@ -25,6 +25,7 @@ import kotlin.time.Duration.Companion.seconds
  * @param maxParallelForks 동시에 돌릴 변이체 실행 수. 기준 실행은 늘 혼자 돎.
  * @param testTimeoutMillis `test` 태스크의 시간 제한(밀리초). 기준 실행에는 [testMaxParallelForks]를 곱해 둠. `test`에서
  *   시간 초과로 끝나는 테스트를 여기서도 끝없이 기다리지 않음. `null`이면 `test`처럼 제한이 없음.
+ * @param testFilterTimeoutMultiplier 필터가 제외하던 테스트까지 실행할 때 기준 실행의 제한에 곱하는 여유.
  * @param testMaxParallelForks `test` 태스크의 `maxParallelForks`. `test`가 이만큼의 JVM에 나눠 함께 돌리던 클래스를 기준
  *   실행은 JVM 하나에서 차례로 돌려 그만큼 오래 걸릴 수 있음.
  * @param progress 판정을 결과 파일에 하나 적을 때마다 지금까지 적은 수와 전체 수를 받음. 목록 순서대로 적어서 수는
@@ -40,6 +41,7 @@ class MutationRunner(
     private val maxParallelForks: Int = 1,
     private val testTimeoutMillis: Long? = null,
     private val testMaxParallelForks: Int = 1,
+    private val testFilterTimeoutMultiplier: Int = 1,
     private val progress: (judged: Int, total: Int) -> Unit = { _, _ -> },
     private val warn: (message: String) -> Unit = {},
     private val stillRunning: (message: String) -> Unit = {},
@@ -47,6 +49,8 @@ class MutationRunner(
 ) {
     init {
         require(maxParallelForks >= 1) { "mutakt: maxParallelForks must be at least 1, but was $maxParallelForks" }
+        require(testMaxParallelForks >= 1 && testFilterTimeoutMultiplier >= 1)
+        require(timeoutFloorMillis >= 0 && (testTimeoutMillis == null || testTimeoutMillis >= 0))
     }
 
     fun run(mutants: List<Mutant>, report: File) {
@@ -55,9 +59,12 @@ class MutationRunner(
         // 변이체 없이 한 번 돌려 통과하는지 보고, 걸린 시간으로 시간 제한을 정함.
         // 여기서 실패하는 테스트는 모든 변이체를 잡은 것처럼 보이게 만들어 결과가 무의미해짐. 성공한 테스트가 없으면
         // (전부 건너뜀·@Disabled·중단) 어떤 변이체도 잡을 수 없어 모두 살아남은 것처럼 보임.
-        val baselineTimeoutMillis = testTimeoutMillis?.let { it * testMaxParallelForks }
+        val baselineTimeoutMillis = testTimeoutMillis?.let {
+            cappedMultiply(cappedMultiply(it, testMaxParallelForks.toLong()), testFilterTimeoutMultiplier.toLong())
+        }
         val start = System.nanoTime()
         val baseline = runWatched(NO_MUTANT, baselineTimeoutMillis)
+        if (baseline == RunResult.NoTestClasses) throw NoTestClassesException()
         // JUnit은 `OutOfMemoryError`를 테스트 실패로 세지 않고 다시 던져 메모리가 모자란 JVM도 결과 없이 끝남.
         checkBaseline(baseline !is RunResult.Crashed) {
             "mutakt: the test JVM ended without reporting results even without any mutant; " +
@@ -66,7 +73,8 @@ class MutationRunner(
         // 결과 없이 끝난 경우는 앞에서 걸러서 남은 실패는 시간 초과뿐임. 뒤의 확인이 `Finished`의 값을 읽도록 `if`로 걸러 냄.
         if (baseline !is RunResult.Finished) {
             // 제한을 `test`의 어느 설정에서 얻었는지도 알림. 그래야 무엇을 고칠지 앎.
-            val scaled = if (testMaxParallelForks > 1) " times its maxParallelForks ($testMaxParallelForks)" else ""
+            val scaled = (if (testMaxParallelForks > 1) " times its maxParallelForks ($testMaxParallelForks)" else "") +
+                (if (testFilterTimeoutMultiplier > 1) " times $testFilterTimeoutMultiplier because the test filter is not applied" else "")
             throw BaselineFailedException(
                 "mutakt: tests did not finish within ${baselineTimeoutMillis?.milliseconds} even without any mutant; " +
                     "a test may hang. The limit is the timeout of the test task (${testTimeoutMillis?.milliseconds})$scaled",
@@ -88,7 +96,7 @@ class MutationRunner(
                     // 시간 초과는 바쁜 PC에서 CPU를 잠깐 받지 못한 탓일 수도 있음. 그래서 시간 제한을 두 배로 늘려
                     // 한 번 더 돌린 결과로 판정함. 정말 끝나지 않는 변이체는 그만큼 늦게 판정됨.
                     val first = runMutant(mutant, timeoutMillis, lock)
-                    judge(if (first == RunResult.TimedOut) runMutant(mutant, timeoutMillis * 2, lock) else first)
+                    judge(if (first == RunResult.TimedOut) runMutant(mutant, cappedMultiply(timeoutMillis, 2), lock) else first)
                 })
             }
             mutants.zip(statuses).forEachIndexed { index, (mutant, status) ->
@@ -110,7 +118,7 @@ class MutationRunner(
         val run = lock.read { runWatched(mutant.id, timeoutMillis) }
         // 변이체 없이 다시 돌리는 실행도 같은 테스트라 바쁜 PC에서는 똑같이 느림. 같은 제한이면 두 배로 다시 돌리기 전에
         // 여기서 먼저 시간을 넘겨 mutate가 멈춤. 보통은 테스트 한 번이면 끝나서 제한을 늘려도 더 기다리지 않음.
-        if (run !is RunResult.Finished) lock.write { checkNothingLeftBehind(mutant, run, timeoutMillis * 2) }
+        if (run !is RunResult.Finished) lock.write { checkNothingLeftBehind(mutant, run, cappedMultiply(timeoutMillis, 2)) }
         return run
     }
 
@@ -199,10 +207,15 @@ class MutationRunner(
      *
      * 병렬로 돌면 실행끼리 CPU를 나눠 써서 혼자 돈 기준 실행보다 느려짐. 잘못된 시간 초과를 막으려고 병렬 수만큼 더
      * 늘림. 대신 정말 끝나지 않는 변이체는 그만큼 늦게 판정됨.
+     * 계산이 Long 범위를 넘으면 가장 긴 제한으로 둠.
      */
-    internal fun timeoutFor(baselineMillis: Long): Long = baselineMillis * 3 * maxParallelForks + timeoutFloorMillis
+    internal fun timeoutFor(baselineMillis: Long): Long {
+        val scaled = cappedMultiply(cappedMultiply(baselineMillis, 3), maxParallelForks.toLong())
+        return if (scaled > Long.MAX_VALUE - timeoutFloorMillis) Long.MAX_VALUE else scaled + timeoutFloorMillis
+    }
 
     private fun judge(run: RunResult): Status = when (run) {
+        RunResult.NoTestClasses -> error("mutakt: test classes disappeared after the baseline; cannot judge mutants")
         // 변이체 때문에 테스트가 건너뛰어지기만 하면 실패가 아니므로 놓친 것으로 셈.
         is RunResult.Finished -> if (run.failed > 0) Status.KILLED else Status.SURVIVED
         RunResult.TimedOut -> Status.TIMED_OUT
@@ -211,6 +224,10 @@ class MutationRunner(
     }
 }
 
+/** 양수인 시간 제한을 늘리다가 Long 범위를 넘으면 음수 대신 표현할 수 있는 가장 긴 제한을 씀. */
+private fun cappedMultiply(value: Long, factor: Long): Long =
+    if (value > Long.MAX_VALUE / factor) Long.MAX_VALUE else value * factor
+
 /**
  * 변이체 없이 처음 돌린 실행(기준 실행)이 통과하지 못해 판정을 멈출 때 던짐.
  *
@@ -218,6 +235,9 @@ class MutationRunner(
  * 이미 통과한 뒤의 실패에는 맞지 않는 안내임.
  */
 internal class BaselineFailedException(message: String) : IllegalStateException(message)
+
+/** 실행할 테스트 클래스가 없어서 판정을 건너뜀. 실행했지만 전부 중단된 테스트와 구별함. */
+internal class NoTestClassesException : IllegalStateException()
 
 /** [check]처럼 조건이 거짓이면 멈추되 [BaselineFailedException]을 던짐. */
 private inline fun checkBaseline(value: Boolean, message: () -> String) {

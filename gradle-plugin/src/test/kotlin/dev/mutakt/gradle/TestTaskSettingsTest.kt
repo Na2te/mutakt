@@ -167,15 +167,18 @@ class TestTaskSettingsTest {
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
     }
 
-    @Test
-    fun `huge methods stay interpreted when the JVM arguments of the test task say so`(@TempDir dir: File) {
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `huge methods stay interpreted when the JVM arguments of the test task say so`(argumentFile: Boolean, @TempDir dir: File) {
         val sample = SampleProject(dir)
+        File(dir, "jit.args").writeText("-XX:+DontCompileHugeMethods")
+        val option = if (argumentFile) "@jit.args" else "-XX:+DontCompileHugeMethods"
         // 사용자가 준 옵션은 mutakt가 넣은 옵션 뒤에 놓여 이김.
         File(dir, "build.gradle.kts").appendText(
             """
 
             dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
-            tasks.test { jvmArgs("-XX:+DontCompileHugeMethods") }
+            tasks.test { jvmArgs = listOf("$option") }
             """.trimIndent(),
         )
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
@@ -563,7 +566,7 @@ class TestTaskSettingsTest {
     }
 
     @Test
-    fun `tests the test filter leaves out run without the timeout of the test task`(@TempDir dir: File) {
+    fun `tests the test filter leaves out get an extended but bounded timeout`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         // `test`는 SlowTest를 걸러 내 3초 안에 끝냄. `mutate`는 필터를 따르지 못해 SlowTest도 돌림.
         val buildFile = File(dir, "build.gradle.kts")
@@ -586,7 +589,7 @@ class TestTaskSettingsTest {
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
 
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
-        assertTrue("no time limit" in output, output)
+        assertTrue("10 times the test timeout" in output, output)
     }
 
     @Test

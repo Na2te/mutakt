@@ -7,6 +7,7 @@ import java.io.PrintStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
+import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import kotlin.system.exitProcess
 
@@ -16,7 +17,8 @@ import kotlin.system.exitProcess
  * 인자는 `--catalog <목록 파일> --report <결과 파일>
  * --classpath-file <파일> --jvm-args-file <파일> --java <java 실행 파일> --work-dir <작업 디렉터리>
  * --root-dir <빌드 루트 디렉터리> [--max-parallel-forks <수>] [--test-timeout-millis <밀리초>
- * --test-max-parallel-forks <수>]`와 [TEST_SELECTION_OPTIONS]임. 클래스패스 파일에는 테스트 JVM의 클래스패스를 한 줄에
+ * --test-max-parallel-forks <수> --test-filter-timeout-multiplier <배수>] [--not-judged <미판정 이유 파일>]`와
+ * [TEST_SELECTION_OPTIONS]임. 클래스패스 파일에는 테스트 JVM의 클래스패스를 한 줄에
  * 하나씩, JVM 인자 파일에는 테스트 JVM의 인자를 NUL로 구분해 적음. 동시 실행 수는 주지 않으면 1임. `test` 태스크의 시간
  * 제한을 주지 않으면 기준 실행에 제한이 없음.
  */
@@ -53,12 +55,20 @@ fun main(args: Array<String>) {
             maxParallelForks = maxParallelForks,
             testTimeoutMillis = options["--test-timeout-millis"]?.toLong(),
             testMaxParallelForks = options["--test-max-parallel-forks"]?.toInt() ?: 1,
+            testFilterTimeoutMultiplier = options["--test-filter-timeout-multiplier"]?.toInt() ?: 1,
             // 다 판정할 때까지 아무것도 찍지 않으면 긴 실행이 멈춘 것과 구별되지 않음. `mutate`가 이 줄을 Gradle 로그로 옮김.
             progress = { judged, total -> println("mutakt: judged $judged of $total ${if (total == 1) "mutant" else "mutants"}") },
             warn = System.err::println,
             // 판정 하나가 오래 걸려도 출력이 끊기지 않게 함. 진행 줄처럼 `mutate`가 Gradle 로그로 옮김.
             stillRunning = ::println,
         ).run(mutants, File(options.getValue("--report")))
+    } catch (_: NoTestClassesException) {
+        val reason = "no test classes found, so ${mutants.size} ${if (mutants.size == 1) "mutant is" else "mutants are"} not judged"
+        val report = File(options.getValue("--report"))
+        report.parentFile?.mkdirs()
+        report.writeText("")
+        options["--not-judged"]?.let { File(it).apply { parentFile?.mkdirs() }.writeText(reason) }
+        println("mutakt: $reason")
     } catch (e: IllegalStateException) {
         System.err.println(e.message)
         // 실패한 테스트는 기준 실행 출력의 끝에 있음. 로그를 열지 않아도 원인이 보이게 함.
@@ -83,8 +93,8 @@ private const val FAILURE_LINES_SHOWN = 40
 /**
  * [log]의 마지막 [count]줄. 파일이 없으면 빈 목록임.
  *
- * 줄은 UTF-8로 읽고, UTF-8로 읽을 수 없는 줄은 [fallback]으로 읽음. 기준 실행 로그에는 테스트 JVM이 기본 인코딩으로
- * 쓴 줄이 섞일 수 있음([ForkedTests.baselineLog]). MS949 등으로 쓴 한글 줄이 UTF-8로도 읽히는 일은 드묾.
+ * UTF-8로 읽다가 읽을 수 없는 바이트만 [fallback]으로 읽음. 기준 실행 로그에는 테스트 JVM이 기본 인코딩으로 쓴
+ * 부분이 한 줄 안에도 섞일 수 있음([ForkedTests.baselineLog]). 두 인코딩 모두 유효한 바이트는 UTF-8로 해석함.
  *
  * 로그 크기에는 제한이 없어서 끝에서부터 줄바꿈을 찾고 줄마다 앞의 [LINE_BYTES]만 읽음. 전부 읽으면 큰 로그에서
  * 메모리가 모자람. 더 긴 줄은 잘랐다고 덧붙임. 긴 줄을 버리면 그 앞의 실패한 테스트 이름·메시지도 보이지 않음. 줄
@@ -130,13 +140,40 @@ private fun lineHead(file: RandomAccessFile, start: Long, end: Long, fallback: C
 }
 
 /**
- * 로그 한 줄의 [bytes]를 읽은 글자. UTF-8로 읽을 수 없으면 [fallback]으로 읽음. 줄의 앞부분만이면([complete]가
+ * 로그 한 줄의 [bytes]를 읽은 글자. UTF-8로 읽을 수 없는 부분만 [fallback]으로 읽음. 줄의 앞부분만이면([complete]가
  * 거짓) 자른 자리에서 반만 들어온 끝 글자는 UTF-8 오류로 보지 않고 뺌. 깨진 글자(�)로 남기지 않음.
  */
 private fun decodeLine(bytes: ByteArray, complete: Boolean, fallback: Charset): String {
+    val input = ByteBuffer.wrap(bytes)
     val chars = CharBuffer.allocate(bytes.size)
-    val result = Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes), chars, complete)
-    return if (result.isError) String(bytes, fallback) else chars.flip().toString()
+    val utf8 = Charsets.UTF_8.newDecoder()
+    return buildString {
+        while (input.hasRemaining()) {
+            chars.clear()
+            val result = utf8.reset().decode(input, chars, complete)
+            append(chars.flip())
+            if (!result.isError) break
+            // 한 줄에 두 인코딩이 섞여도 이미 읽힌 UTF-8 부분을 다시 다른 인코딩으로 바꾸지 않음.
+            val start = input.position()
+            val native = if (fallback == Charsets.UTF_8) null else
+                (1..minOf(8, input.remaining())).firstNotNullOfOrNull { size ->
+                    try {
+                        fallback.newDecoder().decode(ByteBuffer.wrap(bytes, start, size)).toString()
+                            .takeIf { it.isNotEmpty() }?.let { size to it }
+                    } catch (_: CharacterCodingException) {
+                        null
+                    }
+                }
+            if (native != null) {
+                append(native.second)
+                input.position(start + native.first)
+            } else {
+                if (!complete && input.remaining() == 1) break
+                append('\uFFFD')
+                input.position(start + result.length())
+            }
+        }
+    }
 }
 
 /** [logTail]이 줄마다 읽는 앞부분의 크기. 실패한 테스트의 예외와 메시지 앞부분이 들어감. 나머지는 로그 파일에 있음. */

@@ -26,6 +26,7 @@ import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrProperty
+import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.declarations.name
 import org.jetbrains.kotlin.ir.expressions.IrBlock
@@ -240,7 +241,7 @@ class MutationTransformer(
         val sizes = code.map(::sizeOf)
         val points = sizes.sumOf { it.points }
         val originalBytes = sizes.sumOf { it.nodes } * BYTES_PER_NODE
-        val limit = minOf(MAX_POINTS_PER_METHOD, (MAX_METHOD_BYTES - originalBytes) / BYTES_PER_POINT).coerceAtLeast(0)
+        val limit = minOf(MAX_POINTS_PER_METHOD.toLong(), (MAX_METHOD_BYTES - originalBytes) / BYTES_PER_POINT).coerceAtLeast(0)
         if (points <= limit) return false
         val start = code.first().startOffset
         messages.report(
@@ -259,27 +260,34 @@ class MutationTransformer(
     }
 
     /** JVM 메서드 하나에 들어갈 코드의 크기. [points]는 변이 지점, [nodes]는 IR 노드의 수임. */
-    private class CodeSize(val points: Int, val nodes: Int)
+    private class CodeSize(val points: Long, val nodes: Long)
 
     /**
      * [element]와 같은 JVM 메서드에 들어갈 코드의 크기. 변이 지점은 [isMutationPoint]인 호출임.
      *
-     * 인라인 함수에 넘긴 람다는 부른 쪽 메서드 안에 펼쳐져서 함께 셈. 다른 람다와 지역 함수는 따로 메서드가, 지역·익명
+     * 인라인 함수에 넘긴 람다는 부른 쪽 메서드 안에 펼쳐지는 횟수만큼 함께 셈. 다른 람다와 지역 함수는 따로 메서드가, 지역·익명
      * 클래스는 따로 클래스가 되어 뺌. 이들은 [visitFunction]과 [visitClass]에서 따로 셈.
      */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun sizeOf(element: IrElement): CodeSize {
-        var points = 0
-        var nodes = 0
-        val inlinedLambdas = mutableSetOf<IrFunction>()
+        var points = 0L
+        var nodes = 0L
+        var copies = 1L
+        val inlinedLambdas = mutableMapOf<IrFunction, Int>()
         element.acceptChildrenVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) {
-                nodes++
+                nodes += copies
+                // 백엔드가 값 하나로 접을 산술 식은 노드 하나로 셈. 안에 변이할 비교가 있으면 접히지 않음.
+                if (element is IrExpression && element.isConstant(allowMutationPoints = false)) return
                 element.acceptChildrenVoid(this)
             }
 
             override fun visitFunction(declaration: IrFunction) {
-                if (declaration in inlinedLambdas) super.visitFunction(declaration)
+                val count = inlinedLambdas[declaration] ?: return
+                val previous = copies
+                copies = (copies * count).coerceAtMost(MAX_METHOD_BYTES.toLong())
+                super.visitFunction(declaration)
+                copies = previous
             }
 
             override fun visitClass(declaration: IrClass) = Unit
@@ -288,7 +296,7 @@ class MutationTransformer(
                 // `forEach { }`나 `IntArray(n) { }`의 람다처럼 인라인 매개변수에 바로 넘긴 람다만 펼쳐짐.
                 for ((parameter, argument) in expression.symbol.owner.parameters.zip(expression.arguments)) {
                     if (argument is IrFunctionExpression && parameter.isInlineParameter()) {
-                        inlinedLambdas += argument.function
+                        inlinedLambdas[argument.function] = inlineCopies(parameter)
                     }
                 }
                 super.visitFunctionAccess(expression)
@@ -301,11 +309,40 @@ class MutationTransformer(
             }
 
             override fun visitCall(expression: IrCall) {
-                if (isMutationPoint(expression)) points++
+                if (isMutationPoint(expression)) points += copies
                 super.visitCall(expression)
             }
         })
         return CodeSize(points, nodes)
+    }
+
+    /** 소스가 있는 inline 함수가 매개변수를 읽는 횟수. 다른 inline 함수로 전달하는 경우도 셈. */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun inlineCopies(parameter: IrValueParameter, visiting: Set<IrValueParameter> = emptySet()): Int {
+        if (parameter in visiting) return MAX_METHOD_BYTES
+        val body = (parameter.parent as? IrFunction)?.body ?: return 1
+        var copies = 0
+        val forwarded = mutableSetOf<IrExpression>()
+        body.acceptChildrenVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+
+            override fun visitFunctionAccess(expression: IrFunctionAccessExpression) {
+                for ((target, argument) in expression.symbol.owner.parameters.zip(expression.arguments)) {
+                    if (argument is IrGetValue && argument.symbol == parameter.symbol && target.isInlineParameter()) {
+                        copies = (copies + inlineCopies(target, visiting + parameter)).coerceAtMost(MAX_METHOD_BYTES)
+                        forwarded += argument
+                    }
+                }
+                super.visitFunctionAccess(expression)
+            }
+
+            override fun visitGetValue(expression: IrGetValue) {
+                if (expression.symbol == parameter.symbol && expression !in forwarded) {
+                    copies = (copies + 1).coerceAtMost(MAX_METHOD_BYTES)
+                }
+            }
+        })
+        return copies.coerceAtLeast(1)
     }
 
     override fun visitBlock(expression: IrBlock): IrExpression {
@@ -362,7 +399,7 @@ class MutationTransformer(
      */
     private fun becomesSwitch(type: IrType, operands: List<IrExpression>): Boolean {
         if (!operands.all { it.isConstant() }) return false
-        val values = operands.map { (it as? IrConst ?: return true).value }.distinct()
+        val values = operands.map { if (it is IrConst) it.value else it.enumEntryName() ?: return true }.distinct()
         if (!type.isString() && !type.isNullableString()) return values.size > 1
         val hashes = values.filterNotNull().map { it.hashCode() }.distinct().size
         return hashes > 2 || (hashes > 0 && type.hasAnnotation(JvmAnnotationNames.ENHANCED_NULLABILITY_ANNOTATION))
@@ -434,15 +471,23 @@ class MutationTransformer(
 
     /**
      * 백엔드가 상수로 접는 식인지. 리터럴과 `const val`은 이미 상수임. `BASE + 1`·`"a" + KS`처럼 상수에
-     * `@IntrinsicConstEvaluation`이 붙은 연산을 쓴 식은 변이가 끝난 뒤 백엔드가 접음.
+     * `@IntrinsicConstEvaluation`이 붙은 연산을 쓴 식과 `E.X.name`은 변이가 끝난 뒤 백엔드가 접음.
      */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
-    private fun IrExpression.isConstant(): Boolean = when (this) {
+    private fun IrExpression.isConstant(allowMutationPoints: Boolean = true): Boolean = when (this) {
         is IrConst -> true
-        is IrStringConcatenation -> arguments.all { it.isConstant() }
-        is IrCall -> symbol.owner.hasAnnotation(INTRINSIC_CONST_EVALUATION) &&
-            arguments.all { it?.isConstant() == true }
+        is IrStringConcatenation -> arguments.all { it.isConstant(allowMutationPoints) }
+        is IrCall -> (allowMutationPoints || !isMutationPoint(this)) && (enumEntryName() != null ||
+            (symbol.owner.hasAnnotation(INTRINSIC_CONST_EVALUATION) &&
+                arguments.all { it?.isConstant(allowMutationPoints) == true }))
         else -> false
+    }
+
+    /** `E.X.name`은 백엔드가 문자열 상수 `"X"`로 접음. enum의 name은 재정의할 수 없음. */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun IrExpression.enumEntryName(): String? {
+        if (this !is IrCall || symbol.owner.correspondingPropertySymbol?.owner?.name?.asString() != "name") return null
+        return (arguments.singleOrNull() as? IrGetEnumValue)?.symbol?.owner?.name?.asString()
     }
 
     @OptIn(UnsafeDuringIrConstructionAPI::class)
@@ -498,6 +543,7 @@ class MutationTransformer(
      * 돌지 않음. `@NotNull`이 붙은 `Integer`는 IR 타입이 `Int`여도 JVM에서는 박싱된 채임. 그래서 값의 타입으로는
      * 가를 수 없음. 실수 `==`는 백엔드가 널일 수 없는 피연산자만 이렇게 풀어서 `@NotNull`이 붙은 `Double`도 같음.
      */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun IrStatementsBuilder<*>.readOnce(value: IrExpression, parameterType: IrType): () -> IrExpression {
         if (value is IrConst) return { value.deepCopyWithSymbols() }
         val type = when {
@@ -505,7 +551,17 @@ class MutationTransformer(
             parameterType.isNullablePrimitiveType() && !value.type.isNullable() -> parameterType.makeNotNull()
             else -> value.type
         }
-        val temporary = irTemporary(value.implicitCastIfNeededTo(type), irType = type)
+        // Java 제네릭에서 온 @EnhancedNullability 실수는 단순 임시 변수만 두면 인라이너가 박싱된 매개변수로
+        // 되돌릴 수 있음. 같은 타입으로의 숫자 변환은 값을 바꾸지 않으면서 여기서 unbox하도록 강제함.
+        val unbox = type.isPrimitiveType() && value.type.hasAnnotation(JvmAnnotationNames.ENHANCED_NULLABILITY_ANNOTATION) &&
+            (type.isDouble() || type.isFloat())
+        val evaluated = if (unbox) {
+            val conversion = type.getClass()!!.functions.single {
+                it.name.asString() == if (type.isDouble()) "toDouble" else "toFloat"
+            }
+            irCall(conversion.symbol).apply { arguments[0] = value }
+        } else value.implicitCastIfNeededTo(type)
+        val temporary = irTemporary(evaluated, irType = type)
         return { irGet(temporary) }
     }
 }

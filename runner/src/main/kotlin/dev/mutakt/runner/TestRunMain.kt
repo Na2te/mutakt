@@ -24,9 +24,11 @@ internal val TEST_SELECTION_OPTIONS =
  *
  * 켤 변이체는 `-Dmutakt.mutant`로 받고, 런타임의 `activeMutant`가 시작할 때 읽음. 인자는
  * `--result <결과 파일>`과 [TEST_SELECTION_OPTIONS]이고, 결과 파일에
- * `성공 수 실패 수`를 씀. 결과 파일이 없으면 테스트가 끝나기 전에 JVM이 끝난 것임.
+ * `성공 수 실패 수`를 씀. 선택할 클래스가 없으면 [NO_TEST_CLASSES_RESULT]를 씀. 결과 파일이 없으면 테스트가 끝나기 전에 JVM이 끝난 것임.
  */
 fun main(args: Array<String>) {
+    // 테스트가 System.out을 바꿔도 러너의 진단은 시작할 때 연결된 로그에 남김.
+    val diagnosticOutput = System.out
     // 러너가 먼저 끝나면(빌드 취소 등) 이 JVM도 끝냄. 아니면 주인 없는 테스트 JVM이 남아 계속 돎.
     ProcessHandle.current().parent().ifPresent {
         it.onExit().thenRun {
@@ -47,6 +49,10 @@ fun main(args: Array<String>) {
     val selectors = File(options.getValue("--test-class-names-file")).readLines()
         .filter { it.isNotBlank() && (testNg || !runsOnlyThroughEnclosingClass(it, loader)) }
         .map { selectClass(it) }
+    if (selectors.isEmpty()) {
+        File(options.getValue("--result")).writeText(NO_TEST_CLASSES_RESULT)
+        exitProcess(0)
+    }
     val request = LauncherDiscoveryRequestBuilder.request().selectors(selectors).filters(*filters(options)).build()
     val listener = SummaryGeneratingListener()
     try {
@@ -54,7 +60,7 @@ fun main(args: Array<String>) {
     } catch (e: Throwable) {
         // JUnit은 OutOfMemoryError 같은 오류를 실패로 바꾸지 않고 다시 던짐. 그대로 두면 테스트가 남긴 일반 스레드 때문에
         // JVM이 끝나지 않아, 시간 제한이 없는 기준 실행은 영영 기다림. 결과 파일 없이 끝내면 러너가 결과 없이 끝난 실행으로 판정함.
-        runCatching { e.printStackTrace(System.out) }
+        runCatching { e.printStackTrace(diagnosticOutput) }
         restoreSecurityManager()
         endHelperProcesses()
         Runtime.getRuntime().halt(UNRECOVERABLE_ERROR_EXIT)
@@ -63,7 +69,7 @@ fun main(args: Array<String>) {
     restoreSecurityManager()
     // 실패한 테스트의 이름·메시지·스택을 표준 출력에 남김. 기준 실행에서는 이 출력이 로그 파일로 감. [ForkedTests]가
     // 표준 출력을 UTF-8로 두어 같은 인코딩으로 씀. JDK 17의 `PrintWriter(System.out)`은 `file.encoding`으로 씀.
-    listener.summary.printFailuresTo(PrintWriter(System.out, true, Charsets.UTF_8))
+    listener.summary.printFailuresTo(PrintWriter(diagnosticOutput, true, Charsets.UTF_8))
     // 실패 수에는 테스트 클래스 초기화(@BeforeAll 등) 실패도 들어감.
     File(options.getValue("--result")).writeText("${listener.summary.testsSucceededCount} ${listener.summary.totalFailureCount}")
     // 판정은 이미 결과 파일에 있음. 테스트가 등록한 hook이 끝나지 않으면 강제로 끝냄. 아니면 시간 초과로 잘못 판정됨.
