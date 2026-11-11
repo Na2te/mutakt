@@ -30,6 +30,11 @@ immutable: corrections use a new version.
 The local verification key used during development is not a release identity and must never be used for a
 public release. The signed bundle contains detached signatures, not the private key.
 
+The project release public key is committed at `keys/mutakt-release.asc` and published at
+`keyserver.ubuntu.com`. Its fingerprint is `0AD7 D101 9ADE D724 C590 96C0 E16C 1912 1B35 B0B3`,
+with validity through 2028-11-10. The signed-bundle verifier uses `gpgv` to check all signatures against
+this key. Set `GPGV` to its executable path when it is not on PATH (for example Git for Windows' `usr/bin/gpgv.exe`).
+
 ## Release procedure
 
 1. Merge the reviewed changes and wait for `CI` to pass for that exact `main` commit. Update `RELEASE_NOTES.md`.
@@ -66,7 +71,7 @@ node scripts/release-smoke.mjs verify /tmp/mutakt-install
 For signing, set `SIGNING_KEY` and `SIGNING_PASSWORD` in the environment, omit `unsignedRelease`, and run the
 verifier without `--unsigned`. Runtime Javadoc includes its Java API; Kotlin implementation documentation JARs
 contain the project usage guide and license. Sources are included for all implementation artifacts. Marker
-publications are POM-only. The verifier checks metadata, checksums, companion JARs and detached signatures;
+publications are POM-only. The verifier checks metadata, checksums, companion JARs and cryptographic signatures;
 Central performs the publishing validation. See [Central's requirements](https://central.sonatype.org/publish/requirements/).
 
 A local installation check is not evidence that the artifacts are publicly available.

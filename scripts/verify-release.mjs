@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 
 const [repository, version, mode] = process.argv.slice(2);
 assert(repository && version, 'Usage: node scripts/verify-release.mjs REPOSITORY VERSION [--unsigned]');
@@ -32,4 +34,29 @@ for (const [group, artifact] of coordinates) {
     if (mode !== '--unsigned') assert(fs.readFileSync(path.join(dir, `${file}.asc`), 'utf8').includes('BEGIN PGP SIGNATURE'), `${file}: missing signature`);
   }
   console.log(`Verified ${group}:${artifact}:${version}`);
+}
+
+if (mode !== '--unsigned') {
+  const publicKey = fs.readFileSync(new URL('../keys/mutakt-release.asc', import.meta.url), 'utf8');
+  assert(publicKey.startsWith('-----BEGIN PGP PUBLIC KEY BLOCK-----'), 'Expected the committed public release key');
+  const encoded = publicKey.split(/\r?\n/).filter(line => line && !line.startsWith('-----') && !line.startsWith('=') && !line.includes(':')).join('');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'mutakt-verify-'));
+  const keyring = path.join(directory, 'release-key.gpg');
+  try {
+    fs.writeFileSync(keyring, Buffer.from(encoded, 'base64'));
+    let count = 0;
+    for (const [group, artifact] of coordinates) {
+      const dir = path.join(repository, ...group.split('.'), artifact, version);
+      for (const name of fs.readdirSync(dir).filter(name => name.endsWith('.asc'))) {
+        const signature = path.resolve(dir, name);
+        const result = spawnSync(process.env.GPGV ?? 'gpgv', ['--homedir', directory, '--keyring', 'release-key.gpg', signature, signature.slice(0, -4)], { encoding: 'utf8' });
+        assert.equal(result.status, 0, `${name}: signature verification failed: ${result.error?.message ?? result.stderr}`);
+        count++;
+      }
+    }
+    console.log(`Verified ${count} signatures against the committed release key`);
+  } finally {
+    fs.unlinkSync(keyring);
+    fs.rmdirSync(directory);
+  }
 }
