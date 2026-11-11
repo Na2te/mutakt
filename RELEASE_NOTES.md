@@ -4,6 +4,7 @@ Initial release of mutakt, a Kotlin mutation testing tool.
 - Isolated test processes, baseline verification, killed/surviving/timed-out verdicts and a TSV report with failing tests.
 - Gradle task execution for hooks, split test workers and native framework filters; direct JUnit Platform execution for simple suites.
 - Configuration cache support, JaCoCo runtime compatibility and power-assert diagnostics.
+- Android local JVM unit tests with AGP 9 built-in Kotlin, separate per-variant mutation outputs and ordinary APK/AAR isolation. Device instrumentation execution is not supported in this release.
 - Kotlin 2.4.21; Gradle 8.3 and newer; Java 17 or newer for the build and Java 11 or newer for tests.
 
 Install using the plugin ID `io.github.na2te.mutakt`, with Maven Central in plugin management and dependency

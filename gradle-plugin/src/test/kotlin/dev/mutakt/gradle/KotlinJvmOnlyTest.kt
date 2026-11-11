@@ -9,7 +9,7 @@ import java.io.File
 /** mutakt가 Kotlin/JVM 모듈만 변이하고 나머지 모듈은 경고 한 번과 함께 평소처럼 컴파일하는지 봄. */
 class KotlinJvmOnlyTest {
     private fun notMutated(path: String) =
-        "mutakt: project '$path' is not mutated because only Kotlin/JVM modules (org.jetbrains.kotlin.jvm) are supported for now"
+        "mutakt: project '$path' is not mutated because this module is neither Kotlin/JVM nor a supported Android application/library"
 
     private fun warnings(output: String) = output.lines().filter { "is not mutated" in it }
 

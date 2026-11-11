@@ -1,0 +1,142 @@
+package dev.mutakt.gradle
+
+import org.gradle.testkit.runner.GradleRunner
+import org.gradle.testkit.runner.TaskOutcome
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Assumptions.assumeTrue
+import org.junit.jupiter.api.Tag
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.util.Properties
+import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
+
+@Tag("android")
+class AndroidMutationTest {
+    @ParameterizedTest
+    @ValueSource(strings = ["9.2.1", "9.4.1"])
+    fun `Android inline Kotlin and Java use isolated mutants without changing the AAR`(agp: String, @TempDir dir: File) {
+        prepareExample(dir)
+        if (agp == "9.2.1") {
+            val jdk17 = System.getProperty("mutakt.jdk17")
+            assumeTrue(jdk17 != null, "requires JDK 17 for the minimum-Java Android check")
+            File(dir, "gradle.properties").writeText("org.gradle.java.home=${jdk17.replace('\\', '/')}\n")
+        }
+        fun gradle(vararg args: String) = androidGradle(dir, agp, *args)
+        gradle("testDebugUnitTest", "bundleDebugAar")
+        val ordinaryReports = ordinaryReportFiles(dir)
+        assertTrue(ordinaryReports.isNotEmpty())
+        val aar = File(dir, "build/outputs/aar/mutakt-android-example-debug.aar")
+        val original = classFromAar(aar, "example/mutakt/AgeKt.class")
+        assertFalse(original.toString(Charsets.ISO_8859_1).contains("MutantSwitch"))
+        val result = gradle("mutateDebug", "bundleDebugAar", "-Pmutakt=true")
+        assertEquals(TaskOutcome.SUCCESS, result.task(":compileMutaktDebugKotlin")?.outcome)
+        val report = File(dir, "build/mutakt/debug/report.tsv").readLines()
+        assertEquals(listOf("KILLED", "SURVIVED"), report.map { it.split('\t')[4] })
+        assertTrue(report[0].contains("example.mutakt.AgeTest#adult"), report[0])
+        assertArrayEquals(original, classFromAar(aar, "example/mutakt/AgeKt.class"))
+        assertEquals(ordinaryReports.keys, ordinaryReportFiles(dir).keys)
+        ordinaryReports.forEach { (name, bytes) -> assertArrayEquals(bytes, File(dir, name).readBytes(), name) }
+        assertTrue(File(dir, "build/mutakt/debug/classes/example/mutakt/AgeKt.class").readBytes()
+            .toString(Charsets.ISO_8859_1).contains("MutantSwitch"))
+        val repeat = gradle("mutateDebug", "bundleDebugAar", "-Pmutakt=true")
+        assertTrue(repeat.output.contains("Configuration cache entry reused"), repeat.output)
+        assertEquals(TaskOutcome.UP_TO_DATE, repeat.task(":mutateDebug")?.outcome)
+    }
+
+    @Test
+    fun `application flavors keep distinct catalogs and unmodified APKs`(@TempDir dir: File) {
+        prepareExample(dir)
+        for (name in listOf("settings.gradle.kts", "build.gradle.kts")) {
+            val file = File(dir, name)
+            file.writeText(file.readText().replace("com.android.library", "com.android.application"))
+        }
+        val build = File(dir, "build.gradle.kts")
+        build.writeText(build.readText().replace("defaultConfig { minSdk = 23 }",
+            "defaultConfig { minSdk = 23; applicationId = \"example.mutakt\" }") + """
+
+            android {
+                flavorDimensions += "tier"
+                productFlavors {
+                    create("free") { dimension = "tier" }
+                    create("paid") { dimension = "tier" }
+                }
+            }
+            tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+                environment("MUTAKT_ANDROID_ENV", "configured")
+                doFirst { systemProperty("mutakt.android.hook", "ready") }
+            }
+        """)
+        File(dir, "src/main/AndroidManifest.xml").writeText("<manifest><application /></manifest>")
+        for (flavor in listOf("free", "paid")) {
+            File(dir, "src/$flavor/kotlin/example/mutakt/Flavor.kt").apply {
+                parentFile.mkdirs()
+                writeText("package example.mutakt\ninternal fun flavorName() = \"$flavor\"\n")
+            }
+        }
+        val tests = File(dir, "src/test/kotlin/example/mutakt/AgeTest.kt")
+        tests.writeText(tests.readText().replace("BuildConfig.LIBRARY_PACKAGE_NAME", "BuildConfig.APPLICATION_ID")
+            .replace("assertTrue(isAdult(30))", """
+                assertTrue(isAdult(30))
+                assertEquals(BuildConfig.FLAVOR, flavorName())
+                assertEquals("configured", System.getenv("MUTAKT_ANDROID_ENV"))
+                assertEquals("ready", System.getProperty("mutakt.android.hook"))
+            """))
+        androidGradle(dir, "9.4.1", "testFreeDebugUnitTest", "testPaidDebugUnitTest", "assembleFreeDebug", "assemblePaidDebug")
+        val apks = File(dir, "build/outputs/apk").walkTopDown().filter { it.extension == "apk" }.toList()
+        assertEquals(2, apks.size)
+        val originals = apks.associateWith { it.readBytes() }
+        androidGradle(dir, "9.4.1", "mutateFreeDebug", "mutatePaidDebug", "assembleFreeDebug", "assemblePaidDebug", "-Pmutakt=true")
+        for (flavor in listOf("free", "paid")) {
+            val variant = "${flavor}Debug"
+            val report = File(dir, "build/mutakt/$variant/report.tsv").readLines()
+            assertEquals(listOf("KILLED", "SURVIVED"), report.map { it.split('\t')[4] })
+            assertTrue(report.all { it.startsWith("::$variant#") }, report.toString())
+        }
+        originals.forEach { (apk, bytes) ->
+            assertArrayEquals(bytes, apk.readBytes(), apk.path)
+            ZipFile(apk).use { archive ->
+                archive.entries().asSequence().filter { it.name.endsWith(".dex") }.forEach { entry ->
+                    val dex = archive.getInputStream(entry).use { it.readBytes().toString(Charsets.ISO_8859_1) }
+                    assertFalse(dex.contains("dev/mutakt/runtime/MutantSwitch"), "Mutation runtime leaked into $apk")
+                }
+            }
+        }
+    }
+
+    private fun prepareExample(dir: File) {
+        val sdk = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
+        assumeTrue(sdk != null && File(sdk, "platforms/android-36/android.jar").isFile, "requires Android SDK platform 36")
+        val example = File(System.getProperty("mutakt.androidExample"))
+        for (relative in listOf("settings.gradle.kts", "build.gradle.kts", "src")) {
+            File(example, relative).copyRecursively(File(dir, relative))
+        }
+    }
+
+    private fun androidGradle(dir: File, agp: String, vararg args: String) = GradleRunner.create().withProjectDir(dir).withArguments(
+        *args, "-PmutaktVersion=${Properties().apply { AndroidMutationTest::class.java.getResourceAsStream("/mutakt.properties")!!.use(::load) }.getProperty("version")}",
+        "-PmutaktRepository=${File(System.getProperty("mutakt.repo")).toURI()}",
+        "-PagpVersion=$agp", "--configuration-cache", "--stacktrace",
+    ).forwardOutput().build()
+
+    private fun ordinaryReportFiles(dir: File) = listOf("build/reports/tests", "build/test-results").flatMap { relative ->
+        File(dir, relative).walkTopDown().filter { it.isFile }.toList()
+    }.associate { it.relativeTo(dir).path to it.readBytes() }
+
+    private fun classFromAar(aar: File, name: String): ByteArray = ZipFile(aar).use { archive ->
+        val jar = archive.getInputStream(archive.getEntry("classes.jar")).use { it.readBytes() }
+        ZipInputStream(ByteArrayInputStream(jar)).use { classes ->
+            var found: ByteArray? = null
+            while (true) {
+                val entry = classes.nextEntry ?: break
+                assertFalse(entry.name.startsWith("dev/mutakt/runtime/"), "Runtime leaked into $aar")
+                if (entry.name == name) found = classes.readBytes()
+            }
+            found ?: error("Missing $name in $aar")
+        }
+    }
+}
