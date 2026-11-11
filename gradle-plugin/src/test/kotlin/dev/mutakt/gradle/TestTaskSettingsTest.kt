@@ -167,15 +167,18 @@ class TestTaskSettingsTest {
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
     }
 
-    @Test
-    fun `huge methods stay interpreted when the JVM arguments of the test task say so`(@TempDir dir: File) {
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `huge methods stay interpreted when the JVM arguments of the test task say so`(argumentFile: Boolean, @TempDir dir: File) {
         val sample = SampleProject(dir)
+        File(dir, "jit.args").writeText("-XX:+DontCompileHugeMethods")
+        val option = if (argumentFile) "@jit.args" else "-XX:+DontCompileHugeMethods"
         // 사용자가 준 옵션은 mutakt가 넣은 옵션 뒤에 놓여 이김.
         File(dir, "build.gradle.kts").appendText(
             """
 
             dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
-            tasks.test { jvmArgs("-XX:+DontCompileHugeMethods") }
+            tasks.test { jvmArgs = listOf("$option") }
             """.trimIndent(),
         )
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")

@@ -113,17 +113,15 @@ private fun Test.platformFilterArgs(): List<String> {
  * `OutOfMemoryError`로 멈출 수 있음.
  */
 private fun Test.jvmArgsWithDefaultHeap(): List<String> {
-    val configured = allJvmArgs
-    // `jvmArgs = listOf(...)`로 플러그인이 앞서 넣은 기본값을 지웠더라도 변이 JVM에는 다시 넣음.
-    // 사용자가 명시한 +DontCompileHugeMethods는 그대로 존중함.
-    val args = if (configured.any { it == "-XX:-DontCompileHugeMethods" || it == "-XX:+DontCompileHugeMethods" }) {
-        configured
-    } else {
-        listOf("-XX:-DontCompileHugeMethods") + configured
-    }
+    val args = hugeMethodJvmArgs(allJvmArgs)
     val splitsClasses = forkEvery > 0 || maxParallelForks > 1
     return if (splitsClasses || args.any { it.startsWith("-Xmx") }) args else args + "-Xmx512m"
 }
+
+/** 지워진 JIT 기본값은 앞에 복구함. @인자파일이나 다른 공급자의 명시적인 옵션도 뒤에서 덮어쓸 수 있음. */
+private fun hugeMethodJvmArgs(args: List<String>): List<String> =
+    if (args.any { it == "-XX:-DontCompileHugeMethods" || it == "-XX:+DontCompileHugeMethods" }) args
+    else listOf("-XX:-DontCompileHugeMethods") + args
 
 /**
  * JaCoCo 플러그인이 `test`에 붙이는 커버리지 에이전트(`-javaagent:…/jacocoagent.jar=…`)인지. `mutate`에는 넘기지 않음.
@@ -428,14 +426,15 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
      * 느려짐. 그러면 시간 제한이 있는 테스트와 코드의 결과가 바뀜. `mutate`에만 넣으면 `MUTAKT_MUTANT`로 돌린 `test`의 판정이
      * `mutate`와 달라짐.
      *
-     * 별도 인자 공급자로 등록해 `jvmArgs = listOf(...)`로 인자를 통째로 바꿔도 유지함. 사용자가 같은 옵션을 명시하면
-     * 기본값을 넣지 않음. 다른 인자 공급자보다 앞에 두어 거기서 준 명시적인 값도 존중함.
+     * 실행 직전에도 확인해 `jvmArgs = listOf(...)`로 지운 기본값은 앞에 복구함. 뒤에 오는 사용자 인자와 @인자파일,
+     * 다른 인자 공급자의 명시적인 값은 그대로 존중함. 실행 시점에 추가하므로 mutate 쪽에도 같은 기본값을 보충함.
      */
     private fun jitCompileHugeMethodsInTests(project: Project) {
         project.tasks.withType(Test::class.java).configureEach { test ->
-            val args = project.objects.newInstance(HugeMethodJvmArgs::class.java)
-            args.configuredArgs.set(project.provider { test.jvmArgs.orEmpty() })
-            test.jvmArgumentProviders.add(0, args)
+            test.jvmArgs("-XX:-DontCompileHugeMethods")
+            test.doFirst { task ->
+                (task as Test).setJvmArgs(hugeMethodJvmArgs(task.jvmArgs.orEmpty()))
+            }
         }
     }
 
