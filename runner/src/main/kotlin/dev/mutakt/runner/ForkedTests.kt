@@ -15,6 +15,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.DosFileAttributeView
 import java.nio.file.attribute.FileAttribute
 import java.nio.file.attribute.FileTime
+import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -88,7 +89,7 @@ class ForkedTests(
      *
      * 표준 출력·오류는 UTF-8임. 기본 인코딩으로 쓰는 출력(charset을 정하지 않은 logback, JDK 17의
      * `PrintWriter(System.out)`·JUL 등)은 `test` 태스크의 `file.encoding`을 따름. 그 값이 UTF-8이 아니면(한국어
-     * Windows에서 Gradle이 JDK 17로 돌 때 등) 한 파일에 두 인코딩이 섞임. 러너는 UTF-8로 읽을 수 없는 줄을
+     * Windows에서 Gradle이 JDK 17로 돌 때 등) 한 줄에도 두 인코딩이 섞임. 러너는 UTF-8로 읽을 수 없는 부분을
      * [testCharset]으로 읽어 보여 줌.
      */
     val baselineLog = File(workDir, "baseline.log")
@@ -132,7 +133,7 @@ class ForkedTests(
                 // 동시에 도는 JVM끼리 겹치지 않는 번호. Gradle의 test 태스크도 org.gradle.test.worker를 줘서, 이 번호로
                 // 포트나 경로를 나누는 테스트는 그대로 돎.
                 "-Dmutakt.worker=$worker", "-Dorg.gradle.test.worker=$worker",
-                "-Djava.io.tmpdir=$tmpDir",
+                "-Djava.io.tmpdir=$tmpDir${File.separator}",
                 // 표준 출력·오류를 UTF-8로 씀. 러너가 기준 실행 로그를 UTF-8로 읽음. 정하지 않으면 파일로 돌린 출력의
                 // 인코딩이 JDK마다 다름. JDK 19부터는 플랫폼 인코딩(한국어 Windows는 MS949)이라 거기 없는 글자가 `?`가 됨.
                 // JDK 17·18은 `sun.`이 붙은 이름을 읽음. 테스트가 보는 `file.encoding`은 `test` 태스크 값 그대로 둠.
@@ -160,7 +161,9 @@ class ForkedTests(
             }
             if (!finished) return RunResult.TimedOut
             if (!result.exists()) return RunResult.Crashed(process.exitValue())
-            val (succeeded, failed) = result.readText().split(' ').map(String::toLong)
+            val reported = result.readText()
+            if (reported == NO_TEST_CLASSES_RESULT) return RunResult.NoTestClasses
+            val (succeeded, failed) = reported.split(' ').map(String::toLong)
             return RunResult.Finished(succeeded, failed)
         } finally {
             // 시간 초과이거나 기다리던 스레드가 중단돼 나온 경우에도 테스트 JVM과 그 하위 프로세스를 남기지 않음.
@@ -289,8 +292,21 @@ private const val TMP_DIR_RECORD = "tmpdir.txt"
 private fun deleteRunDir(runDir: Path) {
     val tmpDir = runCatching { Path.of(Files.readString(runDir.resolve(TMP_DIR_RECORD))) }.getOrNull()
         ?.takeIf { it.isAbsolute }
-    tmpDir?.let(::deleteWithoutFollowingLinks)
-    if (tmpDir == null || Files.notExists(tmpDir, LinkOption.NOFOLLOW_LINKS)) deleteWithoutFollowingLinks(runDir)
+    val start = System.nanoTime()
+    do {
+        tmpDir?.let(::deleteWithoutFollowingLinks)
+        if (tmpDir == null || Files.notExists(tmpDir, LinkOption.NOFOLLOW_LINKS)) deleteWithoutFollowingLinks(runDir)
+        if (Files.notExists(runDir, LinkOption.NOFOLLOW_LINKS)) return
+        // Windows는 JVM 종료를 알린 직후에도 bootstrap jar 등의 파일 핸들을 잠깐 쥐고 있을 수 있음.
+        // 오래 잠긴 파일이나 바깥 하드 링크는 계속 기다리지 않고 기록을 남겨 다음 실행에서 다시 정리함.
+        if (Thread.currentThread().isInterrupted || System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(1)) return
+        try {
+            Thread.sleep(25)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return
+        }
+    } while (true)
 }
 
 /**
@@ -316,12 +332,24 @@ internal fun deleteWithoutFollowingLinks(path: Path, since: FileTime? = null) {
     // JDK는 Windows junction을 심볼릭 링크가 아니라 디렉터리이면서 isOther(재분석 지점)인 것으로 봄.
     val isLink = attributes.isSymbolicLink || attributes.isOther
     if (attributes.isDirectory && !isLink) {
+        // 디렉터리는 하드 링크가 될 수 없음. 테스트가 읽기 전용으로 바꿨더라도 안의 파일을 정리할 수 있게 함.
+        // 파일의 속성은 바깥 하드 링크에도 영향을 줄 수 있어 아래의 생성 시각 검사를 그대로 따름.
+        if ("posix" in path.fileSystem.supportedFileAttributeViews()) {
+            runCatching {
+                val permissions = Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS)
+                Files.setPosixFilePermissions(path, permissions + setOf(
+                    PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE,
+                ))
+            }
+        }
         runCatching { Files.newDirectoryStream(path).use { it.toList() } }.getOrDefault(emptyList())
             .forEach { deleteWithoutFollowingLinks(it, start) }
     }
     val deleted = runCatching { Files.delete(path) }
     // 읽기 전용이면 속성을 풀고 다시 지움. 링크와 start 전부터 있던 파일은 그대로 둠.
-    if (deleted.exceptionOrNull() is AccessDeniedException && !isLink && attributes.creationTime() > start) {
+    if (deleted.exceptionOrNull() is AccessDeniedException && !isLink &&
+        (attributes.isDirectory || attributes.creationTime() > start)
+    ) {
         runCatching {
             Files.getFileAttributeView(path, DosFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)?.setReadOnly(false)
             Files.delete(path)

@@ -85,8 +85,8 @@ internal fun Project.catalogDir() = layout.buildDirectory.dir("mutakt/catalog")
 
 internal fun Project.catalogFile() = catalogDir().map { it.file("mutants.tsv") }
 
-private val JUNIT_LAUNCHER_JAR = Regex("""junit-platform-launcher-(.+)\.jar""")
-private val JUNIT_ENGINE_JAR = Regex("""junit-platform-engine-(.+)\.jar""")
+private val JUNIT_LAUNCHER_JAR = Regex("""junit-platform-launcher-(.+)\.jar""", RegexOption.IGNORE_CASE)
+private val JUNIT_ENGINE_JAR = Regex("""junit-platform-engine-(.+)\.jar""", RegexOption.IGNORE_CASE)
 
 /** JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮김. `useTestNG()`이면 그 사실만 넘김. */
 private fun Test.platformFilterArgs(): List<String> {
@@ -113,7 +113,14 @@ private fun Test.platformFilterArgs(): List<String> {
  * `OutOfMemoryError`로 멈출 수 있음.
  */
 private fun Test.jvmArgsWithDefaultHeap(): List<String> {
-    val args = allJvmArgs
+    val configured = allJvmArgs
+    // `jvmArgs = listOf(...)`로 플러그인이 앞서 넣은 기본값을 지웠더라도 변이 JVM에는 다시 넣음.
+    // 사용자가 명시한 +DontCompileHugeMethods는 그대로 존중함.
+    val args = if (configured.any { it == "-XX:-DontCompileHugeMethods" || it == "-XX:+DontCompileHugeMethods" }) {
+        configured
+    } else {
+        listOf("-XX:-DontCompileHugeMethods") + configured
+    }
     val splitsClasses = forkEvery > 0 || maxParallelForks > 1
     return if (splitsClasses || args.any { it.startsWith("-Xmx") }) args else args + "-Xmx512m"
 }
@@ -415,18 +422,21 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
     }
 
     /**
-     * 변이 빌드의 모든 `Test` 태스크에 `-XX:-DontCompileHugeMethods`를 넣음. `mutate`의 테스트 JVM도 `test`의 JVM 인자로
-     * 이 옵션을 받아서 러너는 따로 넣지 않음.
+     * 변이 빌드의 모든 `Test` 태스크에 `-XX:-DontCompileHugeMethods`를 넣음. `mutate`의 테스트 JVM도 이 옵션을 받음.
      *
      * 변이를 넣은 메서드는 HotSpot이 JIT 컴파일하지 않는 크기(8000바이트)를 넘기 쉬움. 넘으면 인터프리터로만 돌아 열 배 넘게
      * 느려짐. 그러면 시간 제한이 있는 테스트와 코드의 결과가 바뀜. `mutate`에만 넣으면 `MUTAKT_MUTANT`로 돌린 `test`의 판정이
      * `mutate`와 달라짐.
      *
-     * 플러그인을 적용할 때 등록해서 빌드 스크립트가 `jvmArgs(...)`로 준 인자보다 앞에 놓임. 같은 옵션을 사용자가 주면 뒤에 놓인
-     * 그 값이 이김. `jvmArgs = listOf(...)`처럼 인자를 통째로 바꾸면 이 옵션도 빠짐.
+     * 별도 인자 공급자로 등록해 `jvmArgs = listOf(...)`로 인자를 통째로 바꿔도 유지함. 사용자가 같은 옵션을 명시하면
+     * 기본값을 넣지 않음. 다른 인자 공급자보다 앞에 두어 거기서 준 명시적인 값도 존중함.
      */
     private fun jitCompileHugeMethodsInTests(project: Project) {
-        project.tasks.withType(Test::class.java).configureEach { it.jvmArgs("-XX:-DontCompileHugeMethods") }
+        project.tasks.withType(Test::class.java).configureEach { test ->
+            val args = project.objects.newInstance(HugeMethodJvmArgs::class.java)
+            args.configuredArgs.set(project.provider { test.jvmArgs.orEmpty() })
+            test.jvmArgumentProviders.add(0, args)
+        }
     }
 
     /** `mutate` 태스크를 등록함. 러너는 `mutaktRunner` 구성으로 받아 테스트 클래스패스에 덧붙임. */

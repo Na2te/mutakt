@@ -85,6 +85,7 @@ class UpToDateTest {
         fun shell(n: Int) = System.getenv() + mapOf(
             "OLDPWD" to "/a$n", "PWD" to "/b$n", "SHLVL" to "$n", "_" to "/bin/c$n",
             "WT_SESSION" to "$n", "TERM_SESSION_ID" to "$n", "ITERM_SESSION_ID" to "$n", "TMUX_PANE" to "%$n",
+            "MUTAKT_MUTANT" to "unused#$n",
         ) + if (windows) mapOf("=Q:" to "Q:\\$n", "=ExitCode" to "0000000$n") else emptyMap()
 
         sample.gradle(*mutate(configurationCache)).withEnvironment(shell(1)).build()

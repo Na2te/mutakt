@@ -563,7 +563,7 @@ class TestTaskSettingsTest {
     }
 
     @Test
-    fun `tests the test filter leaves out run without the timeout of the test task`(@TempDir dir: File) {
+    fun `tests the test filter leaves out get an extended but bounded timeout`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         // `test`는 SlowTest를 걸러 내 3초 안에 끝냄. `mutate`는 필터를 따르지 못해 SlowTest도 돌림.
         val buildFile = File(dir, "build.gradle.kts")
@@ -586,7 +586,7 @@ class TestTaskSettingsTest {
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
 
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
-        assertTrue("no time limit" in output, output)
+        assertTrue("10 times the test timeout" in output, output)
     }
 
     @Test

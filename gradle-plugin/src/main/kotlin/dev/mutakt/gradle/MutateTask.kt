@@ -53,7 +53,7 @@ private const val TEST_ENGINE_SERVICE = "META-INF/services/org.junit.platform.en
  */
 private fun hasTestEngine(entry: File): Boolean = when {
     entry.isDirectory -> File(entry, TEST_ENGINE_SERVICE).isFile
-    entry.isFile && entry.extension == "jar" -> try {
+    entry.isFile && entry.extension.equals("jar", ignoreCase = true) -> try {
         ZipFile(entry).use { it.getEntry(TEST_ENGINE_SERVICE) != null }
     } catch (e: IOException) {
         // Git LFS 포인터만 남은 jar처럼 zip이 아닌 jar는 테스트 JVM도 조용히 건너뜀. 엔진이 없는 것과 같음.
@@ -146,7 +146,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     val testEnvironmentFingerprint: Provider<String>
         get() = processEnvironment.map { process ->
-            val tested = testJvmEnvironment(process).filterKeys { !SHELL_BOOKKEEPING.matches(it) }
+            // 러너가 실행마다 덮어쓰는 변이체 선택 값은 판정 입력이 아님.
+            val tested = testJvmEnvironment(process).filterKeys { it != "MUTAKT_MUTANT" && !SHELL_BOOKKEEPING.matches(it) }
             val text = tested.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" }
             HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
         }
@@ -161,8 +162,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         get() = testWorkingDir.map { it.path }
 
     /**
-     * `test` 태스크의 시간 제한. 기준 실행에만 [testMaxParallelForks]를 곱해 둠. 값이 없거나 [ignoredTestFilterPatterns]가
-     * 있으면 제한이 없음. 판정은 바꾸지 않아 입력으로 두지 않음.
+     * `test` 태스크의 시간 제한. 기준 실행에만 [testMaxParallelForks]를 곱해 둠. 필터가 빼던 테스트까지 돌면 추가로
+     * 10배의 여유를 줌. 값이 없을 때만 제한이 없음. 판정은 바꾸지 않아 입력으로 두지 않음.
      */
     @get:Internal
     abstract val testTimeout: Property<Duration>
@@ -251,7 +252,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         if (ignoredPatterns.isNotEmpty()) {
             logger.warn("mutakt: the test filter of the test task is not applied, so tests it leaves out run too: $ignoredPatterns")
             if (testTimeout.isPresent) {
-                logger.warn("mutakt: the timeout of the test task is not applied either, so the run without mutants has no time limit")
+                logger.warn("mutakt: the run without mutants gets 10 times the test timeout because tests excluded by the filter run too")
             }
         }
         if (testForkEvery.get() > 0) {
@@ -281,6 +282,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             it.args(
                 "--catalog", catalogFile.path,
                 "--report", workingReport.path,
+                "--not-judged", notJudgedFile.path,
                 "--test-class-names-file", classNamesFile.path,
                 "--classpath-file", classpathFile.path,
                 "--jvm-args-file", jvmArgsFile.path,
@@ -291,16 +293,17 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             )
             it.args(testFilterArgs.get())
             it.isIgnoreExitValue = true
-            // 필터가 빼던 테스트도 돌면 `test`의 시간 제한으로는 기준 실행이 얼마나 걸릴지 알 수 없어 넘기지 않음.
-            testTimeout.orNull?.takeIf { ignoredPatterns.isEmpty() }?.let { limit ->
-                it.args("--test-timeout-millis", limit.toMillis().toString())
+            testTimeout.orNull?.let { limit ->
+                val millis = try { limit.toMillis() } catch (_: ArithmeticException) { Long.MAX_VALUE }
+                it.args("--test-timeout-millis", millis.toString())
                 it.args("--test-max-parallel-forks", testMaxParallelForks.get().toString())
+                if (ignoredPatterns.isNotEmpty()) it.args("--test-filter-timeout-multiplier", "10")
             }
         }
         if (result.exitValue != 0) throw GradleException("mutakt runner failed with exit code ${result.exitValue}")
         // 러너가 정상 종료 코드로 끝났는데 판정이 모자라면 러너 JVM이 도중에 끝난 것임.
         val judged = if (workingReport.exists()) workingReport.readLines().count { it.isNotBlank() } else 0
-        if (judged != mutantCount) {
+        if (judged != mutantCount && !(judged == 0 && notJudgedFile.isFile)) {
             throw GradleException("mutakt: the runner judged $judged of ${mutants(mutantCount)} and stopped")
         }
         Files.move(workingReport.toPath(), reportFile.toPath(), StandardCopyOption.REPLACE_EXISTING)

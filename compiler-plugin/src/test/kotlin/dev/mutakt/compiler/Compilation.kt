@@ -28,6 +28,7 @@ val compileRoot: Path = Path.of("build/tmp/compile").toAbsolutePath()
  * @param exclude 이 디렉터리들 아래의 소스는 변이하지 않게 함.
  * @param output 주면 컴파일러가 낸 경고 등의 출력을 덧붙임.
  * @param arguments 컴파일러에 덧붙일 인자. 예: `-Werror`
+ * @param enabled 거짓이면 변이하지 않은 평소 빌드를 만들어 동작을 비교함.
  */
 fun compile(
     source: String,
@@ -36,6 +37,7 @@ fun compile(
     exclude: List<File> = emptyList(),
     output: StringBuilder? = null,
     arguments: List<String> = emptyList(),
+    enabled: Boolean = true,
 ): ClassLoader {
     val root = Files.createDirectories(compileRoot)
     val work = Files.createTempDirectory(root, "source").toFile()
@@ -53,7 +55,7 @@ fun compile(
         "-no-stdlib", "-no-reflect",
         "-classpath", classpath.joinToString(File.pathSeparator),
         "-Xplugin=${pluginDirs.joinToString(",")}",
-        "-P", "plugin:$PLUGIN_ID:enabled=true",
+        "-P", "plugin:$PLUGIN_ID:enabled=$enabled",
         *catalog?.let { pluginOption("catalog", it.path) }.orEmpty(),
         *module?.let { pluginOption("module", it) }.orEmpty(),
         *exclude.flatMap { pluginOption("exclude", it.path).asList() }.toTypedArray(),

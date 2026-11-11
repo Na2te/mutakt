@@ -128,6 +128,26 @@ class MainTest {
         assertEquals(listOf("표준 출력 한글 é 😀", "경고: JUL 한글 줄"), logTail(log, 40, ms949))
     }
 
+    @Test
+    fun `UTF-8 output and native-encoded output on the same line both remain readable`(@TempDir dir: File) {
+        val ms949 = Charset.forName("x-windows-949")
+        val log = File(dir, "mixed.log")
+        log.writeBytes("표준 출력 é 😀: ".toByteArray() + "경고: 한글".toByteArray(ms949) + " / 끝 😀\n".toByteArray())
+
+        assertEquals(listOf("표준 출력 é 😀: 경고: 한글 / 끝 😀"), logTail(log, 40, ms949))
+    }
+
+    @Test
+    fun `an invalid byte before a long line is cut does not hide the rest of its prefix`(@TempDir dir: File) {
+        val log = File(dir, "invalid.log")
+        log.writeBytes("Failure: ".toByteArray() + byteArrayOf(0xff.toByte()) + " diagnostic ".repeat(1000).toByteArray())
+
+        val line = logTail(log, 1).single()
+
+        assertTrue(line.startsWith("Failure: � diagnostic "), line.take(80))
+        assertTrue(line.endsWith("... (line cut)"), line.takeLast(80))
+    }
+
     private fun runnerArgs(dir: File, marker: File): List<String> {
         // 변이체가 없으면 러너가 기준 실행 없이 끝남. 러너는 목록을 읽기만 해서 컴파일러 플러그인의 형식대로 직접 씀.
         val catalog = File(dir, "mutants.tsv")
