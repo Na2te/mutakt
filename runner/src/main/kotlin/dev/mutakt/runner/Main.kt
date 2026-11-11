@@ -38,6 +38,13 @@ fun main(args: Array<String>) {
     // UTF-8로 돌면 한글이 되살릴 수 없게 깨짐.
     System.setErr(PrintStream(FileOutputStream(FileDescriptor.err), true, Charset.defaultCharset()))
     val options = args.toList().chunked(2).associate { (name, value) -> name to value }
+    val workDir = File(options.getValue("--work-dir"))
+    // Windows의 System.load도 native encoding을 거침. 테스트의 TMP/TEMP를 상속한 러너가 그 경로에
+    // JNA DLL을 풀면 Job Object를 만들기 전에 실패함. 테스트 환경은 그대로 두고 러너의 추출 위치만 바꿈.
+    if (System.getProperty("os.name").startsWith("Windows") && System.getProperty("jna.tmpdir") == null &&
+        !nativeCharset.newEncoder().canEncode(System.getProperty("java.io.tmpdir"))) {
+        System.setProperty("jna.tmpdir", workDir.absolutePath)
+    }
     val logCharset = options["--log-charset"]?.takeUnless { it == "auto" }?.let(Charset::forName)
     require(logCharset == null || "\n".toByteArray(logCharset).contentEquals(byteArrayOf(10))) {
         "mutakt: logCharset must use ASCII-compatible line breaks (for example UTF-8, MS949 or windows-1252)"
@@ -49,7 +56,7 @@ fun main(args: Array<String>) {
         classpath = File(options.getValue("--classpath-file")).readLines().filter { it.isNotBlank() }.map(::File),
         jvmArgs = File(options.getValue("--jvm-args-file")).readText().split('\u0000').filter { it.isNotEmpty() },
         testRunArgs = options.filterKeys { it in TEST_SELECTION_OPTIONS }.flatMap { (name, value) -> listOf(name, value) },
-        workDir = File(options.getValue("--work-dir")),
+        workDir = workDir,
         rootDir = File(options.getValue("--root-dir")),
         maxParallelForks = maxParallelForks,
         commandFactory = gradle?.let { it::command },
