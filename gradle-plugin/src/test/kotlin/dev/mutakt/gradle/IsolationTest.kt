@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 import java.nio.charset.Charset
 
@@ -114,19 +116,22 @@ class IsolationTest {
         assertEquals(listOf("KILLED", "SURVIVED"), statuses(project))
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(strings = ["junit", "gradle"])
     @EnabledOnOs(OS.WINDOWS)
-    fun `a temp folder path the code page cannot write works as it does under the test task`(@TempDir dir: File) {
+    fun `a temp folder path the code page cannot write works as it does under the test task`(execution: String, @TempDir dir: File) {
         // Windows의 JVM은 java.io.tmpdir을 환경 변수 TMP·TEMP로 정하고, 러너도 test 태스크의 환경 변수로 뜸.
         // é는 한국어 Windows(MS949)에, 한은 영어 Windows(windows-1252)에 없음.
         val encoding = Charset.forName(System.getProperty("native.encoding"))
         val letter = listOf("é", "한").firstOrNull { !encoding.newEncoder().canEncode(it) }
             ?: abort("$encoding can write all the candidate letters")
         File(dir, "tmp-$letter").mkdirs()
-        val sample = SampleProject(dir)
+        // Gradle 실행 모드의 별도 빌드도 플러그인을 찾도록 실제 배포 좌표로 적용함.
+        val sample = SampleProject(dir, published = true)
         // `test`로도 돌려 같은 환경에서 통과함을 보임. Gradle 9의 `test`는 Launcher를 선언해야 돎.
         File(dir, "build.gradle.kts").appendText(
             "\ndependencies { testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\") }\n" +
+                "mutakt { testExecution.set(\"$execution\") }\n" +
                 "tasks.test { listOf(\"TMP\", \"TEMP\").forEach { environment(it, file(\"tmp-$letter\").path) } }\n",
         )
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
@@ -135,11 +140,14 @@ class IsolationTest {
             "src/test/kotlin/AgeTest.kt",
             """
             import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Assertions.assertEquals
             import org.junit.jupiter.api.Test
             import java.io.File
 
             class AgeTest {
                 @Test fun adult() {
+                    assertEquals("tmp-$letter", File(System.getenv("TMP")).name)
+                    assertEquals("tmp-$letter", File(System.getenv("TEMP")).name)
                     File.createTempFile("age", null).delete()
                     assertTrue(isAdult(30))
                 }
