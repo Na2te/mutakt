@@ -220,7 +220,7 @@ class MutateTaskTest {
             }
             """,
         )
-        sample.gradle("compileKotlin", "-Pmutakt=true").build()
+        sample.gradle("compileMutaktKotlin", "-Pmutakt=true").build()
         sample.gradle("compileKotlin").build()
 
         // `main` 소스가 하나도 없으면 컴파일이 생략되어 목록을 새로 쓰지 않음.
@@ -235,7 +235,7 @@ class MutateTaskTest {
     fun `a run that stops part way leaves no report that looks complete`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
-        // 테스트 JVM의 부모는 러너 JVM임. 두 번째 변이체(:#1)를 돌릴 때 러너를 끝내 도중에 멈춘 실행을 흉내 냄.
+        // 테스트 JVM → 감독 JVM → 러너 JVM 순서임. 두 번째 변이체(:#1)를 돌릴 때 러너를 끝내 도중에 멈춘 실행을 흉내 냄.
         sample.source(
             "src/test/kotlin/AgeTest.kt",
             """
@@ -245,7 +245,7 @@ class MutateTaskTest {
             class AgeTest {
                 @Test fun adult() {
                     if (System.getProperty("mutakt.mutant") == ":#1") {
-                        ProcessHandle.current().parent().ifPresent { it.destroyForcibly() }
+                        ProcessHandle.current().parent().flatMap { it.parent() }.ifPresent { it.destroyForcibly() }
                         Thread.sleep(10_000)
                     }
                     assertTrue(isAdult(30))
@@ -355,7 +355,7 @@ class MutateTaskTest {
             class AgeTest {
                 @Test fun adult() {
                     if (System.getProperty("mutakt.mutant") == ":#0") {
-                        File("plain").copyRecursively(File("build/classes/kotlin/main"), overwrite = true)
+                        File("plain").copyRecursively(File("build/classes/kotlin/mutakt"), overwrite = true)
                     }
                     assertTrue(isAdult(30))
                     assertFalse(isAdult(10))

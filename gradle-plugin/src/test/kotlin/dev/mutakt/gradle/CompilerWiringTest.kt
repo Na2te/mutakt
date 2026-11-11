@@ -17,11 +17,11 @@ class CompilerWiringTest {
         sample.gradle("compileKotlin").build()
         assertFalse(catalog.exists())
 
-        sample.gradle("compileKotlin", "-Pmutakt=true").build()
+        sample.gradle("compileMutaktKotlin", "-Pmutakt=true").build()
         assertEquals(3, catalog.readLines().size, catalog.readText())
 
         sample.gradle("compileKotlin").build()
-        assertFalse(catalog.exists())
+        assertEquals(3, catalog.readLines().size)
     }
 
     @Test
@@ -29,12 +29,12 @@ class CompilerWiringTest {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         val catalog = File(dir, "build/mutakt/catalog/mutants.tsv")
-        sample.gradle("compileKotlin", "-Pmutakt=true", "--build-cache").build()
-        sample.gradle("compileKotlin", "--build-cache").build()
+        sample.gradle("compileMutaktKotlin", "-Pmutakt=true", "--build-cache").build()
+        sample.gradle("clean", "compileKotlin", "--build-cache").build()
 
-        val result = sample.gradle("compileKotlin", "-Pmutakt=true", "--build-cache").build()
+        val result = sample.gradle("compileMutaktKotlin", "-Pmutakt=true", "--build-cache").build()
 
-        assertEquals(TaskOutcome.FROM_CACHE, result.task(":compileKotlin")?.outcome, result.output)
+        assertEquals(TaskOutcome.FROM_CACHE, result.task(":compileMutaktKotlin")?.outcome, result.output)
         // 캐시에서 꺼낸 클래스의 변이체 목록도 함께 복원됨.
         assertEquals(3, catalog.readLines().size, catalog.readText())
     }
@@ -45,10 +45,10 @@ class CompilerWiringTest {
         sample.source("src/main/kotlin/A.kt", "fun a(x: Int) = x > 0")
         sample.source("src/main/kotlin/B.kt", "fun b(x: Int) = x < 10")
         val catalog = File(dir, "build/mutakt/catalog/mutants.tsv")
-        sample.gradle("compileKotlin", "-Pmutakt=true").build()
+        sample.gradle("compileMutaktKotlin", "-Pmutakt=true").build()
 
         sample.source("src/main/kotlin/B.kt", "fun b(x: Int) = x < 20")
-        sample.gradle("compileKotlin", "-Pmutakt=true").build()
+        sample.gradle("compileMutaktKotlin", "-Pmutakt=true").build()
 
         val rows = catalog.readLines().drop(1).map { it.split('\t') }
         assertEquals(listOf("A.kt", "A.kt", "B.kt", "B.kt"), rows.map { File(it[2]).name }.sorted())
@@ -71,7 +71,7 @@ class CompilerWiringTest {
         // 경로에 build·generated가 들어 있어도 직접 쓴 소스는 변이함.
         sample.source("src/main/kotlin/build/generated/Keep.kt", "package build.generated\nfun keep(x: Int) = x > 0")
 
-        sample.gradle("compileKotlin", "-Pmutakt=true").build()
+        sample.gradle("compileMutaktKotlin", "-Pmutakt=true").build()
 
         val catalog = File(dir, "out/mutakt/catalog/mutants.tsv")
         val files = catalog.readLines().drop(1).map { File(it.split('\t')[2]).name }

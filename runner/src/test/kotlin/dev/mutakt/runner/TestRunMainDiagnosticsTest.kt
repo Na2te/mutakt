@@ -19,7 +19,26 @@ class ReplacesOutputBeforeFailure {
     }
 }
 
+@EnabledIfSystemProperty(named = "mutakt.test.halt", matches = "true")
+class HaltsDuringTest {
+    @Test fun halt() = Runtime.getRuntime().halt(23)
+}
+
 class TestRunMainDiagnosticsTest {
+    @Test
+    fun `an abrupt JVM exit keeps the last running test for diagnosis`(@TempDir dir: File) {
+        val names = File(dir, "names.txt").apply { writeText(HaltsDuringTest::class.java.name) }
+        val tests = ForkedTests(
+            java = File(ProcessHandle.current().info().command().get()),
+            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+            jvmArgs = listOf("-Dmutakt.test.halt=true"),
+            testRunArgs = listOf("--test-class-names-file", names.path),
+            workDir = dir, rootDir = dir,
+        )
+        assertEquals(RunResult.Crashed(23), tests.run("halt", 30_000))
+        assertTrue(tests.testsRunningWhenInterrupted("halt").single().contains("HaltsDuringTest"))
+    }
+
     @Test
     fun `failure diagnostics use the original output even if a test replaces System out`(@TempDir dir: File) {
         val names = File(dir, "names.txt").apply { writeText(ReplacesOutputBeforeFailure::class.java.name) }
@@ -32,7 +51,10 @@ class TestRunMainDiagnosticsTest {
             rootDir = dir,
         )
 
-        assertEquals(RunResult.Finished(0, 1), tests.run(NO_MUTANT, 30_000))
+        val result = tests.run(NO_MUTANT, 30_000) as RunResult.Finished
+        assertEquals(0, result.succeeded)
+        assertEquals(1, result.failed)
+        assertTrue(result.failedTests.single().contains("ReplacesOutputBeforeFailure") && result.failedTests.single().contains("fail()"))
         val output = tests.baselineLog.readText()
         assertTrue("failure after replacing System.out" in output, output)
         assertTrue("ReplacesOutputBeforeFailure" in output, output)

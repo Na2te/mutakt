@@ -46,6 +46,7 @@ class MutationRunner(
     private val warn: (message: String) -> Unit = {},
     private val stillRunning: (message: String) -> Unit = {},
     private val heartbeatMillis: Long = 60_000,
+    private val testsRunningWhenInterrupted: (String) -> List<String> = { emptyList() },
 ) {
     init {
         require(maxParallelForks >= 1) { "mutakt: maxParallelForks must be at least 1, but was $maxParallelForks" }
@@ -96,11 +97,13 @@ class MutationRunner(
                     // 시간 초과는 바쁜 PC에서 CPU를 잠깐 받지 못한 탓일 수도 있음. 그래서 시간 제한을 두 배로 늘려
                     // 한 번 더 돌린 결과로 판정함. 정말 끝나지 않는 변이체는 그만큼 늦게 판정됨.
                     val first = runMutant(mutant, timeoutMillis, lock)
-                    judge(if (first == RunResult.TimedOut) runMutant(mutant, cappedMultiply(timeoutMillis, 2), lock) else first)
+                    val run = if (first == RunResult.TimedOut) runMutant(mutant, cappedMultiply(timeoutMillis, 2), lock) else first
+                    judge(run) to ((run as? RunResult.Finished)?.failedTests ?: testsRunningWhenInterrupted(mutant.id))
                 })
             }
             mutants.zip(statuses).forEachIndexed { index, (mutant, status) ->
-                MutationReport.append(report, mutant, status.get())
+                val (verdict, killedBy) = status.get()
+                MutationReport.append(report, mutant, verdict, killedBy)
                 progress(index + 1, mutants.size)
             }
         } catch (e: ExecutionException) {

@@ -56,12 +56,13 @@ object FakeTestRun {
             // 임시 디렉터리가 비어 있었는지 알려 줌.
             "7" -> result.writeText(if (File(System.getProperty("java.io.tmpdir")).list()!!.isEmpty()) "1 0" else "0 1")
             // 하위 프로세스를 띄워 번호를 작업 디렉터리에 남기고 기다림.
-            "8" -> {
+            "8", "halt-with-helper" -> {
                 val helper = ProcessBuilder(
                     ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
                     FakeHelper::class.java.name,
                 ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
                 File(result.parentFile.parentFile, "helper.pid").writeText(helper.pid().toString())
+                if (System.getProperty(MUTANT_PROPERTY) == "halt-with-helper") Runtime.getRuntime().halt(23)
                 Thread.sleep(Long.MAX_VALUE)
             }
             // `test` 태스크에서처럼 표준 입력의 `available()`이 0이고 읽으면 바로 입력 끝이 오는지 알려 줌.
@@ -295,6 +296,19 @@ class ForkedTestsTest {
         val alive = helper.map { it.isAlive }.orElse(false)
         helper.ifPresent { it.destroyForcibly() }
         assertFalse(alive, "the helper process is still running")
+    }
+
+    @Test
+    fun `halting immediately after starting a helper does not leave it running`(@TempDir dir: File) {
+        try {
+            assertEquals(RunResult.Crashed(23), forkedTests(dir).run("halt-with-helper", 30_000))
+            val helper = ProcessHandle.of(File(dir, "helper.pid").readText().toLong())
+            assertFalse(helper.map { it.isAlive }.orElse(false), "Runtime.halt orphaned the helper")
+        } finally {
+            File(dir, "helper.pid").takeIf { it.exists() }?.readText()?.toLong()?.let { pid ->
+                ProcessHandle.of(pid).ifPresent { destroyAll(listOf(it)) }
+            }
+        }
     }
 
     @Test

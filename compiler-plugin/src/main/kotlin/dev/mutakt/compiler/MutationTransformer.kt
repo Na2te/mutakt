@@ -141,6 +141,11 @@ class MutationTransformer(
     private val messages: MessageCollector,
 ) : IrElementTransformerVoid() {
     private var nextIndex = 0
+    private data class SourceMutation(
+        val file: String, val start: Int, val end: Int, val operator: String, val call: IrSimpleFunctionSymbol,
+    )
+    // power-assert 등이 같은 소스 비교를 여러 갈래에 복사해도 하나의 변이체로 함께 바꿈.
+    private val sourceMutants = mutableMapOf<SourceMutation, Int>()
     private lateinit var file: IrFile
     private lateinit var isMutantActive: IrSimpleFunctionSymbol
     /** 지금까지 넣은 변이체. 변환이 끝나면 목록 파일로 씀. */
@@ -513,12 +518,18 @@ class MutationTransformer(
                 // 걸친 호출 사슬 끝의 비교는 사슬의 첫 줄이 됨. 컴파일러가 바이트코드에 적는 줄 번호와 같음.
                 val line = file.fileEntry.getLineNumber(expression.startOffset) + 1
                 val column = file.fileEntry.getColumnNumber(expression.startOffset) + 1
-                mutants += Mutant("$module#$nextIndex", operator.toString(), file.fileEntry.name, line, column)
+                val point = SourceMutation(file.fileEntry.name, expression.startOffset, expression.endOffset,
+                    operator.toString(), expression.symbol)
+                val index = sourceMutants.getOrPut(point) {
+                    val index = nextIndex++
+                    mutants += Mutant("$module#$index", operator.toString(), file.fileEntry.name, line, column)
+                    index
+                }
                 irIfThenElse(
                     expression.type,
                     irCall(isMutantActive).apply {
                         arguments[0] = irString(module)
-                        arguments[1] = irInt(nextIndex++)
+                        arguments[1] = irInt(index)
                     },
                     mutated,
                     current,

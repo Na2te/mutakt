@@ -122,9 +122,17 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     abstract val maxParallelForks: Property<Int>
 
-    /** `test` 태스크의 JVM 인자(assertion·시스템 프로퍼티·힙 크기 포함). 평소 테스트와 같은 환경에서 판정하려고 넘김. JaCoCo 에이전트는 뺌. */
+    @get:Input
+    abstract val logCharset: Property<String>
+
+    /** `test` 태스크의 JVM 인자. JaCoCo만 별도의 출력 없는 에이전트로 바꾸고 나머지는 그대로 넘김. */
     @get:Input
     abstract val testJvmArgs: ListProperty<String>
+
+    /** 일반 test의 커버리지 출력과 분리한 JaCoCo 에이전트. */
+    @get:Optional
+    @get:Classpath
+    abstract val jacocoAgent: RegularFileProperty
 
     /** Gradle 프로세스의 환경 변수. 실행할 때 읽어서 구성 캐시를 다시 쓰는 빌드에서도 이번 빌드의 값임. */
     @get:Internal
@@ -264,7 +272,16 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             writeText((testClasspath.files + runnerClasspath.files).joinToString("\n"))
         }
         // 인자에는 줄바꿈이 들어갈 수 있어, 인자에 절대 들어갈 수 없는 NUL로 구분함.
-        val jvmArgsFile = File(temporaryDir, "test-jvm-args.txt").apply { writeText(testJvmArgs.get().joinToString("\u0000")) }
+        val isolatedJvmArgs = testJvmArgs.get().map { arg ->
+            if (!isJacocoAgent(arg)) arg else {
+                val path = jacocoAgent.orNull?.asFile?.path ?: arg.removePrefix("-javaagent:").substringBefore('=')
+                val options = arg.substringAfter('=', "").split(',').filter { option ->
+                    option.isNotEmpty() && option.substringBefore('=') !in setOf("destfile", "output", "dumponexit", "classdumpdir")
+                }
+                "-javaagent:$path=" + (options + listOf("output=none", "dumponexit=false")).joinToString(",")
+            }
+        }
+        val jvmArgsFile = File(temporaryDir, "test-jvm-args.txt").apply { writeText(isolatedJvmArgs.joinToString("\u0000")) }
         // 러너는 판정마다 작업 파일에 한 줄씩 덧붙임. 실패하거나 취소된 실행이 일부 판정만 담은 결과 파일을 남기지 않게
         // 다 판정한 뒤에만 결과 파일 자리로 옮김.
         val workingReport = File(temporaryDir, "report.tsv").apply { delete() }
@@ -290,6 +307,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--work-dir", temporaryDir.path,
                 "--root-dir", rootDir.get().path,
                 "--max-parallel-forks", parallel.toString(),
+                "--log-charset", logCharset.get(),
             )
             it.args(testFilterArgs.get())
             it.isIgnoreExitValue = true

@@ -36,10 +36,10 @@ class KotlinPluginVisibilityTest {
         File(dir, "build.gradle.kts").appendText("\nplugins { kotlin(\"plugin.serialization\") version \"$KOTLIN\" apply false }\n")
         sample.source("app/src/main/kotlin/A.kt", "fun a(x: Int) = x > 0")
         sample.source("app/src/main/kotlin/B.kt", "fun b(x: Int) = x < 10")
-        gradle(dir, ":app:compileKotlin", "-Pmutakt=true").build()
+        gradle(dir, ":app:compileMutaktKotlin", "-Pmutakt=true").build()
 
         sample.source("app/src/main/kotlin/B.kt", "fun b(x: Int) = x < 20")
-        gradle(dir, ":app:compileKotlin", "-Pmutakt=true").build()
+        gradle(dir, ":app:compileMutaktKotlin", "-Pmutakt=true").build()
 
         // 증분 컴파일이 켜져 있으면 B.kt만 다시 컴파일해 목록에서 A.kt의 변이체가 빠짐.
         val catalog = File(dir, "app/build/mutakt/catalog/mutants.tsv")

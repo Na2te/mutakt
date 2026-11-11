@@ -92,8 +92,8 @@ mutakt: report at file:/home/me/app/build/mutakt/report.tsv
 `>=` into `>`, and no test checks `isAdult(18)`. A run takes about (mutants + 1) × (time of the test suite +
 about 1 s to start a JVM).
 
-Only builds with `-Pmutakt=true` compile mutants in. In them every task uses the mutated classes, `jar` included,
-so [do not ship](#mutated-builds-are-not-for-release) their output.
+Only builds with `-Pmutakt=true` compile mutants in. `compileMutaktKotlin` writes separate test-only classes;
+ordinary `compileKotlin`, JARs and distributions keep the original code. See [artifact isolation](#artifact-isolation).
 
 ### Multi-module builds
 
@@ -137,11 +137,16 @@ A location is `<path from the module directory>:<line>:<column>`, counted from 1
 comparison (its left operand), not at the operator. A comparison at the end of a multi-line call chain shows the
 chain's first line, as a stack trace does.
 
-`build/mutakt/report.tsv` has one row per mutant, no header, and six tab-separated columns:
+`build/mutakt/report.tsv` has one row per mutant, no header, and six fixed tab-separated columns:
 
 | id | operator | file | line | verdict | column |
 |---|---|---|---|---|---|
 | `:app#3` | `NegateComparison` | absolute path | `12` | `KILLED` | `9` |
+
+Following columns name the failing tests, each with its JUnit unique ID and display name. Tabs, line breaks and
+backslashes inside a name are escaped as `\t`, `\n`, `\r` and `\\`. After a crash or timeout, entries prefixed
+`running at last checkpoint:` identify the tests last observed running; they are diagnostic candidates, not proof
+that a particular test caused the JVM to stop. An exit before test execution can leave those columns empty.
 
 The id is the module path and a number. In the path, `%` and characters outside printable ASCII become `%` and
 four hex digits (`:café` → `:caf%00E9`).
@@ -155,7 +160,7 @@ four hex digits (`:café` → `:caf%00E9`).
   Variables that shells and terminals set per folder, session or command do not count: `PWD`, `OLDPWD`, `SHLVL`, `_`,
   `WT_SESSION`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `TMUX_PANE` and names starting with `=` (cmd.exe's `=C:`,
   `=ExitCode`). Other variables count, so switching between an IDE and a terminal can judge everything again.
-- To see which test kills a mutant, run `test` with that mutant on:
+- To reproduce a reported failure, run `test` with that mutant on:
   `MUTAKT_MUTANT=':app#3' ./gradlew :app:test --rerun -Pmutakt=true`
 
 ## How `mutate` runs your tests
@@ -187,10 +192,18 @@ Not followed:
 | `finalizedBy` | Add it to `mutate` too, for example to stop a test server: `tasks.named("mutate") { finalizedBy(stopServer) }` |
 | `onlyIf { }` | Cannot be read. To skip the module, also disable `mutate`: `tasks.named("mutate") { enabled = false }` |
 | JUnit 4 categories, TestNG groups | Not applied, and no warning |
-| JaCoCo agent (`jacoco` plugin) | Left out, so `build/jacoco/test.exec` keeps what `test` wrote. Other `-javaagent`s, such as Mockito's, still apply |
+| JaCoCo agent (`jacoco` plugin) | Runtime APIs remain available with `output=none`; mutation runs do not write ordinary coverage files or open coverage sockets. Other `-javaagent`s still apply |
 
 If the run without mutants fails, `mutate` stops, shows the end of `build/tmp/mutate/baseline.log` and points at
 `forkEvery`, `maxParallelForks`, `doFirst` and `doLast`. Lines over 8 KiB are cut there (`... (line cut)`), not in the log.
+
+The console uses UTF-8 first and the test JVM's default charset for undecodable bytes. Ambiguous byte sequences
+cannot identify their encoding by themselves. Set `mutakt { logCharset.set("MS949") }` (or another ASCII-compatible
+charset such as `UTF-8`) to choose explicitly. `auto` restores mixed decoding; the original log bytes are always kept.
+
+Changes to the parent environment invalidate the configuration cache so explicit values and removals on `test`
+remain correct, including a value initially equal to the shell and a variable added later. The separate verdict
+fingerprint still avoids rerunning mutants when only shell bookkeeping changes.
 
 mutakt adds to every test JVM (its `-D` values come after yours and win):
 
@@ -248,6 +261,10 @@ cleared environment, a container, another machine. Mutants that only such tests 
 - To run one child without the mutant, give it `-Dmutakt.mutant=`. The property beats the variable.
 - With `MUTAKT_MUTANT` exported in your shell, every `test -Pmutakt=true` runs with that mutant on. `mutate` is
   not affected.
+
+Test JVMs and their children are contained before user JVM agents start: a Windows Job Object or a POSIX process
+group. The group is terminated even after `Runtime.halt`, JVM crashes, timeouts or runner cancellation. A POSIX
+process that explicitly leaves the group with `setsid` needs cleanup by the test itself.
 
 ## Parallel runs (opt-in)
 
@@ -344,18 +361,18 @@ together they are too big, as they share one method. Lambdas that are not inline
 count on their own, since they compile to separate methods. Inlined lambdas count each copy made by an inline
 function whose body is available; constant expressions that fold to one value count as one node. The compiler then warns (`mutakt: function f not
 mutated: 1000 comparisons, ...`, or `lambda not mutated`), and `-Werror` does not turn this into an error. The
-warning shows only when `compileKotlin` runs, not when it is up to date or from the build cache.
+warning shows only when `compileMutaktKotlin` runs, not when it is up to date or from the build cache.
 
 `@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything
 inside and without a warning. It needs no dependency and does nothing on properties or expressions. It is also the
-way out when a mutated build fails with `Method too large`, which the size estimate can miss in long, call-heavy
-code. An inline function is copied, mutants included, into each caller, so if one causes it, mark the inline function.
+way to exclude code intentionally. The Gradle integration also checks generated JVM instructions after external
+inline bodies have been expanded. If a method can exceed 64 KB, it restores that method's original compiled body,
+removes its mutant IDs from the catalog and prints a warning. The early source estimate can still conservatively
+skip a method that would fit. Sources that already exceed the JVM limit without mutations must be reduced first.
 
-With `-Pmutakt=true`, mutakt runs before kotlinx.serialization, power-assert, Compose, atomicfu and parcelize,
-whatever the order in `plugins {}`, so code they copy carries the same mutants as your source. In exchange,
-power-assert diagrams of `main` code lose their operand values in mutated builds or show wrong ones, and
-`-Xcompiler-plugin-order` cannot change the order. A test that checks such a message passes under `test` but fails
-the run without mutants.
+With `-Pmutakt=true`, mutakt runs before kotlinx.serialization, Compose, atomicfu and parcelize so their generated
+copies carry the same mutants. Power-assert runs first to preserve the original operand diagrams; copies of one
+source comparison then share the same mutant ID. This order is independent of the order in `plugins {}`.
 
 ## Limits
 
@@ -364,36 +381,32 @@ the run without mutants.
 | Limit | What to do |
 |---|---|
 | Some `test` settings are not applied, such as `forkEvery` and `doFirst` ([list](#how-mutate-runs-your-tests)) | Set what the tests need at configuration time |
-| Configuration cache reused: a variable that `test` set to the shell's own value when the entry was stored follows the shell later, and one it removed reaches the tests if the shell gained it since | Use `--no-configuration-cache` when that matters |
-| power-assert diagrams of `main` code are wrong in mutated builds ([why](#mutation-operators)) | Apply power-assert to test code only, or keep message checks out of mutated builds |
-| A process that detaches from the test JVM (`cmd /c start`, `nohup … &`, `setsid`) inherits `MUTAKT_MUTANT`, and mutakt cannot stop it if the mutant makes it hang | Start it with `-Dmutakt.mutant=`, or stop it in the test |
+| A POSIX process that explicitly creates a new session (`setsid`) can escape the test's process group | Stop it in the test; ordinary children and Windows Job descendants are terminated automatically |
 | A rebuild during a run that deletes classes and writes the same bytes back goes unnoticed, so a mutant killed by the gap stays `KILLED` | Do not build the project while `mutate` runs |
-| Only Maven and Ivy publishing of mutated builds is refused, not their jars and distributions | [Do not ship them](#mutated-builds-are-not-for-release) |
 | A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until the next `mutate`, and for good after `clean` | Run `mutate` again before `clean` |
 | On Windows, a run's `java.io.tmpdir` that holds hard links to read-only files from before the run (a local `git clone`) stays | Clone with `--no-hardlinks`, or copy the files |
 | A kill by a flaky test looks like any other ([more](#flaky-tests)) | Run twice and compare |
 
-### Mutated builds are not for release
+### Artifact isolation
 
 `mutakt=true` is a Gradle property, so it also comes from `gradle.properties`, `ORG_GRADLE_PROJECT_mutakt` or
 `-Dorg.gradle.project.mutakt`. Do not put it in `gradle.properties`. In such a build:
 
-- Classes, jars, `distZip` and `installDist` contain the mutants, and nothing warns. `mutate` itself rewrites
-  `build/libs/<name>.jar`, and the next regular build restores it. Do not ship files from `build/` in between.
-- `io.github.na2te:mutakt-runtime` (Java 8, no dependencies) is added to `implementation`. Your pinned
-  kotlin-stdlib stays as it is.
+- Production classes in `build/classes/kotlin/main`, ordinary JARs, `distZip` and `installDist` use unmutated code.
+  The separate `mutakt` compilation is used by test compilation and execution, including copied inline bodies.
+- `io.github.na2te:mutakt-runtime` (Java 8, no dependencies) is added only to the mutation compilation and tests.
+  It is absent from the production POM. Your pinned kotlin-stdlib stays as it is.
 - Maven and Ivy publish tasks of modules that apply mutakt fail with `mutakt: refusing to publish because this
   build has mutakt=true ...`, unless they publish to a file repository inside the root project's build directory,
-  such as `build/repo` at the root for tests. Files published there contain the mutants too, so do not let a
-  release tool upload what it staged there (JReleaser's `build/staging-deploy`). `mutate` fails when the `test`
-  task depends on a refused one.
+  such as `build/repo` at the root for tests. This additional guard covers custom publications. Custom tasks must
+  not package the test-only `build/classes/kotlin/mutakt` directory. `mutate` fails when `test` depends on a refused publication.
 
 ### Flaky tests
 
 Each mutant runs the whole test suite, once unless it times out. Any failing test makes it `KILLED`, including a
 flaky test that fails by chance, even for a mutant in code no test reaches. A flaky suite inflates the score and
-changes it from run to run. The report does not name the failing test, and the output of mutant runs is not kept;
-re-check a suspicious mutant with `MUTAKT_MUTANT` ([reading the results](#reading-the-results)). A flaky failure in
+changes it from run to run. The report names failing tests; the full output of mutant runs is not kept.
+Re-check a suspicious mutant with `MUTAKT_MUTANT` ([reading the results](#reading-the-results)). A flaky failure in
 the first run without mutants stops `mutate`; one in an extra run only [warns](#time-limits).
 
 ### Architecture rules (ArchUnit)

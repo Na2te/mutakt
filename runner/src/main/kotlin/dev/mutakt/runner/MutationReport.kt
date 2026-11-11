@@ -10,7 +10,7 @@ import java.io.File
  */
 enum class Status { KILLED, SURVIVED, TIMED_OUT }
 
-data class MutantResult(val mutant: Mutant, val status: Status) {
+data class MutantResult(val mutant: Mutant, val status: Status, val killedBy: List<String> = emptyList()) {
     val id get() = mutant.id
 }
 
@@ -22,9 +22,10 @@ data class MutantResult(val mutant: Mutant, val status: Status) {
  * 열 번호는 맨 끝에 두어 앞 열의 자리를 지킴. 판정을 다섯째 열로 읽는 스크립트가 그대로 돎.
  */
 object MutationReport {
-    fun append(report: File, mutant: Mutant, status: Status) {
+    fun append(report: File, mutant: Mutant, status: Status, killedBy: List<String> = emptyList()) {
         report.parentFile?.mkdirs()
-        report.appendText("${mutant.id}\t${mutant.operator}\t${mutant.file}\t${mutant.line}\t$status\t${mutant.column}\n")
+        val failures = killedBy.joinToString("") { "\t${escapeField(it)}" }
+        report.appendText("${mutant.id}\t${mutant.operator}\t${mutant.file}\t${mutant.line}\t$status\t${mutant.column}$failures\n")
     }
 
     /** 파일이 없으면 빈 목록. */
@@ -33,7 +34,7 @@ object MutationReport {
         return report.readLines().filter { it.isNotBlank() }.map { line ->
             val fields = line.split('\t')
             val (id, operator, file, number, status) = fields
-            MutantResult(Mutant(id, operator, file, number.toInt(), fields[5].toInt()), Status.valueOf(status))
+            MutantResult(Mutant(id, operator, file, number.toInt(), fields[5].toInt()), Status.valueOf(status), fields.drop(6).map(::unescapeField))
         }
     }
 }

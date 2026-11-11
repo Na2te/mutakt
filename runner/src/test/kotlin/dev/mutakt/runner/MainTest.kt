@@ -47,6 +47,16 @@ object FakeGradleDaemon {
 
 class MainTest {
     @Test
+    fun `an explicit charset resolves bytes that are valid in two encodings`(@TempDir dir: File) {
+        val log = File(dir, "ambiguous.log")
+        val bytes = byteArrayOf(0xc2.toByte(), 0xa3.toByte())
+        log.writeBytes(bytes)
+        val native = Charset.forName("MS949")
+        assertEquals(listOf(bytes.toString(Charsets.UTF_8)), logTail(log, 1, native))
+        assertEquals(listOf(bytes.toString(native)), logTail(log, 1, native, native))
+    }
+
+    @Test
     fun `the runner and its test JVM end when Gradle is killed`(@TempDir dir: File) {
         val marker = File(dir, "marker")
         val daemonCommand = listOf(java, "-cp", classpath, FakeGradleDaemon::class.java.name) + runnerArgs(dir, marker)

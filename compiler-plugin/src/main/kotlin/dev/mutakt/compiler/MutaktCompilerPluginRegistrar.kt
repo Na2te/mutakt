@@ -1,6 +1,7 @@
 package dev.mutakt.compiler
 
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
+import org.jetbrains.kotlin.backend.jvm.extensions.ClassGeneratorExtension
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.config.MessageCollectorAccess
@@ -27,5 +28,9 @@ class MutaktCompilerPluginRegistrar : CompilerPluginRegistrar() {
         IrGenerationExtension.registerExtension(
             MutaktIrGenerationExtension(catalog, module, excludedRoots, configuration.messageCollector),
         )
+        val originals = configuration.getList(ORIGINAL_CLASSES_KEY).map(::File)
+        if (originals.isNotEmpty()) {
+            ClassGeneratorExtension.registerExtension(OversizedMethodFallback(originals, catalog, configuration.messageCollector))
+        }
     }
 }

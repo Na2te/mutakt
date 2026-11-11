@@ -56,7 +56,8 @@ fun main(args: Array<String>) {
     val request = LauncherDiscoveryRequestBuilder.request().selectors(selectors).filters(*filters(options)).build()
     val listener = SummaryGeneratingListener()
     try {
-        LauncherFactory.create().execute(request, listener)
+        val running = RunningTests(File(File(options.getValue("--result")).parentFile, "running-tests.txt"))
+        LauncherFactory.create().execute(request, listener, running)
     } catch (e: Throwable) {
         // JUnit은 OutOfMemoryError 같은 오류를 실패로 바꾸지 않고 다시 던짐. 그대로 두면 테스트가 남긴 일반 스레드 때문에
         // JVM이 끝나지 않아, 시간 제한이 없는 기준 실행은 영영 기다림. 결과 파일 없이 끝내면 러너가 결과 없이 끝난 실행으로 판정함.
@@ -71,7 +72,14 @@ fun main(args: Array<String>) {
     // 표준 출력을 UTF-8로 두어 같은 인코딩으로 씀. JDK 17의 `PrintWriter(System.out)`은 `file.encoding`으로 씀.
     listener.summary.printFailuresTo(PrintWriter(diagnosticOutput, true, Charsets.UTF_8))
     // 실패 수에는 테스트 클래스 초기화(@BeforeAll 등) 실패도 들어감.
-    File(options.getValue("--result")).writeText("${listener.summary.testsSucceededCount} ${listener.summary.totalFailureCount}")
+    val summary = listener.summary
+    val failures = summary.failures.map { failure ->
+        val test = failure.testIdentifier
+        escapeField("${test.uniqueId} ${test.displayName}")
+    }.distinct()
+    File(options.getValue("--result")).writeText(
+        (listOf("${summary.testsSucceededCount} ${summary.totalFailureCount}") + failures).joinToString("\n"),
+    )
     // 판정은 이미 결과 파일에 있음. 테스트가 등록한 hook이 끝나지 않으면 강제로 끝냄. 아니면 시간 초과로 잘못 판정됨.
     Thread {
         Thread.sleep(SHUTDOWN_LIMIT_MILLIS)
