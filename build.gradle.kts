@@ -22,7 +22,14 @@ if (releaseVersion.isPresent) {
 subprojects {
     plugins.withId("java") {
         extensions.configure<JavaPluginExtension> { withJavadocJar() }
-        tasks.named<Jar>("javadocJar") { from(rootProject.file("README.md"), rootProject.file("LICENSE")) }
+        tasks.named<Jar>("javadocJar") {
+            from(rootProject.files("README.md", "ANDROID.md", "RELEASING.md", "RELEASE_NOTES.md", "LICENSE"))
+            from(rootProject.file("docs")) { into("docs") }
+            from(rootProject.file("keys/mutakt-release.asc")) { into("keys") }
+            from(rootProject.fileTree("examples") {
+                exclude("**/build/**", "**/.gradle/**", "**/.kotlin/**", "**/local.properties")
+            }) { into("examples") }
+        }
         tasks.withType<Javadoc>().configureEach { (options as StandardJavadocDocletOptions).encoding = "UTF-8" }
     }
     plugins.withId("maven-publish") {

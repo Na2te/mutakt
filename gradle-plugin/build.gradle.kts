@@ -82,7 +82,12 @@ val testJdks = listOf(17, 11).associateWith { version ->
 }
 
 tasks.test {
-    useJUnitPlatform()
+    useJUnitPlatform {
+        if (providers.gradleProperty("androidTests").orNull != "true") excludeTags("android")
+    }
+    val androidExample = rootProject.layout.projectDirectory.dir("examples/android")
+    inputs.files(fileTree(androidExample) { exclude("build/**", ".gradle/**", ".kotlin/**", "local.properties") })
+    systemProperty("mutakt.androidExample", androidExample.asFile.path)
     // 테스트의 샘플 프로젝트가 빌드 안 저장소에서 mutakt 산출물을 받으므로 먼저 publish함.
     // 저장소 경로만 넘기면 Gradle이 산출물 변경을 몰라, 러너만 고쳤을 때 이 테스트를 건너뜀. jar를 입력으로 둠.
     listOf(":runtime", ":compiler-plugin", ":runner").forEach {

@@ -69,8 +69,10 @@ node scripts/release-smoke.mjs verify /tmp/mutakt-install
 ```
 
 For signing, set `SIGNING_KEY` and `SIGNING_PASSWORD` in the environment, omit `unsignedRelease`, and run the
-verifier without `--unsigned`. Runtime Javadoc includes its Java API; Kotlin implementation documentation JARs
-contain the project usage guide and license. Sources are included for all implementation artifacts. Marker
+verifier without `--unsigned`. Runtime Javadoc includes its Java API; all documentation JARs contain the usage
+guides, license, release notes and independent JVM/Android examples. They are available from Maven Central
+even when the GitHub repository is private. Generated example outputs and local SDK settings are excluded.
+Sources are included for all implementation artifacts. Marker
 publications are POM-only. The verifier checks metadata, checksums, companion JARs and cryptographic signatures;
 Central performs the publishing validation. See [Central's requirements](https://central.sonatype.org/publish/requirements/).
 

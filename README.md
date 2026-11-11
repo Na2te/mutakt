@@ -22,46 +22,44 @@ recompilation per mutant.
 
 ## Status
 
-Early development. Not published yet. Kotlin/JVM modules work with direct JUnit Platform execution or their
-Gradle `test` task. Android and Kotlin Multiplatform modules are not mutated yet; Android is next.
+Early development. Kotlin/JVM modules work with direct JUnit Platform execution or their
+Gradle `test` task. Android local unit tests are supported with AGP 9 built-in Kotlin; see
+[Android support](ANDROID.md) for the verified matrix and sample. Device instrumentation and Kotlin
+Multiplatform mutation execution are not supported.
 
 The [release procedure](RELEASING.md) publishes all artifacts and the plugin marker to Maven Central.
-The [standalone example](examples/jvm) is ready for installation checks once that release is published.
+See [releases](https://github.com/Na2te/mutakt/releases) for published versions. The installation examples
+target the initial `0.1.0` release; before it is published, use the local candidate procedure in that guide.
 
 ## Usage
 
 You need a Kotlin/JVM module with tests, and Gradle 8.3 or newer running on Java 17
 or newer ([compatibility](#compatibility)).
 
-**1. Get mutakt.** Until the first release, run `./gradlew publishToMavenLocal` in a mutakt checkout. It puts the
-Gradle plugin and `io.github.na2te:mutakt-{runtime,runner,compiler-plugin}` into `~/.m2`. Including the checkout
-with `includeBuild` does not work.
-
-**2. Add `mavenLocal()`** to both repository blocks of `settings.gradle.kts`:
+**1. Add `mavenCentral()`** to both repository blocks of `settings.gradle.kts`:
 
 ```kotlin
 pluginManagement {
     repositories {
-        mavenLocal()  // the Gradle plugin
+        mavenCentral()  // the Gradle plugin and its marker
         gradlePluginPortal()
     }
 }
 dependencyResolutionManagement {
     repositories {
-        mavenLocal()  // the runtime, runner and compiler plugin that -Pmutakt=true adds
         mavenCentral()
     }
 }
 ```
 
-If your build declares repositories in its build files, add the second `mavenLocal()` there.
+If your build declares dependency repositories in its build files, add the second `mavenCentral()` there.
 
-**3. Apply the plugin:**
+**2. Apply the plugin:**
 
 ```kotlin
 plugins {
     kotlin("jvm") version "2.4.21"
-    id("io.github.na2te.mutakt") version "0.1.0-SNAPSHOT"
+    id("io.github.na2te.mutakt") version "0.1.0"
 }
 
 dependencies {  // your usual JUnit setup
@@ -73,7 +71,7 @@ dependencies {  // your usual JUnit setup
 tasks.test { useJUnitPlatform() }
 ```
 
-**4. Run it:**
+**3. Run it:**
 
 ```
 ./gradlew mutate -Pmutakt=true
@@ -98,6 +96,9 @@ about 1 s to start a JVM).
 Only builds with `-Pmutakt=true` compile mutants in. `compileMutaktKotlin` writes separate test-only classes;
 ordinary `compileKotlin`, JARs and distributions keep the original code. See [artifact isolation](#artifact-isolation).
 
+For unreleased development, run `./gradlew publishToMavenLocal` in a mutakt checkout, add `mavenLocal()` to
+both repository blocks, and use `0.1.0-SNAPSHOT`. Including the checkout with `includeBuild` does not work.
+
 ### Multi-module builds
 
 Apply the plugin to every module you want mutated, and declare both plugins in the root build file:
@@ -105,12 +106,12 @@ Apply the plugin to every module you want mutated, and declare both plugins in t
 ```kotlin
 plugins {  // root build.gradle.kts; modules then apply kotlin("jvm") and id("io.github.na2te.mutakt")
     kotlin("jvm") version "2.4.21" apply false
-    id("io.github.na2te.mutakt") version "0.1.0-SNAPSHOT" apply false
+    id("io.github.na2te.mutakt") version "0.1.0" apply false
 }
 ```
 
-To apply mutakt from a convention plugin in `build-logic` or `buildSrc`, give that build `mavenLocal()` and
-`implementation("io.github.na2te:mutakt-gradle-plugin:0.1.0-SNAPSHOT")`.
+To apply mutakt from a convention plugin in `build-logic` or `buildSrc`, give that build `mavenCentral()` and
+`implementation("io.github.na2te:mutakt-gradle-plugin:0.1.0")`.
 
 `./gradlew mutate -Pmutakt=true` at the root runs the `mutate` task of every module, one module at a time.
 
@@ -121,9 +122,9 @@ Move such tests into the module they test. Each score covers one module; there i
 
 - If mutakt cannot see the Kotlin Gradle plugin, the build stops with `mutakt cannot see the Kotlin Gradle plugin
   from project ':app'`. Declare the Kotlin plugin next to mutakt or in the root build file, as above.
-- A module that applies mutakt without `kotlin("jvm")` (Android, Kotlin Multiplatform, plain Java, for example
+- A module that applies mutakt without `kotlin("jvm")` or a supported Android plugin (Kotlin Multiplatform or plain Java, for example
   through `subprojects {}`) builds as usual, without mutants or a `mutate` task. With `-Pmutakt=true` it prints
-  `mutakt: project ':x' is not mutated because only Kotlin/JVM modules (org.jetbrains.kotlin.jvm) are supported for now`.
+  `mutakt: project ':x' is not mutated because this module is neither Kotlin/JVM nor a supported Android application/library`.
 
 ## Reading the results
 
@@ -344,11 +345,11 @@ The comparison cannot show state that leaks the same way in both modes.
 
 | | Supported |
 |---|---|
-| Modules | Kotlin/JVM (`kotlin("jvm")`), `main` sources only. Android and Kotlin Multiplatform are not mutated yet |
+| Modules | Kotlin/JVM (`kotlin("jvm")`), `main` sources; Android application/library local unit-test variants ([details](ANDROID.md)). No Kotlin Multiplatform or device mutation execution |
 | Java | 17 or newer for Gradle, 11 or newer for tests (JUnit 6 itself needs 17, so use JUnit 5 there); your code may target Java 8 or newer |
 | Kotlin | 2.4.21 only — compiler plugins are tied to one Kotlin version; `-Pmutakt=true` builds on other versions stop with a message |
-| JUnit | 5 and 6 (runs on your project's JUnit Platform version); Kotest, JUnit 4 and TestNG through their engines |
-| Gradle | 8.3 or newer, tested with 8.3 and 9.8.2. On older versions mutakt does nothing but warn; `-Pmutakt=true` builds, `mutate` and build scripts with a `mutakt { }` block stop |
+| JUnit | 5 and 6 through your project's JUnit Platform version; Kotest through its engine. JUnit 4 and TestNG through native Gradle execution or their Platform engines |
+| Gradle | Kotlin/JVM: 8.3 or newer, tested with 8.3 and 9.8.2. Android uses the [separate AGP matrix](ANDROID.md). On older versions mutakt does nothing but warn; `-Pmutakt=true` builds, `mutate` and build scripts with a `mutakt { }` block stop |
 
 For direct execution of JUnit 4 or TestNG, keep `useJUnit()` or `useTestNG()` and add the engine. Alternatively,
 set `mutakt { testExecution.set("gradle") }` to use Gradle's original framework. `mutate` prints these lines when it

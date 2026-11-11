@@ -32,6 +32,18 @@ for (const [group, artifact] of coordinates) {
         crypto.createHash(algorithm).update(bytes).digest('hex'), `${file}: wrong ${algorithm}`);
     }
     if (mode !== '--unsigned') assert(fs.readFileSync(path.join(dir, `${file}.asc`), 'utf8').includes('BEGIN PGP SIGNATURE'), `${file}: missing signature`);
+    if (file.endsWith('-javadoc.jar')) {
+      const jar = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', process.platform === 'win32' ? 'jar.exe' : 'jar') : 'jar';
+      const result = spawnSync(jar, ['tf', path.join(dir, file)], { encoding: 'utf8' });
+      assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+      const entries = new Set(result.stdout.trim().split(/\r?\n/));
+      for (const name of ['README.md', 'ANDROID.md', 'LICENSE', 'docs/ARCHITECTURE.ko.md', 'keys/mutakt-release.asc',
+        'examples/jvm/build.gradle.kts', 'examples/android/build.gradle.kts']) {
+        assert(entries.has(name), `${file}: missing public documentation/example ${name}`);
+      }
+      assert(![...entries].some(name => /(^|\/)(build|\.gradle|\.kotlin)\//.test(name) || name.endsWith('/local.properties')),
+        `${file}: generated local files must not be published`);
+    }
   }
   console.log(`Verified ${group}:${artifact}:${version}`);
 }

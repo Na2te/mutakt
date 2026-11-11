@@ -37,8 +37,11 @@ gradle.projectsEvaluated {
     task.outputs.upToDateWhen { false }
     task.outputs.cacheIf { false }
     task.reports.html.required = false
+    task.reports.html.outputLocation = new File(runDir, 'html-report')
     task.reports.junitXml.outputLocation = new File(runDir, 'test-results')
     task.binaryResultsDirectory = new File(runDir, 'test-binary-results')
+    // AGP's Test subclass aggregates reports in executeTests(), even when HTML reporting is disabled.
+    if (task.hasProperty('testReportAggregationEnabled')) task.testReportAggregationEnabled.set(false)
     task.classpath = gradle.rootProject.files(entries('testClasspath') + entries('runnerClasspath'))
     task.workingDir = new File(config.getProperty('testWorkingDir'))
 
