@@ -27,12 +27,14 @@ class AuditEdgeCasesTest {
             """
 
             val copyRuntime by tasks.registering(Copy::class) {
-                from(configurations.testRuntimeClasspath)
+                from(configurations.testRuntimeClasspath.map { files -> files.filter { it.extension == "jar" } })
                 into(layout.buildDirectory.dir("uppercase"))
                 rename { it.removeSuffix(".jar") + ".JAR" }
             }
             val uppercase = configurations.testRuntimeClasspath.map { jars ->
-                jars.map { layout.buildDirectory.file("uppercase/" + it.name.removeSuffix(".jar") + ".JAR").get().asFile }
+                jars.filter { it.extension == "jar" }.map {
+                    layout.buildDirectory.file("uppercase/" + it.name.removeSuffix(".jar") + ".JAR").get().asFile
+                }
             }
             tasks.test {
                 classpath = files(sourceSets["test"].output, sourceSets["main"].output, uppercase).builtBy(copyRuntime)

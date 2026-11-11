@@ -427,8 +427,10 @@ tasks.test {
 
 ### Dependency locking
 
-One lockfile serves regular and `-Pmutakt=true` builds, because mutakt keeps `io.github.na2te:mutakt-*` out of
-the lock state. If you set `dependencyLocking.ignoredDependencies` yourself, use `add(...)`, not `set(...)`. A
+One lockfile serves regular and `-Pmutakt=true` builds. mutakt keeps `io.github.na2te:mutakt-*` out of the lock
+state, and its separate mutation compilation follows the original configurations' resolved versions without
+adding configurations to the lockfile. If you set `dependencyLocking.ignoredDependencies` yourself, use
+`add(...)`, not `set(...)`. A
 module that does not apply mutakt but depends on one that does gets `mutakt-runtime` in `-Pmutakt=true` builds;
 if it locks its configurations, resolve them only in regular builds.
 

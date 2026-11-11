@@ -352,6 +352,25 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             options.freeCompilerArgs.addAll(original.freeCompilerArgs)
         }
         project.afterEvaluate {
+            // 이 컴파일의 전용 구성은 평소 빌드에 없으므로 잠금 파일에 새 이름을 남기지 않음.
+            // 실제 라이브러리 버전은 원본 구성의 해석 결과(잠금 포함)를 따라야 함.
+            val originals = mapOf(
+                "mutaktCompileClasspath" to "compileClasspath",
+                "mutaktRuntimeClasspath" to "runtimeClasspath",
+                "kotlinCompilerPluginClasspathMutakt" to "kotlinCompilerPluginClasspathMain",
+                "mutaktAnnotationProcessor" to "annotationProcessor",
+                "mutaktImplementationDependenciesMetadata" to "implementationDependenciesMetadata",
+                "mutaktKotlinScriptDefExtensions" to "kotlinScriptDefExtensions",
+            )
+            project.configurations.configureEach { configuration ->
+                originals[configuration.name]?.let { name ->
+                    configuration.resolutionStrategy.deactivateDependencyLocking()
+                    val original = project.configurations.getByName(name)
+                    if (configuration.isCanBeResolved && original.isCanBeResolved) {
+                        configuration.shouldResolveConsistentlyWith(original)
+                    }
+                }
+            }
             project.tasks.withType(Test::class.java).configureEach { test ->
                 test.classpath = mutants.output.classesDirs + test.classpath
             }
