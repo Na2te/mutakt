@@ -1,0 +1,79 @@
+package dev.mutakt.compiler
+
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+
+class UnitCallMutationTest {
+    @TempDir lateinit var temp: File
+    @AfterEach fun reset() { activeMutant = NO_MUTANT; JavaUnitCalls.log.setLength(0) }
+
+    @Test
+    fun `user Unit calls preserve receiver and argument order while omitting invocation`() {
+        val catalog = File(temp, "mutants.tsv")
+        val loader = compile("""
+            val log = StringBuilder()
+            class Receiver { fun send(a: Int, b: Int) { log.append("S") } }
+            fun receiver(): Receiver { log.append("R"); return Receiver() }
+            fun first(): Int { log.append("A"); return 1 }
+            fun second(): Int { log.append("B"); return 2 }
+            fun observe(): String { log.clear(); receiver().send(first(), second()); return log.toString() }
+            fun fail(): Int { log.append("F"); throw IllegalStateException("argument") }
+            fun throwing(): String { log.clear(); try { receiver().send(fail(), second()) } catch (e: IllegalStateException) {}; return log.toString() }
+            fun named(): String { log.clear(); receiver().send(b = second(), a = first()); return log.toString() }
+        """, catalog)
+        assertEquals(List(3) { "RemoveUnitCall" }, MutantCatalog.read(catalog).map { it.operator })
+        assertEquals("RABS", loader.call("observe"))
+        assertEquals("RF", loader.call("throwing"))
+        assertEquals("RBAS", loader.call("named"))
+        activeMutant = "#0"
+        assertEquals("RAB", loader.call("observe"))
+        activeMutant = "#1"
+        assertEquals("RF", loader.call("throwing"))
+        activeMutant = "#2"
+        assertEquals("RBA", loader.call("named"))
+    }
+
+    @Test
+    fun `external Java void calls can be removed and argument exceptions still happen`() {
+        val catalog = File(temp, "mutants.tsv")
+        val loader = compile("""
+            import dev.mutakt.compiler.JavaUnitCalls
+            fun execute(value: Int) { JavaUnitCalls.record(value) }
+            fun fail(): Int = throw IllegalStateException("argument")
+            fun throwing(): String = try { JavaUnitCalls.record(fail()); "missed" } catch (e: IllegalStateException) { e.message!! }
+            fun value(value: Int) = value.toString()
+        """, catalog)
+        assertEquals(List(2) { "RemoveUnitCall" }, MutantCatalog.read(catalog).map { it.operator })
+        loader.call("execute", 7)
+        assertEquals("7", JavaUnitCalls.log.toString())
+        JavaUnitCalls.log.setLength(0)
+        activeMutant = "#0"
+        loader.call("execute", 7)
+        assertEquals("", JavaUnitCalls.log.toString())
+        activeMutant = "#1"
+        assertEquals("argument", loader.call("throwing"))
+    }
+
+    @Test
+    fun `inline suspend generic accessor function value and omitted default calls are excluded`() {
+        val catalog = File(temp, "excluded.tsv")
+        val source = """
+            inline fun inlined(block: () -> Unit) = block()
+            suspend fun suspended() {}
+            fun defaults(a: Int = 1) {}
+            fun <T> generic(value: T) {}
+            var property = 0
+            fun nullableUnit(): Unit? = null
+            fun discardedValues() { nullableUnit(); 1.toString() }
+            fun observe(block: () -> Unit) { inlined {}; defaults(); generic(1); block(); property = 1; println("ok") }
+            suspend fun coroutine() { suspended() }
+            data class Data(val a: Int)
+        """
+        compile(source, catalog)
+        assertEquals(emptyList<Mutant>(), MutantCatalog.read(catalog))
+    }
+}
