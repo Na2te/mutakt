@@ -60,6 +60,25 @@ class ArithmeticMutationTest {
     }
 
     @Test
+    fun `compound assignments preserve original and mutated arithmetic`() {
+        val catalog = File(temp, "assignments.tsv")
+        val loader = compile("""
+            fun plus(a: Int, b: Int): Int { var total = a; total += b; return total }
+            fun minus(a: Int, b: Int): Int { var total = a; total -= b; return total }
+            fun times(a: Int, b: Int): Int { var total = a; total *= b; return total }
+            fun div(a: Int, b: Int): Int { var total = a; total /= b; return total }
+            fun rem(a: Int, b: Int): Int { var total = a; total %= b; return total }
+        """, catalog)
+        assertEquals(5, catalog.readLines().drop(1).size)
+        listOf("plus", "minus", "times", "div", "rem").forEachIndexed { index, name ->
+            activeMutant = NO_MUTANT
+            assertEquals(listOf(15, 9, 36, 4, 0)[index], loader.call(name, 12, 3))
+            activeMutant = "#$index"
+            assertEquals(listOf(9, 15, 4, 36, 36)[index], loader.call(name, 12, 3))
+        }
+    }
+
+    @Test
     fun `user operators unsigned char strings and unary operations are excluded`() {
         val catalog = File(temp, "excluded.tsv")
         compile("""

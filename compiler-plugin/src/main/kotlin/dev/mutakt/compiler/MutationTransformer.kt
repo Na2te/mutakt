@@ -39,6 +39,7 @@ import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrSetValue
 import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
 import org.jetbrains.kotlin.ir.expressions.IrVararg
 import org.jetbrains.kotlin.ir.expressions.IrWhen
@@ -71,6 +72,7 @@ import org.jetbrains.kotlin.ir.util.isTrueConst
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
+import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.load.java.JvmAnnotationNames
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
@@ -392,7 +394,20 @@ class MutationTransformer(
         val switchable = type.isInt() || type.isChar() || type.isUInt() || type.isString() || type.isNullableString()
         if (!switchable) return emptyList()
         val cases = branches.filterNot(::isElseBranch).flatMap { cases(it.condition, subject) ?: return emptyList() }
-        return if (becomesSwitch(type, cases.map { it.arguments[1]!! })) cases else emptyList()
+        val operands = cases.map { it.arguments[1]!! }
+        if (!becomesSwitch(type, operands)) return emptyList()
+        // The backend must still see constant cases after mutation; otherwise even the
+        // inactive-mutant build can lose switch lowering and change null-subject behavior.
+        operands.forEach { operand ->
+            operand.acceptVoid(object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+                override fun visitCall(expression: IrCall) {
+                    generatedComparisons += expression
+                    super.visitCall(expression)
+                }
+            })
+        }
+        return cases
     }
 
     /**
@@ -421,7 +436,8 @@ class MutationTransformer(
      * 모두 변이함. `E.A if a < b ->`는 `&&`로 이은 조건이라 guard 안은 보지 않고 바꿈.
      *
      * 프로퍼티 읽기는 이 판단 전에 백엔드가 필드 읽기로 바꾸기도 함. `in 1..5`도 비교로 풀림. 그래서 프로퍼티와의 비교와
-     * 변이하지 않는 조건(`in`, `!ok`)은 그대로 두고 항목 비교도 뺌. 두 빌드가 같은 판단을 받음. 상수 식(`BASE > 5`)은
+     * 변이하지 않는 조건(`in`, 프로퍼티 읽기)은 그대로 두고 항목 비교도 뺌. `!ok`는 이제 변이하므로 항목 비교도 유지함.
+     * 두 빌드가 같은 판단을 받음. 상수 식(`BASE > 5`)은
      * 먼저 상수로 접혀 막지 않음. 변수와의 비교(`f ->`)처럼 판단에 들지 않아 변이함.
      */
     private fun enumComparisons(branches: List<IrBranch>, subject: IrVariable): List<IrCall> {
@@ -493,6 +509,15 @@ class MutationTransformer(
     private fun IrExpression.enumEntryName(): String? {
         if (this !is IrCall || symbol.owner.correspondingPropertySymbol?.owner?.name?.asString() != "name") return null
         return (arguments.singleOrNull() as? IrGetEnumValue)?.symbol?.owner?.name?.asString()
+    }
+
+    override fun visitSetValue(expression: IrSetValue): IrExpression {
+        val original = expression.value
+        expression.transformChildrenVoid()
+        // Compound-assignment origins promise a direct arithmetic call to the JVM optimizer.
+        // Mutation replaces that call with a block, so the assignment must use ordinary lowering.
+        if (expression.value !== original) expression.origin = null
+        return expression
     }
 
     @OptIn(UnsafeDuringIrConstructionAPI::class)
