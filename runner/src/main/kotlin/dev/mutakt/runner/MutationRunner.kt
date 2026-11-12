@@ -98,7 +98,14 @@ class MutationRunner(
                     // 한 번 더 돌린 결과로 판정함. 정말 끝나지 않는 변이체는 그만큼 늦게 판정됨.
                     val first = runMutant(mutant, timeoutMillis, lock)
                     val run = if (first == RunResult.TimedOut) runMutant(mutant, cappedMultiply(timeoutMillis, 2), lock) else first
-                    judge(run) to ((run as? RunResult.Finished)?.failedTests ?: testsRunningWhenInterrupted(mutant.id))
+                    if (run is RunResult.Finished && run.failed > 0) {
+                        lock.write { verifyFailure(mutant, run, cappedMultiply(timeoutMillis, 2)) }
+                    } else {
+                        judge(run) to ((run as? RunResult.Finished)?.failedTests ?: buildList {
+                            if (run is RunResult.Crashed) add("JVM exited without results: exit code ${run.exitCode}; cause unconfirmed")
+                            addAll(testsRunningWhenInterrupted(mutant.id))
+                        })
+                    }
                 })
             }
             mutants.zip(statuses).forEachIndexed { index, (mutant, status) ->
@@ -150,10 +157,10 @@ class MutationRunner(
             }
         }
         check(passes(again)) {
-            val cause = if (run == RunResult.TimedOut) {
-                "was killed at the time limit, so its @AfterEach methods, finally blocks and shutdown hooks did not run"
-            } else {
-                "ended without results, so its @AfterEach methods and finally blocks may not have run"
+            val cause = when (run) {
+                RunResult.TimedOut -> "was killed at the time limit, so its @AfterEach methods, finally blocks and shutdown hooks did not run"
+                is RunResult.Finished -> "reported test failures; verification then found a failing control run"
+                else -> "ended without results, so its @AfterEach methods and finally blocks may not have run"
             }
             if (again == RunResult.TimedOut) {
                 // 끝나지 않은 것은 PC가 너무 바쁜 탓일 수도 있음. 남은 상태만 탓하면 없는 파일을 찾아 헤맴.
@@ -172,6 +179,32 @@ class MutationRunner(
                     "database tables, or a test is flaky. Make tests tolerate leftovers or keep their files under " +
                     "@TempDir, and fix flaky tests."
             }
+        }
+    }
+
+    /** 실패 확인은 다른 변이 실행과 겹치지 않음. 원본과 재실행 결과가 일치하지 않으면 점수를 확정하지 않음. */
+    private fun verifyFailure(mutant: Mutant, first: RunResult.Finished, timeoutMillis: Long): Pair<Status, List<String>> {
+        fun unstable(reason: String): Pair<Status, List<String>> {
+            warn("mutakt: mutant ${mutant.id} is UNSTABLE: $reason; the mutation score is unavailable")
+            return Status.UNSTABLE to (first.failedTests + "verification: $reason")
+        }
+        val before = runWatched(NO_MUTANT, timeoutMillis)
+        if (!passes(before)) {
+            checkNothingLeftBehind(mutant, first, timeoutMillis)
+            return unstable("the control run without mutants did not pass before verification")
+        }
+        val repeated = runWatched(mutant.id, timeoutMillis)
+        val after = runWatched(NO_MUTANT, timeoutMillis)
+        if (!passes(after)) {
+            checkNothingLeftBehind(mutant, repeated, timeoutMillis)
+            return unstable("the control run without mutants did not pass after verification")
+        }
+        val sameFailure = repeated is RunResult.Finished && repeated.failed > 0 &&
+            repeated.failed == first.failed && repeated.succeeded == first.succeeded &&
+            repeated.failedTests.toSet() == first.failedTests.toSet()
+        return if (sameFailure) Status.KILLED to first.failedTests
+        else unstable("the isolated repeat did not reproduce the same test failures ($repeated)").let { (status, diagnostics) ->
+            status to (diagnostics + if (repeated is RunResult.Finished) emptyList() else testsRunningWhenInterrupted(mutant.id))
         }
     }
 
@@ -222,8 +255,8 @@ class MutationRunner(
         // 변이체 때문에 테스트가 건너뛰어지기만 하면 실패가 아니므로 놓친 것으로 셈.
         is RunResult.Finished -> if (run.failed > 0) Status.KILLED else Status.SURVIVED
         RunResult.TimedOut -> Status.TIMED_OUT
-        // 변이 때문에 테스트 JVM이 결과 없이 끝남. 동작이 달라진 것이라 잡은 것으로 셈.
-        is RunResult.Crashed -> Status.KILLED
+        // 종료 코드만으로 변이 결함과 JVM 기동/메모리/외부 환경 실패를 구분할 수 없음.
+        is RunResult.Crashed -> Status.CRASHED
     }
 }
 

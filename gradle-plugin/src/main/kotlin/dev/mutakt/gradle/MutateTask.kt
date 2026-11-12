@@ -321,7 +321,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val java = javaLauncher.get().executablePath.asFile
         // 러너가 판정마다 표준 출력에 쓰는 진행 줄을 요약처럼 LIFECYCLE로 남김. 기본값 QUIET이면 `-q`에서도 보임.
         logging.captureStandardOutput(LogLevel.LIFECYCLE)
-        logger.lifecycle("mutakt: judging ${mutants(mutantCount)}; the tests run once without mutants, then once per mutant")
+        logger.lifecycle("mutakt: judging ${mutants(mutantCount)}; initial baseline and mutant runs are followed by failure verification and timeout retries")
         val result = exec.javaexec {
             it.executable = java.path
             // 테스트 JVM은 러너의 작업 디렉터리와 환경 변수를 물려받음.
@@ -423,13 +423,17 @@ abstract class MutateSummaryTask : DefaultTask() {
         }
         // 시간 초과도 잡은 것으로 셈.
         val survivors = rows.filter { it[4] == "SURVIVED" }
-        val score = (rows.size - survivors.size) * 100 / rows.size
+        val confirmed = rows.count { it[4] == "KILLED" || it[4] == "TIMED_OUT" }
+        val unresolved = rows.filter { it[4] !in setOf("KILLED", "SURVIVED", "TIMED_OUT") }
+        val scoreNote = if (unresolved.isEmpty()) "score ${confirmed * 100 / rows.size}%"
+            else "${unresolved.size} unresolved, score unavailable"
         // 시간 초과는 바쁜 PC에서 CPU를 받지 못한 실행일 수도 있어 살아남은 변이체처럼 따로 보여 줌.
         val timedOut = rows.filter { it[4] == "TIMED_OUT" }
         val timedOutNote = if (timedOut.isEmpty()) "" else ", ${timedOut.size} timed out (counted as killed)"
-        logger.lifecycle("mutakt: ${mutants(rows.size)}, ${survivors.size} survived$timedOutNote, score $score%")
+        logger.lifecycle("mutakt: ${mutants(rows.size)}, ${survivors.size} survived$timedOutNote, $scoreNote")
         survivors.forEach { logger.lifecycle("  survived  ${location(it)}  ${it[1]}") }
         timedOut.forEach { logger.lifecycle("  timed out  ${location(it)}  ${it[1]}") }
+        unresolved.forEach { logger.lifecycle("  ${it[4].lowercase()}  ${location(it)}  ${it[1]}") }
         logger.lifecycle("mutakt: report at ${reportFile.toURI()}")
     }
 

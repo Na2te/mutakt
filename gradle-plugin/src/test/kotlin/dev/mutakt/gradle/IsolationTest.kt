@@ -182,8 +182,8 @@ class IsolationTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        // 변이체 없이 한 번, 변이체마다 한 번.
-        assertEquals(3, File(dir, "hook-ran.txt").readLines().size)
+        // Baseline + two mutants + control/repeat/control for the failing mutant.
+        assertEquals(6, File(dir, "hook-ran.txt").readLines().size)
     }
 
     @Test
@@ -240,7 +240,8 @@ class IsolationTest {
         val helpers = File(dir, "helper.pid").readLines().map { it.toLong() }
         val alive = helpers.filter { pid -> ProcessHandle.of(pid).map { it.isAlive }.orElse(false) }
         alive.forEach { pid -> ProcessHandle.of(pid).ifPresent { it.destroyForcibly() } }
-        assertEquals(3, helpers.size)
+        // Baseline + two mutants + control/repeat/control for the failing mutant.
+        assertEquals(6, helpers.size)
         assertEquals(emptyList<Long>(), alive)
     }
 
