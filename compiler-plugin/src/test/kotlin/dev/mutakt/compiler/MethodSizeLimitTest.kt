@@ -104,7 +104,7 @@ class MethodSizeLimitTest {
         // 람다는 따로 메서드가 되어 람다만 상한을 넘음. `build`에 더해 세면 `build`도 변이체를 잃음. 람다를 따로 검사하지
         // 않으면 모두 변이되어 컴파일이 실패함. 익명 객체의 초기값은 그 객체의 생성자에 들어감. `build`에 더하면 600개로
         // 상한을 넘음.
-        assertEquals(1200, MutantCatalog.read(catalog).size)
+        assertEquals(1202, MutantCatalog.read(catalog).size)
         assertTrue("Source.kt:605:27: warning: mutakt: lambda not mutated: 1000 comparisons" in output, "$output")
         assertFalse("function build" in output, "$output")
     }
@@ -117,10 +117,10 @@ class MethodSizeLimitTest {
             "fun isAdult(age: Int) = age >= 18\n" +
                 "fun step(op: Int, p: Int, m: IntArray) {\nvar r = 0\nvar s = 0\nvar t = 0\nvar u = 0\nwhen (op) {\n" +
                 numberedLines(450) {
-                    "$it -> { val v = m[(p + $it) and 1023]; if (v > $it) r = r * 31 + v else r = r xor (v shl 3); " +
-                        "s += r xor $it; t = t * 17 + (s ushr 5); u = u xor (t shl 1) + $it; " +
-                        "m[(p + $it + 1) and 1023] = u and 255 }"
-                } + "\n}\nm[0] = r + s + t + u\n}",
+                    "$it -> { val v = m[(p xor $it) and 1023]; if (v > $it) r = (r shl 5) xor v else r = r xor (v shl 3); " +
+                        "s = s xor r xor $it; t = (t shl 4) xor (s ushr 5); u = u xor (t shl 1) xor $it; " +
+                        "m[(p xor $it xor 1) and 1023] = u and 255 }"
+                } + "\n}\nm[0] = r xor s xor t xor u\n}",
             catalog,
             output = output,
         )

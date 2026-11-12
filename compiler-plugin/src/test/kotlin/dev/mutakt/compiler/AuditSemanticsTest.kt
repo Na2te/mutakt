@@ -75,12 +75,13 @@ class AuditSemanticsTest {
     fun `folded constants do not make four hundred comparisons lose their mutants`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         val output = StringBuilder()
-        val folded = List(30) { "1" }.joinToString(" + ")
+        // Arithmetic is now a mutation point; bitwise constants still fold without adding mutants.
+        val folded = List(30) { "1" }.joinToString(" or ")
         val source = "fun count(x: Int): Int { var c = 0\n" +
-            (0 until 400).joinToString("\n") { "if (x < $it) c += $folded" } + "\nreturn c }"
+            (0 until 400).joinToString("\n") { "if (x < $it) c = c xor ($folded)" } + "\nreturn c }"
         val loader = compile(source, catalog, output = output)
 
-        assertEquals(394 * 30, loader.call("count", 5))
+        assertEquals(0, loader.call("count", 5))
         assertEquals(800, MutantCatalog.read(catalog).size)
         assertFalse("not mutated" in output, "$output")
     }

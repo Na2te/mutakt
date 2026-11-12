@@ -36,7 +36,9 @@ class NullCheckMutationTest {
             catalog,
         )
 
-        assertEquals(emptyList<Mutant>(), MutantCatalog.read(catalog))
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(listOf(6, 10, 11, 13), mutants.map { it.line })
+        assertEquals(List(4) { "ReplaceArithmetic" }, mutants.map { it.operator })
     }
 
     @Test

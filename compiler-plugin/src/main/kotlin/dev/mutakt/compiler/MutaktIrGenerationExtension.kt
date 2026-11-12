@@ -25,7 +25,7 @@ class MutaktIrGenerationExtension(
     private val messages: MessageCollector,
 ) : IrGenerationExtension {
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
-        val operators = listOf(NegateComparison, ConditionalBoundary, NegateEquality)
+        val operators = listOf(NegateComparison, ConditionalBoundary, NegateEquality, ReplaceArithmetic)
         val transformer = MutationTransformer(pluginContext, operators, module, excludedRoots, messages)
         moduleFragment.transformChildrenVoid(transformer)
         catalog?.let { MutantCatalog.write(it, transformer.mutants) }
