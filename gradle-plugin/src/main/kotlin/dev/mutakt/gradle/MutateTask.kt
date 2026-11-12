@@ -124,6 +124,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     abstract val maxParallelForks: Property<Int>
 
     @get:Input
+    @get:Optional
+    abstract val maxConcurrentTestProcesses: Property<Int>
+
+    @get:Input
     abstract val logCharset: Property<String>
 
     @get:Input
@@ -225,8 +229,17 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @TaskAction
     fun mutate() {
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
-        val parallel = maxParallelForks.get()
-        if (parallel < 1) throw GradleException("mutakt: maxParallelForks must be at least 1, but was $parallel")
+        val requestedParallel = maxParallelForks.get()
+        if (requestedParallel < 1) throw GradleException("mutakt: maxParallelForks must be at least 1, but was $requestedParallel")
+        val forksPerRun = if (useGradleTest.get()) testMaxParallelForks.get() else 1
+        val budget = maxConcurrentTestProcesses.orNull
+        if (budget != null && budget < forksPerRun) throw GradleException(
+            "mutakt: maxConcurrentTestProcesses must be at least $forksPerRun for one test run, but was $budget",
+        )
+        val parallel = if (budget == null) requestedParallel else minOf(requestedParallel, budget / forksPerRun)
+        if (parallel != requestedParallel) logger.lifecycle(
+            "mutakt: limiting mutation runs to $parallel ($forksPerRun configured test JVMs per run, process budget $budget)",
+        )
         // 목록 첫 줄은 머리글임(컴파일러 플러그인의 MutantCatalog 형식).
         val catalogFile = catalog.get().asFile
         val mutantCount = if (catalogFile.exists()) catalogFile.readLines().drop(1).count { it.isNotBlank() } else 0

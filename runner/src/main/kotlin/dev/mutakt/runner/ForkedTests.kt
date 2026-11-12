@@ -18,6 +18,7 @@ import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -140,12 +141,14 @@ class ForkedTests(
 
     private fun runIn(runDir: Path, tmpDir: Path, worker: Int, mutant: String, timeoutMillis: Long?): RunResult {
         val result = runDir.resolve("result.txt").toFile()
+        val runId = mutationRunId(runDir)
         val command =
             listOf(java.path) + classpathAndJvmArgs + listOf(
                 "-D$MUTANT_PROPERTY=$mutant",
                 // 동시에 도는 JVM끼리 겹치지 않는 번호. Gradle의 test 태스크도 org.gradle.test.worker를 줘서, 이 번호로
                 // 포트나 경로를 나누는 테스트는 그대로 돎.
                 "-Dmutakt.worker=$worker", "-Dorg.gradle.test.worker=$worker",
+                "-Dmutakt.runId=$runId",
                 "-Djava.io.tmpdir=$tmpDir${File.separator}",
                 // 표준 출력·오류를 UTF-8로 씀. 러너가 기준 실행 로그를 UTF-8로 읽음. 정하지 않으면 파일로 돌린 출력의
                 // 인코딩이 JDK마다 다름. JDK 19부터는 플랫폼 인코딩(한국어 Windows는 MS949)이라 거기 없는 글자가 `?`가 됨.
@@ -161,7 +164,8 @@ class ForkedTests(
         val selectedCommand = commandFactory?.invoke(result, tmpDir, worker, mutant) ?: command
         crashLogs.remove(mutant)
         val tree = ProcessTree.start(java, selectedCommand, runDir,
-            if (mutant == NO_MUTANT) Redirect.to(baselineLog) else Redirect.PIPE, mapOf(MUTANT_ENV to mutant))
+            if (mutant == NO_MUTANT) Redirect.to(baselineLog) else Redirect.PIPE,
+            mapOf(MUTANT_ENV to mutant, "MUTAKT_RUN_ID" to runId))
         val process = tree.process
         val output = if (mutant == NO_MUTANT) null else DiagnosticTail(process.inputStream)
         var crashed = false
@@ -310,6 +314,10 @@ private fun createShortTempDirectory(parent: Path): Path {
 }
 
 /** 실행 디렉터리에서 그 실행의 임시 디렉터리 경로를 적어 두는 파일. */
+/** Stable across command construction for this attempt, distinct from every other run directory. */
+internal fun mutationRunId(runDir: Path): String =
+    UUID.nameUUIDFromBytes(runDir.toAbsolutePath().toString().toByteArray(Charsets.UTF_8)).toString()
+
 private const val TMP_DIR_RECORD = "tmpdir.txt"
 
 /**

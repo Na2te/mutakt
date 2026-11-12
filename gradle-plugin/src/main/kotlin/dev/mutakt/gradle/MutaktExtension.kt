@@ -4,6 +4,9 @@ import org.gradle.api.provider.Property
 
 /** 빌드 스크립트의 `mutakt { … }` 설정. */
 abstract class MutaktExtension {
+    /** Optional absolute project path of a direct Kotlin/JVM dependency judged by this project's tests. */
+    abstract val targetProject: Property<String>
+
     /** auto: Android·훅·클래스 분할에 Gradle Test 사용. gradle: 항상 실제 Test 실행. junit: 직접 Launcher 실행. */
     abstract val testExecution: Property<String>
 
@@ -19,4 +22,7 @@ abstract class MutaktExtension {
      * 위험과 판단 방법은 README의 「Parallel runs」 절에 있음.
      */
     abstract val maxParallelForks: Property<Int>
+
+    /** Optional budget for configured test JVM slots across mutation runs; excludes Gradle and helper JVMs. */
+    abstract val maxConcurrentTestProcesses: Property<Int>
 }

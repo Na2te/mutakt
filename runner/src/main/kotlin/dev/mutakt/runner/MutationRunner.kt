@@ -97,6 +97,9 @@ class MutationRunner(
                     // 시간 초과는 바쁜 PC에서 CPU를 잠깐 받지 못한 탓일 수도 있음. 그래서 시간 제한을 두 배로 늘려
                     // 한 번 더 돌린 결과로 판정함. 정말 끝나지 않는 변이체는 그만큼 늦게 판정됨.
                     val first = runMutant(mutant, timeoutMillis, lock)
+                    if (maxParallelForks > 1 && first == RunResult.TimedOut) {
+                        return@Callable lock.write { verifyParallelTimeout(mutant, cappedMultiply(timeoutMillis, 2)) }
+                    }
                     val run = if (first == RunResult.TimedOut) runMutant(mutant, cappedMultiply(timeoutMillis, 2), lock) else first
                     if (run is RunResult.Finished && run.failed > 0) {
                         lock.write { verifyFailure(mutant, run, cappedMultiply(timeoutMillis, 2)) }
@@ -180,6 +183,25 @@ class MutationRunner(
                     "@TempDir, and fix flaky tests."
             }
         }
+    }
+
+    /** 병렬 자원 경쟁으로 생긴 시간 초과는 원본 대조 실행 사이에서 혼자 재현되어야 확정함. */
+    private fun verifyParallelTimeout(mutant: Mutant, timeoutMillis: Long): Pair<Status, List<String>> {
+        fun unstable(reason: String): Pair<Status, List<String>> {
+            warn("mutakt: mutant ${mutant.id} is UNSTABLE: $reason; the mutation score is unavailable")
+            return Status.UNSTABLE to (listOf("verification: $reason") + testsRunningWhenInterrupted(mutant.id))
+        }
+        if (!passes(runWatched(NO_MUTANT, timeoutMillis))) {
+            checkNothingLeftBehind(mutant, RunResult.TimedOut, timeoutMillis)
+            return unstable("the control run did not pass before isolated timeout verification")
+        }
+        val repeated = runWatched(mutant.id, timeoutMillis)
+        if (!passes(runWatched(NO_MUTANT, timeoutMillis))) {
+            checkNothingLeftBehind(mutant, repeated, timeoutMillis)
+            return unstable("the control run did not pass after isolated timeout verification")
+        }
+        return if (repeated == RunResult.TimedOut) Status.TIMED_OUT to testsRunningWhenInterrupted(mutant.id)
+        else unstable("the parallel timeout did not reproduce in isolation ($repeated)")
     }
 
     /** 실패 확인은 다른 변이 실행과 겹치지 않음. 원본과 재실행 결과가 일치하지 않으면 점수를 확정하지 않음. */

@@ -17,6 +17,7 @@ import java.io.FileInputStream
 import java.nio.charset.Charset
 import java.nio.file.Files
 import java.nio.file.attribute.DosFileAttributes
+import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -41,6 +42,15 @@ object FakeTestRun {
             // 자리에 적음. 동시에 도는 실행과 임시 디렉터리를 같이 쓰면 그 실행이 남긴 파일도 보임.
             "4" -> {
                 val worker = System.getProperty("mutakt.worker")
+                val runId = System.getProperty("mutakt.runId")
+                check(UUID.fromString(runId).toString() == runId)
+                check(System.getenv("MUTAKT_RUN_ID") == runId)
+                val child = ProcessBuilder(
+                    ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
+                    FakeRunIdChild::class.java.name, runId,
+                ).inheritIO().start()
+                check(child.waitFor() == 0)
+                File(result.parentFile.parentFile, "seen-run-$runId").writeText(worker)
                 val tmpDir = File(System.getProperty("java.io.tmpdir"))
                 val wasEmpty = tmpDir.list()!!.isEmpty()
                 File(tmpDir, worker).writeText(worker)
@@ -107,6 +117,14 @@ object FakeTestRun {
             }
             else -> result.writeText("2 0")
         }
+    }
+}
+
+/** A child process receives the run namespace through its environment. */
+object FakeRunIdChild {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        check(System.getenv("MUTAKT_RUN_ID") == args.single())
     }
 }
 
@@ -198,7 +216,7 @@ class ForkedTestsTest {
 
     @Test
     fun `runs at the same time get their own worker number and temp directory`(@TempDir dir: File) {
-        val tests = forkedTests(dir, maxParallelForks = 2)
+        val tests = forkedTests(dir, maxParallelForks = 2, jvmArgs = listOf("-Dmutakt.runId=inherited"))
         val threads = Executors.newFixedThreadPool(2)
 
         val results = try {
@@ -208,6 +226,12 @@ class ForkedTestsTest {
         }
 
         assertEquals(setOf(RunResult.Finished(1, 0), RunResult.Finished(2, 0)), results.toSet())
+        assertEquals(2, dir.listFiles()!!.count { it.name.startsWith("seen-run-") })
+        val repeated = tests.run("4", 30_000)
+        assertTrue(repeated in setOf(RunResult.Finished(1, 0), RunResult.Finished(2, 0)))
+        val namespaces = dir.listFiles()!!.filter { it.name.startsWith("seen-run-") }
+        assertEquals(3, namespaces.size, "a repeated worker must receive a fresh run namespace")
+        assertEquals(setOf("1", "2"), namespaces.map { it.readText() }.toSet())
     }
 
     @Test
