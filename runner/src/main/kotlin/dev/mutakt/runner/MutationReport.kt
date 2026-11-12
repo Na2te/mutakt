@@ -5,10 +5,12 @@ import java.io.File
 /**
  * 변이체 하나의 판정.
  *
- * `KILLED`는 테스트가 하나라도 실패해 변이를 잡은 것, `SURVIVED`는 모든 테스트가 통과해 놓친 것임.
+ * `KILLED`는 격리된 재실행에서 같은 실패가 재현되고 앞뒤 원본 실행이 통과한 것임.
+ * `SURVIVED`는 실패한 테스트가 없는 것임. 건너뛰거나 중단된 테스트는 실패로 세지 않음.
  * `TIMED_OUT`은 끝나지 않은 것이고, 무한 루프도 동작이 달라진 것이라 잡은 것으로 셈.
+ * `CRASHED`는 결과 없이 JVM이 종료된 것, `UNSTABLE`은 실패 검증이 일치하지 않은 것으로 점수를 확정하지 않음.
  */
-enum class Status { KILLED, SURVIVED, TIMED_OUT }
+enum class Status { KILLED, SURVIVED, TIMED_OUT, CRASHED, UNSTABLE }
 
 data class MutantResult(val mutant: Mutant, val status: Status, val killedBy: List<String> = emptyList()) {
     val id get() = mutant.id

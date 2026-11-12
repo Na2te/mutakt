@@ -90,8 +90,9 @@ mutakt: report at file:/home/me/app/build/mutakt/report.tsv
 ```
 
 `Age.kt` holds `fun isAdult(age: Int) = age >= 18`, and the only test checks `isAdult(30)`. The survivor turned
-`>=` into `>`, and no test checks `isAdult(18)`. A run takes about (mutants + 1) × (time of the test suite +
-about 1 s to start a JVM).
+`>=` into `>`, and no test checks `isAdult(18)`. Before retries, a serial run takes about
+(mutants + 1 + 3 × initially failing mutants) × (time of the test suite + JVM startup time).
+Each initially failing mutant is repeated between two control runs without mutations.
 
 Only builds with `-Pmutakt=true` compile mutants in. `compileMutaktKotlin` writes separate test-only classes;
 ordinary `compileKotlin`, JARs and distributions keep the original code. See [artifact isolation](#artifact-isolation).
@@ -130,11 +131,15 @@ Move such tests into the module they test. Each score covers one module; there i
 
 | Verdict | When | Caught |
 |---|---|---|
-| `KILLED` | A test failed, or the test JVM ended without results: `System.exit` with any code, `Runtime.halt`, `OutOfMemoryError`, a JVM that could not start | yes |
+| `KILLED` | The same test failures reproduced in an isolated repeat, with passing control runs without mutants before and after | yes |
 | `TIMED_OUT` | The run did not finish within the time limit, also when tried again with twice the limit ([time limits](#time-limits)) | yes |
 | `SURVIVED` | No test failed. Tests skipped or aborted under the mutant do not count | no |
+| `CRASHED` | The JVM ended without results; the exit code alone cannot establish whether the mutant or the execution environment caused it | unresolved |
+| `UNSTABLE` | Failure verification disagreed with the first run, or a control run failed and later recovered | unresolved |
 
-The **score** is caught mutants × 100 / all mutants, rounded down. The summary lists the survivors. If mutants
+The **score** is caught mutants × 100 / all mutants, rounded down. If any result is unresolved, the summary says
+`score unavailable` instead of publishing a percentage. Unresolved rows stay in the report; they are not removed
+from the denominator to inflate the score. The summary lists the survivors. If mutants
 timed out, its first line says so (`, 2 timed out (counted as killed)`) and they are listed after the survivors.
 
 A location is `<path from the module directory>:<line>:<column>`, counted from 1. It points at the start of the
@@ -170,7 +175,7 @@ four hex digits (`:café` → `:caf%00E9`).
 
 ## How `mutate` runs your tests
 
-Every test run (once without mutants, then once per mutant) starts fresh JVMs, so state in memory never leaks
+Every test run, including baseline, mutant and verification runs, starts fresh JVMs, so state in memory never leaks
 from one run into the next, but files and databases on disk do. By default, mutakt uses the JUnit Platform
 Launcher directly for simple suites. When `test` has include/exclude method filters, `forkEvery`,
 `maxParallelForks > 1`, or extra task actions
@@ -311,11 +316,11 @@ Each of these can make verdicts wrong. Turn parallel runs on only if your tests 
 
 | Risk | What happens | Wrong verdict |
 |---|---|---|
-| Tests use a fixed file, directory or database (a file under the project directory, a SQLite file, a shared dev database) | Runs overwrite or lock each other | **KILLED** by a failure the mutant did not cause, so the score is too high. Rarely **SURVIVED** because a run read another run's data |
-| Tests open a fixed network port | Only one JVM can bind it | **KILLED** |
+| Tests use a fixed file, directory or database (a file under the project directory, a SQLite file, a shared dev database) | Runs overwrite or lock each other | **UNSTABLE** if isolated verification disagrees; reproducible contamination can still cause **KILLED**. Rarely **SURVIVED** because a run read another run's data |
+| Tests open a fixed network port | Only one JVM can bind it | **UNSTABLE** if the failure disappears in isolation; a reproducible failure can still produce **KILLED** |
 | CPU contention | Runs get slower than the run without mutants, which runs alone. mutakt multiplies the time limit by `maxParallelForks` and retries a timeout, but a busy machine can still exceed it | **TIMED_OUT**, which counts as killed |
-| Memory | Each concurrent mutation run has the heap described [above](#how-mutate-runs-your-tests). Gradle execution also starts a build process and up to `test.maxParallelForks` test JVMs per run. A JVM that runs out of memory ends without results | **KILLED** |
-| Timing-sensitive tests | They fail more often under load | **KILLED** |
+| Memory | Each concurrent mutation run has the heap described [above](#how-mutate-runs-your-tests). Gradle execution also starts a build process and up to `test.maxParallelForks` test JVMs per run. A JVM that runs out of memory ends without results | **CRASHED**, leaving the score unavailable |
+| Timing-sensitive tests | They fail more often under load | **UNSTABLE** if isolated verification disagrees; repeated coincidental failures can still produce **KILLED** |
 
 ### What mutakt does about it
 
@@ -428,11 +433,15 @@ source comparison then share the same mutant ID. This order is independent of th
 
 ### Flaky tests
 
-Each mutant runs the whole test suite, once unless it times out. Any failing test makes it `KILLED`, including a
-flaky test that fails by chance, even for a mutant in code no test reaches. A flaky suite inflates the score and
-changes it from run to run. The report names failing tests; the full output of mutant runs is not kept.
+Each mutant runs the whole test suite. A failing run is repeated alone, with control runs without mutants before
+and after. Only matching failure identities and counts with passing controls produce `KILLED`; disagreements
+produce `UNSTABLE`. Persistent control failures stop the run. This adds three suite executions for each initially
+failing mutant. Finite repeats cannot prove that a suite is free of flakiness: repeated coincidental failures may
+still agree. The report names failing tests. For JVM exits without results, the last 64 KiB of output is retained
+under `build/tmp/mutate/crashes` and referenced by the report; exit codes do not prove a mutation kill.
 Re-check a suspicious mutant with `MUTAKT_MUTANT` ([reading the results](#reading-the-results)). A flaky failure in
-the first run without mutants stops `mutate`; one in an extra run only [warns](#time-limits).
+the first run without mutants stops `mutate`. A recovered control failure during failure verification makes that
+mutant `UNSTABLE`; recovery checks after interrupted runs follow the policy under [time limits](#time-limits).
 
 ### Architecture rules (ArchUnit)
 
@@ -487,5 +496,5 @@ How the pieces fit together (Korean): [docs/ARCHITECTURE.ko.md](docs/ARCHITECTUR
 |---|---|
 | `runtime` | The switch instrumented code reads at each mutation point |
 | `compiler-plugin` | Inserts mutants into the IR and writes the mutant catalog |
-| `runner` | Runs the tests once per mutant and records each verdict |
+| `runner` | Runs mutant tests, verifies failures with repeat and control runs, and records each verdict |
 | `gradle-plugin` | Wires the compiler plugin into builds and adds the `mutate` task |

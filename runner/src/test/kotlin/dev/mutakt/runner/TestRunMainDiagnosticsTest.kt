@@ -36,7 +36,9 @@ class TestRunMainDiagnosticsTest {
             workDir = dir, rootDir = dir,
         )
         assertEquals(RunResult.Crashed(23), tests.run("halt", 30_000))
-        assertTrue(tests.testsRunningWhenInterrupted("halt").single().contains("HaltsDuringTest"))
+        val diagnostics = tests.testsRunningWhenInterrupted("halt")
+        assertEquals(1, diagnostics.count { it.contains("HaltsDuringTest") })
+        assertTrue(diagnostics.any { it.contains("crashes") }, diagnostics.toString())
     }
 
     @Test

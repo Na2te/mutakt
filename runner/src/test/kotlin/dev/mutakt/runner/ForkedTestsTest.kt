@@ -28,6 +28,12 @@ object FakeTestRun {
     fun main(args: Array<String>) {
         val result = File(args.toList().chunked(2).associate { (name, value) -> name to value }.getValue("--result"))
         when (System.getProperty(MUTANT_PROPERTY)) {
+            "heap-exhaustion" -> println(ByteArray(64 * 1024 * 1024).size)
+            "noisy-crash" -> {
+                print("x".repeat(100_000))
+                println("diagnostic tail retained")
+                exitProcess(19)
+            }
             "1" -> Thread.sleep(Long.MAX_VALUE)
             "2" -> exitProcess(0)
             "3" -> result.writeText("1 1")
@@ -149,6 +155,27 @@ fun createDirectoryLink(link: File, target: File): Boolean =
     }
 
 class ForkedTestsTest {
+    @ParameterizedTest
+    @ValueSource(strings = ["startup", "heap"])
+    fun `JVM startup and heap failures preserve their diagnostic evidence`(kind: String, @TempDir dir: File) {
+        val args = if (kind == "startup") listOf("-XX:MutaktInvalidOption") else listOf("-Xmx16m")
+        val tests = forkedTests(dir, jvmArgs = args)
+        val result = tests.run("heap-exhaustion", 30_000)
+        assertTrue(result is RunResult.Crashed, result.toString())
+        val log = File(dir, "crashes").listFiles()!!.single().readText()
+        assertTrue((if (kind == "startup") "MutaktInvalidOption" else "OutOfMemoryError") in log, log)
+    }
+
+    @Test
+    fun `crash diagnostics retain a bounded tail without blocking a noisy JVM`(@TempDir dir: File) {
+        val tests = forkedTests(dir)
+        assertEquals(RunResult.Crashed(19), tests.run("noisy-crash", 30_000))
+        val log = File(dir, "crashes").listFiles()!!.single()
+        assertEquals(65_536L, log.length())
+        assertTrue(log.readText().contains("diagnostic tail retained"))
+        assertTrue(tests.testsRunningWhenInterrupted("noisy-crash").any { log.absolutePath in it })
+    }
+
     @Test
     fun `finished runs, timeouts and JVMs that exit without results are told apart`(@TempDir dir: File) {
         val tests = forkedTests(dir)

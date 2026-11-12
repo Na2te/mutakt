@@ -420,7 +420,7 @@ class MutateTaskTest {
 
         assertTrue("mutakt: no test classes found, so 1 mutant is not judged" in notJudged.lines(), notJudged)
         val lines = listOf(
-            "mutakt: judging 1 mutant; the tests run once without mutants, then once per mutant",
+            "mutakt: judging 1 mutant; initial baseline and mutant runs are followed by failure verification and timeout retries",
             "mutakt: judged 1 of 1 mutant",
             "mutakt: 1 mutant, 0 survived, score 100%",
         )

@@ -49,7 +49,7 @@ class MutationRunnerTest {
         MutationRunner(runTests).run(mutants, report)
 
         assertEquals(
-            listOf(Status.SURVIVED, Status.TIMED_OUT, Status.KILLED, Status.SURVIVED),
+            listOf(Status.SURVIVED, Status.TIMED_OUT, Status.CRASHED, Status.SURVIVED),
             MutationReport.read(report).map { it.status },
         )
         // 끝까지 돌지 못한 실행 바로 뒤에만 변이체 없이 다시 돌림. 시간 초과한 변이체는 한 번 더 돌림.
@@ -133,7 +133,7 @@ class MutationRunnerTest {
         MutationRunner(runTests, warn = { warnings += it }).run(mutants, report)
 
         assertEquals(
-            listOf(Status.SURVIVED, Status.KILLED, Status.SURVIVED, Status.SURVIVED),
+            listOf(Status.SURVIVED, Status.CRASHED, Status.SURVIVED, Status.SURVIVED),
             MutationReport.read(report).map { it.status },
         )
         assertEquals(3, runsWithoutMutants)
@@ -182,7 +182,7 @@ class MutationRunnerTest {
         MutationRunner(runTests, warn = { warnings += it }).run(mutants, report)
 
         assertEquals(
-            listOf(Status.SURVIVED, Status.KILLED, Status.SURVIVED, Status.SURVIVED),
+            listOf(Status.SURVIVED, Status.CRASHED, Status.SURVIVED, Status.SURVIVED),
             MutationReport.read(report).map { it.status },
         )
         assertEquals(3, runsWithoutMutants)

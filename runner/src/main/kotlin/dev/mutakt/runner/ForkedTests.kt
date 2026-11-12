@@ -17,6 +17,7 @@ import java.nio.file.attribute.FileAttribute
 import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
+import java.security.MessageDigest
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -64,9 +65,11 @@ class ForkedTests(
     private val classpathAndJvmArgs = writeArgFiles(listOf("-cp", classpath.joinToString(File.pathSeparator)) + jvmArgs, workDir)
     private val freeWorkers = LinkedBlockingQueue((1..maxParallelForks).toList())
     private val interruptedTests = ConcurrentHashMap<String, List<String>>()
+    private val crashLogs = ConcurrentHashMap<String, String>()
 
     /** 실패 요약 없이 끝난 실행에서 마지막 체크포인트에 실행 중이던 테스트. 직접 원인이라는 뜻은 아님. */
-    fun testsRunningWhenInterrupted(mutant: String): List<String> = interruptedTests[mutant].orEmpty()
+    fun testsRunningWhenInterrupted(mutant: String): List<String> =
+        interruptedTests[mutant].orEmpty() + listOfNotNull(crashLogs[mutant]?.let { "diagnostic log (last 64 KiB): $it" })
 
     // 실행마다 만드는 임시 디렉터리를 둘 곳. `test` 태스크의 JVM이 임시 파일을 두는 곳과 같음. JVM 인자의
     // `java.io.tmpdir`이 가리키는 디렉터리(아직 없으면 만듦)이고, 그 인자가 없으면 시스템 임시 디렉터리임. 러너는
@@ -156,18 +159,24 @@ class ForkedTests(
             // 테스트가 띄운 하위 프로세스는 시스템 프로퍼티를 물려받지 못해 환경 변수로도 넘김. 기준 실행에도 빈 값을 넣어
             // 러너가 물려받은 번호로 변이체가 켜지지 않게 함.
         val selectedCommand = commandFactory?.invoke(result, tmpDir, worker, mutant) ?: command
+        crashLogs.remove(mutant)
         val tree = ProcessTree.start(java, selectedCommand, runDir,
-            if (mutant == NO_MUTANT) Redirect.to(baselineLog) else discardOutput, mapOf(MUTANT_ENV to mutant))
+            if (mutant == NO_MUTANT) Redirect.to(baselineLog) else Redirect.PIPE, mapOf(MUTANT_ENV to mutant))
         val process = tree.process
+        val output = if (mutant == NO_MUTANT) null else DiagnosticTail(process.inputStream)
+        var crashed = false
         try {
             val finished = when (timeoutMillis) {
                 null -> process.waitFor().let { true }
                 else -> process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)
             }
             if (!finished) return RunResult.TimedOut
-            if (!result.exists()) return RunResult.Crashed(
-                runDir.resolve("exit-code.txt").toFile().takeIf { it.exists() }?.readText()?.toInt() ?: process.exitValue(),
-            )
+            if (!result.exists()) {
+                crashed = true
+                return RunResult.Crashed(
+                    runDir.resolve("exit-code.txt").toFile().takeIf { it.exists() }?.readText()?.toInt() ?: process.exitValue(),
+                )
+            }
             val reported = result.readText()
             if (reported == NO_TEST_CLASSES_RESULT) return RunResult.NoTestClasses
             val lines = reported.lines()
@@ -176,7 +185,19 @@ class ForkedTests(
         } finally {
             // 시간 초과이거나 기다리던 스레드가 중단돼 나온 경우에도 테스트 JVM과 그 하위 프로세스를 남기지 않음.
             // 테스트 JVM이 이미 끝나도 OS 그룹에는 그 자식들이 남아 있어 함께 끝낼 수 있음.
-            tree.close()
+            try {
+                tree.close()
+            } finally {
+                output?.close()
+                if (crashed && output != null) {
+                    val name = MessageDigest.getInstance("SHA-256").digest(mutant.toByteArray())
+                        .joinToString("") { "%02x".format(it) }
+                    val log = File(workDir, "crashes/$name.log")
+                    log.parentFile.mkdirs()
+                    log.writeBytes(output.bytes())
+                    crashLogs[mutant] = log.absolutePath
+                }
+            }
         }
     }
 }
