@@ -116,16 +116,39 @@ To apply mutakt from a convention plugin in `build-logic` or `buildSrc`, give th
 
 `./gradlew mutate -Pmutakt=true` at the root runs the `mutate` task of every module, one module at a time.
 
-Each module judges its mutants with its own tests. A module without test classes is skipped with a warning,
-even if another module's tests exercise its code. Only the tests of the module's own `test` source set count,
-so code tested only from another module (`:core` code covered by `:app`'s tests) shows as `SURVIVED` in `:core`.
-Move such tests into the module they test. Each score covers one module; there is no total.
+By default each module judges its mutants with its own tests. A module without test classes leaves its
+mutants unjudged. Use [targetProject](#testing-a-dependency-module) to judge dependency code with consumer
+tests, and [mutateAggregate](#aggregate-reports) for a unique-mutant score across registered tasks.
 
 - If mutakt cannot see the Kotlin Gradle plugin, the build stops with `mutakt cannot see the Kotlin Gradle plugin
   from project ':app'`. Declare the Kotlin plugin next to mutakt or in the root build file, as above.
 - A module that applies mutakt without `kotlin("jvm")` or a supported Android plugin (Kotlin Multiplatform or plain Java, for example
   through `subprojects {}`) builds as usual, without mutants or a `mutate` task. With `-Pmutakt=true` it prints
   `mutakt: project ':x' is not mutated because this module is neither Kotlin/JVM nor a supported Android application/library`.
+
+### Testing a dependency module
+
+To judge `:core` mutations using tests in `:app`, configure the **test project**, `app/build.gradle.kts`:
+
+```kotlin
+mutakt {
+    targetProject.set(":core")
+}
+```
+
+Run `./gradlew :app:mutate -Pmutakt=true`. Both projects must apply Kotlin/JVM and mutakt, and `:core` must be
+a direct test runtime project dependency of `:app`. Use an absolute project path in the same build. The source
+project can have no tests or JUnit dependency: this run uses the consumer's tests and test settings in both
+direct JUnit and Gradle execution modes.
+
+The report is `app/build/mutakt/report.tsv`, with mutant IDs and source locations from `:core`. Only that
+target's mutants are judged by this task; use `mutateAggregate` to merge reports across tasks. Leave `targetProject`
+unset to judge the test project's own mutants. Each test project can select one target at a time.
+
+The source's mutant classes are placed ahead of ordinary dependency classes for consumer tests and for the
+consumer's test-only main compilation, so inline dependency code can also be mutated. Ordinary JARs and
+production compilations keep the original classes. Included-build targets, transitive-only dependencies,
+Android sources and Kotlin Multiplatform sources are not supported by this selection.
 
 ## Reading the results
 
@@ -160,6 +183,32 @@ that a particular test caused the JVM to stop. An exit before test execution can
 
 The id is the module path and a number. In the path, `%` and characters outside printable ASCII become `%` and
 four hex digits (`:café` → `:caf%00E9`).
+
+### Aggregate reports
+
+Run `./gradlew mutateAggregate -Pmutakt=true` at the root to run registered mutation tasks in the same build,
+including registered Android variant tasks, and merge their reports. Configuration cache is supported.
+The root build directory receives:
+
+- `build/mutakt/aggregate/report.tsv`: the same report columns described above, with one row per unique mutant.
+- `build/mutakt/aggregate/tasks.tsv`: metadata with a header and `task`, `current`, `report`, `catalog`, `reason`
+  columns, identifying participating tasks, selected files and reasons for skipped or unjudged work.
+
+Aggregation deduplicates module-aware mutant IDs. Duplicate IDs must agree on operator, file, line and column;
+conflicting identities abort aggregation. A `KILLED` result from one suite and `SURVIVED` from another merges
+to `KILLED`. Any `UNSTABLE` or `CRASHED` result keeps that mutant unresolved, even if another suite killed it.
+Diagnostics are combined without duplicates. The percentage is withheld if any selected catalog ID has no
+report row, any mutation task was skipped, or any merged result is unresolved.
+
+Reports from tasks that ran or were verified `UP-TO-DATE` in this invocation are current. Old reports from
+skipped tasks are excluded. A source module with no own tests can still contribute to a valid unique score
+when consumer reports judge all its selected catalog IDs through `targetProject`.
+
+Per-task and custom report paths are honored. Keep module outputs separate; aggregate outputs must not
+overwrite input reports or catalogs. Files stay local in build directories, and normal `clean` removes build
+output. Aggregation does not upload data or capture full test stdout. It covers selected catalogs, without
+claiming all source or supported mutation points are covered, and does not merge included builds. Full settings
+snapshots, skipped-source ranges and expanded log retention remain future work tracked in #181.
 
 - A run deletes the report before judging and writes it after the last verdict. A run that fails or is
   cancelled leaves none; the verdicts it reached are in `build/tmp/mutate/report.tsv`.

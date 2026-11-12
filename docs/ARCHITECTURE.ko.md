@@ -91,6 +91,41 @@ Gradle 데몬 → 러너 JVM(Main.kt) → 테스트 JVM(TestRunMain.kt, 실행�
 | gradle-plugin은 Kotlin Gradle 플러그인 API에만 compileOnly로 의존 | 루트에 serialization만 둔 빌드 등에서는 mutakt에 API만 보임. 본체에만 있는 증분 컴파일 설정은 리플렉션으로 부르고, 세터가 없으면 예외로 멈춤. API를 배포 의존성에 넣으면 그 BOM이 사용자의 Kotlin 플러그인 버전을 말없이 올림 |
 | gradle-plugin은 Kotlin 언어·API 2.0으로 내고 kotlin-stdlib을 배포 의존성에서 뺌 | build-logic(kotlin-dsl)은 Gradle에 든 Kotlin(8.3은 1.9)으로 이 플러그인을 읽고, 그 표준 라이브러리로 돌림. 그래서 지원하는 가장 낮은 Gradle 8.3에서도 컨벤션 플러그인으로 쓸 수 있음 |
 
+## 다른 모듈의 테스트로 판정
+
+테스트를 가진 소비자 프로젝트에서 `mutakt { targetProject.set(":core") }`로 소스 프로젝트를 고르고
+`./gradlew :app:mutate -Pmutakt=true`를 실행함. 두 프로젝트 모두 Kotlin/JVM과 mutakt를 적용해야 하며,
+대상은 같은 빌드의 절대 프로젝트 경로이자 소비자의 직접 테스트 런타임 프로젝트 의존성이어야 함.
+포함 빌드, 전이 의존성만 있는 대상, Android·Kotlin Multiplatform 소스는 이 선택으로 지원하지 않음.
+
+`configureMutationTarget`은 소스의 별도 `mutakt` 컴파일 출력을 소비자 `Test` 클래스패스 앞에 둠.
+테스트와 소비자의 테스트 전용 main(`mutakt`) 컴파일 의존성에도 앞세워 inline 코드의 복사본에 변이가
+들어가게 함. 일반 main 컴파일과 JAR는 원본을 유지함. 직접 실행과 실제 Gradle 실행 모두 소비자의
+테스트 설정을 쓰며, 소스 프로젝트에는 테스트나 JUnit이 없어도 됨.
+
+목록과 변이체 ID·소스 위치는 소스 프로젝트 것을 쓰고 결과는 소비자의 `build/mutakt/report.tsv`에 씀.
+소비자마다 한 대상을 선택하며 이 태스크 자체는 다른 프로젝트의 보고서를 합치지 않음. 설정하지 않으면 기존처럼
+자기 프로젝트의 변이를 판정함. 진입점은 `MutaktGradlePlugin.configureMutationTarget`임.
+
+## 빌드 보고서 합산
+
+루트에서 `./gradlew mutateAggregate -Pmutakt=true`를 실행하면 같은 빌드에 등록된 변이 태스크(등록된
+Android 변형 포함)를 실행하고 결과를 합침. 구성 캐시를 지원함. 루트의
+`build/mutakt/aggregate/report.tsv`는 기존 보고서와 같은 열을 쓰고 변이체마다 한 행을 남김.
+`tasks.tsv`는 `task`, `current`, `report`, `catalog`, `reason` 헤더로 태스크·현재성·입력 경로·미판정 사유를 기록함.
+
+모듈 경로를 포함한 ID로 중복을 제거하고 연산자·파일·줄·열이 다르면 목록 식별 충돌로 중단함.
+한 테스트 묶음에서 `KILLED`, 다른 곳에서 `SURVIVED`이면 `KILLED`로 합치지만 `UNSTABLE`이나 `CRASHED`가
+있으면 미확정 상태를 유지함. 진단 열도 중복 없이 합침. 선택한 목록의 ID에 판정 행이 없거나 건너뛴
+태스크 또는 미확정 결과가 있으면 백분율 대신 `score unavailable`을 출력함. 소스 모듈에 자체 테스트가
+없어도 소비자 보고서가 그 목록을 모두 판정했다면 고유 변이체 점수를 낼 수 있음.
+
+`CurrentReports`로 이번 실행 또는 UP-TO-DATE 확인을 거친 보고서만 읽고, 건너뛴 태스크의 옛 결과는
+읽지 않음. 사용자 지정 보고서 경로도 따르며 모듈별 출력은 분리해야 함. 합산 출력으로 입력 보고서나
+목록을 덮어쓰지 못하게 함. 자료는 로컬 빌드 디렉터리에 남고 보통의 `clean`으로 지워짐. 자동 업로드나
+전체 테스트 표준 출력 수집은 하지 않음. 선택한 목록만 합치며 전체 소스·변이 지원 범위 또는 포함 빌드까지
+포괄한다고 주장하지 않음. 전체 설정 스냅샷·건너뛴 소스 범위·로그 보존 확장은 #181의 후속 범위임.
+
 ## 모듈
 
 | 모듈 | Java | 하는 일 | 먼저 읽을 파일 |
