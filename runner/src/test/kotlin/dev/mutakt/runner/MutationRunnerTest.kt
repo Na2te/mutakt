@@ -253,8 +253,8 @@ class MutationRunnerTest {
 
         MutationRunner(runTests, maxParallelForks = 2).run(mutants, File(dir, "report.tsv"))
 
-        // 처음 기준 실행도, 시간 초과한 #0의 두 실행 뒤마다 다시 돌린 실행도 다른 실행과 겹치지 않음.
-        assertEquals(List(3) { listOf(NO_MUTANT) }, runningAtStart.filter { NO_MUTANT in it })
+        // 기준 실행, 최초 시간 초과 뒤의 정리 확인, 단독 재실행 전후 대조 실행은 모두 혼자 돎.
+        assertEquals(List(4) { listOf(NO_MUTANT) }, runningAtStart.filter { NO_MUTANT in it })
     }
 
     @Test
@@ -354,7 +354,7 @@ class MutationRunnerTest {
         runner.run(mutants.take(1), File(dir, "report.tsv"))
 
         assertEquals(Long.MAX_VALUE, runner.timeoutFor(Long.MAX_VALUE))
-        assertEquals(listOf(null, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE), limits)
+        assertEquals(listOf(null) + List(5) { Long.MAX_VALUE }, limits)
     }
 
     @Test

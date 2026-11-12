@@ -19,4 +19,7 @@ abstract class MutaktExtension {
      * 위험과 판단 방법은 README의 「Parallel runs」 절에 있음.
      */
     abstract val maxParallelForks: Property<Int>
+
+    /** Optional budget for configured test JVM slots across mutation runs; excludes Gradle and helper JVMs. */
+    abstract val maxConcurrentTestProcesses: Property<Int>
 }
