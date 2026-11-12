@@ -252,7 +252,7 @@ class MutationTransformer(
         messages.report(
             // -Werror(allWarningsAsErrors)도 오류로 바꾸지 않는 경고임. WARNING이면 이 경고 하나로 그런 빌드의 컴파일이 실패함.
             CompilerMessageSeverity.FIXED_WARNING,
-            "mutakt: $what not mutated: $points comparisons, " +
+            "mutakt: $what not mutated: $points mutation points, " +
                 "more than the $limit that fit safely in its JVM method",
             CompilerMessageLocation.create(
                 file.fileEntry.name,

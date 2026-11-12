@@ -373,6 +373,7 @@ testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
 | `NegateComparison` | `a < b` ↔ `a >= b`, `a <= b` ↔ `a > b` |
 | `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
 | `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`) |
+| `RemoveBooleanNegation` | Explicit built-in Boolean `!a` or `a.not()` → `a`; excludes custom operators and generated negations (`!=`, `!in`, `!is`, null guards). Equivalent mutants can occur. |
 | `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types |
 
 Arithmetic mutations preserve left-to-right, once-only operand evaluation. User-defined operators, unsigned numbers,
@@ -395,7 +396,7 @@ very long one with fewer. Neither are the property initializers and `init` block
 together they are too big, as they share one method. Lambdas that are not inlined, local functions and local classes
 count on their own, since they compile to separate methods. Inlined lambdas count each copy made by an inline
 function whose body is available; constant expressions that fold to one value count as one node. The compiler then warns (`mutakt: function f not
-mutated: 1000 comparisons, ...`, or `lambda not mutated`), and `-Werror` does not turn this into an error. The
+mutated: 1000 mutation points, ...`, or `lambda not mutated`), and `-Werror` does not turn this into an error. The
 warning shows only when `compileMutaktKotlin` runs, not when it is up to date or from the build cache.
 
 `@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything

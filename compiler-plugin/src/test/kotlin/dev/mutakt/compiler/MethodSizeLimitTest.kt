@@ -31,7 +31,7 @@ class MethodSizeLimitTest {
         // switch가 되는 `when (x)`의 분기 비교는 변이하지 않으니 세지도 않아야 함. 세면 `pick`이 거짓 경고와 함께 변이체 둘을 잃음.
         // 상한을 넣기 전에도 통과하는 검사로, 세는 기준이 변이 기준과 어긋나지 않게 지킴.
         assertEquals(listOf("#0", "#1", "#2", "#3"), MutantCatalog.read(catalog).map { it.id })
-        assertTrue("Source.kt:2:1: warning: mutakt: function count not mutated: 1000 comparisons" in output, "$output")
+        assertTrue("Source.kt:2:1: warning: mutakt: function count not mutated: 1000 mutation points" in output, "$output")
         assertFalse("function pick" in output, "$output")
     }
 
@@ -49,8 +49,8 @@ class MethodSizeLimitTest {
 
         // 프로퍼티 하나에는 비교가 하나뿐이라 하나씩 세면 모두 변이되어 컴파일이 실패함.
         assertEquals(listOf("#0", "#1"), MutantCatalog.read(catalog).map { it.id })
-        assertTrue("Source.kt:2:1: warning: mutakt: initializers of Source.kt not mutated: 1000 comparisons" in output, "$output")
-        assertTrue("Source.kt:1004:1: warning: mutakt: initializers of Flags not mutated: 1001 comparisons" in output, "$output")
+        assertTrue("Source.kt:2:1: warning: mutakt: initializers of Source.kt not mutated: 1000 mutation points" in output, "$output")
+        assertTrue("Source.kt:1004:1: warning: mutakt: initializers of Flags not mutated: 1001 mutation points" in output, "$output")
     }
 
     @Test
@@ -105,7 +105,7 @@ class MethodSizeLimitTest {
         // 않으면 모두 변이되어 컴파일이 실패함. 익명 객체의 초기값은 그 객체의 생성자에 들어감. `build`에 더하면 600개로
         // 상한을 넘음.
         assertEquals(1202, MutantCatalog.read(catalog).size)
-        assertTrue("Source.kt:605:27: warning: mutakt: lambda not mutated: 1000 comparisons" in output, "$output")
+        assertTrue("Source.kt:605:27: warning: mutakt: lambda not mutated: 1000 mutation points" in output, "$output")
         assertFalse("function build" in output, "$output")
     }
 
@@ -128,7 +128,7 @@ class MethodSizeLimitTest {
         // 에뮬레이터 핵심부 같은 분기 함수. 비교는 450개로 500개 아래지만 원래 코드가 커서, 모두 변이하면 메서드가 64KB를 넘어
         // 컴파일이 실패함.
         assertEquals(listOf("#0", "#1"), MutantCatalog.read(catalog).map { it.id })
-        assertTrue("Source.kt:2:1: warning: mutakt: function step not mutated: 450 comparisons" in output, "$output")
+        assertTrue("Source.kt:2:1: warning: mutakt: function step not mutated: 450 mutation points" in output, "$output")
     }
 
     /** [count]줄의 소스. 줄마다 0부터 센 순번으로 [line]을 불러 만듦. */
