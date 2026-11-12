@@ -115,7 +115,8 @@ class AuditEdgeCasesTest {
         script.writeText(
             "import java.time.Duration\n" + script.readText() + "\n" +
                 "tasks.test { filter { includeTestsMatching(\"AgeTest*\") }; timeout.set(Duration.ofMillis(500)) }\n" +
-                "tasks.named(\"mutate\") { timeout.set(Duration.ofSeconds(30)) }\n",
+                "tasks.named(\"mutate\") { timeout.set(Duration.ofSeconds(30)) }\n" +
+                "mutakt { testExecution.set(\"junit\") }\n",
         )
         sample.source(
             "src/test/kotlin/AgeTest.kt",
