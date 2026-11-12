@@ -55,11 +55,13 @@ gradle.projectsEvaluated {
     })
     task.systemProperty('mutakt.mutant', config.getProperty('mutant'))
     task.systemProperty('mutakt.worker', config.getProperty('worker'))
+    task.systemProperty('mutakt.runId', config.getProperty('runId'))
     task.systemProperty('java.io.tmpdir', config.getProperty('tmp'))
     ['stdout.encoding', 'stderr.encoding', 'sun.stdout.encoding', 'sun.stderr.encoding'].each {
         task.systemProperty(it, 'UTF-8')
     }
     task.environment('MUTAKT_MUTANT', config.getProperty('mutant'))
+    task.environment('MUTAKT_RUN_ID', config.getProperty('runId'))
     def jacoco = task.extensions.findByName('jacoco')
     if (jacoco != null) {
         // Also prevents the original JaCoCo doFirst action from deleting the ordinary test.exec file.

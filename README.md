@@ -235,6 +235,9 @@ mutakt adds to every test JVM (its `-D` values come after yours and win):
 - the mutant, as `-Dmutakt.mutant=<id>` and as the environment variable `MUTAKT_MUTANT`, empty without a mutant
 - `-Dmutakt.worker`, 1 unless runs are [parallel](#parallel-runs-opt-in). Direct execution also sets
   `org.gradle.test.worker` to that number; actual Gradle execution assigns its own worker number to each test JVM
+- a fresh UUID in `-Dmutakt.runId` and `MUTAKT_RUN_ID` for every attempt, including controls and retries.
+  Child processes inherit the environment variable. Gradle test forks within one attempt share the UUID;
+  combine it with `org.gradle.test.worker` when each fork needs its own resource
 - a new, empty `java.io.tmpdir`, deleted after the run: a folder with a 4-character name in the one your `test` task
   sets (or the system temp directory), so paths there are 5 characters longer than under `test` (mind Unix socket paths,
   at most about 100). The property ends in a directory separator. If that parent has characters outside the Windows
@@ -254,8 +257,8 @@ it the same way.
 | Run | Limit |
 |---|---|
 | Without mutants, first | Direct execution: your `test` task's `timeout` × its `maxParallelForks`, multiplied by 10 if it has a `filter`. Gradle execution: the actual task enforces its own timeout. Unset means no configured limit |
-| Mutant | L = 3 × the first run's time × `mutakt { maxParallelForks }` + 5 s |
-| Mutant again, after a timeout | 2 × L. Timing out again makes it `TIMED_OUT` |
+| Mutant | L = 3 × the first run's time × effective mutation concurrency + 5 s |
+| Mutant again, after a timeout | 2 × L. With parallel runs, an isolated verification must confirm the timeout before it becomes `TIMED_OUT` |
 | Without mutants, after a run that timed out or ended without results | 2 × the limit of that run |
 
 For Gradle execution, the measured run time includes Gradle startup, and the actual `test` task's timeout still
@@ -271,6 +274,12 @@ The retry absorbs short CPU stalls, for example from an antivirus. If the machin
 times out and `mutate` stops with `... The machine may be too busy, or state it left behind, such as a lock file,
 makes a test hang.` Run it again when the machine is quiet. A mutant that never ends costs about 3 × L plus two
 runs without mutants.
+
+When mutation runs are parallel, an initial timeout is verified with all other mutation runs paused:
+a passing control without mutants, a repeat of the mutant at 2 × L, then another passing control.
+Only a repeated timeout with both controls passing confirms `TIMED_OUT`. A repeat that finishes, or a control
+that fails and recovers on retry, makes the result `UNSTABLE` and leaves the score unavailable. Controls that
+cannot recover stop mutation testing. Serial timeout retries keep the behavior described above.
 
 The first run puts all test classes in one JVM, one after another, while `test` can spread them over
 `maxParallelForks` JVMs at once, hence the factor. If it still runs over, `mutate` stops with `mutakt: tests did not
@@ -297,18 +306,28 @@ process that explicitly leaves the group with `setsid` needs cleanup by the test
 
 ## Parallel runs (opt-in)
 
-By default mutakt runs one test JVM at a time. You can let it run several at once:
+By default mutakt runs one mutation run at a time. You can let it run several at once:
 
 ```kotlin
 mutakt {
     maxParallelForks = 4
+    maxConcurrentTestProcesses = 8 // optional cap on configured test JVM slots
 }
 ```
 
-Each test JVM runs your **whole test suite** against a different mutant, so the same test runs
+Each mutation run runs your **whole test suite** against a different mutant, so the same test runs
 in several JVMs at the same time. This is not the same as Gradle's `test { maxParallelForks }`,
 which splits test classes across JVMs so that a test never runs alongside itself. Tests that are
 safe there can still collide here.
+
+`maxConcurrentTestProcesses` limits configured test JVM slots. Direct execution uses one slot per mutation
+run; Gradle execution uses the original `test.maxParallelForks` slots per run. Effective mutation concurrency
+is the smaller of `maxParallelForks` and the budget divided by slots per run, rounded down. A budget too small
+for one run is rejected. Without this optional budget, `maxParallelForks` controls mutation concurrency.
+
+This cap excludes Gradle processes, helper processes, native memory and other external processes. Task hooks
+that change the number of forks at runtime can exceed it. It does not impose a memory limit: each test JVM
+keeps the configured test heap settings, so choose concurrency and heaps together for the available memory.
 
 ### Risks
 
@@ -318,20 +337,24 @@ Each of these can make verdicts wrong. Turn parallel runs on only if your tests 
 |---|---|---|
 | Tests use a fixed file, directory or database (a file under the project directory, a SQLite file, a shared dev database) | Runs overwrite or lock each other | **UNSTABLE** if isolated verification disagrees; reproducible contamination can still cause **KILLED**. Rarely **SURVIVED** because a run read another run's data |
 | Tests open a fixed network port | Only one JVM can bind it | **UNSTABLE** if the failure disappears in isolation; a reproducible failure can still produce **KILLED** |
-| CPU contention | Runs get slower than the run without mutants, which runs alone. mutakt multiplies the time limit by `maxParallelForks` and retries a timeout, but a busy machine can still exceed it | **TIMED_OUT**, which counts as killed |
+| CPU contention | Runs get slower than the run without mutants, which runs alone. mutakt scales the time limit with effective mutation concurrency and verifies parallel timeouts in isolation, but a busy machine can still exceed it | **TIMED_OUT** if the isolated repeat also times out; otherwise **UNSTABLE** |
 | Memory | Each concurrent mutation run has the heap described [above](#how-mutate-runs-your-tests). Gradle execution also starts a build process and up to `test.maxParallelForks` test JVMs per run. A JVM that runs out of memory ends without results | **CRASHED**, leaving the score unavailable |
 | Timing-sensitive tests | They fail more often under load | **UNSTABLE** if isolated verification disagrees; repeated coincidental failures can still produce **KILLED** |
 
 ### What mutakt does about it
 
 - The run without mutants always runs alone, and so does the extra run after a run that did not finish.
-- The time limit is multiplied by `maxParallelForks`, so a mutant that never finishes is detected that much later.
+- A parallel timeout is repeated between passing controls with other mutation runs paused; only a repeated
+  timeout is confirmed. See [Time limits](#time-limits).
+- The time limit is multiplied by effective mutation concurrency, so a mutant that never finishes is detected that much later.
   A slow mutant can finish within the longer limit and be `KILLED` or `SURVIVED` instead of `TIMED_OUT`.
 - Every test run gets a new, empty `java.io.tmpdir`, deleted when the run ends. Links inside it
   (symbolic links, Windows junctions) are removed without following them, so their targets are never touched.
-- Each JVM running at the same time gets a number from 1 to `maxParallelForks` in the system properties
-  `mutakt.worker` and `org.gradle.test.worker`. Gradle's `test` task sets the latter too, so tests that
-  already pick ports or paths from it keep working.
+- Each concurrent mutation run gets a `mutakt.worker` number from 1 to the effective mutation concurrency.
+  Direct execution also sets `org.gradle.test.worker`; Gradle assigns its own test worker numbers.
+  Worker numbers are reused. Use `mutakt.runId` or `MUTAKT_RUN_ID` for a fresh resource namespace on every
+  attempt, adding `org.gradle.test.worker` for separate Gradle forks. Tests must use that namespace themselves:
+  mutakt does not create isolated external databases or change fixed ports and paths automatically.
 - The `mutate` tasks of different modules run one after another, also with `--parallel` or the configuration
   cache. A `test` task in the same invocation, or another Gradle invocation, can still overlap: run `mutate` alone.
 - A warning is printed whenever more than one test JVM may run at once.

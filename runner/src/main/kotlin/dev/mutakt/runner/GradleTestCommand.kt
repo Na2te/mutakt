@@ -16,6 +16,7 @@ internal class GradleTestCommand(configuration: File) {
             setProperty("result", result.path)
             setProperty("tmp", tmp.toString() + File.separator)
             setProperty("worker", worker.toString())
+            setProperty("runId", mutationRunId(run.toPath()))
             setProperty("mutant", mutant)
             setProperty("run", run.path)
         }
