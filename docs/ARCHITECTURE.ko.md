@@ -88,6 +88,22 @@ Gradle 데몬 → 러너 JVM(Main.kt) → 테스트 JVM(TestRunMain.kt, 실행�
 | gradle-plugin은 Kotlin Gradle 플러그인 API에만 compileOnly로 의존 | 루트에 serialization만 둔 빌드 등에서는 mutakt에 API만 보임. 본체에만 있는 증분 컴파일 설정은 리플렉션으로 부르고, 세터가 없으면 예외로 멈춤. API를 배포 의존성에 넣으면 그 BOM이 사용자의 Kotlin 플러그인 버전을 말없이 올림 |
 | gradle-plugin은 Kotlin 언어·API 2.0으로 내고 kotlin-stdlib을 배포 의존성에서 뺌 | build-logic(kotlin-dsl)은 Gradle에 든 Kotlin(8.3은 1.9)으로 이 플러그인을 읽고, 그 표준 라이브러리로 돌림. 그래서 지원하는 가장 낮은 Gradle 8.3에서도 컨벤션 플러그인으로 쓸 수 있음 |
 
+## 다른 모듈의 테스트로 판정
+
+테스트를 가진 소비자 프로젝트에서 `mutakt { targetProject.set(":core") }`로 소스 프로젝트를 고르고
+`./gradlew :app:mutate -Pmutakt=true`를 실행함. 두 프로젝트 모두 Kotlin/JVM과 mutakt를 적용해야 하며,
+대상은 같은 빌드의 절대 프로젝트 경로이자 소비자의 직접 테스트 런타임 프로젝트 의존성이어야 함.
+포함 빌드, 전이 의존성만 있는 대상, Android·Kotlin Multiplatform 소스는 이 선택으로 지원하지 않음.
+
+`configureMutationTarget`은 소스의 별도 `mutakt` 컴파일 출력을 소비자 `Test` 클래스패스 앞에 둠.
+테스트와 소비자의 테스트 전용 main(`mutakt`) 컴파일 의존성에도 앞세워 inline 코드의 복사본에 변이가
+들어가게 함. 일반 main 컴파일과 JAR는 원본을 유지함. 직접 실행과 실제 Gradle 실행 모두 소비자의
+테스트 설정을 쓰며, 소스 프로젝트에는 테스트나 JUnit이 없어도 됨.
+
+목록과 변이체 ID·소스 위치는 소스 프로젝트 것을 쓰고 결과는 소비자의 `build/mutakt/report.tsv`에 씀.
+소비자마다 한 대상을 선택하며 여러 프로젝트의 테스트나 점수를 합치지는 않음. 설정하지 않으면 기존처럼
+자기 프로젝트의 변이를 판정함. 진입점은 `MutaktGradlePlugin.configureMutationTarget`임.
+
 ## 모듈
 
 | 모듈 | Java | 하는 일 | 먼저 읽을 파일 |

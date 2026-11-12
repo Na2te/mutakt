@@ -127,6 +127,30 @@ Move such tests into the module they test. Each score covers one module; there i
   through `subprojects {}`) builds as usual, without mutants or a `mutate` task. With `-Pmutakt=true` it prints
   `mutakt: project ':x' is not mutated because this module is neither Kotlin/JVM nor a supported Android application/library`.
 
+### Testing a dependency module
+
+To judge `:core` mutations using tests in `:app`, configure the **test project**, `app/build.gradle.kts`:
+
+```kotlin
+mutakt {
+    targetProject.set(":core")
+}
+```
+
+Run `./gradlew :app:mutate -Pmutakt=true`. Both projects must apply Kotlin/JVM and mutakt, and `:core` must be
+a direct test runtime project dependency of `:app`. Use an absolute project path in the same build. The source
+project can have no tests or JUnit dependency: this run uses the consumer's tests and test settings in both
+direct JUnit and Gradle execution modes.
+
+The report is `app/build/mutakt/report.tsv`, with mutant IDs and source locations from `:core`. Only that
+target's mutants are judged; this does not combine test suites or scores across projects. Leave `targetProject`
+unset to judge the test project's own mutants. Each test project can select one target at a time.
+
+The source's mutant classes are placed ahead of ordinary dependency classes for consumer tests and for the
+consumer's test-only main compilation, so inline dependency code can also be mutated. Ordinary JARs and
+production compilations keep the original classes. Included-build targets, transitive-only dependencies,
+Android sources and Kotlin Multiplatform sources are not supported by this selection.
+
 ## Reading the results
 
 | Verdict | When | Caught |
