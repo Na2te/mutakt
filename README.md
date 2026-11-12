@@ -374,6 +374,7 @@ testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
 | `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
 | `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`) |
 | `RemoveBooleanNegation` | Explicit built-in Boolean `!a` or `a.not()` → `a`; excludes custom operators and generated negations (`!=`, `!in`, `!is`, null guards). Equivalent mutants can occur. |
+| `RemoveUnitCall` | Remove ordinary calls returning exactly `Unit` (including Java `void`), while evaluating the receiver and supplied arguments once in order. Excludes nullable/value returns, inline, suspend, generic, accessor, function-value, omitted-default, inherited fake override, nonordinary-origin and `kotlin.*` runtime/helper calls. |
 | `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types |
 
 Arithmetic mutations preserve left-to-right, once-only operand evaluation. User-defined operators, unsigned numbers,
