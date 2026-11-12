@@ -598,8 +598,8 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             // 물음(`upToDateWhen`, 참을 돌려줘 판단은 바꾸지 않음). `--rerun-tasks`처럼 묻지 않고 돌릴 때는 `doFirst`에서
             // 적음. 그래서 건너뛴 `mutate`의 결과 파일만 빠짐.
             task.usesService(currentReports)
-            task.outputs.upToDateWhen { currentReports.get().add(reportFile.get().asFile); true }
-            task.doFirst { currentReports.get().add(reportFile.get().asFile) }
+            task.outputs.upToDateWhen { executed -> currentReports.get().add((executed as MutateTask).report.get().asFile); true }
+            task.doFirst { executed -> currentReports.get().add((executed as MutateTask).report.get().asFile) }
         }
         configureGradleTestExecution(project, mutate, testTask, extension, androidVariant != null)
         fun configureEnvironment() {
@@ -629,9 +629,35 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.notJudged.set(mutate.flatMap { it.notJudged })
             task.projectDir.set(project.projectDir)
             task.usesService(currentReports)
-            task.onlyIf("mutate ran or was up to date") { reportFile.get().asFile in currentReports.get() }
+            task.onlyIf("mutate ran or was up to date") { executed -> (executed as MutateSummaryTask).report.get().asFile in currentReports.get() }
         }
         mutate.configure { it.finalizedBy(summary) }
+        val rootTasks = project.rootProject.tasks
+        val aggregate = if (rootTasks.findByName("mutateAggregate") == null) {
+            rootTasks.register("mutateAggregate", MutateAggregateTask::class.java) { task ->
+                task.group = "verification"
+                task.description = "Runs configured mutation tasks and aggregates unique source mutants"
+                task.report.set(project.rootProject.layout.buildDirectory.file("mutakt/aggregate/report.tsv"))
+                task.taskReport.set(project.rootProject.layout.buildDirectory.file("mutakt/aggregate/tasks.tsv"))
+                task.outputs.upToDateWhen { false }
+            }
+        } else rootTasks.named("mutateAggregate")
+        aggregate.configure { task ->
+            // Plugin classes may have separate classloaders in different projects. Exchange only Gradle API types.
+            @Suppress("UNCHECKED_CAST")
+            fun <T> values(name: String) = task.property(name) as org.gradle.api.provider.MapProperty<String, T>
+            (task.property("reportFiles") as org.gradle.api.file.ConfigurableFileCollection).from(mutate.flatMap { it.report })
+            (task.property("catalogFiles") as org.gradle.api.file.ConfigurableFileCollection).from(mutate.flatMap { it.catalog })
+            (task.property("reasonFiles") as org.gradle.api.file.ConfigurableFileCollection).from(mutate.flatMap { it.notJudged })
+            val path = if (project.path == ":") ":$name" else "${project.path}:$name"
+            val configuredReport = mutate.flatMap { it.report }
+            values<String>("reportPaths").put(path, configuredReport.map { it.asFile.path })
+            values<String>("catalogPaths").put(path, mutate.flatMap { it.catalog }.map { it.asFile.path }.orElse(""))
+            values<String>("reasonPaths").put(path, mutate.flatMap { it.notJudged }.map { it.asFile.path })
+            values<Boolean>("current").put(path, currentReports.map { reports -> configuredReport.get().asFile in reports })
+            task.usesService(currentReports)
+            task.dependsOn(mutate)
+        }
     }
 
     /**
