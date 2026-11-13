@@ -25,8 +25,8 @@ class MutantCatalogTest {
     fun `comparisons on one line are told apart by their column`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         compile("fun twoOnALine(a: Int, b: Int) = a > 100 && b > 200", catalog)
-        // 열 번호는 맨 끝 열임. 34는 `a > 100`, 45는 `b > 200`이 시작하는 자리임.
-        assertEquals(listOf("34", "34", "45", "45"), catalog.readLines().drop(1).map { it.split('\t').last() })
+        // 열 번호는 맨 끝 열임. 34는 `a > 100`과 `&&` 식 전체, 45는 `b > 200`이 시작하는 자리임.
+        assertEquals(listOf("34", "34", "45", "45", "34"), catalog.readLines().drop(1).map { it.split('\t').last() })
     }
 
     @Test

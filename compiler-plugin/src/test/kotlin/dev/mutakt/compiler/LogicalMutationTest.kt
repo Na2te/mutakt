@@ -1,0 +1,204 @@
+package dev.mutakt.compiler
+
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+
+class LogicalMutationTest {
+    @TempDir lateinit var temp: File
+    @AfterEach fun reset() { activeMutant = NO_MUTANT }
+
+    private val booleans = listOf(false, true)
+
+    @Test
+    fun `and and or swap while keeping short circuit side effects of the chosen operator`() {
+        val catalog = File(temp, "mutants.tsv")
+        val loader = compile("""
+            val log = StringBuilder()
+            fun left(value: Boolean): Boolean { log.append("L"); return value }
+            fun right(value: Boolean): Boolean { log.append("R"); return value }
+            fun and(a: Boolean, b: Boolean): String { log.clear(); val result = left(a) && right(b); return "${'$'}log${'$'}result" }
+            fun or(a: Boolean, b: Boolean): String { log.clear(); val result = left(a) || right(b); return "${'$'}log${'$'}result" }
+        """, catalog)
+        assertEquals(List(2) { "ReplaceLogical" }, MutantCatalog.read(catalog).map { it.operator })
+
+        fun expected(or: Boolean, a: Boolean, b: Boolean): String {
+            val log = StringBuilder("L")
+            val result = if (or) a || b.also { log.append("R") } else a && b.also { log.append("R") }
+            return "$log$result"
+        }
+        for (a in booleans) for (b in booleans) {
+            activeMutant = NO_MUTANT
+            assertEquals(expected(or = false, a, b), loader.call("and", a, b), "and $a $b")
+            assertEquals(expected(or = true, a, b), loader.call("or", a, b), "or $a $b")
+            activeMutant = "#0"
+            assertEquals(expected(or = true, a, b), loader.call("and", a, b), "mutated and $a $b")
+            activeMutant = "#1"
+            assertEquals(expected(or = false, a, b), loader.call("or", a, b), "mutated or $a $b")
+        }
+    }
+
+    @Test
+    fun `exceptions happen only where the chosen operator evaluates them`() {
+        val loader = compile("""
+            fun fail(): Boolean = throw IllegalStateException("right")
+            fun failLeft(): Boolean = throw IllegalStateException("left")
+            fun and(a: Boolean): Any = try { a && fail() } catch (e: IllegalStateException) { e.message!! }
+            fun or(a: Boolean): Any = try { a || fail() } catch (e: IllegalStateException) { e.message!! }
+            fun leftFirst(): Any = try { failLeft() && fail() } catch (e: IllegalStateException) { e.message!! }
+        """)
+        assertEquals(listOf(false, "right"), booleans.map { loader.call("and", it) })
+        assertEquals(listOf("right", true), booleans.map { loader.call("or", it) })
+        activeMutant = "#0"
+        assertEquals(listOf("right", true), booleans.map { loader.call("and", it) })
+        activeMutant = "#1"
+        assertEquals(listOf(false, "right"), booleans.map { loader.call("or", it) })
+        for (id in listOf(NO_MUTANT, "#2")) {
+            activeMutant = id
+            assertEquals("left", loader.call("leftFirst"))
+        }
+    }
+
+    @Test
+    fun `nested chains mutate each operator separately without copying operands`() {
+        val catalog = File(temp, "chain.tsv")
+        val loader = compile("""
+            val log = StringBuilder()
+            fun v(name: String, value: Boolean): Boolean { log.append(name); return value }
+            fun chain(a: Boolean, b: Boolean, c: Boolean): String { log.clear(); val r = v("a", a) && v("b", b) || v("c", c); return "${'$'}log${'$'}r" }
+        """, catalog)
+        // 안쪽 `&&`가 먼저 바뀌어 #0, 바깥 `||`가 #1임. 둘 다 식이 시작하는 같은 자리를 가리킴.
+        assertEquals(1, MutantCatalog.read(catalog).map { it.line to it.column }.distinct().size)
+        assertEquals(2, MutantCatalog.read(catalog).size)
+
+        fun expected(innerOr: Boolean, outerOr: Boolean, a: Boolean, b: Boolean, c: Boolean): String {
+            val log = StringBuilder()
+            fun v(name: String, value: Boolean) = value.also { log.append(name) }
+            val inner = if (innerOr) v("a", a) || v("b", b) else v("a", a) && v("b", b)
+            val result = if (outerOr) inner || v("c", c) else inner && v("c", c)
+            return "$log$result"
+        }
+        val cases = listOf(NO_MUTANT to (false to true), "#0" to (true to true), "#1" to (false to false))
+        for ((id, operators) in cases) for (a in booleans) for (b in booleans) for (c in booleans) {
+            activeMutant = id
+            assertEquals(expected(operators.first, operators.second, a, b, c), loader.call("chain", a, b, c), "$id $a $b $c")
+        }
+    }
+
+    @Test
+    fun `platform and nullable operands keep the regular unboxing failures`() {
+        val source = """
+            import dev.mutakt.compiler.JavaBooleans
+            fun platformLeft(b: Boolean): Any = try { JavaBooleans.missing() && b } catch (e: NullPointerException) { "NPE" }
+            fun platformRight(a: Boolean): Any = try { a && JavaBooleans.missing() } catch (e: NullPointerException) { "NPE" }
+            fun nullable(a: Boolean?, b: Boolean?): Any = try { a!! || b!! } catch (e: NullPointerException) { "NPE" }
+        """
+        val regular = compile(source, enabled = false)
+        val catalog = File(temp, "nullable.tsv")
+        val loader = compile(source, catalog)
+        assertEquals(List(3) { "ReplaceLogical" }, MutantCatalog.read(catalog).map { it.operator })
+        for (a in booleans) {
+            assertEquals(regular.call("platformLeft", a), loader.call("platformLeft", a))
+            assertEquals(regular.call("platformRight", a), loader.call("platformRight", a))
+            for (b in listOf(null, false, true)) assertEquals(regular.call("nullable", a, b), loader.call("nullable", a, b))
+        }
+        assertEquals(listOf(false, "NPE"), booleans.map { loader.call("platformRight", it) })
+        activeMutant = "#0"
+        assertEquals("NPE", loader.call("platformLeft", true))
+        activeMutant = "#1"
+        assertEquals(listOf("NPE", true), booleans.map { loader.call("platformRight", it) })
+        activeMutant = "#2"
+        assertEquals("NPE", loader.call("nullable", null, true))
+        assertEquals(false, loader.call("nullable", false, null))
+        assertEquals("NPE", loader.call("nullable", true, null))
+        assertEquals(true, loader.call("nullable", true, true))
+    }
+
+    @Test
+    fun `a smart cast in the right operand fails only in the mutant that evaluates it`() {
+        val loader = compile("""
+            fun text(x: Any): Any = try { x is String && x.startsWith("a") } catch (e: ClassCastException) { "CCE" }
+        """)
+        assertEquals(false, loader.call("text", 1))
+        assertEquals(true, loader.call("text", "abc"))
+        activeMutant = "#0"
+        assertEquals("CCE", loader.call("text", 1))
+        assertEquals(true, loader.call("text", "abc"))
+    }
+
+    @Test
+    fun `when commas and guards stay as the backend lowers them while user logic inside them is mutated`() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings
+            enum class E { A, B, C }
+            @Suppress("UNCHECKED_CAST") fun <T> nul(): T = null as T
+            fun commas(x: Int) = when (x) { 1, 2 -> "a"; 3, 4 -> "b"; else -> "c" }
+            fun guard(x: Int, ok: Boolean) = when (x) { 1 if ok -> "a"; 3 -> "b"; else -> "c" }
+            fun guardLogic(x: Int, a: Boolean, b: Boolean) = when (x) { 1 if a && b -> "a"; else -> "c" }
+            fun elseIf(x: Int, a: Boolean, b: Boolean) = when (x) { 1 -> "a"; else if a || b -> "b"; else -> "c" }
+            fun strings(): Any = try { when (JavaStrings.lyingNotNull()) { "a", "b" -> 1; "c" -> 2; "d" -> 3; else -> 4 } } catch (e: NullPointerException) { "NPE" }
+            fun entries(a: Boolean, b: Boolean): Any = try { when (nul<E>()) { E.A, E.B -> 1; else if a && b -> 2; else -> 3 } } catch (e: NullPointerException) { "NPE" }
+            fun types(x: Any) = when (x) { is String, is Int -> "a"; !is Long -> "b"; else -> "c" }
+            fun ranges(x: Int) = when (x) { in 1..3, !in 0..9 -> "a"; else -> "b" }
+        """
+        val regular = compile(source, enabled = false)
+        val catalog = File(temp, "when.tsv")
+        val loader = compile(source, catalog)
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        // guard 안의 `&&`, `else if`의 `||`·`&&`만 사용자가 쓴 식임. `,`와 guard를 이은 식은 컴파일러가 만든 것임.
+        assertEquals(listOf("guardLogic", "elseIf", "entries").map(source::lineOf), logical.map { it.line })
+        assertEquals("NPE", regular.call("strings"))
+        for (x in 0..11) {
+            for (a in booleans) for (b in booleans) {
+                assertEquals(regular.call("guardLogic", x, a, b), loader.call("guardLogic", x, a, b))
+                assertEquals(regular.call("elseIf", x, a, b), loader.call("elseIf", x, a, b))
+                assertEquals(regular.call("guard", x, a), loader.call("guard", x, a))
+            }
+            assertEquals(regular.call("commas", x), loader.call("commas", x))
+            assertEquals(regular.call("ranges", x), loader.call("ranges", x))
+        }
+        for (x in listOf<Any>("s", 1, 2L, 3.0)) assertEquals(regular.call("types", x), loader.call("types", x))
+        for (id in listOf(NO_MUTANT) + logical.map { it.id }) {
+            activeMutant = id
+            assertEquals("NPE", loader.call("strings"))
+            for (a in booleans) for (b in booleans) assertEquals(regular.call("entries", a, b), loader.call("entries", a, b))
+        }
+        activeMutant = logical[0].id
+        assertEquals("a", loader.call("guardLogic", 1, true, false))
+        activeMutant = logical[1].id
+        assertEquals("c", loader.call("elseIf", 5, true, false))
+    }
+
+    @Test
+    fun `assignments in the right operand happen only when the chosen operator evaluates it`() {
+        // `val y: Int; if (c && run { y = 1; true }) use(y)`는 Kotlin이 `y`가 초기화되지 않았다며 컴파일하지 않음. 그래서
+        // 오른쪽을 건너뛰게 바꿔도 초기화하지 않은 변수를 읽는 코드는 생기지 않음.
+        val loader = compile("""
+            fun assigned(c: Boolean): Int { var y = 0; if (c && run { y = 1; true }) return y; return y - 1 }
+        """)
+        assertEquals(listOf(-1, 1), booleans.map { loader.call("assigned", it) })
+        activeMutant = "#0"
+        assertEquals(listOf(1, 0), booleans.map { loader.call("assigned", it) })
+    }
+
+    @Test
+    fun `logical operators count toward the method size limit`() {
+        val catalog = File(temp, "size.tsv")
+        val output = StringBuilder()
+        compile(
+            "fun many(a: Boolean, b: Boolean): Int { var c = 0\n" +
+                (0 until 600).joinToString("\n") { "if (a && b) c = c xor $it" } + "\nreturn c }",
+            catalog,
+            output = output,
+        )
+        assertEquals(emptyList<Mutant>(), MutantCatalog.read(catalog))
+        assertTrue("function many not mutated: 600 mutation points" in output, "$output")
+    }
+}
+
+/** 이 소스에서 `fun [name](`이 있는 줄의 1부터 센 번호. */
+private fun String.lineOf(name: String) = lines().indexOfFirst { "fun $name(" in it } + 1

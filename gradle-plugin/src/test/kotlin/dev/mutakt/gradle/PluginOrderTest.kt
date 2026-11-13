@@ -126,6 +126,7 @@ class PluginOrderTest {
             """.trimIndent(),
         )
         // power-assert는 `||`의 오른쪽 식을 갈래마다 복사함. 복사본마다 변이하면 `x < -5`의 변이체가 두 벌 생김.
+        // `&&`·`||`는 power-assert가 값을 기록하는 식으로 풀어 써서 ReplaceLogical의 대상이 아님.
         sample.source("src/main/kotlin/Check.kt", "fun validate(x: Int, y: Int) = require(x > 0 && y == 1 || x < -5)")
 
         sample.gradle("compileMutaktKotlin", "-Pmutakt=true").build()
