@@ -149,7 +149,8 @@ Kotlin Gradle 플러그인이 찾는 본체 `MutaktKotlinSupportPlugin`을 적�
 | `build/mutakt/catalog/mutants.tsv` | 컴파일러 플러그인 → 러너 | 머리글 + `id 연산자 파일 줄 열`. 이 디렉터리는 모든 빌드에서 `compileKotlin`의 출력이라 평소 빌드가 비우고, 빌드 캐시가 클래스와 함께 되살림 |
 | `build/mutakt/report.tsv` | 러너 → `mutateSummary` 태스크 | `id 연산자 파일 줄 판정 열`, 머리글 없음. 판정마다 한 줄씩 `build/tmp/mutate/report.tsv`에 덧붙이고 다 판정하면 이 자리로 옮김 |
 | `build/mutakt/not-judged.txt` | `mutate` → `mutateSummary` 태스크 | 변이체를 판정하지 못한 까닭 한 문장(테스트 클래스 없음, `test` 꺼짐). 그럴 때만 있음 |
-| `build/tmp/mutate/` | `mutate`·러너 | 작업 디렉터리. 테스트 클래스 목록, 인자 파일(`java-N.args`), 기준 실행 로그(`baseline.log`. 표준 출력·오류는 UTF-8, UTF-8로 읽을 수 없는 부분은 `test`의 `file.encoding`), 실행마다 만드는 `run-*/`(그 실행의 `java.io.tmpdir` 경로를 적어 둠) |
+| `build/tmp/mutate/` | `mutate`·러너 | 작업 디렉터리. 테스트 클래스 목록, 인자 파일(`java-N.args`), 기준 실행 로그(`baseline.log`. 표준 출력·오류는 UTF-8, UTF-8로 읽을 수 없는 부분은 `test`의 `file.encoding`), 실행마다 만드는 `run-*/` |
+| `<java.io.tmpdir>/mutakt-runs-<사용자>/` | 러너 | 실행마다 만드는 임시 디렉터리의 소유 기록(빈 파일, 이름에 디렉터리 이름·pid·시작 시각·호스트·식별자). 사용자마다 따로 두고 소유자만 쓰는 디렉터리일 때만 씀. `clean` 뒤에도 남아, 끝난 러너가 남긴 디렉터리를 다음 러너가 확인하고 지움. 식별자는 Windows에서 볼륨 일련번호·128비트 파일 ID(NTFS·ReFS만)와 만든 시각, 그 밖에서 장치·inode. 식별자는 다시 쓰일 수 있어, 디렉터리에 붙인 무작위 토큰(사용자 정의 속성 `mutakt.owner`. xattr·대체 데이터 스트림이라 목록에 보이지 않음)도 기록과 같아야 지움. 이 속성을 지원하지 않는 파일 시스템에서는 기록하지 않음. 이전 버전의 `run-*/tmpdir.txt`는 따르지 않고 남겨 둠 |
 
 두 tsv의 열은 컴파일러 플러그인·러너·Gradle 플러그인이 각자 읽고 씀. 열을 바꾸면 모두 함께 바꿈.
 

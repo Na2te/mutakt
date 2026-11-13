@@ -168,7 +168,10 @@ class AuditEdgeCasesTest {
             val attrs = java.nio.file.Files.readAttributes(it.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java)
             "${it.relativeTo(tmp)} created=${attrs.creationTime()} modified=${attrs.lastModifiedTime()} writable=${it.canWrite()}"
         }.joinToString("\n")
-        assertEquals(emptyList<String>(), tmp.list().orEmpty().toList(), leftoverDetails)
+        // 러너의 임시 디렉터리 기록 디렉터리(mutakt-runs-*)는 남지만 그 안의 기록은 다 지워짐.
+        val ledgers = tmp.listFiles().orEmpty().filter { it.name.startsWith("mutakt-runs-") }
+        val leftovers = tmp.list().orEmpty().filter { !it.startsWith("mutakt-runs-") } + ledgers.flatMap { it.list().orEmpty().toList() }
+        assertEquals(emptyList<String>(), leftovers, leftoverDetails)
         assertEquals(emptyList<String>(), File(dir, "build/tmp/mutate").list().orEmpty().filter { it.startsWith("run-") })
     }
 
