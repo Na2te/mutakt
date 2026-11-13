@@ -508,6 +508,7 @@ source comparison then share the same mutant ID. This order is independent of th
 | Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters, hooks and class splitting select it automatically |
 | A POSIX process that explicitly creates a new session (`setsid`) can escape the test's process group | Stop it in the test; ordinary children and Windows Job descendants are terminated automatically |
 | A rebuild during a run that deletes classes and writes the same bytes back goes unnoticed, so a mutant killed by the gap stays `KILLED` | Do not build the project while `mutate` runs |
+| On Linux and macOS, deleting `.gradle/mutakt/locks` while `mutate` runs (or `build/tmp/mutate`, such as with `clean`, while a runner started by hand runs) lets a second run start on the same files; on Windows the held lock files cannot be deleted | Do not delete `.gradle` or run `clean` while a run is in progress |
 | A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until a later `mutate` on the same machine, and for good when the folder was not recorded ([above](#parallel-runs-opt-in)) | Run `mutate` again; delete unrecorded folders by hand |
 | On Windows before 10 version 1809, or on file systems without that delete (FAT, some network shares), a run's `java.io.tmpdir` that holds hard links to read-only files stays | Clone with `--no-hardlinks`, or copy the files |
 | A kill by a flaky test looks like any other ([more](#flaky-tests)) | Run twice and compare |
@@ -570,8 +571,20 @@ before that resolution. Until you do, `-Pmutakt=true` builds print a warning.
 ### Composite builds
 
 The `mutate` tasks of one build take turns, but those of builds joined with `includeBuild` can run at once and
-collide. Run each build's `mutate` in its own Gradle invocation. Jars of included builds outside the root
-directory are not checked for changes during a run.
+collide on ports or files their tests choose. Run each build's `mutate` in its own Gradle invocation. Jars of
+included builds outside the root directory are not checked for changes during a run.
+
+Two runners never work on the same module's `build/tmp/mutate` at once, whether started from two terminals, from an
+included build that is also run on its own, or by hand (a runner started by hand takes the same locks when it is
+given the same `--root-dir` and `--work-dir` as `mutate`). A `mutate` started while another run uses those working
+files fails before its task deletes or writes any of them, and so does one started while the runner of a stopped build
+is still ending. Gradle itself may still delete the last published `build/mutakt/report.tsv` before the task starts
+when it has no record of it (the first `mutate`, or after `.gradle` was deleted). That never affects the running
+`mutate`, which deleted that report when it started and writes a new one only when it has judged every mutant.
+The locks are files in `.gradle/mutakt/locks` under the build's root directory, which `clean` does not remove; the
+operating system releases them when a process ends, even a killed one. They only coordinate `mutate` runs: compiling,
+`test` or another build of the project are not blocked and can still change the classes a run is using (see
+[Known limits](#known-limits)).
 
 ### Troubleshooting
 

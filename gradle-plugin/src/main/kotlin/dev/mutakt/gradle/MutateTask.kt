@@ -226,8 +226,44 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Internal
     abstract val rootDir: Property<File>
 
+    /**
+     * 같은 모듈의 `mutate`가 다른 빌드에서 동시에 돌지 않게 잠그고 돌림([MutateLockFiles]).
+     *
+     * 두 빌드가 함께 돌면 뒤의 빌드가 앞 빌드의 결과 파일을 지우고, 앞 러너가 읽는 인자 파일과 실행 디렉터리를 덮어쓰거나
+     * 지움. 그래서 무엇이든 지우거나 쓰기 전에 태스크 잠금을 잡고, 러너 잠금도 비어 있는지 봄. Gradle이 사라진 뒤 아직 끝나지
+     * 않은 러너가 쥔 러너 잠금이 남아 있으면 그 러너의 파일을 건드리지 않고 실패함. 러너는 같은 러너 잠금을 끝날 때까지 쥠.
+     * 확인한 뒤 러너를 띄우기 전에 다른 러너가 끼어들 수 없음. `mutate`가 띄우는 러너는 태스크 잠금을 쥔 태스크만 띄우고,
+     * 직접 띄운 러너는 같은 태스크 잠금을 잡아야 시작함(러너의 `Main`).
+     *
+     * 잠금은 OS가 프로세스와 함께 풀어 강제로 끝난 빌드의 잠금은 남지 않음. mutakt끼리만 지키는 잠금이라 일반 컴파일이나
+     * 다른 빌드는 막지 않음.
+     *
+     * 잠금이 지키는 것은 [temporaryDir]의 작업 파일(작업 결과 파일·인자 파일·실행 디렉터리)임. 선언한 출력([report]·
+     * [notJudged])은 Gradle이 실행 기록이 없을 때(첫 실행, `.gradle`을 지운 뒤 등) 이 메서드보다 먼저 지울 수 있음. 그것은
+     * 지난 실행이 내놓은 결과일 뿐이고, 도는 실행은 시작할 때 이미 지운 뒤 다 판정해야 새로 내놓아 그 판정에는 영향이 없음.
+     */
     @TaskAction
     fun mutate() {
+        val locks = MutateLockFiles(rootDir.get(), temporaryDir)
+        val taskLock = MutateFileLock.acquire(locks.task) ?: throw GradleException(
+            "mutakt: another mutate of this project is running (lock ${locks.task}); wait for it to finish. " +
+                "Its working files in $temporaryDir were not touched.",
+        )
+        taskLock.use {
+            // 다른 러너가 쥐고 있지 않은지만 보고 바로 놓음. 이 태스크가 띄울 러너가 다시 잡음. Gradle이 사라진 뒤 남은
+            // 러너는 러너 잠금을, 어떤 러너든 작업 디렉터리의 잠금을 쥐어서 둘 다 봄. 놓은 뒤 새로 시작하는 러너는 없음.
+            // 직접 띄운 러너도 지금 이 태스크가 쥔 태스크 잠금을 잡아야 시작함.
+            for (runnerLock in listOf(locks.runner, locks.localRunner)) {
+                MutateFileLock.acquire(runnerLock)?.close() ?: throw GradleException(
+                    "mutakt: a mutakt runner from an earlier or separate run of this project is still running " +
+                        "(lock $runnerLock); wait for it to end. Its working files in $temporaryDir were not touched.",
+                )
+            }
+            mutateLocked(locks.runner)
+        }
+    }
+
+    private fun mutateLocked(runnerLock: File) {
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
         val requestedParallel = maxParallelForks.get()
         if (requestedParallel < 1) throw GradleException("mutakt: maxParallelForks must be at least 1, but was $requestedParallel")
@@ -351,6 +387,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--jvm-args-file", jvmArgsFile.path,
                 "--java", java.path,
                 "--work-dir", temporaryDir.path,
+                "--lock-file", runnerLock.path,
                 "--root-dir", rootDir.get().path,
                 "--max-parallel-forks", parallel.toString(),
                 "--log-charset", logCharset.get(),
