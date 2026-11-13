@@ -439,6 +439,22 @@ Each of these can make verdicts wrong. Turn parallel runs on only if your tests 
   A slow mutant can finish within the longer limit and be `KILLED` or `SURVIVED` instead of `TIMED_OUT`.
 - Every test run gets a new, empty `java.io.tmpdir`, deleted when the run ends. Links inside it
   (symbolic links, Windows junctions) are removed without following them, so their targets are never touched.
+  On Windows, read-only files are removed without clearing the read-only attribute, so a hard link to a file outside
+  (a local `git clone`) neither keeps the folder nor makes that file writable.
+- If `mutate` is cancelled or killed, a later `mutate` on the same machine deletes the `java.io.tmpdir` folders it left,
+  even after `clean`. They are recorded in a private per-user `mutakt-runs-*` folder beside them. A folder is deleted
+  only when the runner that recorded it has ended, no running runner has recorded the same name, the record and the
+  folder belong to the same user, the folder is not a link, and it still has both the recorded identity (on Windows the
+  NTFS or ReFS volume serial number and 128-bit file ID plus creation time; elsewhere the device and inode number) and
+  the random token mutakt attached to it. The token is a user-defined attribute (an extended attribute on Linux and
+  macOS, an alternate data stream on Windows), so the folder still lists as empty. A folder re-created under the same
+  name has no token and is kept, even if the file system reused its inode or file ID.
+  A folder is not recorded, and so is left behind if the run is killed, when the record folder exists but is not a
+  private directory of the user, when the file system does not support user-defined attributes (for example `tmpfs`
+  before Linux 6.6) or, on Windows, a stable file ID (FAT, exFAT, some network shares), or when the runner is killed
+  between creating the folder and recording it. When the file system rules out records, the runner prints a warning.
+  Run folders from mutakt versions before this change (`build/tmp/mutate/run-*/tmpdir.txt`) are kept and reported, not
+  followed: delete the folder named in each `tmpdir.txt`, then the `run-*` folder.
 - Each concurrent mutation run gets a `mutakt.worker` number from 1 to the effective mutation concurrency.
   Direct execution also sets `org.gradle.test.worker`; Gradle assigns its own test worker numbers.
   Worker numbers are reused. Use `mutakt.runId` or `MUTAKT_RUN_ID` for a fresh resource namespace on every
@@ -558,8 +574,8 @@ source comparison then share the same mutant ID. This order is independent of th
 | Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters, categories, groups, hooks and class splitting select it automatically |
 | A POSIX process that explicitly creates a new session (`setsid`) can escape the test's process group | Stop it in the test; ordinary children and Windows Job descendants are terminated automatically |
 | A rebuild during a run that deletes classes and writes the same bytes back goes unnoticed, so a mutant killed by the gap stays `KILLED` | Do not build the project while `mutate` runs |
-| A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until the next `mutate`, and for good after `clean` | Run `mutate` again before `clean` |
-| On Windows, a run's `java.io.tmpdir` that holds hard links to read-only files from before the run (a local `git clone`) stays | Clone with `--no-hardlinks`, or copy the files |
+| A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until a later `mutate` on the same machine, and for good when the folder was not recorded ([above](#parallel-runs-opt-in)) | Run `mutate` again; delete unrecorded folders by hand |
+| On Windows before 10 version 1809, or on file systems without that delete (FAT, some network shares), a run's `java.io.tmpdir` that holds hard links to read-only files stays | Clone with `--no-hardlinks`, or copy the files |
 | A kill by a flaky test looks like any other ([more](#flaky-tests)) | Run twice and compare |
 
 ### Artifact isolation

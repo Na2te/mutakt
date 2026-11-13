@@ -7,22 +7,17 @@ import java.io.File
 import java.lang.ProcessBuilder.Redirect
 import java.nio.charset.Charset
 import java.nio.file.AccessDeniedException
-import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.DosFileAttributeView
-import java.nio.file.attribute.FileAttribute
-import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermission
-import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import kotlin.random.Random
 import kotlin.streams.toList
 
 /**
@@ -89,9 +84,29 @@ class ForkedTests(
         if (!Files.isDirectory(it)) Files.createDirectories(it)
     }
 
+    private val tmpDirs = RunTempDirectories(tmpBase)
+
     init {
         // 강제로 끝난 러너는 실행 디렉터리와 임시 디렉터리를 지우지 못함. 다음 실행에 보이지는 않지만 쌓이지 않게 지움.
-        workDir.listFiles().orEmpty().filter { it.name.startsWith("run-") }.forEach { deleteRunDir(it.toPath()) }
+        // 임시 디렉터리의 기록은 그 옆에 있어 `clean`으로 실행 디렉터리가 사라진 뒤에도 찾음.
+        // 이전 버전은 임시 디렉터리의 경로를 실행 디렉터리의 [LEGACY_TMP_DIR_RECORD]에 적었음. 그 경로는 같은 디렉터리인지
+        // 확인할 수 없어 따라 지우지 않고, 사용자가 직접 지울 수 있게 기록과 실행 디렉터리를 그대로 둠.
+        val (legacy, leftover) = workDir.listFiles().orEmpty().filter { it.name.startsWith("run-") }
+            .partition { File(it, LEGACY_TMP_DIR_RECORD).isFile }
+        leftover.forEach { RunTempDirectories.deleteUntil(it.toPath(), RunTempDirectories.deadlineAfterOneSecond()) }
+        if (legacy.isNotEmpty()) {
+            System.err.println(
+                "mutakt: ${legacy.size} run folder(s) from an older mutakt version name temp folders it no longer deletes; " +
+                    "delete the folder named in each $LEGACY_TMP_DIR_RECORD and then the run folder: " +
+                    legacy.joinToString { it.path },
+            )
+        }
+        if (!tmpDirs.tracked) {
+            System.err.println(
+                "mutakt: cannot record run temp folders in $tmpBase; a cancelled run may leave its temp folder there",
+            )
+        }
+        tmpDirs.reclaimAbandoned()
     }
 
     /**
@@ -125,17 +140,19 @@ class ForkedTests(
         // 결과 파일을 둘 디렉터리와 임시 디렉터리 모두 이번에 새로 만든 것만 씀. 이름이 같은 디렉터리가 이미 있으면
         // 다른 이름으로 만듦. 그래서 중단된 러너가 남긴 파일을 지우지 못했어도 이번 실행에는 보이지 않음.
         val runDir = Files.createTempDirectory(workDir.toPath(), "run-")
+        var tmpDir: Path? = null
         try {
-            val tmpDir = createShortTempDirectory(tmpBase)
-            // 러너가 강제로 끝나 finally가 돌지 못하면 다음 러너가 이 기록을 보고 임시 디렉터리를 지움.
-            Files.writeString(runDir.resolve(TMP_DIR_RECORD), tmpDir.toString())
+            // 러너가 강제로 끝나 finally가 돌지 못하면 다음 러너가 기록을 보고 임시 디렉터리를 지움.
+            tmpDir = tmpDirs.create()
             return runIn(runDir, tmpDir, worker, mutant, timeoutMillis).also { result ->
                 val running = runDir.resolve("running-tests.txt").toFile()
                 interruptedTests[mutant] = if (result is RunResult.Finished || !running.exists()) emptyList()
                 else running.readLines().filter { it.isNotBlank() }.map { "running at last checkpoint: ${unescapeField(it)}" }
             }
         } finally {
-            deleteRunDir(runDir)
+            val deadline = RunTempDirectories.deadlineAfterOneSecond()
+            tmpDir?.let { tmpDirs.release(it, deadline) }
+            RunTempDirectories.deleteUntil(runDir, deadline)
         }
     }
 
@@ -282,95 +299,32 @@ private val discardOutput: Redirect =
 private fun quoted(arg: String): String =
     "\"" + arg.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") + "\""
 
-/**
- * [parent] 안에 이름이 4자인 새 디렉터리를 만듦. 이미 있는 이름이면 다른 이름으로 다시 만들어서, 남이 만든
- * 디렉터리를 쓰지 않음.
- *
- * 유닉스 도메인 소켓의 경로는 100자 남짓까지만 됨. 테스트가 이 안에 만드는 경로는 `test`에서보다 5자(구분자와
- * 이름)만 길어짐. 길이가 실행마다 같아서, 한도에 걸리는 테스트는 변이체 없는 실행에서부터 실패하고 변이체를 잘못
- * 잡지 않음.
- *
- * 이름을 더 줄이지 않음. 다른 프로그램과 같이 쓰는 디렉터리이고, 다 지우지 못한 실행의 디렉터리(바깥 파일의 하드
- * 링크 등)도 실행마다 쌓일 수 있음. 이름이 모자라면 빈 이름을 찾느라 끝나지 않음. 강제로 끝난 실행의 것은 다음
- * 러너가 기록한 이름으로 지워서, 이름이 적으면 그사이 남이 같은 이름으로 만든 것을 지울 수 있음.
- *
- * 시스템 임시 디렉터리는 다른 사용자도 써서, POSIX에서는 `createTempDirectory`처럼 소유자만 들어갈 수 있게 만듦.
- */
-private fun createShortTempDirectory(parent: Path): Path {
-    val ownerOnly: Array<FileAttribute<*>> = if ("posix" in parent.fileSystem.supportedFileAttributeViews()) {
-        arrayOf(PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
-    } else {
-        emptyArray()
-    }
-    while (true) {
-        // 36진수 네 자리 중 첫 자리가 1~9인 수(41만여 개). 숫자로 시작해 Windows가 장치에 쓰는 이름(`com1` 등)이 되지 않음.
-        val name = Random.nextInt(36 * 36 * 36, 10 * 36 * 36 * 36).toString(36)
-        try {
-            return Files.createDirectory(parent.resolve(name), *ownerOnly)
-        } catch (e: FileAlreadyExistsException) {
-            // 다른 이름으로 다시 만듦.
-        }
-    }
-}
+/** 이전 버전이 실행 디렉터리에 그 실행의 임시 디렉터리 경로를 적던 파일. 지금은 읽기만 하고 따르지 않음. */
+private const val LEGACY_TMP_DIR_RECORD = "tmpdir.txt"
 
-/** 실행 디렉터리에서 그 실행의 임시 디렉터리 경로를 적어 두는 파일. */
 /** Stable across command construction for this attempt, distinct from every other run directory. */
 internal fun mutationRunId(runDir: Path): String =
     UUID.nameUUIDFromBytes(runDir.toAbsolutePath().toString().toByteArray(Charsets.UTF_8)).toString()
-
-private const val TMP_DIR_RECORD = "tmpdir.txt"
-
-/**
- * 실행 디렉터리 [runDir]와 거기 적어 둔 임시 디렉터리를 지움.
- *
- * 임시 디렉터리를 다 지우지 못했으면 실행 디렉터리를 남겨, 다음 러너가 시작할 때 다시 지우게 함. 기록을 쓰다 끝난
- * 러너는 빈 파일을 남길 수 있음. 빈 경로는 러너의 작업 디렉터리(사용자 프로젝트)를 가리켜서 절대 경로만 따름.
- */
-private fun deleteRunDir(runDir: Path) {
-    val tmpDir = runCatching { Path.of(Files.readString(runDir.resolve(TMP_DIR_RECORD))) }.getOrNull()
-        ?.takeIf { it.isAbsolute }
-    val start = System.nanoTime()
-    do {
-        tmpDir?.let(::deleteWithoutFollowingLinks)
-        if (tmpDir == null || Files.notExists(tmpDir, LinkOption.NOFOLLOW_LINKS)) deleteWithoutFollowingLinks(runDir)
-        if (Files.notExists(runDir, LinkOption.NOFOLLOW_LINKS)) return
-        // Windows는 JVM 종료를 알린 직후에도 bootstrap jar 등의 파일 핸들을 잠깐 쥐고 있을 수 있음.
-        // 오래 잠긴 파일이나 바깥 하드 링크는 계속 기다리지 않고 기록을 남겨 다음 실행에서 다시 정리함.
-        if (Thread.currentThread().isInterrupted || System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(1)) return
-        try {
-            Thread.sleep(25)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            return
-        }
-    } while (true)
-}
 
 /**
  * [path]와 그 안을 지움. 링크(심볼릭 링크·Windows junction)는 따라 들어가지 않고 링크 자체만 지움. 다른 프로세스가
  * 연 파일처럼 지우지 못한 것은 남겨 둠.
  *
- * Windows는 읽기 전용 속성이 붙은 것을 지우지 않음(Git이 객체 파일을 이렇게 만듦). [path]를 만든 뒤에 생긴 것만
- * 속성을 풀고 다시 지움. 그 전부터 있던 파일은 테스트가 바깥 파일에 건 하드 링크(로컬 `git clone`의 객체 파일 등)일
- * 수 있음. 속성은 이름이 아니라 파일에 붙어서, 풀면 바깥 파일의 속성도 바뀜.
- *
- * 하드 링크는 원래 파일의 만든 때를 보여 줘서 그것으로 가려냄. Java로는 Windows에서 하드 링크 수를 읽지 못해, 실행
- * 중에 만든 바깥 파일에 건 링크는 가려내지 못함.
+ * Windows는 읽기 전용 속성이 붙은 것을 지우지 않음(Git이 객체 파일을 이렇게 만듦). 속성은 이름이 아니라 파일에
+ * 붙어서, 테스트가 바깥 파일에 건 하드 링크(로컬 `git clone`의 객체 파일 등)에서 풀면 바깥 파일의 속성도 바뀜. 그래서
+ * 속성은 그대로 두고 이름만 지움([WindowsFiles.deleteIgnoringReadOnly]). 그 삭제를 지원하지 않는 Windows·파일
+ * 시스템에서만 디렉터리와 하드 링크가 하나뿐인 파일의 속성을 풀고 지움. 링크 수를 읽지 못한 파일은 남겨 둠.
  *
  * `File.deleteRecursively`는 링크를 따라 들어가서, 테스트가 임시 디렉터리에 남긴 링크가 가리키는 바깥 파일까지 지움.
- *
- * @param since 이보다 나중에 생긴 것만 읽기 전용 속성을 풂. 비우면 [path]를 만든 때를 씀.
  */
-internal fun deleteWithoutFollowingLinks(path: Path, since: FileTime? = null) {
+internal fun deleteWithoutFollowingLinks(path: Path) {
     val attributes = runCatching {
         Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
     }.getOrNull() ?: return
-    val start = since ?: attributes.creationTime()
     // JDK는 Windows junction을 심볼릭 링크가 아니라 디렉터리이면서 isOther(재분석 지점)인 것으로 봄.
     val isLink = attributes.isSymbolicLink || attributes.isOther
     if (attributes.isDirectory && !isLink) {
         // 디렉터리는 하드 링크가 될 수 없음. 테스트가 읽기 전용으로 바꿨더라도 안의 파일을 정리할 수 있게 함.
-        // 파일의 속성은 바깥 하드 링크에도 영향을 줄 수 있어 아래의 생성 시각 검사를 그대로 따름.
         if ("posix" in path.fileSystem.supportedFileAttributeViews()) {
             runCatching {
                 val permissions = Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS)
@@ -380,16 +334,15 @@ internal fun deleteWithoutFollowingLinks(path: Path, since: FileTime? = null) {
             }
         }
         runCatching { Files.newDirectoryStream(path).use { it.toList() } }.getOrDefault(emptyList())
-            .forEach { deleteWithoutFollowingLinks(it, start) }
+            .forEach { deleteWithoutFollowingLinks(it) }
     }
     val deleted = runCatching { Files.delete(path) }
-    // 읽기 전용이면 속성을 풀고 다시 지움. 링크와 start 전부터 있던 파일은 그대로 둠.
-    if (deleted.exceptionOrNull() is AccessDeniedException && !isLink &&
-        (attributes.isDirectory || attributes.creationTime() > start)
-    ) {
-        runCatching {
-            Files.getFileAttributeView(path, DosFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)?.setReadOnly(false)
-            Files.delete(path)
-        }
+    if (deleted.exceptionOrNull() !is AccessDeniedException || !WindowsFiles.available) return
+    if (WindowsFiles.deleteIgnoringReadOnly(path)) return
+    // 링크의 속성은 건드리지 않음. 파일은 하드 링크가 하나뿐임을 확인했을 때만 속성을 풂.
+    if (isLink || !(attributes.isDirectory || WindowsFiles.linkCount(path) == 1)) return
+    runCatching {
+        Files.getFileAttributeView(path, DosFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)?.setReadOnly(false)
+        Files.delete(path)
     }
 }

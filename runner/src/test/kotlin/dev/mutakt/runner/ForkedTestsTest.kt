@@ -16,7 +16,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.nio.charset.Charset
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.attribute.DosFileAttributes
+import java.nio.file.attribute.UserDefinedFileAttributeView
 import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -110,9 +112,12 @@ object FakeTestRun {
                 result.writeText("1 0")
             }
             // 임시 디렉터리에 바깥 파일(outside 프로퍼티)의 하드 링크를 남김. 로컬 git clone이 객체 파일을 이렇게 가져옴.
-            "hardlink" -> {
+            // hardlink-new는 바깥 파일을 실행 중에 만들어 읽기 전용으로 둠. 임시 디렉터리보다 나중에 생긴 바깥 파일임.
+            "hardlink", "hardlink-new" -> {
+                val outside = File(System.getProperty("outside"))
+                if (System.getProperty(MUTANT_PROPERTY) == "hardlink-new") outside.apply { writeText("keep") }.setReadOnly()
                 val link = File(System.getProperty("java.io.tmpdir"), "link.txt")
-                Files.createLink(link.toPath(), File(System.getProperty("outside")).toPath())
+                Files.createLink(link.toPath(), outside.toPath())
                 result.writeText("1 0")
             }
             else -> result.writeText("2 0")
@@ -146,6 +151,12 @@ object FakeRunner {
     fun main(args: Array<String>) {
         forkedTests(File(args[0]), jvmArgs = listOf("-Djava.io.tmpdir=${args[1]}")).run("6", null)
     }
+}
+
+/** 임시 디렉터리 하나를 만들어 기록하고 그 경로를 찍은 뒤 지우지 않고 끝나는 러너. 끝난 러너가 남긴 것을 흉내 냄. */
+object FakeAbandoningRunner {
+    @JvmStatic
+    fun main(args: Array<String>) = print(RunTempDirectories(Path.of(args[0])).create())
 }
 
 /** [ForkedTestsTest]가 작업 디렉터리를 정해 띄우는 러너. 변이체 하나를 돌리고 그 결과를 찍음. */
@@ -247,7 +258,7 @@ class ForkedTestsTest {
 
         assertTrue(keep.exists(), "the file the link points to was deleted")
         assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") }, "run directories were left behind")
-        assertEquals(emptyList<String>(), tmp.list().orEmpty().toList(), "temp directories or the link were left behind")
+        assertEquals(emptyList<String>(), leftovers(tmp), "temp directories or the link were left behind")
     }
 
     @Test
@@ -288,7 +299,7 @@ class ForkedTestsTest {
 
         assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("readonly", 30_000))
 
-        assertEquals(emptyList<String>(), tmp.list()!!.toList(), "the temp directory was left behind")
+        assertEquals(emptyList<String>(), leftovers(tmp), "the temp directory was left behind")
         assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") }, "the run directory was left behind")
     }
 
@@ -300,7 +311,7 @@ class ForkedTestsTest {
 
         try {
             assertEquals(RunResult.Finished(1, 0), tests.run("readonly-directory", 30_000))
-            assertEquals(emptyList<String>(), tmp.list()!!.toList(), "the temp directory was left behind")
+            assertEquals(emptyList<String>(), leftovers(tmp), "the temp directory was left behind")
             assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") })
         } finally {
             // 수정 전 실패를 재현해도 @TempDir가 그 뒤에 정리할 수 있게 함.
@@ -321,6 +332,26 @@ class ForkedTestsTest {
 
         val attributes = Files.readAttributes(outside.toPath(), DosFileAttributes::class.java)
         assertTrue(attributes.isReadOnly, "the file the link points to lost its read-only attribute")
+        assertEquals("keep", outside.readText())
+        // 읽기 전용 링크가 임시 디렉터리를 지우지 못하게 막지 않음.
+        assertEquals(emptyList<String>(), leftovers(File(dir, "tmp")), "the read-only link kept the temp directory")
+        assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") })
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a read-only file a run creates outside and hard-links in stays read-only`(@TempDir dir: File) {
+        // 임시 디렉터리보다 나중에 생긴 바깥 파일. 만든 시각으로는 임시 디렉터리 안의 파일과 가려낼 수 없음.
+        val outside = File(dir, "outside.txt")
+        val work = File(dir, "work").apply { mkdirs() }
+        val tests = forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=${File(dir, "tmp")}", "-Doutside=$outside"))
+
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("hardlink-new", 30_000))
+
+        val attributes = Files.readAttributes(outside.toPath(), DosFileAttributes::class.java)
+        assertTrue(attributes.isReadOnly, "the file the link points to lost its read-only attribute")
+        assertEquals("keep", outside.readText())
+        assertEquals(emptyList<String>(), leftovers(File(dir, "tmp")), "the read-only link kept the temp directory")
     }
 
     @Test
@@ -347,7 +378,7 @@ class ForkedTestsTest {
         forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
 
         assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") }, "run directories were left behind")
-        assertEquals(emptyList<String>(), tmp.list()!!.toList(), "temp directories were left behind")
+        assertEquals(emptyList<String>(), leftovers(tmp), "temp directories were left behind")
     }
 
     @Test
@@ -394,20 +425,141 @@ class ForkedTestsTest {
     fun `cleanup waits briefly for a file handle left by an exiting JVM`(@TempDir dir: File) {
         val work = File(dir, "work").apply { mkdirs() }
         val oldRun = File(work, "run-old").apply { mkdirs() }
-        val tmp = File(dir, "old-tmp").apply { mkdirs() }
-        File(oldRun, "tmpdir.txt").writeText(tmp.absolutePath)
-        val locked = File(tmp, "bootstrap.jar").apply { writeText("still open") }
+        File(oldRun, "command.bin").writeText("left behind")
+        val tmp = File(dir, "tmp").apply { mkdirs() }
+        val abandoned = abandonTempDirectory(tmp)
+        val locked = File(abandoned, "bootstrap.jar").apply { writeText("still open") }
         val input = FileInputStream(locked)
         val release = Thread { Thread.sleep(500); input.close() }.apply { start() }
 
         try {
-            forkedTests(work)
-            assertFalse(tmp.exists(), "cleanup returned before the exiting JVM released its file")
+            forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+            assertFalse(abandoned.exists(), "cleanup returned before the exiting JVM released its file")
             assertFalse(oldRun.exists())
+            assertEquals(emptyList<String>(), leftovers(tmp))
         } finally {
             input.close()
             release.join()
         }
+    }
+
+    @Test
+    fun `what a killed runner left behind is deleted even after clean removed the work directory`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val tmp = File(dir, "tmp")
+        killRunnerMidway(work, tmp)
+        // `clean`은 build/tmp/mutate를 지움. 실행 디렉터리가 사라져도 임시 디렉터리의 기록은 그 옆에 남음.
+        // 강제로 끝난 테스트 JVM이 파일을 놓을 때까지 지우기를 되풀이함.
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        while (!work.deleteRecursively() && System.nanoTime() < deadline) Thread.sleep(50)
+        assertFalse(work.exists(), "could not simulate clean")
+        work.mkdirs()
+
+        forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+        forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+
+        assertEquals(emptyList<String>(), leftovers(tmp), "the killed runner's temp directory was left behind")
+    }
+
+    @Test
+    fun `a running runner's temp directory is not deleted by another runner`(@TempDir dir: File) {
+        val tmp = File(dir, "tmp")
+        val runner = startRunner(File(dir, "work").apply { mkdirs() }, tmp)
+        try {
+            val marker = waitForMarker(tmp)
+            forkedTests(File(dir, "other").apply { mkdirs() }, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+            assertTrue(marker.exists(), "another runner deleted the temp directory of a running one")
+        } finally {
+            runner.destroyForcibly().waitFor()
+        }
+    }
+
+    @Test
+    fun `a record does not lead to deleting what later took its directory's name`(@TempDir dir: File) {
+        val tmp = File(dir, "tmp").apply { mkdirs() }
+        val keep = File(dir, "outside/keep.txt").apply { parentFile.mkdirs() }.apply { writeText("keep") }
+        val abandoned = abandonTempDirectory(tmp)
+        // 기록한 디렉터리가 사라지고 같은 이름으로 바깥을 가리키는 링크가 생김.
+        assertTrue(abandoned.delete())
+        if (!createDirectoryLink(abandoned, keep.parentFile)) abort<Unit>("cannot create a directory link")
+
+        forkedTests(File(dir, "work").apply { mkdirs() }, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+
+        assertEquals("keep", keep.readText())
+        assertTrue(File(abandoned, "keep.txt").exists(), "a link the record did not create was deleted")
+        assertEquals(emptyList<String>(), records(tmp), "the stale record was kept")
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["no token", "other token", "same directory without its token"])
+    fun `a directory re-created under a recorded name is kept`(token: String, @TempDir dir: File) {
+        val tmp = File(dir, "tmp").apply { mkdirs() }
+        val abandoned = abandonTempDirectory(tmp)
+        assertTrue(records(tmp).isNotEmpty(), "the abandoned directory was not recorded")
+        if (token == "same directory without its token") {
+            // 식별자(inode·파일 ID)가 그대로인 경우. 지운 inode를 다시 받은 디렉터리와 같음. 토큰이 없으면 확인되지 않음.
+            Files.getFileAttributeView(abandoned.toPath(), UserDefinedFileAttributeView::class.java)
+                .delete(RunTempDirectories.OWNER_ATTRIBUTE)
+        } else {
+            val created = Files.getAttribute(abandoned.toPath(), "basic:creationTime")
+            assertTrue(abandoned.delete())
+            // 같은 이름으로 다시 만든 디렉터리. NTFS 터널링처럼 옛 만든 시각을 이어받고, POSIX에서는 지운 inode를 다시 받을
+            // 수 있음. 다른 실행의 토큰이 붙어 있어도 기록과 다르면 남의 것임.
+            assertTrue(abandoned.mkdir())
+            runCatching { Files.setAttribute(abandoned.toPath(), "basic:creationTime", created) }
+            if (token == "other token") assertTrue(RunTempDirectories.writeToken(abandoned.toPath(), "f".repeat(32)))
+        }
+        val newer = File(abandoned, "new.txt").apply { writeText("new") }
+
+        forkedTests(File(dir, "work").apply { mkdirs() }, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+
+        assertEquals("new", newer.readText(), "a later directory of the same name was deleted")
+        assertEquals(emptyList<String>(), records(tmp), "the stale record was kept")
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["file", "link"])
+    fun `a record folder that is not a private directory of this user is not used`(kind: String, @TempDir dir: File) {
+        val tmp = File(dir, "tmp").apply { mkdirs() }
+        val ledger = RunTempDirectories.ledgerFor(tmp.toPath())!!.toFile()
+        val outside = File(dir, "outside").apply { mkdirs() }
+        when (kind) {
+            "file" -> ledger.writeText("not a directory")
+            else -> if (!createDirectoryLink(ledger, outside)) abort<Unit>("cannot create a directory link")
+        }
+        val work = File(dir, "work").apply { mkdirs() }
+        val tests = forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+
+        assertFalse(RunTempDirectories(tmp.toPath()).tracked, "a $kind was accepted as the record folder")
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("tmpdir", 30_000))
+        assertEquals(emptyList<String>(), outside.list()!!.toList(), "a record was written through the link")
+        if (kind == "file") assertEquals("not a directory", ledger.readText())
+        assertEquals(listOf(ledger.name), tmp.list()!!.toList(), "the run's temp directory was left behind")
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX, OS.MAC)
+    fun `a record folder others can open is not used`(@TempDir dir: File) {
+        val tmp = File(dir, "tmp").apply { mkdirs() }
+        val ledger = RunTempDirectories.ledgerFor(tmp.toPath())!!
+        Files.createDirectory(ledger)
+        Files.setPosixFilePermissions(ledger, java.nio.file.attribute.PosixFilePermissions.fromString("rwxrwxrwx"))
+
+        assertFalse(RunTempDirectories(tmp.toPath()).tracked)
+    }
+
+    @Test
+    fun `a run folder from an older version keeps its record and the folder it names`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val named = File(dir, "named-by-old-record").apply { mkdirs() }
+        val keep = File(named, "keep.txt").apply { writeText("keep") }
+        val oldRun = File(work, "run-old").apply { mkdirs() }
+        val record = File(oldRun, "tmpdir.txt").apply { writeText(named.absolutePath) }
+
+        forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=${File(dir, "tmp")}"))
+
+        assertEquals("keep", keep.readText(), "the path in an unverifiable old record was followed")
+        assertEquals(named.absolutePath, record.readText(), "the old record was erased")
     }
 
     @Test
@@ -465,12 +617,33 @@ class ForkedTestsTest {
         return tmpDir
     }
 
-    /** [work]에서 실행을 돌리던 러너를 강제로 끝내고, 그 테스트 JVM이 [tmp] 아래 임시 디렉터리에 남긴 표식을 돌려줌. */
-    private fun killRunnerMidway(work: File, tmp: File): File {
+    /** [tmp]에 남은 것. 임시 디렉터리의 기록 디렉터리는 빼고, 그 안에 남은 기록은 넣음. */
+    private fun leftovers(tmp: File): List<String> =
+        tmp.list().orEmpty().filter { !it.startsWith(RunTempDirectories.LEDGER_PREFIX) } + records(tmp)
+
+    private fun records(tmp: File): List<String> =
+        tmp.listFiles().orEmpty().filter { it.name.startsWith(RunTempDirectories.LEDGER_PREFIX) && it.isDirectory }
+            .flatMap { ledger -> ledger.list().orEmpty().map { "${ledger.name}/$it" } }
+
+    /** 다른 JVM이 [tmp]에 임시 디렉터리를 만들어 기록하고 지우지 않은 채 끝남. 그 디렉터리를 돌려줌. */
+    private fun abandonTempDirectory(tmp: File): File {
         val runner = ProcessBuilder(
             ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
-            FakeRunner::class.java.name, work.path, tmp.path,
-        ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+            FakeAbandoningRunner::class.java.name, tmp.path,
+        ).start()
+        val output = runner.inputStream.reader(nativeCharset).use { it.readText() }
+        assertEquals(0, runner.waitFor(), output)
+        return File(output.lines().last { it.isNotBlank() }).also { assertTrue(it.isDirectory, output) }
+    }
+
+    private fun startRunner(work: File, tmp: File): Process = ProcessBuilder(
+        ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
+        FakeRunner::class.java.name, work.path, tmp.path,
+    ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+
+    /** [work]에서 실행을 돌리던 러너를 강제로 끝내고, 그 테스트 JVM이 [tmp] 아래 임시 디렉터리에 남긴 표식을 돌려줌. */
+    private fun killRunnerMidway(work: File, tmp: File): File {
+        val runner = startRunner(work, tmp)
         try {
             return waitForMarker(tmp)
         } finally {
