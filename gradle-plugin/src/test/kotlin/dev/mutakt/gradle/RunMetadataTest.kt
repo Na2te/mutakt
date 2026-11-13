@@ -79,6 +79,23 @@ class RunMetadataTest {
     }
 
     @Test
+    fun `scope entries label unknown facts and keep catalog coverage apart from source coverage`(@TempDir dir: File) {
+        val entries = scopeEntries(listOf("A", "B", "A"), listOf(File(dir, "build")), dir, "debug", ":core", "Windows 11", null, "UTF-8").toMap()
+        assertEquals("A=2,B=1", entries["operators_in_catalog"])
+        assertEquals("build", entries["excluded_roots"])
+        assertEquals("debug", entries["variant"])
+        assertEquals(":core", entries["target_project"])
+        assertEquals(METADATA_UNKNOWN, entries["native_encoding"])
+        for (key in listOf("operator_contract", "suppressed_declarations", "compiler_skipped_code", "source_coverage")) {
+            assertTrue(entries.getValue(key).startsWith("unknown"), key)
+        }
+        assertEquals("none", scopeEntries(emptyList(), emptyList(), dir, null, null, null, null, "UTF-8").toMap()["operators_in_catalog"])
+        val lines = scopeSummaryLines(mapOf("operators_in_catalog" to "A=2"))
+        assertTrue("operators with mutants A=2" in lines[0] && "excluded (intentional) unknown" in lines[0], lines.toString())
+        assertTrue("catalog coverage only" in lines[1])
+    }
+
+    @Test
     fun `rendering escapes control characters and bounds long values`() {
         val text = renderRunMetadata(listOf("a" to "x\ty\nz\\", "long" to "q".repeat(METADATA_VALUE_LIMIT + 50)))
         val lines = text.lines().filter { it.isNotEmpty() }
@@ -109,7 +126,7 @@ class RunMetadataTest {
     @Test
     fun `mutate writes exact bounded run metadata without environment or command line`(@TempDir dir: File) {
         val sample = ageProject(dir)
-        sample.gradle("mutate", "-Pmutakt=true").withEnvironment(System.getenv() + ("MUTAKT_SECRET_PROBE" to "s3cr3t-value")).build()
+        val built = sample.gradle("mutate", "-Pmutakt=true").withEnvironment(System.getenv() + ("MUTAKT_SECRET_PROBE" to "s3cr3t-value")).build()
         val metadataFile = File(dir, "build/mutakt/run-metadata.tsv")
         val text = metadataFile.readText()
         val values = values(metadataFile)
@@ -127,6 +144,15 @@ class RunMetadataTest {
         assertEquals(listOf("KILLED", "SURVIVED"), reported)
         assertEquals("KILLED=1,SURVIVED=1", values["verdicts"])
         assertEquals("50%", values["score"])
+        assertEquals("build", values["excluded_roots"])
+        assertTrue(values.getValue("operators_in_catalog").let { ops -> ops.split(",").sumOf { it.substringAfter("=").toInt() } == 2 }, values.toString())
+        assertTrue(values.getValue("source_coverage").startsWith("unknown"), values.toString())
+        assertTrue(values.getValue("suppressed_declarations").startsWith("unknown"))
+        assertTrue(values.getValue("compiler_skipped_code").startsWith("unknown"))
+        assertEquals("none", values["variant"])
+        assertEquals("none", values["target_project"])
+        assertTrue("mutakt: scope: catalog coverage only; source coverage" in built.output, built.output)
+        assertTrue("excluded (intentional) build" in built.output, built.output)
         assertFalse("s3cr3t-value" in text || "MUTAKT_SECRET_PROBE" in text, "environment must not be recorded")
         assertFalse(dir.path in text, "absolute project paths must not be recorded")
         assertTrue(text.length < 4096, "metadata must stay small")
@@ -147,6 +173,26 @@ class RunMetadataTest {
         assertTrue("must use different files" in failed.output, failed.output)
         assertEquals(reportBefore, report.readText())
         assertEquals(catalogBefore, catalog.readText())
+    }
+
+    @Test
+    fun `target project metadata names the excluded roots of the selected source not the consumer`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        sample.module("core")
+        sample.module("app", ":core")
+        File(dir, "core/build.gradle.kts").appendText("\nlayout.buildDirectory.set(layout.projectDirectory.dir(\"out\"))\n")
+        sample.source("core/src/main/kotlin/Age.kt", "fun adult(age: Int) = age >= 18")
+        sample.source("app/src/test/kotlin/AgeTest.kt", """
+            import org.junit.jupiter.api.Test
+            import org.junit.jupiter.api.Assertions.assertTrue
+            class AgeTest { @Test fun adult() = assertTrue(adult(30)) }
+        """)
+        File(dir, "app/build.gradle.kts").appendText("\nmutakt { targetProject.set(\":core\"); testExecution.set(\"junit\") }\n")
+        sample.gradle(":app:mutate", "-Pmutakt=true").build()
+        val values = values(File(dir, "app/build/mutakt/run-metadata.tsv"))
+        assertEquals(":core", values["target_project"])
+        // Relative to the source project, whose build directory is the one the compiler excluded, not app/build.
+        assertEquals("out", values["excluded_roots"])
     }
 
     @Test

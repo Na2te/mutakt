@@ -119,6 +119,27 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Internal
     abstract val projectDir: Property<File>
 
+    /**
+     * 선택한 변이 대상 소스가 변이하지 않는 디렉터리(그 프로젝트의 빌드 디렉터리). 메타데이터에 적으므로 입력으로 둠.
+     * `targetProject`가 있으면 소비 프로젝트가 아니라 대상 프로젝트의 것임.
+     */
+    @get:Input
+    abstract val excludedSourceRoots: ListProperty<String>
+
+    /** Android variant 이름. 메타데이터에 적으므로 입력으로 둠. */
+    @get:Input
+    @get:Optional
+    abstract val variant: Property<String>
+
+    /** [MutaktExtension.targetProject]. 메타데이터에 적으므로 입력으로 둠. */
+    @get:Input
+    @get:Optional
+    abstract val targetProjectPath: Property<String>
+
+    /** 변이 대상 소스 프로젝트의 디렉터리. [excludedSourceRoots]를 이 기준 상대 경로로 적음. 없으면 [projectDir]. */
+    @get:Internal
+    abstract val sourceProjectDir: Property<File>
+
     /** 러너와 테스트를 돌릴 JVM. 기본값은 `test` 태스크의 JVM이라 툴체인 설정을 따름. */
     @get:Nested
     abstract val javaLauncher: Property<JavaLauncher>
@@ -442,7 +463,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             "catalog" to if (catalogFile.isFile) shown(catalogFile) else "none",
             "report" to shown(reportFile),
             "not_judged_reason" to reason.orEmpty(),
-        ) + reportRelationship(catalogRows.map { it.first() }, rows, reason)
+        ) + reportRelationship(catalogRows.map { it.first() }, rows, reason) + scopeEntries(
+            catalogRows.mapNotNull { it.getOrNull(1) }, excludedSourceRoots.get().map(::File), sourceProjectDir.orNull ?: base,
+            variant.orNull, targetProjectPath.orNull, System.getProperty("os.name"), System.getProperty("native.encoding"), logCharset.get(),
+        )
         metadataFile.parentFile.mkdirs()
         metadataFile.writeText(renderRunMetadata(entries))
     }
@@ -493,6 +517,11 @@ abstract class MutateSummaryTask : DefaultTask() {
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val notJudged: RegularFileProperty
 
+    /** 실행 메타데이터 [MutateTask.runMetadata]. 범위 줄을 찍는 데 읽음. 없으면 범위 줄을 찍지 않음. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val runMetadata: RegularFileProperty
+
     /** 놓친 변이체를 찍을 때 소스 경로를 이 디렉터리 기준으로 줄임. */
     @get:Internal
     abstract val projectDir: Property<File>
@@ -505,6 +534,7 @@ abstract class MutateSummaryTask : DefaultTask() {
         // 판정한 변이체가 없으면 점수도 없음. 판정하지 못한 변이체가 있으면 그 까닭을 매번 알림.
         if (rows.isEmpty()) {
             notJudged.get().asFile.takeIf { it.exists() }?.let { logger.warn("mutakt: ${it.readText()}") }
+            printScope()
             return
         }
         // 시간 초과도 잡은 것으로 셈.
@@ -521,6 +551,7 @@ abstract class MutateSummaryTask : DefaultTask() {
         timedOut.forEach { logger.lifecycle("  timed out  ${location(it)}  ${it[1]}") }
         unresolved.forEach { logger.lifecycle("  ${it[4].lowercase()}  ${location(it)}  ${it[1]}") }
         logger.lifecycle("mutakt: report at ${reportFile.toURI()}")
+        printScope()
     }
 
     /**
@@ -551,4 +582,19 @@ internal fun checkTestJavaVersion(version: Int, javaHome: String) {
                 "Give the test task or the mutate task a Java $RUNNER_MIN_JAVA or newer toolchain (javaLauncher).",
         )
     }
+}
+
+/** 요약에 찍을 범위 줄. 메타데이터에 없는 값은 `unknown`으로 둠. */
+internal fun scopeSummaryLines(values: Map<String, String>): List<String> {
+    fun value(key: String) = values[key] ?: METADATA_UNKNOWN
+    return listOf(
+        "mutakt: scope: operators with mutants ${value("operators_in_catalog")}; excluded (intentional) ${value("excluded_roots")}",
+        "mutakt: scope: catalog coverage only; source coverage, @Suppress skips and compiler-skipped code are unknown",
+    )
+}
+
+private fun MutateSummaryTask.printScope() {
+    val file = runMetadata.orNull?.asFile?.takeIf { it.isFile } ?: return
+    val values = file.readLines().drop(1).filter { it.isNotEmpty() }.associate { it.substringBefore('\t') to it.substringAfter('\t') }
+    scopeSummaryLines(values).forEach { logger.lifecycle(it) }
 }
