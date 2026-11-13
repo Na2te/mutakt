@@ -368,6 +368,9 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             project.tasks.withType(Test::class.java).configureEach { test -> test.classpath = classes + test.classpath }
             project.tasks.named("mutate", MutateTask::class.java).configure { task ->
                 task.catalog.set(source.catalogFile())
+                // 제외 범위와 그 기준은 실제로 변이한 소스 프로젝트의 것임. 소비 프로젝트의 빌드 디렉터리가 아님.
+                task.excludedSourceRoots.set(source.layout.buildDirectory.map { listOf(it.asFile.path) })
+                task.sourceProjectDir.set(source.projectDir)
                 task.dependsOn(sourceCompilation.compileTaskProvider)
                 task.description = "Runs this project's tests against mutants in $path (needs -Pmutakt=true)"
             }
@@ -594,6 +597,11 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             if (project.mutantsEnabled) task.catalog.set(project.layout.buildDirectory.file("$outputDir/catalog/mutants.tsv"))
             task.report.set(reportFile)
             task.notJudged.set(project.layout.buildDirectory.file("$outputDir/not-judged.txt"))
+            task.runMetadata.set(project.layout.buildDirectory.file("$outputDir/run-metadata.tsv"))
+            task.excludedSourceRoots.add(project.layout.buildDirectory.map { it.asFile.path })
+            androidVariant?.let { task.variant.set(it) }
+            task.targetProjectPath.set(extension.targetProject)
+            task.projectDir.set(project.projectDir)
             task.rootDir.set(project.rootDir)
             // 요약이 찍어도 되는 결과 파일로 적음. Gradle은 `enabled`·`onlyIf`로 건너뛰지 않은 태스크에만 UP-TO-DATE인지
             // 물음(`upToDateWhen`, 참을 돌려줘 판단은 바꾸지 않음). `--rerun-tasks`처럼 묻지 않고 돌릴 때는 `doFirst`에서
@@ -628,6 +636,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.description = "Prints the score of the last mutate run"
             task.report.set(mutate.flatMap { it.report })
             task.notJudged.set(mutate.flatMap { it.notJudged })
+            task.runMetadata.set(mutate.flatMap { it.runMetadata })
             task.projectDir.set(project.projectDir)
             task.usesService(currentReports)
             task.onlyIf("mutate ran or was up to date") { executed -> (executed as MutateSummaryTask).report.get().asFile in currentReports.get() }
@@ -654,6 +663,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             val configuredReport = mutate.flatMap { it.report }
             values<String>("reportPaths").put(path, configuredReport.map { it.asFile.path })
             values<String>("catalogPaths").put(path, mutate.flatMap { it.catalog }.map { it.asFile.path }.orElse(""))
+            values<String>("metadataPaths").put(path, mutate.flatMap { it.runMetadata }.map { it.asFile.path })
             values<String>("reasonPaths").put(path, mutate.flatMap { it.notJudged }.map { it.asFile.path })
             values<Boolean>("current").put(path, currentReports.map { reports -> configuredReport.get().asFile in reports })
             task.usesService(currentReports)

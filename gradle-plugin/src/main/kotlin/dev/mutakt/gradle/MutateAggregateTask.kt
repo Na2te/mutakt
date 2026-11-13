@@ -21,6 +21,8 @@ abstract class MutateAggregateTask : DefaultTask() {
     @get:Internal abstract val reportPaths: MapProperty<String, String>
     @get:Internal abstract val catalogPaths: MapProperty<String, String>
     @get:Internal abstract val reasonPaths: MapProperty<String, String>
+    /** Per-task run metadata files, listed in tasks.tsv. Absent when an older plugin class registered the task. */
+    @get:Internal abstract val metadataPaths: MapProperty<String, String>
     @get:Internal abstract val current: MapProperty<String, Boolean>
     @get:OutputFile abstract val report: RegularFileProperty
     @get:OutputFile abstract val taskReport: RegularFileProperty
@@ -29,9 +31,14 @@ abstract class MutateAggregateTask : DefaultTask() {
     fun aggregate() {
         val target = report.get().asFile
         val metadata = taskReport.get().asFile
-        val inputs = (reportFiles.files + catalogFiles.files + reasonFiles.files).map { it.canonicalFile }.toSet()
+        val runMetadataFiles = metadataPaths.get().values.map { File(it).canonicalFile }
+        val inputs = (reportFiles.files + catalogFiles.files + reasonFiles.files).map { it.canonicalFile }.toSet() + runMetadataFiles
         if (target.canonicalFile in inputs || metadata.canonicalFile in inputs || target.canonicalFile == metadata.canonicalFile) {
             throw GradleException("mutakt: aggregate outputs must not overwrite input reports, catalogs or each other")
+        }
+        val metadataFiles = metadataPaths.get()
+        if (runMetadataFiles.distinct().size != runMetadataFiles.size) {
+            throw GradleException("mutakt: mutation tasks must use distinct run metadata files before aggregation")
         }
         val reports = reportPaths.get().toSortedMap()
         if (reports.values.map { File(it).canonicalFile }.distinct().size != reports.size) {
@@ -44,7 +51,7 @@ abstract class MutateAggregateTask : DefaultTask() {
         val selected = current.get()
         val lines = mutableListOf<String>()
         val expected = mutableListOf<String>()
-        val taskRows = mutableListOf("task\tcurrent\treport\tcatalog\treason")
+        val taskRows = mutableListOf("task\tcurrent\treport\tcatalog\treason\tmetadata")
         for ((task, path) in reports) {
             val valid = selected[task] == true
             val source = File(path)
@@ -64,7 +71,7 @@ abstract class MutateAggregateTask : DefaultTask() {
             }
             val reason = if (!valid) "skipped in this invocation; previous report excluded" else
                 reasons[task]?.let(::File)?.takeIf { it.isFile }?.readText().orEmpty()
-            taskRows += listOf(task, valid.toString(), path, catalog?.path.orEmpty(), reason).joinToString("\t", transform = ::escape)
+            taskRows += listOf(task, valid.toString(), path, catalog?.path.orEmpty(), reason, metadataFiles[task].orEmpty()).joinToString("\t", transform = ::escape)
         }
         val rows = aggregateMutationRows(lines)
         val catalogRows = aggregateMutationRows(expected)
