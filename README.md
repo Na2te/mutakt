@@ -445,6 +445,13 @@ testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
 | `NegateComparison` | `a < b` ↔ `a >= b`, `a <= b` ↔ `a > b` |
 | `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
 | `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`) |
+| `RemoveBooleanNegation` | Explicit built-in Boolean `!a` or `a.not()` → `a`; excludes custom operators and generated negations (`!=`, `!in`, `!is`, null guards). Equivalent mutants can occur. |
+| `RemoveUnitCall` | Remove ordinary calls returning exactly `Unit` (including Java `void`), while evaluating the receiver and supplied arguments once in order. Excludes nullable/value returns, inline, suspend, generic, accessor, function-value, omitted-default, inherited fake override, nonordinary-origin and `kotlin.*` runtime/helper calls. |
+| `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types |
+
+Arithmetic mutations preserve left-to-right, once-only operand evaluation. User-defined operators, unsigned numbers,
+`Char` arithmetic, string concatenation and unary operators are not mutated. Integer `*` → `/` can introduce division
+by zero, as expected for this mutation.
 
 Where they apply:
 
@@ -455,14 +462,14 @@ Where they apply:
 | `when` without a subject (`when { x == 1 -> ... }`), guard conditions, other `when (x)` branch checks (`limit ->`, a `Long` subject) | Code the compiler generates (data class members, the null checks of `?.` and `?:`), `when (x)` branch checks it turns into a switch (only constants: two or more `Int`, `Char` or `UInt` values, three or more `String`s), `when (x)` branch checks on a `Double` or `Float` subject, and most enum `when (x)` checks against entries or properties |
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |
 | | Functions, classes and files marked `@Suppress("mutakt")`, with all they contain |
-| | Functions with more than 500 comparisons, or fewer if very long |
+| | Functions with more than 500 mutation points, or fewer if very long |
 
-A JVM method holds at most 64 KB of bytecode, so a function with more than 500 comparisons is not mutated, nor a
+A JVM method holds at most 64 KB of bytecode, so a function with more than 500 mutation points is not mutated, nor a
 very long one with fewer. Neither are the property initializers and `init` blocks of one class, object or file when
 together they are too big, as they share one method. Lambdas that are not inlined, local functions and local classes
 count on their own, since they compile to separate methods. Inlined lambdas count each copy made by an inline
 function whose body is available; constant expressions that fold to one value count as one node. The compiler then warns (`mutakt: function f not
-mutated: 1000 comparisons, ...`, or `lambda not mutated`), and `-Werror` does not turn this into an error. The
+mutated: 1000 mutation points, ...`, or `lambda not mutated`), and `-Werror` does not turn this into an error. The
 warning shows only when `compileMutaktKotlin` runs, not when it is up to date or from the build cache.
 
 `@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything

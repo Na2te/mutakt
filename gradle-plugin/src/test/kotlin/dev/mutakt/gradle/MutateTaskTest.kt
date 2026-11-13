@@ -157,7 +157,7 @@ class MutateTaskTest {
     @Test
     fun `a module without mutation points finishes normally`(@TempDir dir: File) {
         val sample = SampleProject(dir)
-        sample.source("src/main/kotlin/Add.kt", "fun add(a: Int, b: Int) = a + b")
+        sample.source("src/main/kotlin/Add.kt", "fun add(a: Int, b: Int) = a xor b")
         sample.source(
             "src/test/kotlin/AddTest.kt",
             """
@@ -197,7 +197,7 @@ class MutateTaskTest {
         // 비교 연산자를 없애 변이 대상이 0개가 됨.
         File(dir, "src/main/kotlin/Age.kt").delete()
         File(dir, "src/test/kotlin/AgeTest.kt").delete()
-        sample.source("src/main/kotlin/Add.kt", "fun add(a: Int, b: Int) = a + b")
+        sample.source("src/main/kotlin/Add.kt", "fun add(a: Int, b: Int) = a xor b")
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
 
         assertTrue("no mutation points found" in output, output)

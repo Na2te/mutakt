@@ -1,5 +1,7 @@
 package dev.mutakt.compiler
 
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -7,6 +9,8 @@ import java.io.File
 
 /** `when (x)`의 `x == 값` 중 JVM 백엔드가 switch 등으로 바꿔 쓰는 것만 빼고, 나머지 비교는 변이하는지 봄. */
 class WhenMutationTest {
+    @AfterEach fun reset() { activeMutant = NO_MUTANT }
+
     @Test
     fun `only branch checks the backend rewrites lose their mutants`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
@@ -46,6 +50,43 @@ class WhenMutationTest {
             mapOf(9 to 2, 11 to 3, 12 to 1, 13 to 3, 14 to 2, 15 to 1, 17 to 2, 18 to 2, 20 to 1, 21 to 3),
             mutantsPerLine,
         )
+    }
+
+    @Test
+    fun `constant case arithmetic preserves switch lowering and mutations outside cases`(@TempDir dir: File) {
+        val source = """
+            const val BASE = 10
+            fun choose(x: Int, y: Int) = when (x + 1) {
+                BASE + 1 -> y + 2
+                BASE + 2 -> y + 3
+                else -> y + 4
+            }
+            fun nullSubject(): Any = try {
+                when (dev.mutakt.compiler.JavaStrings.lyingNotNull()) {
+                    "a" + (BASE + 1) -> 1
+                    "b" + (BASE + 2) -> 2
+                    else -> 3
+                }
+            } catch (e: NullPointerException) { "NPE" }
+        """
+        val regular = compile(source, enabled = false)
+        val catalog = File(dir, "constant-cases.tsv")
+        val instrumented = compile(source, catalog)
+        assertEquals("NPE", regular.call("nullSubject"))
+        assertEquals(regular.call("nullSubject"), instrumented.call("nullSubject"))
+        for (x in listOf(10, 11, 20)) {
+            assertEquals(regular.call("choose", x, 5), instrumented.call("choose", x, 5))
+        }
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(listOf(3, 4, 5, 6), mutants.map { it.line }.sorted())
+        assertEquals(List(4) { "ReplaceArithmetic" }, mutants.map { it.operator })
+        for (mutant in mutants) {
+            activeMutant = mutant.id
+            val x = when (mutant.line) { 5 -> 11; 6 -> 20; else -> 10 }
+            val expected = when (mutant.line) { 3 -> 9; 4 -> 3; 5 -> 2; else -> 1 }
+            assertEquals(expected, instrumented.call("choose", x, 5), mutant.toString())
+            assertEquals("NPE", instrumented.call("nullSubject"))
+        }
     }
 
     @Test
