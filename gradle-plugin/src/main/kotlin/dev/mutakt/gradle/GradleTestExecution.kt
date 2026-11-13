@@ -1,9 +1,12 @@
 package dev.mutakt.gradle
 
 import org.gradle.api.Project
+import org.gradle.api.GradleException
 import org.gradle.api.Task
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.junit.JUnitOptions
+import org.gradle.api.tasks.testing.testng.TestNGOptions
 import java.io.File
 
 /** 필터/훅/클래스 분할이 있으면 실제 Test 태스크를 돌리고, 단순한 스위트에는 빠른 Launcher 실행을 유지함. */
@@ -19,10 +22,23 @@ internal fun configureGradleTestExecution(
             val test = testTask.get()
             val knownActions = 1 + (if (project.providers.gradleProperty("mutakt").orNull == "true") 1 else 0) +
                 (if (project.plugins.hasPlugin("jacoco")) 1 else 0)
+            val selectors = when (val options = test.options) {
+                is JUnitOptions -> if (options.includeCategories.isNotEmpty() || options.excludeCategories.isNotEmpty())
+                    "JUnit 4 categories" else null
+                is TestNGOptions -> if (options.includeGroups.isNotEmpty() || options.excludeGroups.isNotEmpty())
+                    "TestNG groups" else null
+                else -> null
+            }
             when (val mode = extension.testExecution.get()) {
                 "gradle" -> true
-                "junit" -> false
-                "auto" -> preferGradle || test.forkEvery > 0 || test.maxParallelForks > 1 ||
+                "junit" -> {
+                    if (selectors != null) throw GradleException(
+                        "mutakt: direct JUnit execution cannot apply $selectors configured on ${test.path}; " +
+                            "use testExecution.set(\"auto\") or testExecution.set(\"gradle\")",
+                    )
+                    false
+                }
+                "auto" -> selectors != null || preferGradle || test.forkEvery > 0 || test.maxParallelForks > 1 ||
                     test.actions.size > knownActions || test.filter.includePatterns.isNotEmpty() ||
                     test.filter.excludePatterns.isNotEmpty()
                 else -> error("mutakt: testExecution must be auto, gradle or junit, but was $mode")

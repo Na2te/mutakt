@@ -226,13 +226,15 @@ snapshots, skipped-source ranges and expanded log retention remain future work t
 
 Every test run, including baseline, mutant and verification runs, starts fresh JVMs, so state in memory never leaks
 from one run into the next, but files and databases on disk do. By default, mutakt uses the JUnit Platform
-Launcher directly for simple suites. When `test` has include/exclude method filters, `forkEvery`,
+Launcher directly for simple suites. When `test` has include/exclude method filters, JUnit 4 categories,
+TestNG groups, `forkEvery`,
 `maxParallelForks > 1`, or extra task actions
 such as `doFirst`/`doLast`, it runs the actual Gradle `test` task in a separate build for each run. This preserves
 class splitting, per-worker heaps, hooks, task dependencies and finalizers, at the cost of Gradle startup time.
 
 Set `mutakt { testExecution.set("gradle") }` to always use the actual task, including Gradle method filters,
-JUnit 4 categories, TestNG groups and `onlyIf`. `"junit"` always uses the direct Launcher; `"auto"` is the default.
+JUnit 4 categories, TestNG groups and `onlyIf`. `"junit"` uses the direct Launcher and rejects configured
+JUnit 4 category or TestNG group selectors with an actionable error; `"auto"` is the default.
 The nested build reuses prepared classes, the original Gradle installation and project properties. Its task
 history and test reports are isolated; JaCoCo report finalizers are skipped to preserve ordinary coverage.
 
@@ -261,7 +263,7 @@ Limitations of direct JUnit execution (use `testExecution.set("gradle")` when th
 | `doFirst`, `doLast` | Never run for `mutate`, so settings made inside `doFirst { }` do not reach the tests. Set them at configuration time |
 | `finalizedBy` | Add it to `mutate` too, for example to stop a test server: `tasks.named("mutate") { finalizedBy(stopServer) }` |
 | `onlyIf { }` | Cannot be read. To skip the module, also disable `mutate`: `tasks.named("mutate") { enabled = false }` |
-| JUnit 4 categories, TestNG groups | Not applied, and no warning |
+| JUnit 4 categories, TestNG groups | Direct execution rejects these selectors. Use `"auto"` or `"gradle"` |
 
 With either mode, JaCoCo runtime APIs remain available with `output=none`. Mutation runs do not write ordinary
 coverage files or open coverage sockets. Other `-javaagent`s still apply. If you explicitly force `"junit"` while
@@ -489,7 +491,7 @@ source comparison then share the same mutant ID. This order is independent of th
 
 | Limit | What to do |
 |---|---|
-| Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters, hooks and class splitting select it automatically |
+| Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters, categories, groups, hooks and class splitting select it automatically |
 | A POSIX process that explicitly creates a new session (`setsid`) can escape the test's process group | Stop it in the test; ordinary children and Windows Job descendants are terminated automatically |
 | A rebuild during a run that deletes classes and writes the same bytes back goes unnoticed, so a mutant killed by the gap stays `KILLED` | Do not build the project while `mutate` runs |
 | A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until the next `mutate`, and for good after `clean` | Run `mutate` again before `clean` |
