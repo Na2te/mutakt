@@ -485,10 +485,19 @@ testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
 | `RemoveBooleanNegation` | Explicit built-in Boolean `!a` or `a.not()` → `a`; excludes custom operators and generated negations (`!=`, `!in`, `!is`, null guards). Equivalent mutants can occur. |
 | `RemoveUnitCall` | Remove ordinary calls returning exactly `Unit` (including Java `void`), while evaluating the receiver and supplied arguments once in order. Excludes nullable/value returns, inline, suspend, generic, accessor, function-value, omitted-default, inherited fake override, nonordinary-origin and `kotlin.*` runtime/helper calls. |
 | `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types |
+| `ReplaceLogical` | `a && b` ↔ `a \|\| b`, keeping short-circuit evaluation. Excludes the `,` and guard joins of `when (x)` branches and expressions inside calls rewritten by power-assert. |
 
 Arithmetic mutations preserve left-to-right, once-only operand evaluation. User-defined operators, unsigned numbers,
 `Char` arithmetic, string concatenation and unary operators are not mutated. Integer `*` → `/` can introduce division
 by zero, as expected for this mutation.
+
+Logical mutations evaluate `a` once and first, then evaluate `b` only when the operator in effect needs it: the
+original one while the mutant is off, the swapped one while it is on. Side effects and exceptions of `b` therefore
+happen exactly as the chosen operator dictates. A mutant can make `b` run where a smart cast from `a` does not hold
+(`x is String && x.length > 0` → `||`); the cast then fails with an exception and the mutant is killed. In
+`when (val y = x)`, a branch such as `else if y == 1 && ready ->` tests the subject on its left, looks like a
+compiler-generated guard and is not mutated.
+Return-value mutations are not implemented yet.
 
 Where they apply:
 
@@ -496,7 +505,7 @@ Where they apply:
 |---|---|
 | Functions, lambdas, getters, constructors, default arguments | `const val` |
 | Property initializers, `init` blocks, arguments of enum entries with a non-empty body: `A(x > 0) { ... }` | Arguments of other enum entries: `A(x > 0)`, `A(x > 0) {}` |
-| `when` without a subject (`when { x == 1 -> ... }`), guard conditions, other `when (x)` branch checks (`limit ->`, a `Long` subject) | Code the compiler generates (data class members, the null checks of `?.` and `?:`), `when (x)` branch checks it turns into a switch (only constants: two or more `Int`, `Char` or `UInt` values, three or more `String`s), `when (x)` branch checks on a `Double` or `Float` subject, and most enum `when (x)` checks against entries or properties |
+| `when` without a subject (`when { x == 1 -> ... }`), guard conditions, other `when (x)` branch checks (`limit ->`, a `Long` subject) | Code the compiler generates (data class members, the null checks of `?.` and `?:`, the `,` and guard joins of `when (x)` branches), `when (x)` branch checks it turns into a switch (only constants: two or more `Int`, `Char` or `UInt` values, three or more `String`s), `when (x)` branch checks on a `Double` or `Float` subject, and most enum `when (x)` checks against entries or properties |
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |
 | | Functions, classes and files marked `@Suppress("mutakt")`, with all they contain |
 | | Functions with more than 500 mutation points, or fewer if very long |

@@ -22,17 +22,19 @@ class BooleanNegationMutationTest {
             fun nested(value: Boolean) = !!value
             fun explicitCall(value: Boolean) = value.not()
         """, catalog)
-        assertEquals(List(4) { "RemoveBooleanNegation" }, MutantCatalog.read(catalog).map { it.operator })
+        // #1은 `&&`를 바꾸는 ReplaceLogical임.
+        assertEquals(listOf("RemoveBooleanNegation", "ReplaceLogical") + List(3) { "RemoveBooleanNegation" },
+            MutantCatalog.read(catalog).map { it.operator })
         assertEquals("Lfalse", loader.call("observe", true))
         assertEquals("LRtrue", loader.call("observe", false))
         activeMutant = "#0"
         assertEquals("LRtrue", loader.call("observe", true))
         assertEquals("Lfalse", loader.call("observe", false))
-        for (id in listOf("#1", "#2")) {
+        for (id in listOf("#2", "#3")) {
             activeMutant = id
             assertEquals(false, loader.call("nested", true))
         }
-        activeMutant = "#3"
+        activeMutant = "#4"
         assertEquals(true, loader.call("explicitCall", true))
     }
 

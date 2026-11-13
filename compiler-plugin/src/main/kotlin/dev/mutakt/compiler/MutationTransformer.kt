@@ -8,9 +8,11 @@ import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.IrStatement
 import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
+import org.jetbrains.kotlin.ir.builders.IrBuilderWithScope
 import org.jetbrains.kotlin.ir.builders.IrStatementsBuilder
 import org.jetbrains.kotlin.ir.builders.irBlock
 import org.jetbrains.kotlin.ir.builders.irCall
+import org.jetbrains.kotlin.ir.builders.irEquals
 import org.jetbrains.kotlin.ir.builders.irGet
 import org.jetbrains.kotlin.ir.builders.irIfThenElse
 import org.jetbrains.kotlin.ir.builders.irInt
@@ -41,6 +43,7 @@ import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrSetValue
 import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.IrVararg
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
@@ -143,8 +146,9 @@ class MutationTransformer(
     private val messages: MessageCollector,
 ) : IrElementTransformerVoid() {
     private var nextIndex = 0
+    // 호출을 바꾸는 변이는 [call]로 같은 자리의 다른 호출과 가름. `&&`·`||`는 호출이 아니라 null임.
     private data class SourceMutation(
-        val file: String, val start: Int, val end: Int, val operator: String, val call: IrSimpleFunctionSymbol,
+        val file: String, val start: Int, val end: Int, val operator: String, val call: IrSimpleFunctionSymbol?,
     )
     // power-assert 등이 같은 소스 비교를 여러 갈래에 복사해도 하나의 변이체로 함께 바꿈.
     private val sourceMutants = mutableMapOf<SourceMutation, Int>()
@@ -319,6 +323,11 @@ class MutationTransformer(
                 if (isMutationPoint(expression)) points += copies
                 super.visitCall(expression)
             }
+
+            override fun visitWhen(expression: IrWhen) {
+                if (logicalOperands(expression) != null) points += copies
+                super.visitWhen(expression)
+            }
         })
         return CodeSize(points, nodes)
     }
@@ -368,7 +377,47 @@ class MutationTransformer(
         if (expression.origin == IrStatementOrigin.WHEN && subject != null && branches != null) {
             // 모양은 `{ val subject = x; when { subject == 1 -> ...; else -> ... } }`임. 분기가 없으면 `when`이 빠짐.
             generatedComparisons += rewrittenComparisons(branches, subject)
+            branches.filterNot(::isElseBranch).forEach { markGeneratedLogic(it.condition, subject) }
         }
+    }
+
+    /**
+     * `when (x)`의 분기 조건 [condition]이 컴파일러가 이은 `1, 2 ->`(`||`)나 guard `1 if ok ->`(`&&`)이면 그 `when`들을
+     * [generatedComparisons]에 넣음. 백엔드는 이 모양을 보고 switch나 enum 비교로 바꿔서 변이하면 변이체를 끈 빌드도 달라짐.
+     *
+     * 사용자가 쓴 `else if a && b ->`도 모양이 같음. 왼쪽이 모두 [subject]를 검사하는 식일 때만 컴파일러가 만든 것으로 봄.
+     * 그래서 `when (val y = x)`의 `else if y == 1 && ok ->`는 사용자가 썼어도 변이하지 않음. guard의 오른쪽(`ok`)은
+     * 사용자가 쓴 식이라 그 안의 `&&`·`||`는 변이함.
+     */
+    private fun markGeneratedLogic(condition: IrExpression, subject: IrVariable) {
+        if (condition.testsSubject(subject)) markCaseLogic(condition)
+    }
+
+    /** 분기 조건의 `,`(`||`)와 guard(`&&`)를 이룬 `when`. guard 오른쪽은 사용자가 쓴 식이라 들어가지 않음. */
+    private fun markCaseLogic(expression: IrExpression) {
+        val operands = (expression as? IrWhen)?.let(ReplaceLogical::operands) ?: return
+        generatedComparisons += expression
+        markCaseLogic(operands.left)
+        if (operands.isOr) markCaseLogic(operands.right)
+    }
+
+    /**
+     * 분기 조건이 `when (x)`의 대상을 검사하는지. `x == 값`, `in`·`!in`(`contains`), `is`·`!is`와 그것을 `,`로 이은 식,
+     * guard를 붙인 식임. guard는 왼쪽만 봄.
+     */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun IrExpression.testsSubject(subject: IrVariable): Boolean = when (this) {
+        is IrWhen -> ReplaceLogical.operands(this)?.let {
+            it.left.testsSubject(subject) && (!it.isOr || it.right.testsSubject(subject))
+        } == true
+        is IrTypeOperatorCall -> argument.reads(subject)
+        is IrCall -> when {
+            origin == IrStatementOrigin.EQEQ -> arguments[0].reads(subject)
+            symbol == context.irBuiltIns.booleanNotSymbol -> arguments[0]?.testsSubject(subject) == true
+            symbol.owner.name.asString() == "contains" -> arguments.any { it.reads(subject) }
+            else -> false
+        }
+        else -> false
     }
 
     /**
@@ -539,28 +588,67 @@ class MutationTransformer(
             // 연산자 여럿이 같은 호출을 바꾸면 `if`가 겹겹이 쌓임. 바깥 `if`일수록 나중 연산자이고 순번이 큼.
             +targeting.fold<MutationOperator, IrExpression>(expression) { current, operator ->
                 val mutated = with(operator) { mutate(expression) { reads[it]() } }
-                // getLineNumber·getColumnNumber는 0부터 셈. 줄·열은 연산자가 아니라 비교 식이 시작하는 자리임. 여러 줄에
-                // 걸친 호출 사슬 끝의 비교는 사슬의 첫 줄이 됨. 컴파일러가 바이트코드에 적는 줄 번호와 같음.
-                val line = file.fileEntry.getLineNumber(expression.startOffset) + 1
-                val column = file.fileEntry.getColumnNumber(expression.startOffset) + 1
-                val point = SourceMutation(file.fileEntry.name, expression.startOffset, expression.endOffset,
-                    operator.toString(), expression.symbol)
-                val index = sourceMutants.getOrPut(point) {
-                    val index = nextIndex++
-                    mutants += Mutant("$module#$index", operator.toString(), file.fileEntry.name, line, column)
-                    index
-                }
-                irIfThenElse(
-                    expression.type,
-                    irCall(isMutantActive).apply {
-                        arguments[0] = irString(module)
-                        arguments[1] = irInt(index)
-                    },
-                    mutated,
-                    current,
-                )
+                val index = mutantIndex(expression, operator.toString(), expression.symbol)
+                irIfThenElse(expression.type, isActive(index), mutated, current)
             }
         }
+    }
+
+    /**
+     * `a && b`·`a || b`를 [ReplaceLogical]의 모양으로 바꿈.
+     *
+     * 다른 변이와 달리 피연산자를 미리 모두 계산하지 않음. `b`는 고른 연산자가 계산할 때만 돌아서 단락 평가와 그
+     * 부작용·예외가 원래 연산자와 바꾼 연산자 각각과 같음.
+     */
+    override fun visitWhen(expression: IrWhen): IrExpression {
+        expression.transformChildrenVoid()
+        val owner = owners.lastOrNull() ?: return expression
+        val operands = logicalOperands(expression) ?: return expression
+        val index = mutantIndex(expression, ReplaceLogical.toString(), call = null)
+        val builder = DeclarationIrBuilder(context, owner, expression.startOffset, expression.endOffset)
+        return builder.irBlock(resultType = expression.type) {
+            val boolean = context.irBuiltIns.booleanType
+            // `Boolean!`인 Java 값은 원래 조건으로 쓸 때처럼 여기서 풀려 널이면 NPE가 남.
+            val left = irTemporary(operands.left.implicitCastIfNeededTo(boolean), irType = boolean)
+            // `&&`는 왼쪽이 참일 때, `||`는 거짓일 때 오른쪽을 계산함. 변이체가 켜지면 반대가 됨.
+            val sameAsActive = irEquals(irGet(left), isActive(index))
+            +if (operands.isOr) irIfThenElse(expression.type, sameAsActive, operands.right, irGet(left))
+            else irIfThenElse(expression.type, sameAsActive, irGet(left), operands.right)
+        }
+    }
+
+    /**
+     * [expression]이 변이할 `&&`·`||`이면 그 피연산자.
+     *
+     * 오른쪽에서 바깥 변수에 값을 넣어도 됨. Kotlin은 `a && b` 뒤 어느 쪽 갈래에서도 `b`가 돌았다고 보지 않아서, `b`에서만
+     * 값을 넣은 변수는 그 뒤에 읽을 수 없음. 그래서 `b`를 건너뛰는 길이 늘어도 초기화하지 않은 변수를 읽지 않음.
+     */
+    private fun logicalOperands(expression: IrWhen): ReplaceLogical.Operands? {
+        if (expression.startOffset == UNDEFINED_OFFSET || expression in generatedComparisons) return null
+        return ReplaceLogical.operands(expression)
+    }
+
+    /**
+     * [expression] 자리의 변이체 번호. 처음이면 [mutants]에 넣음. 같은 소스 자리를 복사한 식은 같은 번호를 받음.
+     *
+     * getLineNumber·getColumnNumber는 0부터 셈. 줄·열은 연산자가 아니라 식이 시작하는 자리임. 여러 줄에 걸친 호출 사슬
+     * 끝의 비교는 사슬의 첫 줄이 됨. 컴파일러가 바이트코드에 적는 줄 번호와 같음.
+     */
+    private fun mutantIndex(expression: IrExpression, operator: String, call: IrSimpleFunctionSymbol?): Int {
+        val point = SourceMutation(file.fileEntry.name, expression.startOffset, expression.endOffset, operator, call)
+        return sourceMutants.getOrPut(point) {
+            val index = nextIndex++
+            val line = file.fileEntry.getLineNumber(expression.startOffset) + 1
+            val column = file.fileEntry.getColumnNumber(expression.startOffset) + 1
+            mutants += Mutant("$module#$index", operator, file.fileEntry.name, line, column)
+            index
+        }
+    }
+
+    /** `isMutantActive(module, index)` 호출. [OversizedMethodFallback]이 바로 앞의 두 상수로 번호를 읽음. */
+    private fun IrBuilderWithScope.isActive(index: Int) = irCall(isMutantActive).apply {
+        arguments[0] = irString(module)
+        arguments[1] = irInt(index)
     }
 
     /** 변이할 호출인지. 소스 위치가 없거나 컴파일러가 만든 비교는 사용자가 쓴 것이 아니라 뺌. */

@@ -42,7 +42,7 @@ class MutateTaskTest {
     fun `survivors show their path in the project, line and column`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         // 이름이 같은 두 파일에 비교가 둘인 줄이 하나씩 있음. 경계값을 확인하지 않아 비교마다 경계 변이체가 살아남음.
-        // 파일 이름과 줄만 찍으면 넷이 같은 줄이 됨.
+        // 둘 다 참인 경우만 확인해 `&&`를 `||`로 바꾼 변이체도 살아남음. 파일 이름과 줄만 찍으면 여섯이 같은 줄이 됨.
         listOf("a", "b").forEach {
             sample.source("src/main/kotlin/$it/Util.kt", "package $it\nfun inRange(x: Int, y: Int) = x > 0 && y > 0")
         }
@@ -66,8 +66,10 @@ class MutateTaskTest {
         assertEquals(
             listOf(
                 "  survived  src/main/kotlin/a/Util.kt:2:31  ConditionalBoundary",
+                "  survived  src/main/kotlin/a/Util.kt:2:31  ReplaceLogical",
                 "  survived  src/main/kotlin/a/Util.kt:2:40  ConditionalBoundary",
                 "  survived  src/main/kotlin/b/Util.kt:2:31  ConditionalBoundary",
+                "  survived  src/main/kotlin/b/Util.kt:2:31  ReplaceLogical",
                 "  survived  src/main/kotlin/b/Util.kt:2:40  ConditionalBoundary",
             ),
             survivors,
