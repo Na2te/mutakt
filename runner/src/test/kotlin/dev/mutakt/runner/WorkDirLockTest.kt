@@ -43,7 +43,93 @@ class BlocksUntilReleased {
     }
 }
 
+/**
+ * 다른 프로세스에서 [WorkDirLock]을 잡아 봄. 잡으면 놓고 `ACQUIRED`를 찍고 0, 못 잡으면 `BUSY`를 찍고 [PROBE_BUSY]로 끝남. 예외로
+ * 끝나면 둘 다 아니어서 시험이 잠금이 지켜졌다고 잘못 보지 않음.
+ */
+object LockProbe {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val lock = WorkDirLock.acquire(File(args[0]))
+        lock?.close()
+        println(if (lock != null) "ACQUIRED" else "BUSY")
+        kotlin.system.exitProcess(if (lock != null) 0 else PROBE_BUSY)
+    }
+}
+
+/** [LockProbe]가 잠금을 잡지 못했을 때의 종료 코드. 예외로 끝난 JVM의 1과 가름. */
+internal const val PROBE_BUSY = 3
+
 class WorkDirLockTest {
+    @Test
+    fun `a held lock stays held for other processes, also after failed attempts in this JVM`(@TempDir dir: File) {
+        // POSIX의 잠금은 프로세스에 걸려, 같은 파일의 기술자를 하나라도 닫으면 풀림. 잡은 뒤 이름 확인이나 같은 JVM의 실패한
+        // 시도가 기술자를 닫으면 다른 프로세스가 잡을 수 있게 됨. 같은 JVM 안에서는 보이지 않아 다른 프로세스로 확인함.
+        val lockFile = File(dir, "locks/a.lock")
+        val held = checkNotNull(WorkDirLock.acquire(lockFile))
+        try {
+            assertEquals("BUSY", probe(lockFile), "another process took the lock right after it was taken")
+            assertNull(WorkDirLock.acquire(lockFile))
+            assertNull(WorkDirLock.acquire(File(dir, "locks/../locks/a.lock")))
+            val alias = File(dir, "alias")
+            if (createDirectoryLink(alias, lockFile.parentFile)) assertNull(WorkDirLock.acquire(File(alias, "a.lock")))
+            assertEquals("BUSY", probe(lockFile), "a failed attempt in this JVM released the lock")
+        } finally {
+            held.close()
+        }
+        assertEquals("ACQUIRED", probe(lockFile), "the lock was not released")
+        held.close()
+        assertEquals("ACQUIRED", probe(lockFile), "closing twice changed the lock")
+    }
+
+    @Test
+    fun `a lock held by other code in this JVM is not released by attempts and is taken once it is let go`(@TempDir dir: File) {
+        // 다른 클래스로더에 올라온 같은 클래스처럼 이 잠금의 기록 밖에서 같은 파일을 잠근 코드.
+        val lockFile = File(dir, "locks/a.lock").apply { parentFile.mkdirs(); writeText("") }
+        val outside = java.nio.channels.FileChannel.open(lockFile.toPath(), java.nio.file.StandardOpenOption.READ, java.nio.file.StandardOpenOption.WRITE)
+        val outsideLock = outside.lock(0, Long.MAX_VALUE, false)
+        repeat(3) { assertNull(WorkDirLock.acquire(lockFile), "the lock was taken while other code held it") }
+        assertEquals("BUSY", probe(lockFile), "an attempt released the lock other code held")
+
+        outsideLock.release()
+        outside.close()
+        val held = WorkDirLock.acquire(lockFile)!!
+        try {
+            assertEquals("BUSY", probe(lockFile), "the lock taken after other code let go is not held")
+        } finally {
+            held.close()
+        }
+        assertEquals("ACQUIRED", probe(lockFile))
+    }
+
+    /**
+     * 다른 JVM에서 [lockFile]을 잡아 보고 `ACQUIRED`나 `BUSY`를 돌려줌. 출력은 파일로 받아 기다림이 시간 제한을 지킴. 표식과
+     * 종료 코드가 맞지 않으면(예외로 끝난 JVM 등) 시험을 실패시킴.
+     */
+    private fun probe(lockFile: File): String {
+        val output = File.createTempFile("probe", ".txt", lockFile.parentFile.parentFile)
+        try {
+            val process = ProcessBuilder(
+                ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
+                LockProbe::class.java.name, lockFile.path,
+            ).redirectErrorStream(true).redirectOutput(output).start()
+            if (!process.waitFor(60, TimeUnit.SECONDS)) {
+                process.destroyForcibly().waitFor()
+                error("the probe did not finish: ${output.readText()}")
+            }
+            val marker = output.readLines().lastOrNull { it == "ACQUIRED" || it == "BUSY" }
+            val expectedExit = when (marker) {
+                "ACQUIRED" -> 0
+                "BUSY" -> PROBE_BUSY
+                else -> error("the probe failed (exit ${process.exitValue()}): ${output.readText()}")
+            }
+            assertEquals(expectedExit, process.exitValue(), output.readText())
+            return marker
+        } finally {
+            output.delete()
+        }
+    }
+
     @Test
     fun `the lock key follows the rule shared with the Gradle plugin`() {
         // gradle-plugin의 MutateLockFilesTest가 같은 입력에 같은 값을 확인함.
