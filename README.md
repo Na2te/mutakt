@@ -197,6 +197,14 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
 - Report/catalog relationship: project-relative `catalog` and `report` paths, `catalog_mutants`, `report_rows`,
   `unjudged_mutants`, `verdicts`, `unresolved`, `score` and `score_unavailable_reason`.
 
+- Scope and limits: `operators_in_catalog` (operators that have at least one mutant, with counts), `excluded_roots`
+  (the build directory, an intentional exclusion of generated code), `variant`, `target_project`, `os_name`,
+  `native_encoding` and `log_charset`. The summary prints two `mutakt: scope:` lines from these.
+  This is **catalog coverage**, not source coverage: mutakt does not persist which files had no mutation point, which
+  declarations `@Suppress("mutakt")` skipped, or which oversized methods or initializers were left unmutated (the
+  oversized-method fallback only drops catalog IDs; none of it is stored as ranges). `suppressed_declarations`, `compiler_skipped_code`, `source_coverage` and
+  `operator_contract` are therefore `unknown`, not zero. Unsupported platforms stay under [Known limits](#known-limits).
+
 `score` is `unavailable` with a reason when nothing was judged (`not judged: …`), the catalog has no mutation
 points, results are unresolved, or catalog mutants have no report row. No mutants is never reported as 100%
 coverage; the score only covers the catalog's mutants. Facts mutakt cannot determine accurately are `unknown`, for

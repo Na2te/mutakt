@@ -84,3 +84,36 @@ internal fun reportRelationship(catalogIds: List<String>, rows: List<List<String
         "score_unavailable_reason" to reason,
     )
 }
+
+/**
+ * Scope and limits of the run, from what mutakt actually knows. Facts the compiler does not persist are `unknown`
+ * rather than guessed; [catalogOperators] are the operators that have at least one mutant, not the full operator set.
+ *
+ * Catalog coverage (which mutants were judged) is kept apart from source coverage (which code could have mutants):
+ * the second is only known as far as the catalog goes.
+ */
+internal fun scopeEntries(
+    catalogOperators: List<String>,
+    excludedRoots: List<File>,
+    base: File?,
+    variant: String?,
+    targetProject: String?,
+    osName: String?,
+    nativeEncoding: String?,
+    logCharset: String,
+): List<Pair<String, String>> = listOf(
+    "operators_in_catalog" to catalogOperators.groupingBy { it }.eachCount().toSortedMap().entries
+        .joinToString(",") { "${it.key}=${it.value}" }.ifEmpty { "none" },
+    "operator_contract" to "$METADATA_UNKNOWN: the compiler does not report its operator set; only operators with a mutant are listed",
+    "excluded_roots" to excludedRoots.joinToString(",") { projectRelativePath(it, base) }.ifEmpty { "none" },
+    "excluded_roots_reason" to "intentional: sources under these roots (generated code) are not mutated",
+    "suppressed_declarations" to "$METADATA_UNKNOWN: @Suppress(\"mutakt\") skips are not recorded by the compiler",
+    "compiler_skipped_code" to "$METADATA_UNKNOWN: skipped code is not persisted as ranges (oversized-method fallback only drops catalog IDs, initializer skips are not recorded)",
+    "source_coverage" to "$METADATA_UNKNOWN: only files with mutants are known; this is catalog coverage, not source coverage",
+    "variant" to (variant ?: "none"),
+    "target_project" to (targetProject ?: "none"),
+    "os_name" to (osName ?: METADATA_UNKNOWN),
+    "native_encoding" to (nativeEncoding ?: METADATA_UNKNOWN),
+    "log_charset" to logCharset,
+    "documented_limits" to "see README 'Known limits' for unsupported platforms and sources",
+)
