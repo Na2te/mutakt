@@ -46,7 +46,10 @@ class AggregateReportTest {
         val skipped = sample.gradle("mutateAggregate", "-Pmutakt=true", "-PskipB", "--configuration-cache").build()
         assertTrue("1 skipped tasks, score unavailable" in skipped.output, skipped.output)
         assertEquals(listOf("KILLED", "SURVIVED"), report.readLines().map { it.split('\t')[4] })
-        assertTrue("previous report excluded" in File(dir, "build/mutakt/aggregate/tasks.tsv").readText())
+        val tasks = File(dir, "build/mutakt/aggregate/tasks.tsv").readLines()
+        assertEquals("task\tcurrent\treport\tcatalog\treason\tmetadata", tasks.first())
+        assertTrue(tasks.drop(1).all { it.split('\t').last().endsWith("run-metadata.tsv") }, tasks.toString())
+        assertTrue("previous report excluded" in tasks.joinToString("\n"))
     }
 
     @Test

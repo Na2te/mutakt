@@ -111,6 +111,14 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:OutputFile
     abstract val notJudged: RegularFileProperty
 
+    /** 실행 메타데이터(`key<TAB>value`)를 적는 파일. 결과 파일 옆에 두고, 결과 파일처럼 실행 전에 지우며 실패한 실행은 남기지 않음. */
+    @get:OutputFile
+    abstract val runMetadata: RegularFileProperty
+
+    /** 메타데이터의 경로를 이 디렉터리 기준 상대 경로로 적어 사용자 홈 경로를 남기지 않음. */
+    @get:Internal
+    abstract val projectDir: Property<File>
+
     /** 러너와 테스트를 돌릴 JVM. 기본값은 `test` 태스크의 JVM이라 툴체인 설정을 따름. */
     @get:Nested
     abstract val javaLauncher: Property<JavaLauncher>
@@ -243,9 +251,20 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 목록 첫 줄은 머리글임(컴파일러 플러그인의 MutantCatalog 형식).
         val catalogFile = catalog.get().asFile
         val mutantCount = if (catalogFile.exists()) catalogFile.readLines().drop(1).count { it.isNotBlank() } else 0
+        // 지우기 전에 확인함. 메타데이터가 결과·목록·사유 파일과 같으면 지우거나 덮어써 그 파일을 잃음.
+        val outputs = listOf(
+            "report" to report.get().asFile,
+            "not-judged" to notJudged.get().asFile,
+            "run metadata" to runMetadata.get().asFile,
+        )
+        val owners = (outputs + ("catalog" to catalogFile)).groupBy { it.second.canonicalFile }
+        owners.values.firstOrNull { it.size > 1 }?.let { clash ->
+            throw GradleException("mutakt: ${clash.joinToString(" and ") { it.first }} must use different files: ${clash.first().second}")
+        }
         // 이전 실행의 결과를 먼저 지움. 이번 실행이 도중에 실패하면 결과 파일이 없어야 옛 판정을 이번 판정으로 읽지 않음.
         val reportFile = report.get().asFile.apply { delete() }
         val notJudgedFile = notJudged.get().asFile.apply { delete() }
+        val metadataFile = runMetadata.get().asFile.apply { delete() }
         val classNames = testClassNames()
         if (mutantCount == 0 || classNames.isEmpty() || !testTaskEnabled.get()) {
             // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
@@ -261,6 +280,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 // 실패나 0%로 남기지 않음. 다른 모듈의 테스트로 검증하는 코드일 수 있고, 멀티모듈 전체의 실행을 막게 됨.
                 notJudgedFile.writeText("no test classes found, so $mutantsAre not judged")
             }
+            writeMetadata(metadataFile, catalogFile, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, "not_judged")
             return
         }
         if (!useGradleTest.get() && testClasspath.none(::hasTestEngine)) {
@@ -372,6 +392,59 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             throw GradleException("mutakt: the runner judged $judged of ${mutants(mutantCount)} and stopped")
         }
         Files.move(workingReport.toPath(), reportFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        writeMetadata(metadataFile, catalogFile, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, "completed")
+    }
+
+    /**
+     * 이번 실행의 메타데이터를 [metadataFile]에 적음. 환경 변수·시스템 프로퍼티·JVM 인자·명령줄·테스트 출력은 적지 않고,
+     * 정확히 알 수 없는 값은 `unknown`으로 둠.
+     */
+    private fun writeMetadata(
+        metadataFile: File,
+        catalogFile: File,
+        reportFile: File,
+        notJudgedFile: File,
+        classNames: List<String>,
+        parallel: Int,
+        requestedParallel: Int,
+        forksPerRun: Int,
+        budget: Int?,
+        status: String,
+    ) {
+        val base = projectDir.orNull
+        fun shown(file: File) = projectRelativePath(file, base)
+        val catalogRows = if (catalogFile.isFile) catalogFile.readLines().drop(1).filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
+        val rows = if (reportFile.isFile) reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
+        val reason = notJudgedFile.takeIf { it.isFile }?.readText()
+        val sourceFiles = if (catalogFile.isFile) catalogRows.mapNotNull { it.getOrNull(2) }.distinct().size.toString() else METADATA_UNKNOWN
+        val javaVersion = try { javaLauncher.get().metadata.languageVersion.asInt().toString() } catch (_: Exception) { METADATA_UNKNOWN }
+        val timeout = if (useGradleTest.get()) METADATA_UNKNOWN else testTimeout.orNull?.let { limit ->
+            try { limit.toMillis().toString() } catch (_: ArithmeticException) { Long.MAX_VALUE.toString() }
+        } ?: "none"
+        val entries = listOf(
+            "schema" to "1",
+            "task" to path,
+            "status" to status,
+            "execution_mode" to if (useGradleTest.get()) "gradle" else "junit",
+            "test_task_enabled" to testTaskEnabled.get().toString(),
+            "test_java_version" to javaVersion,
+            "requested_parallel_runs" to requestedParallel.toString(),
+            "effective_parallel_runs" to parallel.toString(),
+            "test_jvms_per_run" to forksPerRun.toString(),
+            "max_concurrent_test_processes" to (budget?.toString() ?: "none"),
+            "test_timeout_millis" to timeout,
+            "test_filter_args" to testFilterArgs.get().joinToString(" "),
+            "ignored_test_filter_patterns" to ignoredTestFilterPatterns.get().size.toString(),
+            "test_class_count" to classNames.size.toString(),
+            "test_classes" to classNames.take(METADATA_CLASS_NAME_LIMIT).joinToString(",") +
+                if (classNames.size > METADATA_CLASS_NAME_LIMIT) ",..." else "",
+            "source_files_with_mutants" to sourceFiles,
+            "catalog" to if (catalogFile.isFile) shown(catalogFile) else "none",
+            "report" to shown(reportFile),
+            "not_judged_reason" to reason.orEmpty(),
+        ) + reportRelationship(catalogRows.map { it.first() }, rows, reason)
+        metadataFile.parentFile.mkdirs()
+        metadataFile.writeText(renderRunMetadata(entries))
     }
 
     /**

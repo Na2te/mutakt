@@ -184,6 +184,32 @@ that a particular test caused the JVM to stop. An exit before test execution can
 The id is the module path and a number. In the path, `%` and characters outside printable ASCII become `%` and
 four hex digits (`:café` → `:caf%00E9`).
 
+### Run metadata
+
+Each `mutate` run that finishes also writes `build/mutakt/run-metadata.tsv` (`build/mutakt/<variant>/` for Android)
+beside `report.tsv`, which keeps its format. It has a `key` / `value` header and one row per fact:
+
+- `status` (`completed`, or `not_judged` when nothing could be judged), `execution_mode` (`junit` or `gradle`, the
+  mode actually used), `test_task_enabled`, `test_java_version`.
+- Settings that shaped the run: requested and effective parallel runs, test JVMs per run, process budget, test
+  timeout, test filter arguments, and how many `test` filter patterns could not be applied.
+- Scope: `test_class_count` with at most 20 `test_classes`, and `source_files_with_mutants` from the catalog.
+- Report/catalog relationship: project-relative `catalog` and `report` paths, `catalog_mutants`, `report_rows`,
+  `unjudged_mutants`, `verdicts`, `unresolved`, `score` and `score_unavailable_reason`.
+
+`score` is `unavailable` with a reason when nothing was judged (`not judged: …`), the catalog has no mutation
+points, results are unresolved, or catalog mutants have no report row. No mutants is never reported as 100%
+coverage; the score only covers the catalog's mutants. Facts mutakt cannot determine accurately are `unknown`, for
+example the timeout under Gradle execution. A run that fails or is cancelled leaves no metadata, like the report.
+
+Bounded output policy: values are cut at 300 characters and the file stays a few KiB. Environment variables,
+system properties, JVM arguments, command lines and test output are never recorded. Paths inside the project are
+relative; a path outside it (another drive, a custom report location above the project) is written as `external`.
+The metadata file does not follow a custom `report` path: set `runMetadata` on the task to move it. It must differ
+from the report, catalog and not-judged files (the task fails before deleting anything) and from aggregate outputs.
+The score is also withheld when report rows are malformed, duplicated, have an unknown verdict, or name mutant IDs
+the catalog does not list. The file stays in the build directory, is never uploaded, and `clean` removes it.
+
 ### Aggregate reports
 
 Run `./gradlew mutateAggregate -Pmutakt=true` at the root to run registered mutation tasks in the same build,
@@ -191,8 +217,9 @@ including registered Android variant tasks, and merge their reports. Configurati
 The root build directory receives:
 
 - `build/mutakt/aggregate/report.tsv`: the same report columns described above, with one row per unique mutant.
-- `build/mutakt/aggregate/tasks.tsv`: metadata with a header and `task`, `current`, `report`, `catalog`, `reason`
-  columns, identifying participating tasks, selected files and reasons for skipped or unjudged work.
+- `build/mutakt/aggregate/tasks.tsv`: metadata with a header and `task`, `current`, `report`, `catalog`, `reason`,
+  `metadata` columns, identifying participating tasks, selected files, reasons for skipped or unjudged work and
+  each task's [run metadata](#run-metadata) file.
 
 Aggregation deduplicates module-aware mutant IDs. Duplicate IDs must agree on operator, file, line and column;
 conflicting identities abort aggregation. A `KILLED` result from one suite and `SURVIVED` from another merges
@@ -207,8 +234,8 @@ when consumer reports judge all its selected catalog IDs through `targetProject`
 Per-task and custom report paths are honored. Keep module outputs separate; aggregate outputs must not
 overwrite input reports or catalogs. Files stay local in build directories, and normal `clean` removes build
 output. Aggregation does not upload data or capture full test stdout. It covers selected catalogs, without
-claiming all source or supported mutation points are covered, and does not merge included builds. Full settings
-snapshots, skipped-source ranges and expanded log retention remain future work tracked in #181.
+claiming all source or supported mutation points are covered, and does not merge included builds. Skipped-source
+ranges, full settings snapshots and expanded failure-log retention remain future work tracked in #181.
 
 - A run deletes the report before judging and writes it after the last verdict. A run that fails or is
   cancelled leaves none; the verdicts it reached are in `build/tmp/mutate/report.tsv`.

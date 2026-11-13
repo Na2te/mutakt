@@ -594,6 +594,8 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             if (project.mutantsEnabled) task.catalog.set(project.layout.buildDirectory.file("$outputDir/catalog/mutants.tsv"))
             task.report.set(reportFile)
             task.notJudged.set(project.layout.buildDirectory.file("$outputDir/not-judged.txt"))
+            task.runMetadata.set(project.layout.buildDirectory.file("$outputDir/run-metadata.tsv"))
+            task.projectDir.set(project.projectDir)
             task.rootDir.set(project.rootDir)
             // 요약이 찍어도 되는 결과 파일로 적음. Gradle은 `enabled`·`onlyIf`로 건너뛰지 않은 태스크에만 UP-TO-DATE인지
             // 물음(`upToDateWhen`, 참을 돌려줘 판단은 바꾸지 않음). `--rerun-tasks`처럼 묻지 않고 돌릴 때는 `doFirst`에서
@@ -654,6 +656,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             val configuredReport = mutate.flatMap { it.report }
             values<String>("reportPaths").put(path, configuredReport.map { it.asFile.path })
             values<String>("catalogPaths").put(path, mutate.flatMap { it.catalog }.map { it.asFile.path }.orElse(""))
+            values<String>("metadataPaths").put(path, mutate.flatMap { it.runMetadata }.map { it.asFile.path })
             values<String>("reasonPaths").put(path, mutate.flatMap { it.notJudged }.map { it.asFile.path })
             values<Boolean>("current").put(path, currentReports.map { reports -> configuredReport.get().asFile in reports })
             task.usesService(currentReports)
