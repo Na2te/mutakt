@@ -12,6 +12,62 @@ import java.io.File
 
 class GradleTestExecutionTest {
     @ParameterizedTest
+    @ValueSource(strings = ["junit-include", "junit-exclude", "testng-include", "testng-exclude"])
+    fun `auto execution preserves native category and group selection`(selection: String, @TempDir dir: File) {
+        val sample = nativeSelectionProject(dir, selection)
+        sample.gradle("test").build()
+        sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+        assertEquals(listOf("KILLED", "SURVIVED"),
+            File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["junit-include", "junit-exclude", "testng-include", "testng-exclude"])
+    fun `forced direct execution diagnoses native selectors`(selection: String, @TempDir dir: File) {
+        val sample = nativeSelectionProject(dir, selection)
+        File(dir, "build.gradle.kts").appendText("\nmutakt { testExecution.set(\"junit\") }\n")
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+        val setting = if (selection.startsWith("junit")) "JUnit 4 categories" else "TestNG groups"
+        assertTrue("direct JUnit execution cannot apply $setting configured on :test" in output, output)
+        assertTrue("testExecution.set(\"auto\")" in output, output)
+    }
+
+    private fun nativeSelectionProject(dir: File, selection: String): SampleProject {
+        val sample = SampleProject(dir, published = true)
+        val junit = selection.startsWith("junit")
+        val include = selection.endsWith("include")
+        val dependency = if (junit) "junit:junit:4.13.2" else "org.testng:testng:7.11.0"
+        val selector = if (junit) {
+            if (include) "useJUnit { includeCategories(\"Selected\") }" else "useJUnit { excludeCategories(\"Excluded\") }"
+        } else {
+            if (include) "useTestNG { includeGroups(\"selected\") }" else "useTestNG { excludeGroups(\"excluded\") }"
+        }
+        val build = File(dir, "build.gradle.kts")
+        build.writeText(build.readText().replace("testImplementation(\"org.junit.jupiter:junit-jupiter\")",
+            "testImplementation(\"$dependency\")") + "\ntasks.test { $selector }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source("src/test/kotlin/AgeTest.kt", if (junit) """
+            import org.junit.Test
+            import org.junit.Assert.assertTrue
+            import org.junit.experimental.categories.Category
+            interface Selected
+            interface Excluded
+            class AgeTest {
+                @Test @Category(Selected::class) fun adult() = assertTrue(isAdult(30))
+                @Test @Category(Excluded::class) fun filteredOut() { error("excluded category must not run") }
+            }
+        """ else """
+            import org.testng.annotations.Test
+            import org.testng.Assert.assertTrue
+            class AgeTest {
+                @Test(groups = ["selected"]) fun adult() = assertTrue(isAdult(30))
+                @Test(groups = ["excluded"]) fun filteredOut() { error("excluded group must not run") }
+            }
+        """)
+        return sample
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = ["includeTestsMatching(\"AgeTest.adult\")", "excludeTestsMatching(\"AgeTest.filteredOut\")"])
     fun `auto execution preserves method filters with configuration cache`(filter: String, @TempDir dir: File) {
         val sample = SampleProject(dir, published = true)
