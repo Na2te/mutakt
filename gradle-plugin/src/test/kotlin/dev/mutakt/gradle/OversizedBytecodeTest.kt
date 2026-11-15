@@ -44,6 +44,6 @@ class OversizedBytecodeTest {
         val result = sample.gradle("mutate", "-Pmutakt=true").build()
         assertTrue("JVM method BigKt.big" in result.output && "left unmutated" in result.output, result.output)
         assertTrue("JVM method OtherBigKt.otherBig" in result.output, result.output)
-        assertEquals(listOf("KILLED", "SURVIVED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
     }
 }

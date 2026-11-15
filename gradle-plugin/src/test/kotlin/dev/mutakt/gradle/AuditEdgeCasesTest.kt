@@ -44,7 +44,7 @@ class AuditEdgeCasesTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -76,7 +76,7 @@ class AuditEdgeCasesTest {
         val reused = sample.gradle("test", "mutate", "-Pmutakt=true", "--configuration-cache").build()
 
         assertTrue("Configuration cache entry reused" in reused.output, reused.output)
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -102,10 +102,10 @@ class AuditEdgeCasesTest {
         val result = sample.gradle("mutate", "-Pmutakt=true").build()
 
         assertEquals(emptyList<String>(), statuses(dir))
-        assertTrue("no test classes" in result.output && "2 mutants are not judged" in result.output, result.output)
+        assertTrue("no test classes" in result.output && "4 mutants are not judged" in result.output, result.output)
         val same = sample.gradle("mutate", "-Pmutakt=true").build()
         assertEquals(TaskOutcome.UP_TO_DATE, same.task(":mutate")?.outcome)
-        assertTrue("2 mutants are not judged" in same.output, same.output)
+        assertTrue("4 mutants are not judged" in same.output, same.output)
     }
 
     @Test
@@ -162,7 +162,7 @@ class AuditEdgeCasesTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("TIMED_OUT", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("TIMED_OUT", "SURVIVED", "SURVIVED", "TIMED_OUT"), statuses(dir))
         val tmp = File(dir, "test-tmp")
         val leftoverDetails = tmp.walkTopDown().map {
             val attrs = java.nio.file.Files.readAttributes(it.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java)

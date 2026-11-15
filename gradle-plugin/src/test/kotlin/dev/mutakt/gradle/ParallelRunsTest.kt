@@ -84,7 +84,7 @@ class ParallelRunsTest {
         // 테스트가 부르지 않는 코드라 모두 살아남아야 함.
         for (module in modules) {
             val statuses = File(dir, "$module/build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
-            assertEquals(listOf("SURVIVED", "SURVIVED"), statuses, module)
+            assertEquals(List(4) { "SURVIVED" }, statuses, module)
         }
     }
 

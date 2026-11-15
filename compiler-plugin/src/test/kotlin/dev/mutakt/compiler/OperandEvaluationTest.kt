@@ -4,6 +4,8 @@ import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.EmptyCoroutineContext
 
@@ -28,7 +30,8 @@ class OperandEvaluationTest {
     }
 
     @Test
-    fun `operands are evaluated once and in order`() {
+    fun `operands are evaluated once and in order`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
         val loader = compile(
             """
             val log = StringBuilder()
@@ -37,13 +40,20 @@ class OperandEvaluationTest {
             fun compare(): String { log.clear(); val result = left() < right(); return log.toString() + result }
             fun sameVariable(): Boolean { var x = 1; return x == x++ }
             """,
+            catalog,
+        )
+        // `left`·`right`의 Int 반환, `compare`의 비교 둘, `sameVariable`의 `==`와 Boolean 반환 둘 순서임.
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(
+            listOf("ZeroReturn", "ZeroReturn", "NegateComparison", "ConditionalBoundary", "NegateEquality", "TrueReturn", "FalseReturn"),
+            mutants.map { it.operator },
         )
 
         assertEquals("LRtrue", loader.call("compare"))
         assertEquals(true, loader.call("sameVariable"))
-        activeMutant = "#0"
+        activeMutant = mutants[2].id
         assertEquals("LRfalse", loader.call("compare"))
-        activeMutant = "#2"
+        activeMutant = mutants[4].id
         assertEquals(false, loader.call("sameVariable"))
     }
 

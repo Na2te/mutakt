@@ -29,7 +29,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "KILLED"), statuses(dir))
+        assertEquals(List(4) { "KILLED" }, statuses(dir))
     }
 
     @Test
@@ -41,7 +41,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("SURVIVED", "SURVIVED"), statuses(dir))
+        assertEquals(List(4) { "SURVIVED" }, statuses(dir))
     }
 
     @Test
@@ -82,7 +82,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -108,7 +108,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @ParameterizedTest
@@ -135,7 +135,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -163,7 +163,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("test", "mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @ParameterizedTest
@@ -200,7 +200,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("test", "mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @ParameterizedTest
@@ -226,7 +226,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -267,7 +267,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -315,7 +315,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -365,7 +365,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "KILLED"), statuses(dir))
+        assertEquals(listOf("KILLED", "KILLED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -398,7 +398,7 @@ class TestTaskSettingsTest {
 
         // 구성을 저장하는 빌드는 테스트를 컴파일하기 전에 구성을 마침.
         sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
 
         // 저장한 구성을 다시 쓰는 빌드에서는 새 테스트 클래스가 경계 변이체를 잡음.
         sample.source(
@@ -415,7 +415,7 @@ class TestTaskSettingsTest {
         val output = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build().output
 
         assertTrue("Reusing configuration cache" in output, output)
-        assertEquals(listOf("KILLED", "KILLED"), statuses(dir))
+        assertEquals(listOf("KILLED", "KILLED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -456,7 +456,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("test", "mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "KILLED"), statuses(dir))
+        assertEquals(listOf("KILLED", "KILLED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -479,7 +479,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -504,7 +504,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -561,7 +561,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "KILLED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -588,7 +588,7 @@ class TestTaskSettingsTest {
 
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
         assertTrue("10 times the test timeout" in output, output)
     }
 
@@ -632,7 +632,7 @@ class TestTaskSettingsTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -670,7 +670,7 @@ class TestTaskSettingsTest {
 
         val result = sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
         assertEquals(TaskOutcome.SUCCESS, result.task(":prepareTest")?.outcome)
         assertNull(result.task(":test"), result.output)
         assertNull(result.task(":reportTest"), result.output)
@@ -726,7 +726,7 @@ class TestTaskSettingsTest {
 
         // 다시 켜면 이전 결과를 재사용하지 않고 판정함.
         sample.gradle("mutate", "-Pmutakt=true", "-PtestEnabled=true").build()
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -769,7 +769,7 @@ class TestTaskSettingsTest {
         )
 
         sample.gradle("mutate", "-Pmutakt=true").build()
-        assertEquals(listOf("SURVIVED", "SURVIVED"), statuses(dir))
+        assertEquals(List(4) { "SURVIVED" }, statuses(dir))
     }
 
     @Test
@@ -803,7 +803,7 @@ class TestTaskSettingsTest {
         val result = sample.gradle("test", "mutate", "-Pmutakt=true").build()
 
         assertEquals(TaskOutcome.SUCCESS, result.task(":test")?.outcome, result.output)
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "KILLED", "KILLED"), statuses(dir))
     }
 
     private fun statuses(projectDir: File) = File(projectDir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }

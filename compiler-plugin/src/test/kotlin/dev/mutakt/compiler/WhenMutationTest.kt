@@ -41,7 +41,12 @@ class WhenMutationTest {
             catalog,
         )
 
-        val mutantsPerLine = MutantCatalog.read(catalog).groupingBy { it.line }.eachCount()
+        val mutants = MutantCatalog.read(catalog)
+        // `when`의 결과를 Int로 돌려주는 함수는 반환값 변이체 하나를 받음. `when` 식은 그대로 임시 변수에 들어가 백엔드가
+        // switch로 바꾸는 판단은 같음.
+        assertEquals(listOf(5, 7, 8, 14, 17, 18, 21), mutants.filter { it.operator == "ZeroReturn" }.map { it.line })
+        assertEquals(listOf("ZeroReturn"), mutants.map { it.operator }.filter { it.endsWith("Return") }.distinct())
+        val mutantsPerLine = mutants.filterNot { it.operator == "ZeroReturn" }.groupingBy { it.line }.eachCount()
         // 3~8행은 백엔드가 switch나 `ordinal()` 비교로 바꿔 변이체가 없음. 9·11~14행은 평소 빌드도 if 사슬이라 모두 변이함.
         // 10행의 Double 대상은 널 동작을 지키려고 빼둠. 17행은 항목 비교만 빠져 guard와 `f`와의 비교가 남음. 18행은
         // 호출과 비교하는 분기가 있어 백엔드가 바꾸지 않음. 20·21행은 값이 하나뿐이거나 String 해시가 둘뿐(`"Aa"`·`"BB"`는
@@ -77,9 +82,15 @@ class WhenMutationTest {
         for (x in listOf(10, 11, 20)) {
             assertEquals(regular.call("choose", x, 5), instrumented.call("choose", x, 5))
         }
-        val mutants = MutantCatalog.read(catalog)
+        val all = MutantCatalog.read(catalog)
+        // 산술 넷 뒤에 `choose`가 돌려주는 Int의 반환값 변이체. `nullSubject`는 Any를 돌려줌.
+        assertEquals(List(4) { "ReplaceArithmetic" } + "ZeroReturn", all.map { it.operator })
+        val (mutants, returns) = all.partition { it.operator == "ReplaceArithmetic" }
         assertEquals(listOf(3, 4, 5, 6), mutants.map { it.line }.sorted())
-        assertEquals(List(4) { "ReplaceArithmetic" }, mutants.map { it.operator })
+        assertEquals(listOf(3), returns.map { it.line })
+        activeMutant = returns.single().id
+        assertEquals(0, instrumented.call("choose", 10, 5))
+        assertEquals("NPE", instrumented.call("nullSubject"))
         for (mutant in mutants) {
             activeMutant = mutant.id
             val x = when (mutant.line) { 5 -> 11; 6 -> 20; else -> 10 }

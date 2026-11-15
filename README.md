@@ -79,18 +79,21 @@ tasks.test { useJUnitPlatform() }
 
 ```
 > Task :mutate
-mutakt: judging 2 mutants; the tests run once without mutants, then once per mutant
-mutakt: judged 1 of 2 mutants
-mutakt: judged 2 of 2 mutants
+mutakt: judging 4 mutants; the tests run once without mutants, then once per mutant
+mutakt: judged 1 of 4 mutants
+...
+mutakt: judged 4 of 4 mutants
 
 > Task :mutateSummary
-mutakt: 2 mutants, 1 survived, score 50%
+mutakt: 4 mutants, 2 survived, score 50%
   survived  src/main/kotlin/Age.kt:1:25  ConditionalBoundary
+  survived  src/main/kotlin/Age.kt:1:25  TrueReturn
 mutakt: report at file:/home/me/app/build/mutakt/report.tsv
 ```
 
-`Age.kt` holds `fun isAdult(age: Int) = age >= 18`, and the only test checks `isAdult(30)`. The survivor turned
-`>=` into `>`, and no test checks `isAdult(18)`. Before retries, a serial run takes about
+`Age.kt` holds `fun isAdult(age: Int) = age >= 18`, and the only test checks `isAdult(30)`. One survivor turned
+`>=` into `>`, and no test checks `isAdult(18)`; the other always returns `true`, and no test expects `false`.
+Before retries, a serial run takes about
 (mutants + 1 + 3 × initially failing mutants) × (time of the test suite + JVM startup time).
 Each initially failing mutant is repeated between two control runs without mutations.
 
@@ -486,6 +489,9 @@ testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
 | `RemoveUnitCall` | Remove ordinary calls returning exactly `Unit` (including Java `void`), while evaluating the receiver and supplied arguments once in order. Excludes nullable/value returns, inline, suspend, generic, accessor, function-value, omitted-default, inherited fake override, nonordinary-origin and `kotlin.*` runtime/helper calls. |
 | `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types |
 | `ReplaceLogical` | `a && b` ↔ `a \|\| b`, keeping short-circuit evaluation. Excludes the `,` and guard joins of `when (x)` branches and expressions inside calls rewritten by power-assert. |
+| `TrueReturn`, `FalseReturn` | Return `true` / `false` from a function declared to return `Boolean` |
+| `ZeroReturn` | Return `0` from a function declared to return non-null `Byte`, `Short`, `Int`, `Long`, `Float` or `Double` |
+| `NullReturn` | Return `null` from a function whose declared return type is marked nullable (`String?`, `Int?`, `T?`) |
 
 Arithmetic mutations preserve left-to-right, once-only operand evaluation. User-defined operators, unsigned numbers,
 `Char` arithmetic, string concatenation and unary operators are not mutated. Integer `*` → `/` can introduce division
@@ -497,13 +503,26 @@ happen exactly as the chosen operator dictates. A mutant can make `b` run where 
 (`x is String && x.length > 0` → `||`); the cast then fails with an exception and the mutant is killed. In
 `when (val y = x)`, a branch such as `else if y == 1 && ready ->` tests the subject on its left, looks like a
 compiler-generated guard and is not mutated.
-Return-value mutations are not implemented yet.
+
+Return-value mutations still evaluate the returned expression once, with its side effects and exceptions, and replace
+only the value that leaves the function; in a suspend function the replacement happens after a suspended call resumes.
+A Java value that is `null` where the declared type is a non-null `Boolean` or number still throws before the
+replacement. They apply to the returns of functions declared with `fun` (top-level, member, local and anonymous
+functions, inline and suspend functions, custom getters), including expression bodies and a `return` inside an inline
+lambda that leaves the enclosing function. The result of a lambda, `return@label`, constructors, default accessors,
+compiler-generated members and returns of type `Unit` or `Nothing` are not mutated. Types not listed above (other
+references, `Char`, unsigned numbers, value classes, a type parameter `T` without `?`) keep their return values. A
+return of the same constant (`= true` for `TrueReturn`, `0` for `ZeroReturn`, `null` for `NullReturn`) gets no
+mutant, since no test could detect it; `-0.0` is still mutated to `0.0`. A mutant can still be equivalent when the
+value happens to equal the constant on every tested path, for example a `hashCode()` that is never compared or a
+nullable result that is always `null` in practice. In the catalog, a return mutant points at the `return` keyword, or
+at the start of the expression for an expression body.
 
 Where they apply:
 
 | Mutated | Not mutated |
 |---|---|
-| Functions, lambdas, getters, constructors, default arguments | `const val` |
+| Functions, lambdas, getters, constructors, default arguments; the return values of `fun` functions and custom getters | `const val`; the results of lambdas |
 | Property initializers, `init` blocks, arguments of enum entries with a non-empty body: `A(x > 0) { ... }` | Arguments of other enum entries: `A(x > 0)`, `A(x > 0) {}` |
 | `when` without a subject (`when { x == 1 -> ... }`), guard conditions, other `when (x)` branch checks (`limit ->`, a `Long` subject) | Code the compiler generates (data class members, the null checks of `?.` and `?:`, the `,` and guard joins of `when (x)` branches), `when (x)` branch checks it turns into a switch (only constants: two or more `Int`, `Char` or `UInt` values, three or more `String`s), `when (x)` branch checks on a `Double` or `Float` subject, and most enum `when (x)` checks against entries or properties |
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |

@@ -74,7 +74,7 @@ class PublishedPluginTest {
             .build()
 
         val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses)
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses)
     }
 
     @Test
@@ -142,6 +142,6 @@ class PublishedPluginTest {
         assertEquals(TaskOutcome.SUCCESS, result.task(":a:mutate")?.outcome, result.output)
         assertEquals(TaskOutcome.SUCCESS, result.task(":b:mutate")?.outcome, result.output)
         // 두 모듈의 요약이 각자 점수를 찍음.
-        assertEquals(2, result.output.lines().count { "score 100%" in it }, result.output)
+        assertEquals(2, result.output.lines().count { "score 66%" in it }, result.output)
     }
 }

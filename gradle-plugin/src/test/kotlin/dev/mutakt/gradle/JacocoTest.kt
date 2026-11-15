@@ -52,7 +52,7 @@ class JacocoTest {
         sample.gradle("clean", "mutate", "-Pmutakt=true", "--configuration-cache").build()
         sample.gradle("clean", "mutate", "-Pmutakt=true", "--configuration-cache").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
         // 변이체를 돌린 커버리지가 `test`의 커버리지 파일에 쌓이지 않음.
         assertFalse(File(dir, "build/jacoco/test.exec").exists())
     }

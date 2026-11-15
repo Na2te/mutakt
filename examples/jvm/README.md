@@ -12,7 +12,7 @@ After publication, copy this directory into a separate project, add a Gradle wra
 ```
 
 The report at `build/mutakt/report.tsv` contains `KILLED` and `SURVIVED` and the score is 50%. The ordinary JAR
-contains the original implementation. Adding an assertion for `isAdult(18)` also kills the boundary mutant.
+contains the original implementation. Adding an assertion for `isAdult(18)` also kills the boundary mutant, and one that expects `false`, such as for `isAdult(17)`, kills the `TrueReturn` mutant.
 
 `-PmutaktVersion=VERSION` selects a different release. `mutaktRepository` is an optional maintainer override for
 local candidate verification; ordinary installation uses public repositories only.

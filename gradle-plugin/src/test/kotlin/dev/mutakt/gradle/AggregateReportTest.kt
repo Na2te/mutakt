@@ -28,14 +28,14 @@ class AggregateReportTest {
             sample.source("$module/src/test/kotlin/${module.uppercase()}Test.kt", """
                 import org.junit.jupiter.api.Test
                 import org.junit.jupiter.api.Assertions.assertTrue
-                class ${module.uppercase()}Test { @Test fun checkAge() = assertTrue(adult($age)) }
+                class ${module.uppercase()}Test { @Test fun checkAge() { assertTrue(adult($age)); assertTrue(!adult(10)) } }
             """)
         }
         val report = File(dir, "build/mutakt/aggregate/report.tsv")
         val first = sample.gradle("mutateAggregate", "-Pmutakt=true", "--configuration-cache").build()
-        assertTrue("aggregate 2 unique mutants, 0 unjudged, 0 unresolved, 0 skipped tasks, score 100%" in first.output, first.output)
+        assertTrue("aggregate 4 unique mutants, 0 unjudged, 0 unresolved, 0 skipped tasks, score 100%" in first.output, first.output)
         val rows = report.readLines()
-        assertEquals(2, rows.size)
+        assertEquals(4, rows.size)
         assertTrue(File(dir, "a/build/custom/report.tsv").isFile)
         assertFalse(File(dir, "a/build/mutakt/report.tsv").exists())
         assertTrue(rows.all { it.split('\t')[4] == "KILLED" }, rows.toString())
@@ -45,7 +45,7 @@ class AggregateReportTest {
         assertTrue("0 skipped tasks, score 100%" in reused.output, reused.output)
         val skipped = sample.gradle("mutateAggregate", "-Pmutakt=true", "-PskipB", "--configuration-cache").build()
         assertTrue("1 skipped tasks, score unavailable" in skipped.output, skipped.output)
-        assertEquals(listOf("KILLED", "SURVIVED"), report.readLines().map { it.split('\t')[4] })
+        assertEquals(listOf("KILLED", "SURVIVED", "KILLED", "KILLED"), report.readLines().map { it.split('\t')[4] })
         val tasks = File(dir, "build/mutakt/aggregate/tasks.tsv").readLines()
         assertEquals("task\tcurrent\treport\tcatalog\treason\tmetadata", tasks.first())
         assertTrue(tasks.drop(1).all { it.split('\t').last().endsWith("run-metadata.tsv") }, tasks.toString())
@@ -57,7 +57,7 @@ class AggregateReportTest {
         val sample = SampleProject(dir, published = true)
         sample.source("src/main/kotlin/Age.kt", "fun adult(age: Int) = age >= 18")
         val result = sample.gradle("mutateAggregate", "-Pmutakt=true").build()
-        assertTrue("aggregate 0 unique mutants, 2 unjudged, 0 unresolved, 0 skipped tasks, score unavailable" in result.output, result.output)
+        assertTrue("aggregate 0 unique mutants, 4 unjudged, 0 unresolved, 0 skipped tasks, score unavailable" in result.output, result.output)
         assertEquals("", File(dir, "build/mutakt/aggregate/report.tsv").readText())
     }
 }

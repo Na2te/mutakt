@@ -18,10 +18,10 @@ class CompilerWiringTest {
         assertFalse(catalog.exists())
 
         sample.gradle("compileMutaktKotlin", "-Pmutakt=true").build()
-        assertEquals(3, catalog.readLines().size, catalog.readText())
+        assertEquals(5, catalog.readLines().size, catalog.readText())
 
         sample.gradle("compileKotlin").build()
-        assertEquals(3, catalog.readLines().size)
+        assertEquals(5, catalog.readLines().size)
     }
 
     @Test
@@ -36,7 +36,7 @@ class CompilerWiringTest {
 
         assertEquals(TaskOutcome.FROM_CACHE, result.task(":compileMutaktKotlin")?.outcome, result.output)
         // 캐시에서 꺼낸 클래스의 변이체 목록도 함께 복원됨.
-        assertEquals(3, catalog.readLines().size, catalog.readText())
+        assertEquals(5, catalog.readLines().size, catalog.readText())
     }
 
     @Test
@@ -51,8 +51,8 @@ class CompilerWiringTest {
         sample.gradle("compileMutaktKotlin", "-Pmutakt=true").build()
 
         val rows = catalog.readLines().drop(1).map { it.split('\t') }
-        assertEquals(listOf("A.kt", "A.kt", "B.kt", "B.kt"), rows.map { File(it[2]).name }.sorted())
-        assertEquals(4, rows.map { it[0] }.toSet().size, catalog.readText())
+        assertEquals(List(4) { "A.kt" } + List(4) { "B.kt" }, rows.map { File(it[2]).name }.sorted())
+        assertEquals(8, rows.map { it[0] }.toSet().size, catalog.readText())
     }
 
     @Test
@@ -75,6 +75,6 @@ class CompilerWiringTest {
 
         val catalog = File(dir, "out/mutakt/catalog/mutants.tsv")
         val files = catalog.readLines().drop(1).map { File(it.split('\t')[2]).name }
-        assertEquals(listOf("Keep.kt", "Keep.kt"), files, catalog.readText())
+        assertEquals(List(4) { "Keep.kt" }, files, catalog.readText())
     }
 }

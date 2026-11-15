@@ -30,8 +30,13 @@ class MethodSizeLimitTest {
         assertEquals(994, loader.call("count", 5))
         // switch가 되는 `when (x)`의 분기 비교는 변이하지 않으니 세지도 않아야 함. 세면 `pick`이 거짓 경고와 함께 변이체 둘을 잃음.
         // 상한을 넣기 전에도 통과하는 검사로, 세는 기준이 변이 기준과 어긋나지 않게 지킴.
-        assertEquals(listOf("#0", "#1", "#2", "#3"), MutantCatalog.read(catalog).map { it.id })
-        assertTrue("Source.kt:2:1: warning: mutakt: function count not mutated: 1000 mutation points" in output, "$output")
+        // `isAdult`의 비교 둘과 Boolean 반환 둘, `pick`의 `x < 0` 둘과 Int 반환 하나. `count`의 `return c`도 지점으로 셈.
+        assertEquals(
+            listOf("NegateComparison", "ConditionalBoundary", "TrueReturn", "FalseReturn",
+                "NegateComparison", "ConditionalBoundary", "ZeroReturn"),
+            MutantCatalog.read(catalog).map { it.operator },
+        )
+        assertTrue("Source.kt:2:1: warning: mutakt: function count not mutated: 1001 mutation points" in output, "$output")
         assertFalse("function pick" in output, "$output")
     }
 
@@ -48,7 +53,7 @@ class MethodSizeLimitTest {
         )
 
         // 프로퍼티 하나에는 비교가 하나뿐이라 하나씩 세면 모두 변이되어 컴파일이 실패함.
-        assertEquals(listOf("#0", "#1"), MutantCatalog.read(catalog).map { it.id })
+        assertEquals(listOf("NegateComparison", "ConditionalBoundary", "TrueReturn", "FalseReturn"), MutantCatalog.read(catalog).map { it.operator })
         assertTrue("Source.kt:2:1: warning: mutakt: initializers of Source.kt not mutated: 1000 mutation points" in output, "$output")
         assertTrue("Source.kt:1004:1: warning: mutakt: initializers of Flags not mutated: 1001 mutation points" in output, "$output")
     }
@@ -66,7 +71,7 @@ class MethodSizeLimitTest {
 
         // `forEach`와 `IntArray(1) { }`의 람다는 `countAll`의 메서드 안에 펼쳐짐. 람다마다 따로 세면 모두 변이되어 컴파일이
         // 실패함.
-        assertEquals(listOf("#0", "#1"), MutantCatalog.read(catalog).map { it.id })
+        assertEquals(listOf("NegateComparison", "ConditionalBoundary", "TrueReturn", "FalseReturn"), MutantCatalog.read(catalog).map { it.operator })
     }
 
     @Test
@@ -83,8 +88,11 @@ class MethodSizeLimitTest {
         )
 
         // `listOf`는 인라인 함수가 아니라서 람다마다 따로 메서드가 됨. 지역 클래스의 메서드도 따로임. `rules`에 모두 더해
-        // 세면 상한을 넘어 601개 비교의 변이체를 모두 잃음.
-        assertEquals(1202, MutantCatalog.read(catalog).size)
+        // 세면 상한을 넘어 601개 비교의 변이체를 모두 잃음. 지역 클래스의 `return c`가 반환값 변이체 하나를 더함. 람다의
+        // 결과와 List를 돌려주는 `rules`는 반환값 변이 대상이 아님.
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(1203, mutants.size)
+        assertEquals(listOf("ZeroReturn"), mutants.map { it.operator }.filter { it.endsWith("Return") })
         assertFalse("not mutated" in output, "$output")
     }
 
@@ -103,8 +111,10 @@ class MethodSizeLimitTest {
 
         // 람다는 따로 메서드가 되어 람다만 상한을 넘음. `build`에 더해 세면 `build`도 변이체를 잃음. 람다를 따로 검사하지
         // 않으면 모두 변이되어 컴파일이 실패함. 익명 객체의 초기값은 그 객체의 생성자에 들어감. `build`에 더하면 600개로
-        // 상한을 넘음.
-        assertEquals(1202, MutantCatalog.read(catalog).size)
+        // 상한을 넘음. 비교 600개의 변이체 1200개, 마지막 `+` 둘, `build`의 Int 반환 하나. 람다의 결과 `d`는 대상이 아님.
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(1203, mutants.size)
+        assertEquals(listOf("ReplaceArithmetic", "ReplaceArithmetic", "ZeroReturn"), mutants.takeLast(3).map { it.operator })
         assertTrue("Source.kt:605:27: warning: mutakt: lambda not mutated: 1000 mutation points" in output, "$output")
         assertFalse("function build" in output, "$output")
     }
@@ -127,7 +137,7 @@ class MethodSizeLimitTest {
 
         // 에뮬레이터 핵심부 같은 분기 함수. 비교는 450개로 500개 아래지만 원래 코드가 커서, 모두 변이하면 메서드가 64KB를 넘어
         // 컴파일이 실패함.
-        assertEquals(listOf("#0", "#1"), MutantCatalog.read(catalog).map { it.id })
+        assertEquals(listOf("NegateComparison", "ConditionalBoundary", "TrueReturn", "FalseReturn"), MutantCatalog.read(catalog).map { it.operator })
         assertTrue("Source.kt:2:1: warning: mutakt: function step not mutated: 450 mutation points" in output, "$output")
     }
 

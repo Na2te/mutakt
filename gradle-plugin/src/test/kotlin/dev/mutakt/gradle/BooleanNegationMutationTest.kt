@@ -17,7 +17,7 @@ class BooleanNegationMutationTest {
         """)
         sample.gradle("mutate", "-Pmutakt=true").build()
         val rows = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t') }
-        assertEquals(List(2) { "RemoveBooleanNegation" }, rows.map { it[1] })
-        assertEquals(listOf("KILLED", "SURVIVED"), rows.map { it[4] })
+        assertEquals(List(2) { listOf("RemoveBooleanNegation", "TrueReturn", "FalseReturn") }.flatten(), rows.map { it[1] })
+        assertEquals(listOf("KILLED", "SURVIVED", "KILLED", "SURVIVED", "SURVIVED", "SURVIVED"), rows.map { it[4] })
     }
 }

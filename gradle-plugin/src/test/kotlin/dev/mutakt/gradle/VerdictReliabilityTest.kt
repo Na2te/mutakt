@@ -38,12 +38,12 @@ class VerdictReliabilityTest {
         """)
         val result = sample.gradle("mutate", "-Pmutakt=true").build()
         val rows = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t') }
-        assertEquals(listOf(status, status), rows.map { it[4] })
-        assertTrue("2 unresolved, score unavailable" in result.output, result.output)
+        assertEquals(List(4) { status }, rows.map { it[4] })
+        assertTrue("4 unresolved, score unavailable" in result.output, result.output)
         assertFalse(Regex("score \\d+%").containsMatchIn(result.output), result.output)
         if (scenario == "crash") {
             val logs = File(dir, "build/tmp/mutate/crashes").listFiles().orEmpty()
-            assertEquals(2, logs.size)
+            assertEquals(4, logs.size)
             assertTrue(logs.all { it.length() <= 65_536L })
             if (execution == "junit") assertTrue(logs.all { "mutakt crash fixture marker" in it.readText() })
         }

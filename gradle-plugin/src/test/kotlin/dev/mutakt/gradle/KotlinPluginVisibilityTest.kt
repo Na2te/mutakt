@@ -44,8 +44,8 @@ class KotlinPluginVisibilityTest {
         // 증분 컴파일이 켜져 있으면 B.kt만 다시 컴파일해 목록에서 A.kt의 변이체가 빠짐.
         val catalog = File(dir, "app/build/mutakt/catalog/mutants.tsv")
         val rows = catalog.readLines().drop(1).map { it.split('\t') }
-        assertEquals(listOf("A.kt", "A.kt", "B.kt", "B.kt"), rows.map { File(it[2]).name }.sorted(), catalog.readText())
-        assertEquals(4, rows.map { it[0] }.toSet().size, catalog.readText())
+        assertEquals(List(4) { "A.kt" } + List(4) { "B.kt" }, rows.map { File(it[2]).name }.sorted(), catalog.readText())
+        assertEquals(8, rows.map { it[0] }.toSet().size, catalog.readText())
     }
 
     @Test

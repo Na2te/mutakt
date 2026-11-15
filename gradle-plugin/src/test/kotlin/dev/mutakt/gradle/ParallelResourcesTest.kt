@@ -55,12 +55,12 @@ class ParallelResourcesTest {
         val first = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
         assertTrue("limiting mutation runs to 1" in first.output, first.output)
         val report = File(dir, "build/mutakt/report.tsv")
-        assertEquals(listOf("SURVIVED", "SURVIVED"), report.readLines().map { it.split('\t')[4] })
-        assertEquals(3, dir.listFiles()!!.count { it.name.startsWith("run-") })
+        assertEquals(List(4) { "SURVIVED" }, report.readLines().map { it.split('\t')[4] })
+        assertEquals(5, dir.listFiles()!!.count { it.name.startsWith("run-") })
         report.delete()
         val repeated = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
         assertTrue("Configuration cache entry reused" in repeated.output, repeated.output)
-        assertEquals(6, dir.listFiles()!!.count { it.name.startsWith("run-") })
+        assertEquals(10, dir.listFiles()!!.count { it.name.startsWith("run-") })
     }
 
     @ParameterizedTest
