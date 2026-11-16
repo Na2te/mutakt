@@ -17,7 +17,8 @@ import kotlin.system.exitProcess
  * 인자는 `--catalog <목록 파일> --report <결과 파일>
  * --classpath-file <파일> --jvm-args-file <파일> --java <java 실행 파일> --work-dir <작업 디렉터리>
  * --root-dir <빌드 루트 디렉터리> [--max-parallel-forks <수>] [--test-timeout-millis <밀리초>
- * --test-max-parallel-forks <수> --test-filter-timeout-multiplier <배수>] [--not-judged <미판정 이유 파일>]`와
+ * --test-max-parallel-forks <수> --test-filter-timeout-multiplier <배수>] [--not-judged <미판정 이유 파일>]
+ * [--lock-file <잠금 파일>]`와
  * [TEST_SELECTION_OPTIONS]임. 클래스패스 파일에는 테스트 JVM의 클래스패스를 한 줄에
  * 하나씩, JVM 인자 파일에는 테스트 JVM의 인자를 NUL로 구분해 적음. 동시 실행 수는 주지 않으면 1임. `test` 태스크의 시간
  * 제한을 주지 않으면 기준 실행에 제한이 없음.
@@ -39,6 +40,25 @@ fun main(args: Array<String>) {
     System.setErr(PrintStream(FileOutputStream(FileDescriptor.err), true, Charset.defaultCharset()))
     val options = args.toList().chunked(2).associate { (name, value) -> name to value }
     val workDir = File(options.getValue("--work-dir"))
+    // 다른 러너가 같은 작업 디렉터리를 쓰고 있으면 그 실행 디렉터리와 인자 파일을 지우기 전에 멈춤([WorkDirLock]).
+    // 작업 디렉터리에 무엇이든 쓰기 전에 잡고, 프로세스가 끝날 때까지 쥠. 작업 디렉터리의 잠금은 늘 잡아 직접 띄운 러너와
+    // `mutate`가 띄운 러너도 서로 막음.
+    // - `mutate`가 띄운 러너는 `mutate`가 준 러너 잠금(`--lock-file`)을 더 잡음. 태스크 잠금은 부모 태스크가 쥐고 있음.
+    // - 직접 띄운 러너는 `mutate`가 쓰는 태스크 잠금([MutateLockPaths])을 잡아, `mutate`가 결과 파일을 지우고 인자 파일을
+    //   쓰는 동안에는 시작하지 않고, 이 러너가 도는 동안에는 `mutate`가 시작하지 않음.
+    val managedLock = options["--lock-file"]?.let(::File)
+    // 태스크 잠금(또는 받은 러너 잠금)을 먼저 잡아, 태스크와 직접 띄운 러너가 맞붙어도 한쪽은 늘 시작함.
+    val lockFiles = listOf(managedLock ?: MutateLockPaths(File(options.getValue("--root-dir")), workDir).task) +
+        File(workDir, WorkDirLock.FILE_NAME)
+    workDirLocks = lockFiles.distinctBy { it.canonicalFile }.map { lockFile ->
+        WorkDirLock.acquire(lockFile) ?: run {
+            System.err.println(
+                "mutakt: another mutation run is using $workDir (lock $lockFile); wait for it to finish. " +
+                    "Its working files were not changed.",
+            )
+            exitProcess(EXIT_WORK_DIR_BUSY)
+        }
+    }
     // Windows의 System.load도 native encoding을 거침. 테스트의 TMP/TEMP를 상속한 러너가 그 경로에
     // JNA DLL을 풀면 Job Object를 만들기 전에 실패함. 테스트 환경은 그대로 두고 러너의 추출 위치만 바꿈.
     if (System.getProperty("os.name").startsWith("Windows") && System.getProperty("jna.tmpdir") == null &&
@@ -100,6 +120,13 @@ fun main(args: Array<String>) {
         exitProcess(1)
     }
 }
+
+/** 다른 러너가 작업 디렉터리를 쓰고 있어 시작하지 않았을 때의 종료 코드. */
+internal const val EXIT_WORK_DIR_BUSY = 3
+
+/** 러너가 끝날 때까지 쥐는 작업 디렉터리 잠금들. GC로 닫히지 않게 붙잡아 둠. */
+@Volatile
+private var workDirLocks: List<WorkDirLock> = emptyList()
 
 /** 기준 실행이 실패했을 때 Gradle 출력에 보여 줄 로그 줄 수. */
 private const val FAILURE_LINES_SHOWN = 40
