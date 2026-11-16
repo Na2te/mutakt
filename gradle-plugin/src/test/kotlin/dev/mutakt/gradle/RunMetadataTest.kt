@@ -136,16 +136,16 @@ class RunMetadataTest {
         assertEquals("AgeTest", values["test_classes"])
         assertEquals("build/mutakt/report.tsv", values["report"])
         assertEquals("build/mutakt/catalog/mutants.tsv", values["catalog"])
-        assertEquals("2", values["catalog_mutants"])
-        assertEquals("2", values["report_rows"])
+        assertEquals("4", values["catalog_mutants"])
+        assertEquals("4", values["report_rows"])
         assertEquals("0", values["unjudged_mutants"])
-        // adult(30) kills the mutant that flips the result and misses the one that moves the boundary.
+        // adult(30) kills the mutants that flip the result or return false, and misses the boundary move and `true`.
         val reported = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }.sorted()
-        assertEquals(listOf("KILLED", "SURVIVED"), reported)
-        assertEquals("KILLED=1,SURVIVED=1", values["verdicts"])
+        assertEquals(listOf("KILLED", "KILLED", "SURVIVED", "SURVIVED"), reported)
+        assertEquals("KILLED=2,SURVIVED=2", values["verdicts"])
         assertEquals("50%", values["score"])
         assertEquals("build", values["excluded_roots"])
-        assertTrue(values.getValue("operators_in_catalog").let { ops -> ops.split(",").sumOf { it.substringAfter("=").toInt() } == 2 }, values.toString())
+        assertTrue(values.getValue("operators_in_catalog").let { ops -> ops.split(",").sumOf { it.substringAfter("=").toInt() } == 4 }, values.toString())
         assertTrue(values.getValue("source_coverage").startsWith("unknown"), values.toString())
         assertTrue(values.getValue("suppressed_declarations").startsWith("unknown"))
         assertTrue(values.getValue("compiler_skipped_code").startsWith("unknown"))
@@ -198,7 +198,7 @@ class RunMetadataTest {
     @Test
     fun `a module with no mutation points records why nothing was judged`(@TempDir dir: File) {
         val sample = SampleProject(dir)
-        sample.source("src/main/kotlin/Plain.kt", "fun plain() = 1")
+        sample.source("src/main/kotlin/Plain.kt", "fun plain() = \"plain\"")
         sample.gradle("mutate", "-Pmutakt=true").build()
         val values = values(File(dir, "build/mutakt/run-metadata.tsv"))
         assertEquals("not_judged", values["status"])

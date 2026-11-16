@@ -17,7 +17,7 @@ class GradleTestExecutionTest {
         val sample = nativeSelectionProject(dir, selection)
         sample.gradle("test").build()
         sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
-        assertEquals(listOf("KILLED", "SURVIVED"),
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"),
             File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
     }
 
