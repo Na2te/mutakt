@@ -22,36 +22,51 @@ class BooleanNegationMutationTest {
             fun nested(value: Boolean) = !!value
             fun explicitCall(value: Boolean) = value.not()
         """, catalog)
-        // #1은 `&&`를 바꾸는 ReplaceLogical임.
-        assertEquals(listOf("RemoveBooleanNegation", "ReplaceLogical") + List(3) { "RemoveBooleanNegation" },
-            MutantCatalog.read(catalog).map { it.operator })
+        val mutants = MutantCatalog.read(catalog)
+        // `left`·`right`의 반환, `observe`의 `!`와 `&&`, `nested`의 `!` 둘과 반환, `explicitCall`의 `.not()`과 반환 순서임.
+        // `right`는 `true`를 돌려줘 FalseReturn만 받음. `observe`는 String을 돌려줘 반환값 변이체가 없음.
+        assertEquals(
+            listOf("TrueReturn", "FalseReturn", "FalseReturn", "RemoveBooleanNegation", "ReplaceLogical",
+                "RemoveBooleanNegation", "RemoveBooleanNegation", "TrueReturn", "FalseReturn",
+                "RemoveBooleanNegation", "TrueReturn", "FalseReturn"),
+            mutants.map { it.operator },
+        )
+        val (observe, nestedOuter, nestedInner, explicitCall) = mutants.filter { it.operator == "RemoveBooleanNegation" }.map { it.id }
         assertEquals("Lfalse", loader.call("observe", true))
         assertEquals("LRtrue", loader.call("observe", false))
-        activeMutant = "#0"
+        activeMutant = observe
         assertEquals("LRtrue", loader.call("observe", true))
         assertEquals("Lfalse", loader.call("observe", false))
-        for (id in listOf("#2", "#3")) {
+        for (id in listOf(nestedOuter, nestedInner)) {
             activeMutant = id
             assertEquals(false, loader.call("nested", true))
         }
-        activeMutant = "#4"
+        activeMutant = explicitCall
         assertEquals(true, loader.call("explicitCall", true))
     }
 
     @Test
     fun `nullable and platform operands retain unboxing failures`() {
+        val catalog = File(temp, "nullable.tsv")
         val loader = compile("""
             import dev.mutakt.compiler.JavaBooleans
             fun nullable(value: Boolean?) = !value!!
             fun platform(): Any = try { !JavaBooleans.missing() } catch (e: NullPointerException) { "NPE" }
             fun nullValue(): Any = try { nullable(null) } catch (e: NullPointerException) { "NPE" }
-        """)
+        """, catalog)
+        // `nullable`의 `!`와 그 Boolean 반환, `platform`의 `!`. `platform`·`nullValue`는 Any를 돌려줌.
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(listOf("RemoveBooleanNegation", "TrueReturn", "FalseReturn", "RemoveBooleanNegation"), mutants.map { it.operator })
         assertEquals("NPE", loader.call("platform"))
         assertEquals("NPE", loader.call("nullValue"))
-        activeMutant = "#0"
+        activeMutant = mutants[0].id
         assertEquals(true, loader.call("nullable", true))
         assertEquals("NPE", loader.call("nullValue"))
-        activeMutant = "#1"
+        for (returned in mutants.subList(1, 3)) {
+            activeMutant = returned.id
+            assertEquals("NPE", loader.call("nullValue"))
+        }
+        activeMutant = mutants[3].id
         assertEquals("NPE", loader.call("platform"))
     }
 
@@ -74,7 +89,16 @@ class BooleanNegationMutationTest {
         """
         val regular = compile(source, enabled = false)
         val instrumented = compile(source, catalog)
-        assertEquals(List(2) { "NegateEquality" }, MutantCatalog.read(catalog).map { it.operator })
+        // 부정 변이체는 하나도 없고 사용자가 쓴 `!=`·`==`만 NegateEquality를 받음. 나머지는 함수 반환값 변이체로,
+        // `Custom.not`(`true`라 FalseReturn만), `custom`, `unequal`, `notIn`, `notType`, `safe`(Int), `safeChain`(Int?),
+        // `elvisReturn`의 `return false`(TrueReturn만)와 `return value`, `safeBoolean` 순서임. `loop`·`whileLoop`는
+        // 상수 0을 돌려줘 ZeroReturn이 없음.
+        assertEquals(
+            listOf("FalseReturn", "TrueReturn", "FalseReturn", "NegateEquality", "TrueReturn", "FalseReturn",
+                "TrueReturn", "FalseReturn", "TrueReturn", "FalseReturn", "ZeroReturn", "NullReturn", "TrueReturn",
+                "TrueReturn", "FalseReturn", "TrueReturn", "FalseReturn", "NegateEquality"),
+            MutantCatalog.read(catalog).map { it.operator },
+        )
         fun same(name: String, vararg args: Any?) = assertEquals(regular.call(name, *args), instrumented.call(name, *args), name)
         same("unequal", 1, 2)
         same("notIn", 3, listOf(1, 2))

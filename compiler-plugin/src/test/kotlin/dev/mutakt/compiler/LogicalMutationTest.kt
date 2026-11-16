@@ -24,7 +24,10 @@ class LogicalMutationTest {
             fun and(a: Boolean, b: Boolean): String { log.clear(); val result = left(a) && right(b); return "${'$'}log${'$'}result" }
             fun or(a: Boolean, b: Boolean): String { log.clear(); val result = left(a) || right(b); return "${'$'}log${'$'}result" }
         """, catalog)
-        assertEquals(List(2) { "ReplaceLogical" }, MutantCatalog.read(catalog).map { it.operator })
+        // `left`·`right`의 Boolean 반환값 변이체 뒤에 `and`·`or`의 `&&`·`||`. `and`·`or`는 String을 돌려줌.
+        assertEquals(List(2) { listOf("TrueReturn", "FalseReturn") }.flatten() + List(2) { "ReplaceLogical" },
+            MutantCatalog.read(catalog).map { it.operator })
+        val (andId, orId) = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }.map { it.id }
 
         fun expected(or: Boolean, a: Boolean, b: Boolean): String {
             val log = StringBuilder("L")
@@ -35,9 +38,9 @@ class LogicalMutationTest {
             activeMutant = NO_MUTANT
             assertEquals(expected(or = false, a, b), loader.call("and", a, b), "and $a $b")
             assertEquals(expected(or = true, a, b), loader.call("or", a, b), "or $a $b")
-            activeMutant = "#0"
+            activeMutant = andId
             assertEquals(expected(or = true, a, b), loader.call("and", a, b), "mutated and $a $b")
-            activeMutant = "#1"
+            activeMutant = orId
             assertEquals(expected(or = false, a, b), loader.call("or", a, b), "mutated or $a $b")
         }
     }
@@ -71,9 +74,11 @@ class LogicalMutationTest {
             fun v(name: String, value: Boolean): Boolean { log.append(name); return value }
             fun chain(a: Boolean, b: Boolean, c: Boolean): String { log.clear(); val r = v("a", a) && v("b", b) || v("c", c); return "${'$'}log${'$'}r" }
         """, catalog)
-        // 안쪽 `&&`가 먼저 바뀌어 #0, 바깥 `||`가 #1임. 둘 다 식이 시작하는 같은 자리를 가리킴.
-        assertEquals(1, MutantCatalog.read(catalog).map { it.line to it.column }.distinct().size)
-        assertEquals(2, MutantCatalog.read(catalog).size)
+        // `v`의 Boolean 반환값 변이체 둘 뒤에 안쪽 `&&`, 바깥 `||` 순서임. 둘 다 식이 시작하는 같은 자리를 가리킴.
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(listOf("TrueReturn", "FalseReturn", "ReplaceLogical", "ReplaceLogical"), mutants.map { it.operator })
+        val (inner, outer) = mutants.filter { it.operator == "ReplaceLogical" }
+        assertEquals(inner.line to inner.column, outer.line to outer.column)
 
         fun expected(innerOr: Boolean, outerOr: Boolean, a: Boolean, b: Boolean, c: Boolean): String {
             val log = StringBuilder()
@@ -82,7 +87,7 @@ class LogicalMutationTest {
             val result = if (outerOr) inner || v("c", c) else inner && v("c", c)
             return "$log$result"
         }
-        val cases = listOf(NO_MUTANT to (false to true), "#0" to (true to true), "#1" to (false to false))
+        val cases = listOf(NO_MUTANT to (false to true), inner.id to (true to true), outer.id to (false to false))
         for ((id, operators) in cases) for (a in booleans) for (b in booleans) for (c in booleans) {
             activeMutant = id
             assertEquals(expected(operators.first, operators.second, a, b, c), loader.call("chain", a, b, c), "$id $a $b $c")
@@ -196,7 +201,8 @@ class LogicalMutationTest {
             output = output,
         )
         assertEquals(emptyList<Mutant>(), MutantCatalog.read(catalog))
-        assertTrue("function many not mutated: 600 mutation points" in output, "$output")
+        // `&&` 600개와 `return c`의 반환값 변이 하나.
+        assertTrue("function many not mutated: 601 mutation points" in output, "$output")
     }
 }
 

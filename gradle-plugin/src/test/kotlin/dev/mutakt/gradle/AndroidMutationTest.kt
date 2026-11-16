@@ -36,7 +36,7 @@ class AndroidMutationTest {
         val result = gradle("mutateDebug", "bundleDebugAar", "-Pmutakt=true")
         assertEquals(TaskOutcome.SUCCESS, result.task(":compileMutaktDebugKotlin")?.outcome)
         val report = File(dir, "build/mutakt/debug/report.tsv").readLines()
-        assertEquals(listOf("KILLED", "SURVIVED"), report.map { it.split('\t')[4] })
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), report.map { it.split('\t')[4] })
         assertTrue(report[0].contains("example.mutakt.AgeTest#adult"), report[0])
         assertArrayEquals(original, classFromAar(aar, "example/mutakt/AgeKt.class"))
         assertEquals(ordinaryReports.keys, ordinaryReportFiles(dir).keys)
@@ -94,7 +94,7 @@ class AndroidMutationTest {
         for (flavor in listOf("free", "paid")) {
             val variant = "${flavor}Debug"
             val report = File(dir, "build/mutakt/$variant/report.tsv").readLines()
-            assertEquals(listOf("KILLED", "SURVIVED"), report.map { it.split('\t')[4] })
+            assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), report.map { it.split('\t')[4] })
             assertTrue(report.all { it.startsWith("::$variant#") }, report.toString())
         }
         originals.forEach { (apk, bytes) ->

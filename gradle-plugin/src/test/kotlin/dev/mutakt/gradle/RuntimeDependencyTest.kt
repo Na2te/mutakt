@@ -41,7 +41,7 @@ class RuntimeDependencyTest {
         sample.gradle("mutate", "-Pmutakt=true").build()
 
         val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses)
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses)
     }
 
     @ParameterizedTest
@@ -68,7 +68,7 @@ class RuntimeDependencyTest {
         sample.gradle("mutate", "-Pmutakt=true").build()
 
         val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses)
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses)
     }
 
     @Test

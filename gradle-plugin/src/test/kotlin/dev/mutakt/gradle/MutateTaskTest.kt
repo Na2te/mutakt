@@ -34,7 +34,8 @@ class MutateTaskTest {
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
 
         val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t').let { row -> row[1] to row[4] } }
-        assertEquals(listOf("NegateComparison" to "KILLED", "ConditionalBoundary" to "SURVIVED"), statuses)
+        assertEquals(listOf("NegateComparison" to "KILLED", "ConditionalBoundary" to "SURVIVED",
+            "TrueReturn" to "KILLED", "FalseReturn" to "KILLED"), statuses)
         assertTrue("survived  src/main/kotlin/Age.kt:1:25  ConditionalBoundary" in output, output)
     }
 
@@ -42,7 +43,7 @@ class MutateTaskTest {
     fun `survivors show their path in the project, line and column`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         // 이름이 같은 두 파일에 비교가 둘인 줄이 하나씩 있음. 경계값을 확인하지 않아 비교마다 경계 변이체가 살아남음.
-        // 둘 다 참인 경우만 확인해 `&&`를 `||`로 바꾼 변이체도 살아남음. 파일 이름과 줄만 찍으면 여섯이 같은 줄이 됨.
+        // 둘 다 참인 경우만 확인해 `&&`를 `||`로 바꾸거나 true를 반환하는 변이체도 살아남음.
         listOf("a", "b").forEach {
             sample.source("src/main/kotlin/$it/Util.kt", "package $it\nfun inRange(x: Int, y: Int) = x > 0 && y > 0")
         }
@@ -67,9 +68,11 @@ class MutateTaskTest {
             listOf(
                 "  survived  src/main/kotlin/a/Util.kt:2:31  ConditionalBoundary",
                 "  survived  src/main/kotlin/a/Util.kt:2:31  ReplaceLogical",
+                "  survived  src/main/kotlin/a/Util.kt:2:31  TrueReturn",
                 "  survived  src/main/kotlin/a/Util.kt:2:40  ConditionalBoundary",
                 "  survived  src/main/kotlin/b/Util.kt:2:31  ConditionalBoundary",
                 "  survived  src/main/kotlin/b/Util.kt:2:31  ReplaceLogical",
+                "  survived  src/main/kotlin/b/Util.kt:2:31  TrueReturn",
                 "  survived  src/main/kotlin/b/Util.kt:2:40  ConditionalBoundary",
             ),
             survivors,
@@ -159,7 +162,7 @@ class MutateTaskTest {
     @Test
     fun `a module without mutation points finishes normally`(@TempDir dir: File) {
         val sample = SampleProject(dir)
-        sample.source("src/main/kotlin/Add.kt", "fun add(a: Int, b: Int) = a xor b")
+        sample.source("src/main/kotlin/Add.kt", "fun add(a: Int, b: Int) = a.toString() + b.toString()")
         sample.source(
             "src/test/kotlin/AddTest.kt",
             """
@@ -167,7 +170,7 @@ class MutateTaskTest {
             import org.junit.jupiter.api.Test
 
             class AddTest {
-                @Test fun add() = assertEquals(3, add(1, 2))
+                @Test fun add() = assertEquals("12", add(1, 2))
             }
             """,
         )
@@ -194,12 +197,12 @@ class MutateTaskTest {
         )
         val report = File(dir, "build/mutakt/report.tsv")
         sample.gradle("mutate", "-Pmutakt=true").build()
-        assertEquals(2, report.readLines().size)
+        assertEquals(4, report.readLines().size)
 
-        // 비교 연산자를 없애 변이 대상이 0개가 됨.
+        // 비교와 숫자·Boolean 반환을 없애 변이 대상이 0개가 됨.
         File(dir, "src/main/kotlin/Age.kt").delete()
         File(dir, "src/test/kotlin/AgeTest.kt").delete()
-        sample.source("src/main/kotlin/Add.kt", "fun add(a: Int, b: Int) = a xor b")
+        sample.source("src/main/kotlin/Add.kt", "fun add(a: Int, b: Int) = a.toString() + b.toString()")
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
 
         assertTrue("no mutation points found" in output, output)
@@ -394,7 +397,8 @@ class MutateTaskTest {
 
         // 변이체 수는 판정 전에, 판정한 수는 요약보다 먼저 하나씩 찍음.
         val positions = listOf(
-            "judging 2 mutants", "judged 1 of 2 mutants", "judged 2 of 2 mutants", "2 mutants, 1 survived, score 50%",
+            "judging 4 mutants", "judged 1 of 4 mutants", "judged 2 of 4 mutants",
+            "judged 3 of 4 mutants", "judged 4 of 4 mutants", "4 mutants, 2 survived, score 50%",
         ).map { output.indexOf("mutakt: $it") }
         assertTrue(positions.first() >= 0 && positions == positions.sorted(), output)
         // 진행 줄도 요약처럼 `-q`에서는 보이지 않음.
@@ -404,8 +408,8 @@ class MutateTaskTest {
     @Test
     fun `a single mutant is counted in the singular`(@TempDir dir: File) {
         val sample = SampleProject(dir)
-        // `==` 하나는 변이체를 하나만 만듦.
-        sample.source("src/main/kotlin/Zero.kt", "fun isZero(x: Int) = x == 0")
+        // Unit 함수 안의 `==` 하나는 변이체를 하나만 만듦.
+        sample.source("src/main/kotlin/Zero.kt", "fun isZero(x: Int) { require(x == 0) }")
         val notJudged = sample.gradle("mutate", "-Pmutakt=true").build().output
         sample.source(
             "src/test/kotlin/ZeroTest.kt",
@@ -414,7 +418,7 @@ class MutateTaskTest {
             import org.junit.jupiter.api.Test
 
             class ZeroTest {
-                @Test fun zero() = assertTrue(isZero(0))
+                @Test fun zero() { isZero(0) }
             }
             """,
         )
@@ -451,7 +455,7 @@ class MutateTaskTest {
 
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
 
-        assertTrue("mutakt: 2 mutants, 0 survived, 1 timed out (counted as killed), score 100%" in output, output)
+        assertTrue("mutakt: 4 mutants, 1 survived, 1 timed out (counted as killed), score 75%" in output, output)
         assertTrue("  timed out  src/main/kotlin/Age.kt:1:25  ConditionalBoundary" in output, output)
     }
 
@@ -477,7 +481,7 @@ class MutateTaskTest {
 
         // 변이체를 다시 돌리지 않고 지난 결과에서 점수를 읽음.
         assertEquals(TaskOutcome.UP_TO_DATE, same.task(":mutate")?.outcome, same.output)
-        assertTrue("mutakt: 2 mutants, 1 survived, score 50%" in same.output, same.output)
+        assertTrue("mutakt: 4 mutants, 2 survived, score 50%" in same.output, same.output)
         assertTrue("survived  src/main/kotlin/Age.kt:1:25  ConditionalBoundary" in same.output, same.output)
         // 지난 결과 파일은 남아 있지만 그 점수를 실패한 이번 실행의 결과처럼 찍지 않음.
         assertFalse("score 50%" in failed, failed)
@@ -511,7 +515,7 @@ class MutateTaskTest {
             import org.junit.jupiter.api.Test
 
             class AgeEdgeTest {
-                @Test fun edge() = assertTrue(isAdult(18))
+                @Test fun edge() { assertTrue(isAdult(18)); assertTrue(!isAdult(17)) }
             }
             """,
         )

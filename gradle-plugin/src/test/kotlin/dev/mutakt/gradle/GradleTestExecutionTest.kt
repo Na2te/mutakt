@@ -17,7 +17,7 @@ class GradleTestExecutionTest {
         val sample = nativeSelectionProject(dir, selection)
         sample.gradle("test").build()
         sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
-        assertEquals(listOf("KILLED", "SURVIVED"),
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"),
             File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
     }
 
@@ -91,7 +91,7 @@ class GradleTestExecutionTest {
         assertTrue("score 50%" in first.output, first.output)
         val report = File(dir, "build/mutakt/report.tsv")
         val verdicts = report.readLines().map { it.split('\t')[4] }
-        assertEquals(listOf("KILLED", "SURVIVED"), verdicts)
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), verdicts)
         report.delete()
         val rerun = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
         assertTrue("Configuration cache entry reused" in rerun.output, rerun.output)
@@ -125,7 +125,7 @@ class GradleTestExecutionTest {
         """)
         sample.gradle("mutate", "-Pmutakt=true").apply { if (version != "current") withGradleVersion(version) }.build()
         val report = File(dir, "build/mutakt/report.tsv").readLines()
-        assertEquals(listOf("KILLED", "SURVIVED"), report.map { it.split('\t')[4] })
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), report.map { it.split('\t')[4] })
         assertTrue("AgeTest#adult" in report[0], report[0])
     }
 
@@ -172,19 +172,19 @@ class GradleTestExecutionTest {
             throw AssertionError(File(dir, "build/tmp/mutate/baseline.log").takeIf { it.isFile }?.readText(), failure)
         }
         assertTrue("score 50%" in output, output)
-        assertEquals(6, File(dir, "hook-runs.txt").readLines().size)
-        assertEquals(6, File(dir, "prepare-runs.txt").readLines().size)
-        assertEquals(6, File(dir, "finish-runs.txt").readLines().size)
-        assertEquals(listOf("KILLED", "SURVIVED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
+        assertEquals(11, File(dir, "hook-runs.txt").readLines().size)
+        assertEquals(11, File(dir, "prepare-runs.txt").readLines().size)
+        assertEquals(11, File(dir, "finish-runs.txt").readLines().size)
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
         val same = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").withEnvironment(shell).build()
         assertTrue("Configuration cache entry reused" in same.output, same.output)
         assertEquals(TaskOutcome.UP_TO_DATE, same.task(":mutate")?.outcome)
-        assertEquals(6, File(dir, "hook-runs.txt").readLines().size)
+        assertEquals(11, File(dir, "hook-runs.txt").readLines().size)
         File(dir, "build/mutakt/report.tsv").delete()
         val rerun = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").withEnvironment(shell).build()
         assertTrue("Configuration cache entry reused" in rerun.output, rerun.output)
-        assertEquals(12, File(dir, "hook-runs.txt").readLines().size)
-        assertEquals(12, File(dir, "prepare-runs.txt").readLines().size)
-        assertEquals(12, File(dir, "finish-runs.txt").readLines().size)
+        assertEquals(22, File(dir, "hook-runs.txt").readLines().size)
+        assertEquals(22, File(dir, "prepare-runs.txt").readLines().size)
+        assertEquals(22, File(dir, "finish-runs.txt").readLines().size)
     }
 }

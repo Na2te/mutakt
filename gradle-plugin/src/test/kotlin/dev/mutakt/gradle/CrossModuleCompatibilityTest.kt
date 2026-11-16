@@ -36,6 +36,6 @@ class CrossModuleCompatibilityTest {
             if (version != "current") withGradleVersion(version)
         }.build()
         assertTrue("score 50%" in result.output, result.output)
-        assertEquals(listOf("KILLED", "SURVIVED"), File(dir, "app/build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "app/build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
     }
 }

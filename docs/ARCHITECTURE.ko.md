@@ -29,11 +29,19 @@
    fun isAdult(age: Int) = age >= 18
 
    // 컴파일된 코드 (개념상)
-   fun isAdult(age: Int) =
-       if (isMutantActive(":app", 1)) age > 18        // ConditionalBoundary
-       else if (isMutantActive(":app", 0)) age < 18   // NegateComparison
-       else age >= 18                         // 원래 식
+   fun isAdult(age: Int): Boolean {
+       val result =
+           if (isMutantActive(":app", 1)) age > 18        // ConditionalBoundary
+           else if (isMutantActive(":app", 0)) age < 18   // NegateComparison
+           else age >= 18                         // 원래 식
+       return if (isMutantActive(":app", 3)) false    // FalseReturn
+           else if (isMutantActive(":app", 2)) true   // TrueReturn
+           else result
+   }
    ```
+
+   `&&`·`||`는 오른쪽 식을 고른 연산자가 필요할 때만 계산하도록 바꾸고, 반환값 변이는 원래 식을 계산한 뒤 돌려줄 값만
+   바꿈.
 
    - Kotlin/JVM 모듈(`org.jetbrains.kotlin.jvm`)에만 걺. 런타임 의존성과 `mutate` 태스크도 같은 조건이라 변이체가 든 모듈에는 늘 런타임이 있음
    - 넘기는 옵션은 `enabled`·`catalog`·`module`·`exclude`(빌드 디렉터리). 컴파일러가 `-P` 값을 쉼표에서 나눠서 경로 값은 URL 인코딩함

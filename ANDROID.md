@@ -32,7 +32,7 @@ Do not apply `org.jetbrains.kotlin.android` alongside built-in Kotlin.
 ```
 
 Each variant writes `build/mutakt/<variant>/catalog/mutants.tsv` and `build/mutakt/<variant>/report.tsv`.
-For the sample, the baseline passes, negating `>=` is KILLED, replacing it with `>` SURVIVES, and the score is
+For the sample, the baseline passes, negating `>=` and returning `false` are KILLED, replacing `>=` with `>` and returning `true` SURVIVE, and the score is
 50%. A variant without tests or without mutants follows the ordinary mutakt skip reporting.
 
 `compileMutakt<Variant>Kotlin` recompiles the original variant's Kotlin sources, Java source references,

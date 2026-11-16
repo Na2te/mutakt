@@ -24,7 +24,11 @@ class ExcludedSourcesTest {
         // `build`를 빼도 `build-logic`의 소스는 변이해야 하는 것과 같음.
         val comp = compileRoot.resolveSibling("comp").toFile()
         compile("fun isAdult(age: Int) = age >= 18", catalog, exclude = listOf(comp))
-        assertEquals(2, MutantCatalog.read(catalog).size)
+        // 비교 둘과 Boolean 반환값 둘.
+        assertEquals(
+            listOf("NegateComparison", "ConditionalBoundary", "TrueReturn", "FalseReturn"),
+            MutantCatalog.read(catalog).map { it.operator },
+        )
     }
 
     @Test

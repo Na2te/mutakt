@@ -28,6 +28,7 @@ import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrProperty
+import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.declarations.name
@@ -41,6 +42,7 @@ import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrReturn
 import org.jetbrains.kotlin.ir.expressions.IrSetValue
 import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
@@ -60,6 +62,7 @@ import org.jetbrains.kotlin.ir.types.isNullableString
 import org.jetbrains.kotlin.ir.types.isPrimitiveType
 import org.jetbrains.kotlin.ir.types.isString
 import org.jetbrains.kotlin.ir.types.isUInt
+import org.jetbrains.kotlin.ir.types.isNothing
 import org.jetbrains.kotlin.ir.types.makeNotNull
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.functions
@@ -327,6 +330,11 @@ class MutationTransformer(
             override fun visitWhen(expression: IrWhen) {
                 if (logicalOperands(expression) != null) points += copies
                 super.visitWhen(expression)
+            }
+
+            override fun visitReturn(expression: IrReturn) {
+                points += copies * returnMutations(expression).size
+                super.visitReturn(expression)
             }
         })
         return CodeSize(points, nodes)
@@ -618,6 +626,54 @@ class MutationTransformer(
     }
 
     /**
+     * 반환값을 [ReturnOperator]의 상수로 바꿈. `return v`는 `return { val t = v; if (isMutantActive(id)) 상수 else t }`가 됨.
+     *
+     * 원래 식은 변이체가 켜져도 먼저 한 번 계산해서 부작용과 예외가 그대로임. 대상이 여럿이면 `if`가 겹치고 바깥일수록
+     * 번호가 큼. 변이 지점인지는 안쪽을 바꾸기 전에 원래 식으로 가려서 [sizeOf]의 셈과 같음.
+     */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    override fun visitReturn(expression: IrReturn): IrExpression {
+        val targeting = returnMutations(expression)
+        expression.transformChildrenVoid()
+        val owner = owners.lastOrNull() ?: return expression
+        if (targeting.isEmpty()) return expression
+        val type = (expression.returnTargetSymbol.owner as IrSimpleFunction).returnType
+        val value = expression.value
+        val builder = DeclarationIrBuilder(context, owner, value.startOffset, value.endOffset)
+        expression.value = builder.irBlock(resultType = type) {
+            // Java가 돌려준 `Boolean!`·`@NotNull Integer` 같은 값은 원래 반환처럼 여기서 풀려, 널이면 변이체와 상관없이
+            // NPE가 남.
+            val original = irTemporary(if (type.isPrimitiveType()) value.implicitCastIfNeededTo(type) else value,
+                irType = if (type.isPrimitiveType()) type else value.type)
+            +targeting.fold<ReturnOperator, IrExpression>(irGet(original)) { current, operator ->
+                // 식 본문(`fun f() = a`)의 반환은 식 끝에 놓여서, 줄·열은 `return`이나 식이 시작하는 앞쪽 자리로 적음.
+                val index = mutantIndex(expression, operator.toString(), call = null,
+                    position = if (value.startOffset in 0 until expression.startOffset) value.startOffset else expression.startOffset)
+                irIfThenElse(type, isActive(index), with(operator) { constant(type) }, current)
+            }
+        }
+        return expression
+    }
+
+    /**
+     * [expression]의 반환값을 바꿀 연산자. `fun`으로 쓴 함수(지역·익명 함수 포함)와 직접 쓴 접근자의 반환만 바꿈.
+     *
+     * inline 람다 안의 `return`은 바깥 함수의 반환이라 바꿈. 람다의 마지막 식과 람다를 대상으로 하는 `return@label`,
+     * 생성자, `tailrec` 함수, 컴파일러가 만든 함수(data class 멤버, 기본 접근자)는 바꾸지 않음. `Unit`·`Nothing`은 대상
+     * 타입이 아님.
+     */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun returnMutations(expression: IrReturn): List<ReturnOperator> {
+        if (expression.startOffset == UNDEFINED_OFFSET || expression.value.type.isNothing()) return emptyList()
+        val target = expression.returnTargetSymbol.owner as? IrSimpleFunction ?: return emptyList()
+        if (target.origin != IrDeclarationOrigin.DEFINED && target.origin != IrDeclarationOrigin.LOCAL_FUNCTION) return emptyList()
+        // tailrec 함수의 반환값을 임시 변수에 담으면 재귀 호출이 꼬리 위치를 벗어나 루프로 바뀌지 않음. 변이체가 꺼져
+        // 있어도 깊은 재귀가 StackOverflowError로 끝남.
+        if (target.isTailrec) return emptyList()
+        return RETURN_OPERATORS.filter { it.targets(target.returnType) && !it.alwaysEquals(expression.value) }
+    }
+
+    /**
      * [expression]이 변이할 `&&`·`||`이면 그 피연산자.
      *
      * 오른쪽에서 바깥 변수에 값을 넣어도 됨. Kotlin은 `a && b` 뒤 어느 쪽 갈래에서도 `b`가 돌았다고 보지 않아서, `b`에서만
@@ -632,14 +688,16 @@ class MutationTransformer(
      * [expression] 자리의 변이체 번호. 처음이면 [mutants]에 넣음. 같은 소스 자리를 복사한 식은 같은 번호를 받음.
      *
      * getLineNumber·getColumnNumber는 0부터 셈. 줄·열은 연산자가 아니라 식이 시작하는 자리임. 여러 줄에 걸친 호출 사슬
-     * 끝의 비교는 사슬의 첫 줄이 됨. 컴파일러가 바이트코드에 적는 줄 번호와 같음.
+     * 끝의 비교는 사슬의 첫 줄이 됨. 컴파일러가 바이트코드에 적는 줄 번호와 같음. [position]을 주면 줄·열만 그 자리로 적음.
      */
-    private fun mutantIndex(expression: IrExpression, operator: String, call: IrSimpleFunctionSymbol?): Int {
+    private fun mutantIndex(
+        expression: IrExpression, operator: String, call: IrSimpleFunctionSymbol?, position: Int = expression.startOffset,
+    ): Int {
         val point = SourceMutation(file.fileEntry.name, expression.startOffset, expression.endOffset, operator, call)
         return sourceMutants.getOrPut(point) {
             val index = nextIndex++
-            val line = file.fileEntry.getLineNumber(expression.startOffset) + 1
-            val column = file.fileEntry.getColumnNumber(expression.startOffset) + 1
+            val line = file.fileEntry.getLineNumber(position) + 1
+            val column = file.fileEntry.getColumnNumber(position) + 1
             mutants += Mutant("$module#$index", operator, file.fileEntry.name, line, column)
             index
         }

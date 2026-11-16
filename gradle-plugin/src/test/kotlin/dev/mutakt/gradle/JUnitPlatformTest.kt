@@ -33,7 +33,7 @@ class JUnitPlatformTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @ParameterizedTest
@@ -69,12 +69,12 @@ class JUnitPlatformTest {
         // 사용자가 Launcher를 선언한 경우 일반 테스트와 변이 테스트 모두 실제 소스 세트의 JUnit으로 돎.
         sample.gradle("test").build()
         sample.gradle("mutate", "-Pmutakt=true").build()
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
 
         // 선언을 빼도 mutakt가 같은 소스 세트의 엔진 버전에 맞는 Launcher를 붙여야 함.
         buildFile.writeText(buildFile.readLines().filterNot { "otherRuntimeOnly" in it }.joinToString("\n"))
         sample.gradle("mutate", "-Pmutakt=true").build()
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -105,7 +105,7 @@ class JUnitPlatformTest {
 
         // 태스크 순서를 정할 때 멈추지 않아 의존성 보고서가 끝까지 나오고 다른 모듈의 `mutate`도 돎.
         assertTrue("com.example.nothere:missing:1.0 FAILED" in output, output)
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(File(dir, "good")))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(File(dir, "good")))
         // 이 모듈의 `mutate`는 실행할 때 Gradle의 해석 오류로 실패함.
         assertTrue("Execution failed for task ':bad:mutate'" in output, output)
         assertTrue("Could not find com.example.nothere:missing:1.0" in output, output)
@@ -136,7 +136,7 @@ class JUnitPlatformTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -168,7 +168,7 @@ class JUnitPlatformTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -182,7 +182,7 @@ class JUnitPlatformTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @ParameterizedTest
@@ -227,7 +227,7 @@ class JUnitPlatformTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     /** JUnit 4 테스트를 `useJUnit()`으로 돌리고 JUnit Platform 엔진은 없는 프로젝트. [script]를 빌드 스크립트 끝에 붙임. */

@@ -25,15 +25,18 @@ class UnitCallMutationTest {
             fun throwing(): String { log.clear(); try { receiver().send(fail(), second()) } catch (e: IllegalStateException) {}; return log.toString() }
             fun named(): String { log.clear(); receiver().send(b = second(), a = first()); return log.toString() }
         """, catalog)
-        assertEquals(List(3) { "RemoveUnitCall" }, MutantCatalog.read(catalog).map { it.operator })
+        // `first`·`second`가 돌려주는 Int의 반환값 변이체 뒤에 `send` 호출 셋. `receiver`는 Receiver를 돌려줘 받지 않음.
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(List(2) { "ZeroReturn" } + List(3) { "RemoveUnitCall" }, mutants.map { it.operator })
+        val (observe, throwing, named) = mutants.drop(2).map { it.id }
         assertEquals("RABS", loader.call("observe"))
         assertEquals("RF", loader.call("throwing"))
         assertEquals("RBAS", loader.call("named"))
-        activeMutant = "#0"
+        activeMutant = observe
         assertEquals("RAB", loader.call("observe"))
-        activeMutant = "#1"
+        activeMutant = throwing
         assertEquals("RF", loader.call("throwing"))
-        activeMutant = "#2"
+        activeMutant = named
         assertEquals("RBA", loader.call("named"))
     }
 

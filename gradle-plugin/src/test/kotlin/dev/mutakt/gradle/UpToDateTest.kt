@@ -13,8 +13,8 @@ import java.io.File
 /** `test` 태스크의 환경이 바뀌면 `mutate`가 이전 판정을 재사용하지 않는지 봄. 재사용하면 틀린 점수가 조용히 남음. */
 class UpToDateTest {
     // 경계값까지 확인하면 경계 변이체도 잡힘.
-    private val weak = listOf("KILLED", "SURVIVED")
-    private val strong = listOf("KILLED", "KILLED")
+    private val weak = listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED")
+    private val strong = listOf("KILLED", "KILLED", "SURVIVED", "KILLED")
 
     /** [strict]가 참일 때만 경계값까지 확인하는 테스트를 가진 프로젝트. */
     private fun project(dir: File, strict: String): SampleProject {

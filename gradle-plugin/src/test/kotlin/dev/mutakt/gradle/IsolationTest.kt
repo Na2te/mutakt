@@ -33,7 +33,7 @@ class IsolationTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -62,7 +62,7 @@ class IsolationTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -90,7 +90,7 @@ class IsolationTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "KILLED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -113,7 +113,7 @@ class IsolationTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(project))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(project))
     }
 
     @ParameterizedTest
@@ -157,7 +157,7 @@ class IsolationTest {
 
         sample.gradle("test", "mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -182,8 +182,8 @@ class IsolationTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        // Baseline + two mutants + control/repeat/control for the failing mutant.
-        assertEquals(6, File(dir, "hook-ran.txt").readLines().size)
+        // Baseline + four mutants + control/repeat/control for each of the two failing mutants.
+        assertEquals(11, File(dir, "hook-ran.txt").readLines().size)
     }
 
     @Test
@@ -208,7 +208,7 @@ class IsolationTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), statuses(dir))
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
     }
 
     @Test
@@ -240,8 +240,8 @@ class IsolationTest {
         val helpers = File(dir, "helper.pid").readLines().map { it.toLong() }
         val alive = helpers.filter { pid -> ProcessHandle.of(pid).map { it.isAlive }.orElse(false) }
         alive.forEach { pid -> ProcessHandle.of(pid).ifPresent { it.destroyForcibly() } }
-        // Baseline + two mutants + control/repeat/control for the failing mutant.
-        assertEquals(6, helpers.size)
+        // Baseline + four mutants + control/repeat/control for each of the two failing mutants.
+        assertEquals(11, helpers.size)
         assertEquals(emptyList<Long>(), alive)
     }
 
@@ -278,7 +278,7 @@ class IsolationTest {
         // 셸에 남은 번호는 쓰지 않음. 기준 실행의 하위 JVM에서 이 변이체가 켜지면 기준 실행이 실패해 빌드가 멈춤.
         sample.gradle("mutate", "-Pmutakt=true").withEnvironment(System.getenv() + ("MUTAKT_MUTANT" to ":#0")).build()
 
-        assertEquals(listOf("KILLED", "KILLED"), statuses(dir))
+        assertEquals(List(4) { "KILLED" }, statuses(dir))
     }
 
     private fun statuses(projectDir: File) = File(projectDir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }

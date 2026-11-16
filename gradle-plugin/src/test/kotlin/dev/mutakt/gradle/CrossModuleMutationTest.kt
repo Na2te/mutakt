@@ -33,7 +33,7 @@ class CrossModuleMutationTest {
         assertTrue("score 50%" in first.output, first.output)
         val report = File(dir, "app/build/mutakt/report.tsv")
         val rows = report.readLines().map { it.split('\t') }
-        assertEquals(listOf("KILLED", "SURVIVED"), rows.map { it[4] })
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), rows.map { it[4] })
         assertTrue(rows.all { it[0].startsWith(":core#") }, rows.toString())
         assertTrue(rows[0].drop(6).any { "directInline" in it }, rows.toString())
         assertTrue(rows[0].drop(6).any { "throughMain" in it }, rows.toString())

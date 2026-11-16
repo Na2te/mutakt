@@ -1,7 +1,6 @@
 package dev.mutakt.gradle
 
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -30,8 +29,9 @@ class ArithmeticMutationTest {
         """)
         sample.gradle("mutate", "-Pmutakt=true").build()
         val rows = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t') }
-        assertEquals(10, rows.size)
-        assertTrue(rows.all { it[1] == "ReplaceArithmetic" })
-        assertEquals(List(5) { listOf("KILLED", "SURVIVED") }.flatten(), rows.map { it[4] })
+        assertEquals(20, rows.size)
+        assertEquals(List(10) { listOf("ReplaceArithmetic", "ZeroReturn") }.flatten(), rows.map { it[1] })
+        assertEquals(List(4) { listOf("KILLED", "KILLED", "SURVIVED", "SURVIVED") }.flatten() +
+            listOf("KILLED", "SURVIVED", "SURVIVED", "SURVIVED"), rows.map { it[4] })
     }
 }

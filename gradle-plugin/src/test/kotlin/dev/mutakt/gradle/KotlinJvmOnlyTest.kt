@@ -89,7 +89,7 @@ class KotlinJvmOnlyTest {
         val output = sample.gradle("compileMutaktKotlin", "-Pmutakt=true").build().output
 
         val catalog = File(dir, "build/mutakt/catalog/mutants.tsv")
-        assertEquals(3, catalog.readLines().size, catalog.readText())
+        assertEquals(5, catalog.readLines().size, catalog.readText())
         assertEquals(emptyList<String>(), warnings(output))
     }
 }

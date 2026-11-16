@@ -37,8 +37,12 @@ class AuditSemanticsTest {
         assertEquals(regular.call("nullable", null), mutated.call("nullable", null))
         assertEquals(regular.call("nullable", "SECOND"), mutated.call("nullable", "SECOND"))
         assertEquals(regular.call("small", null), mutated.call("small", null))
-        // 두 값만 비교하는 nullable String when은 switch가 아니므로 비교 둘의 변이를 유지함.
-        assertEquals(2, MutantCatalog.read(catalog).size)
+        // 두 값만 비교하는 nullable String when은 switch가 아니므로 비교 둘의 변이를 유지함. Int를 돌려주는 `nullable`·
+        // `small`은 반환값 변이체도 받음. `classify`는 Any를 돌려줘 받지 않음.
+        assertEquals(
+            listOf("ZeroReturn" to 11, "NegateEquality" to 14, "NegateEquality" to 14, "ZeroReturn" to 14),
+            MutantCatalog.read(catalog).map { it.operator to it.line },
+        )
     }
 
     @Test
@@ -82,7 +86,11 @@ class AuditSemanticsTest {
         val loader = compile(source, catalog, output = output)
 
         assertEquals(0, loader.call("count", 5))
-        assertEquals(800, MutantCatalog.read(catalog).size)
+        // 비교마다 둘, 마지막 `return c`에 반환값 변이체 하나.
+        assertEquals(
+            List(400) { listOf("NegateComparison", "ConditionalBoundary") }.flatten() + "ZeroReturn",
+            MutantCatalog.read(catalog).map { it.operator },
+        )
         assertFalse("not mutated" in output, "$output")
     }
 

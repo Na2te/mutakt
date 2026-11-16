@@ -76,9 +76,10 @@ class ComparisonOperatorTest {
             fun differ(a: Int, b: Int) = a != b
             """,
         )
+        // 함수마다 비교 하나 뒤에 Boolean 반환값 변이체 둘(#1·#2, #4·#5)이 붙음.
         activeMutant = "#0"
         assertEquals(false, loader.call("same", "x", "x"))
-        activeMutant = "#1"
+        activeMutant = "#3"
         assertEquals(false, loader.call("differ", 1, 2))
     }
 
@@ -91,11 +92,12 @@ class ComparisonOperatorTest {
             fun differ(a: Float, b: Float) = a != b
             """,
         )
+        // 함수마다 비교 하나 뒤에 Boolean 반환값 변이체 둘이 붙어 비교는 #0·#3·#6임.
         activeMutant = "#0"
         assertEquals(false, loader.call("same", 1.0, 1.0))
-        activeMutant = "#1"
+        activeMutant = "#3"
         assertEquals(false, loader.call("sameOrNull", 1.0, 1.0))
-        activeMutant = "#2"
+        activeMutant = "#6"
         assertEquals(false, loader.call("differ", 1f, 2f))
     }
 }
