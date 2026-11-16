@@ -4,6 +4,7 @@ import dev.mutakt.runtime.MutantSwitch.MUTANT_PROPERTY
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.abort
 import org.junit.jupiter.api.Test
@@ -118,6 +119,18 @@ object FakeTestRun {
                 if (System.getProperty(MUTANT_PROPERTY) == "hardlink-new") outside.apply { writeText("keep") }.setReadOnly()
                 val link = File(System.getProperty("java.io.tmpdir"), "link.txt")
                 Files.createLink(link.toPath(), outside.toPath())
+                result.writeText("1 0")
+            }
+            // Gradle 실행 방식의 Test 태스크가 복사본이 아닌 클래스패스로 돈 것처럼 적음.
+            "classpath-defeated" -> {
+                File(result.parentFile, CLASSPATH_CHECK).writeText("classpath [live/build/classes]")
+                result.writeText("1 0")
+            }
+            // 테스트를 돌렸다고 결과를 남기지만 클래스패스 기록은 남기지 않음.
+            "classpath-absent" -> result.writeText("1 0")
+            "no-tests" -> result.writeText(NO_TEST_CLASSES_RESULT)
+            "classpath-kept" -> {
+                File(result.parentFile, CLASSPATH_CHECK).writeText("ok")
                 result.writeText("1 0")
             }
             else -> result.writeText("2 0")
@@ -563,6 +576,32 @@ class ForkedTestsTest {
     }
 
     @Test
+    fun `a test task that did not run on the classpath copy stops the run instead of giving a verdict`(@TempDir dir: File) {
+        val tests = forkedTests(dir)
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("classpath-kept", 30_000))
+        val failure = assertThrows(IllegalStateException::class.java) { tests.run("classpath-defeated", 30_000) }
+        assertTrue("did not run on the classpath copy" in failure.message!! && "live/build/classes" in failure.message!!, failure.message)
+    }
+
+    @Test
+    fun `when the classpath record is required, a result without it is not accepted`(@TempDir dir: File) {
+        val tests = ForkedTests(
+            java = File(ProcessHandle.current().info().command().get()),
+            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+            workDir = dir, rootDir = dir, mainClass = FakeTestRun::class.java.name, requireClasspathCheck = true,
+        )
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("classpath-kept", 30_000))
+        // 아무 테스트도 돌지 않은 실행은 클래스를 읽지 않아 기록 없이 받음.
+        assertEquals(RunResult.NoTestClasses, tests.run("no-tests", 30_000))
+        // 테스트가 시작하기 전에 시간 초과로 끝난 실행도 클래스를 읽지 않음. 판정을 멈추지 않고 재시도로 넘김.
+        assertEquals(RunResult.TimedOut, tests.run("1", 2_000))
+        val absent = assertThrows(IllegalStateException::class.java) { tests.run("classpath-absent", 30_000) }
+        assertTrue("without reporting that its tests ran on the classpath copy" in absent.message!!, absent.message)
+        val crashed = assertThrows(IllegalStateException::class.java) { tests.run("2", 30_000) }
+        assertTrue("Crashed" in crashed.message!!, crashed.message)
+    }
+
+    @Test
     fun `a run reading stdin gets end of input at once, as under the test task`(@TempDir dir: File) {
         assertEquals(RunResult.Finished(succeeded = 1, failed = 0), forkedTests(dir).run("9", 30_000))
     }
@@ -654,7 +693,8 @@ class ForkedTestsTest {
     private fun waitForMarker(dir: File): File {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
         while (System.nanoTime() < deadline) {
-            dir.walkTopDown().firstOrNull { it.name == "marker" }?.let { return it }
+            // 실행 디렉터리가 훑는 도중에 생기고 사라질 수 있음. 그 한 번은 건너뛰고 다시 훑음.
+            runCatching { dir.walkTopDown().firstOrNull { it.name == "marker" } }.getOrNull()?.let { return it }
             Thread.sleep(50)
         }
         error("the test JVM did not leave its marker")

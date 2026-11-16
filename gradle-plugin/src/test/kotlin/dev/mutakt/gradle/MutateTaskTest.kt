@@ -343,12 +343,35 @@ class MutateTaskTest {
     }
 
     @Test
-    fun `classes recompiled without mutants during the run stop judging`(@TempDir dir: File) {
+    fun `classes recompiled without mutants during the run do not change the verdicts`(@TempDir dir: File) {
+        // 다른 빌드나 테스트가 띄운 중첩 Gradle 빌드(@QuarkusTest 등)가 하는 일과 같음. 테스트는 실행 전에 떠 둔 복사본을
+        // 읽으므로 판정이 그대로임. 원본을 읽었다면 변이체가 모두 살아남음.
+        val sample = overwritingProject(dir, target = "File(\"build/classes/kotlin/mutakt\")")
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED", "KILLED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
+        assertEquals(File(dir, "plain/AgeKt.class").readBytes().toList(),
+            File(dir, "build/classes/kotlin/mutakt/AgeKt.class").readBytes().toList(), "the test did not overwrite the live classes")
+    }
+
+    @Test
+    fun `classes changed in the classpath copy during the run stop judging`(@TempDir dir: File) {
+        // 테스트가 읽고 있는 복사본 자체를 덮어씀. 복사본이 바뀌면 그 뒤의 판정을 믿을 수 없어 멈춰야 함.
+        val sample = overwritingProject(dir, target = "File(Class.forName(\"AgeKt\").protectionDomain.codeSource.location.toURI())")
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+
+        assertTrue("classes the tests load changed during the run" in output && "AgeKt.class" in output, output)
+    }
+
+    /**
+     * 첫 변이체(:#0, NegateComparison) 실행 중에 [target] 디렉터리를 변이 없이 컴파일한 클래스(`plain`)로 덮어쓰는 프로젝트.
+     * 이 변이체는 첫 assert에서 실패해서 덮어쓰기를 맨 앞에 둠. 기준 실행 중에 덮어쓰면 기준 실행 뒤의 확인만 시험됨.
+     */
+    private fun overwritingProject(dir: File, target: String): SampleProject {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
-        // 첫 변이체(:#0, NegateComparison) 실행 중에 변이 없이 컴파일한 클래스로 덮어씀. 다른 빌드나 테스트가 띄운 중첩
-        // Gradle 빌드(@QuarkusTest 등)가 하는 일과 같음. 그대로 판정하면 변이체가 모두 살아남음. 이 변이체는 첫
-        // assert에서 실패해서 덮어쓰기를 맨 앞에 둠. 기준 실행 중에 덮어쓰면 기준 실행 뒤의 확인만 시험됨.
         sample.source(
             "src/test/kotlin/AgeTest.kt",
             """
@@ -360,7 +383,7 @@ class MutateTaskTest {
             class AgeTest {
                 @Test fun adult() {
                     if (System.getProperty("mutakt.mutant") == ":#0") {
-                        File("plain").copyRecursively(File("build/classes/kotlin/mutakt"), overwrite = true)
+                        File("plain").copyRecursively($target, overwrite = true)
                     }
                     assertTrue(isAdult(30))
                     assertFalse(isAdult(10))
@@ -370,10 +393,7 @@ class MutateTaskTest {
         )
         sample.gradle("compileKotlin").build()
         File(dir, "build/classes/kotlin/main").copyRecursively(File(dir, "plain"))
-
-        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
-
-        assertTrue("classes the tests load changed during the run" in output && "AgeKt.class" in output, output)
+        return sample
     }
 
     @Test

@@ -25,4 +25,15 @@ abstract class MutaktExtension {
 
     /** Optional budget for configured test JVM slots across mutation runs; excludes Gradle and helper JVMs. */
     abstract val maxConcurrentTestProcesses: Property<Int>
+
+    /**
+     * 실행 전에 복사해 둘 테스트 클래스패스의 바이트 상한. 기본값 1 GiB. 넘으면 `mutate`가 실패함.
+     *
+     * 러너는 바뀔 수 있는 클래스패스 항목(모든 디렉터리, Gradle 의존성 저장소 밖의 jar)을 복사하고 테스트는 그 복사본을 읽음.
+     * 다른 빌드가 실행 중에 클래스를 지웠다 다시 써도 판정이 바뀌지 않게 함. 원본으로 대신 돌리는 일은 없음.
+     */
+    abstract val snapshotMaxBytes: Property<Long>
+
+    /** 실행 전에 복사해 둘 테스트 클래스패스의 파일 수 상한. 기본값 200,000. 넘으면 `mutate`가 실패함([snapshotMaxBytes]). */
+    abstract val snapshotMaxFiles: Property<Long>
 }

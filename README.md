@@ -336,10 +336,39 @@ mutakt adds to every test JVM (its `-D` values come after yours and win):
   `-Pmutakt=true` adds it to the `Test` tasks of every module that applies mutakt, so `test` gets it too.
   Replacing `jvmArgs` keeps the default; an explicit `-XX:+DontCompileHugeMethods` overrides it
 
-The test JVMs load classes straight from the build directories. If those class files, or jars inside the build's
-root directory, change during the run, `mutate` stops with `mutakt: classes the tests load changed during the run`.
-Do not build the project meanwhile. A test that starts a nested build of the project (such as `@QuarkusTest`) stops
-it the same way.
+Before the run without mutants, the runner copies the test classpath to `build/tmp/mutate/cp` and every test JVM,
+with or without a mutant, loads classes and resources from that copy. Copied are all directories (classes,
+resources, the mutant compilation) and every jar except verified artifacts of Gradle's dependency store
+(`<Gradle user home>/caches/modules-2/files-2.1/<group>/<module>/<version>/<SHA-1>/<file>` whose content has that
+SHA-1; their names are their content, so mutakt treats them as unchanging). Other files under Gradle's caches, jars of
+included builds, `mavenLocal` and other modules are copied. So another build that deletes classes and writes them back,
+or rewrites a jar, during the run no longer changes the verdicts.
+
+What this guarantees: the run without mutants and all mutant runs read the same bytes, the ones read while copying.
+After copying, mutakt reads every source again; if anything changed, it copies once more, and if it changed again,
+`mutate` stops. It cannot prove that independently written files came from one build, so start `mutate` when no other
+build is writing them. Test classes that are missing from the copy stop the run. In `testExecution` `gradle` mode the
+nested `Test` task gets the copy for its classpath and `testClassesDirs`; if a `doFirst` action or plugin puts other
+values back, `mutate` stops instead of judging on live classes.
+
+- The copy is limited to 1 GiB and 200,000 files: `mutakt { snapshotMaxBytes.set(…); snapshotMaxFiles.set(…) }`.
+  Above a limit `mutate` fails and says which limit to raise; it never falls back to the live classpath.
+- Resource and class URLs point under `build/tmp/mutate/cp`. The classpath keeps its order, so the class loader
+  finds the same classes and resources in the same order as under `test`, and files relative to the test's working
+  directory are read in place. Code that turns a resource URL into a file and walks to `build/…` from there sees the
+  copy.
+- A copied jar whose manifest has a `Class-Path` attribute stops the run. Such references are resolved next to the
+  jar, can load files outside the copy, and are searched right after their jar, so a copied jar could load other
+  classes or resources, or the same ones in another order. mutakt does not support such jars yet. Jars from Gradle's
+  dependency store are read in place, so their `Class-Path` (as in `jaxb-runtime` 2.3) resolves as under `test`.
+- A link (symbolic link, Windows junction) inside a classpath directory stops the run; a classpath entry that is itself
+  a link is copied from its target.
+- Not copied, and so still read live: files a test opens by path, `-javaagent` jars, files that configuration on the
+  classpath points to by absolute path (Robolectric's `test_config.properties`, for one), and anything outside the
+  classpath. The copy also does not keep tests from colliding on ports, databases or other shared resources.
+
+If a test changes classes in the copy during the run, `mutate` stops with
+`mutakt: classes the tests load changed during the run`.
 
 ### Time limits
 
@@ -573,7 +602,8 @@ source comparison then share the same mutant ID. This order is independent of th
 |---|---|
 | Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters, categories, groups, hooks and class splitting select it automatically |
 | A POSIX process that explicitly creates a new session (`setsid`) can escape the test's process group | Stop it in the test; ordinary children and Windows Job descendants are terminated automatically |
-| A rebuild during a run that deletes classes and writes the same bytes back goes unnoticed, so a mutant killed by the gap stays `KILLED` | Do not build the project while `mutate` runs |
+| A build that finishes writing some class files before mutakt copies them and others after can leave a copy that mixes two builds when each file was stable while it was checked; later changes no longer matter ([more](#how-mutate-runs-your-tests)) | Start `mutate` when no other build of the project runs |
+| Files the tests read by path, `-javaagent` jars and absolute paths in classpath configuration (Robolectric) are not copied and are read live | Do not build the project while `mutate` runs |
 | On Linux and macOS, deleting `.gradle/mutakt/locks` while `mutate` runs (or `build/tmp/mutate`, such as with `clean`, while a runner started by hand runs) lets a second run start on the same files; on Windows the held lock files cannot be deleted | Do not delete `.gradle` or run `clean` while a run is in progress |
 | A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until a later `mutate` on the same machine, and for good when the folder was not recorded ([above](#parallel-runs-opt-in)) | Run `mutate` again; delete unrecorded folders by hand |
 | On Windows before 10 version 1809, or on file systems without that delete (FAT, some network shares), a run's `java.io.tmpdir` that holds hard links to read-only files stays | Clone with `--no-hardlinks`, or copy the files |
@@ -638,7 +668,8 @@ before that resolution. Until you do, `-Pmutakt=true` builds print a warning.
 
 The `mutate` tasks of one build take turns, but those of builds joined with `includeBuild` can run at once and
 collide on ports or files their tests choose. Run each build's `mutate` in its own Gradle invocation. Jars of
-included builds outside the root directory are not checked for changes during a run.
+included builds are copied with the rest of the test classpath before the run, so rebuilding them during the run does
+not change the verdicts.
 
 Two runners never work on the same module's `build/tmp/mutate` at once, whether started from two terminals, from an
 included build that is also run on its own, or by hand (a runner started by hand takes the same locks when it is

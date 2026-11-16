@@ -1,0 +1,51 @@
+package dev.mutakt.runner
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+import java.util.Properties
+
+class GradleTestCommandTest {
+    @Test
+    fun `the nested Test task gets the classpath copy for its classpath and test discovery`(@TempDir dir: File) {
+        val testClasses = File(dir, "build/classes/kotlin/test").apply { mkdirs(); File(this, "ATest.class").writeText("A") }
+        val main = File(dir, "build/classes/kotlin/main").apply { mkdirs() }
+        val runnerJar = File(dir, "runner.jar").apply { writeText("jar") }
+        val configuration = File(dir, "gradle-test.properties")
+        Properties().apply {
+            setProperty("gradleHome", dir.path)
+            listOf("testClasspath" to listOf(testClasses, main, File(dir, "missing")), "runnerClasspath" to listOf(runnerJar),
+                "testClassesDir" to listOf(testClasses)).forEach { (name, files) ->
+                setProperty("$name.count", files.size.toString())
+                files.forEachIndexed { index, file -> setProperty("$name.$index", file.path) }
+            }
+        }.let { properties -> configuration.outputStream().use { properties.store(it, null) } }
+        val command = GradleTestCommand(configuration)
+        // 러너는 별도 빌드에 넘기는 세 목록을 모두 복사함(Main). 셋 다 들어 있는지 봄.
+        assertEquals(listOf(testClasses, main, File(dir, "missing"), runnerJar, testClasses), command.snapshotInputs)
+        val snapshot = ClasspathSnapshot.take(command.snapshotInputs, File(dir, "work/cp"), null)
+
+        command.useSnapshot(snapshot)
+        val written = command.settingsForTest()
+
+        val copies = File(dir, "work/cp").canonicalFile
+        assertEquals("true", written.getProperty("frozenClasspath"))
+        assertEquals("2", written.getProperty("testClasspath.count"), "the missing entry was not left out")
+        listOf("testClasspath.0", "testClasspath.1", "runnerClasspath.0", "testClassesDir.0").forEach {
+            assertTrue(File(written.getProperty(it)).canonicalFile.startsWith(copies), "$it is not a copy: ${written.getProperty(it)}")
+        }
+        assertEquals(written.getProperty("testClasspath.0"), written.getProperty("testClassesDir.0"))
+        snapshot.close()
+
+        // 복사하지 않은 경로가 있으면 빼지 않고 실패함.
+        val partial = ClasspathSnapshot.take(listOf(testClasses), File(dir, "work/cp"), null)
+        try {
+            assertThrows(IllegalStateException::class.java) { GradleTestCommand(configuration).useSnapshot(partial) }
+        } finally {
+            partial.close()
+        }
+    }
+}

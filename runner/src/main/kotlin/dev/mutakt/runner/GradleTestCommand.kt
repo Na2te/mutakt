@@ -4,9 +4,39 @@ import java.io.File
 import java.nio.file.Path
 import java.util.Properties
 
+/**
+ * 별도 빌드의 `Test` 태스크가 테스트를 시작할 때 실제 클래스패스·`testClassesDirs`가 러너가 준 복사본인지 적는 실행
+ * 디렉터리의 파일. 같으면 `ok`, 다르면 그 차이임. `doFirst` 등이 값을 바꿔 원본을 읽으면 그 실행은 얼린 클래스로 돈 것이
+ * 아니어서 러너가 판정을 멈춤([ForkedTests]).
+ */
+internal const val CLASSPATH_CHECK = "classpath-check.txt"
+
 /** 테스트 훅과 JVM 분할이 필요한 프로젝트는 원래 Gradle Test 태스크를 별도 빌드에서 실행함. */
 internal class GradleTestCommand(configuration: File) {
     private val settings = Properties().apply { configuration.inputStream().use(::load) }
+
+    /**
+     * 별도 빌드에 넘기는 모든 경로. 클래스패스(`testClasspath`·`runnerClasspath`)와 테스트 클래스를 찾는 `testClassesDirs`.
+     * 러너는 이것을 모두 복사본에 넣어야 하고, [useSnapshot]은 넣지 않은 경로가 있으면 실패함.
+     */
+    val snapshotInputs: List<File> get() = SNAPSHOT_LISTS.flatMap { entries(it) }.map(::File)
+
+    /**
+     * 별도 빌드의 `Test` 태스크가 [snapshot]의 복사본을 읽게 클래스패스와 `testClassesDirs`를 바꿈. 그 태스크는 시작할 때
+     * 실제로 받은 두 값을 이 값과 비교해 적음([CLASSPATH_CHECK]). 다르면 러너가 판정을 멈춤.
+     */
+    fun useSnapshot(snapshot: ClasspathSnapshot) {
+        for (name in SNAPSHOT_LISTS) {
+            val mapped = snapshot.map(entries(name).map(::File))
+            (0 until settings.getProperty("$name.count", "0").toInt()).forEach { settings.remove("$name.$it") }
+            settings.setProperty("$name.count", mapped.size.toString())
+            mapped.forEachIndexed { index, file -> settings.setProperty("$name.$index", file.path) }
+        }
+        settings.setProperty("frozenClasspath", "true")
+    }
+
+    /** 시험에서 별도 빌드에 넘길 설정을 보려고 씀. 사본이라 바꿔도 이 객체에 영향이 없음. */
+    internal fun settingsForTest(): Properties = Properties().apply { putAll(settings) }
 
     fun command(result: File, tmp: Path, worker: Int, mutant: String): List<String> {
         val run = result.parentFile
@@ -46,6 +76,10 @@ internal class GradleTestCommand(configuration: File) {
             listOf(settings.getProperty("testTask"))
         val argDir = File(run, "gradle-command").apply { mkdirs() }
         return listOf(settings.getProperty("gradleJava")) + writeArgFiles(jvm, argDir)
+    }
+
+    private companion object {
+        val SNAPSHOT_LISTS = listOf("testClasspath", "runnerClasspath", "testClassesDir")
     }
 
     private fun entries(name: String): List<String> =

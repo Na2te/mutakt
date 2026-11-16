@@ -18,7 +18,7 @@ import kotlin.system.exitProcess
  * --classpath-file <파일> --jvm-args-file <파일> --java <java 실행 파일> --work-dir <작업 디렉터리>
  * --root-dir <빌드 루트 디렉터리> [--max-parallel-forks <수>] [--test-timeout-millis <밀리초>
  * --test-max-parallel-forks <수> --test-filter-timeout-multiplier <배수>] [--not-judged <미판정 이유 파일>]
- * [--lock-file <잠금 파일>]`와
+ * [--lock-file <잠금 파일>] [--gradle-user-home <디렉터리>] [--snapshot-max-bytes <바이트>] [--snapshot-max-files <수>]`와
  * [TEST_SELECTION_OPTIONS]임. 클래스패스 파일에는 테스트 JVM의 클래스패스를 한 줄에
  * 하나씩, JVM 인자 파일에는 테스트 JVM의 인자를 NUL로 구분해 적음. 동시 실행 수는 주지 않으면 1임. `test` 태스크의 시간
  * 제한을 주지 않으면 기준 실행에 제한이 없음.
@@ -71,15 +71,70 @@ fun main(args: Array<String>) {
     }
     val maxParallelForks = options["--max-parallel-forks"]?.toInt() ?: 1
     val gradle = options["--gradle-test-configuration"]?.let { GradleTestCommand(File(it)) }
+    val classpath = File(options.getValue("--classpath-file")).readLines().filter { it.isNotBlank() }.map(::File)
+    // 테스트 JVM이 읽는 클래스패스를 한 번 복사해 기준 실행과 모든 변이체가 같은 바이트를 읽게 함([ClasspathSnapshot]).
+    // 작업 디렉터리의 잠금을 쥔 뒤라 앞 러너가 남긴 복사본을 지워도 됨.
+    val snapshot = try {
+        ClasspathSnapshot.take(
+            classpath + gradle?.snapshotInputs.orEmpty(),
+            File(workDir, SNAPSHOT_DIR),
+            options["--gradle-user-home"]?.let(::File),
+            SnapshotLimits(
+                maxBytes = options["--snapshot-max-bytes"]?.toLong() ?: SnapshotLimits().maxBytes,
+                maxFiles = options["--snapshot-max-files"]?.toLong() ?: SnapshotLimits().maxFiles,
+            ),
+        ).also { taken ->
+            try {
+                options["--test-class-names-file"]?.let { taken.requireClasses(File(it).readLines().filter(String::isNotBlank)) }
+                gradle?.useSnapshot(taken)
+            } catch (e: Throwable) {
+                taken.close()
+                throw e
+            }
+        }
+    } catch (e: SnapshotException) {
+        System.err.println(e.message)
+        exitProcess(1)
+    }
+    // 복사본은 어떻게 끝나든 지움. 처리한 실패는 종료 코드 1로, 처리하지 못한 예외는 그대로 던져 끝남. 정상 종료는 전처럼
+    // main에서 돌아감.
+    var failure: Throwable? = null
+    val status = try {
+        runMutants(options, workDir, maxParallelForks, gradle, snapshot.map(classpath), logCharset)
+    } catch (e: Throwable) {
+        failure = e
+        throw e
+    } finally {
+        try {
+            snapshot.close()
+        } catch (e: Throwable) {
+            // 남은 복사본은 다음 러너가 시작할 때 지움. 판정은 그대로 두되 알림.
+            failure?.addSuppressed(e) ?: System.err.println("mutakt: could not delete the classpath copy: ${e.message}")
+        }
+    }
+    if (status != 0) exitProcess(status)
+}
+
+/** 변이체를 판정함. 처리한 실패는 1을, 그 밖에는 0을 돌려줌. */
+private fun runMutants(
+    options: Map<String, String>,
+    workDir: File,
+    maxParallelForks: Int,
+    gradle: GradleTestCommand?,
+    classpath: List<File>,
+    logCharset: Charset?,
+): Int {
     val tests = ForkedTests(
         java = File(options.getValue("--java")),
-        classpath = File(options.getValue("--classpath-file")).readLines().filter { it.isNotBlank() }.map(::File),
+        classpath = classpath,
         jvmArgs = File(options.getValue("--jvm-args-file")).readText().split('\u0000').filter { it.isNotEmpty() },
         testRunArgs = options.filterKeys { it in TEST_SELECTION_OPTIONS }.flatMap { (name, value) -> listOf(name, value) },
         workDir = workDir,
         rootDir = File(options.getValue("--root-dir")),
         maxParallelForks = maxParallelForks,
         commandFactory = gradle?.let { it::command },
+        // Gradle 실행 방식은 별도 빌드가 복사본으로 돌았다는 기록을 남겨야 결과를 받음.
+        requireClasspathCheck = gradle != null,
     )
     val mutants = MutantCatalog.read(File(options.getValue("--catalog")))
     try {
@@ -117,9 +172,13 @@ fun main(args: Array<String>) {
                     "mutate does not apply them",
             )
         }
-        exitProcess(1)
+        return 1
     }
+    return 0
 }
+
+/** 작업 디렉터리 안에서 클래스패스 복사본을 두는 디렉터리. 짧은 이름이라 Windows 경로가 덜 길어짐. */
+internal const val SNAPSHOT_DIR = "cp"
 
 /** 다른 러너가 작업 디렉터리를 쓰고 있어 시작하지 않았을 때의 종료 코드. */
 internal const val EXIT_WORK_DIR_BUSY = 3

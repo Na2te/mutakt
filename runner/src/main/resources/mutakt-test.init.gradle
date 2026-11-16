@@ -42,7 +42,11 @@ gradle.projectsEvaluated {
     task.binaryResultsDirectory = new File(runDir, 'test-binary-results')
     // AGP's Test subclass aggregates reports in executeTests(), even when HTML reporting is disabled.
     if (task.hasProperty('testReportAggregationEnabled')) task.testReportAggregationEnabled.set(false)
-    task.classpath = gradle.rootProject.files(entries('testClasspath') + entries('runnerClasspath'))
+    def expectedClasspath = entries('testClasspath') + entries('runnerClasspath')
+    task.classpath = gradle.rootProject.files(expectedClasspath)
+    def frozen = config.getProperty('frozenClasspath') == 'true'
+    // The runner copied the classpath so every run reads the same bytes; test discovery must use those copies too.
+    if (frozen) task.testClassesDirs = gradle.rootProject.files(entries('testClassesDir'))
     task.workingDir = new File(config.getProperty('testWorkingDir'))
 
     // Start with mutate's configured JVM settings; the task's own doFirst actions can still update them.
@@ -69,7 +73,32 @@ gradle.projectsEvaluated {
         jacoco.dumpOnExit = false
     }
     task.addTestListener(new org.gradle.api.tasks.testing.TestListener() {
-        void beforeSuite(org.gradle.api.tasks.testing.TestDescriptor descriptor) { ran.set(true) }
+        void beforeSuite(org.gradle.api.tasks.testing.TestDescriptor descriptor) {
+            ran.set(true)
+            // Tests start only after every doFirst action ran, so these are the values the test JVM got.
+            // A hook that put the live classpath back would make this run read classes another build may change.
+            if (frozen && descriptor.parent == null) {
+                def canonical = { files -> files.collect { it.canonicalPath } }
+                def problems = []
+                // FileCollection.files drops repeated paths and keeps first-seen order. The expected lists repeat a path
+                // when the test and runner classpaths share a jar (the Kotlin stdlib), so compare without repeats.
+                def compare = { String name, actualFiles, List<String> expectedPaths ->
+                    def actual = canonical(actualFiles)
+                    def expected = canonical(expectedPaths.collect { new File(it) }).unique()
+                    if (actual != expected) {
+                        problems << (name + ' unexpected ' + (actual - expected).take(3) + ' missing ' + (expected - actual).take(3) +
+                            ((actual - expected).isEmpty() && (expected - actual).isEmpty() ? ' (order differs)' : ''))
+                    }
+                }
+                compare('classpath', task.classpath.files, expectedClasspath)
+                compare('testClassesDirs', task.testClassesDirs.files, entries('testClassesDir'))
+                // Write then rename, so a runner reading it at a timeout never sees a half-written record.
+                def partial = new File(runDir, 'classpath-check.txt.tmp')
+                partial.text = problems.isEmpty() ? 'ok' : problems.join('; ')
+                java.nio.file.Files.move(partial.toPath(), new File(runDir, 'classpath-check.txt').toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            }
+        }
         void afterSuite(org.gradle.api.tasks.testing.TestDescriptor descriptor, org.gradle.api.tasks.testing.TestResult result) {
             if (descriptor.parent == null) {
                 successes.set(result.successfulTestCount)
