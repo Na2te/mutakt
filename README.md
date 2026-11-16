@@ -357,10 +357,10 @@ values back, `mutate` stops instead of judging on live classes.
   finds the same classes and resources in the same order as under `test`, and files relative to the test's working
   directory are read in place. Code that turns a resource URL into a file and walks to `build/…` from there sees the
   copy.
-- A jar on the test classpath whose manifest has a `Class-Path` attribute stops the run, including a jar from Gradle's
-  dependency store. Such references are resolved next to the jar, can load files outside the copy, and are searched
-  right after their jar, so a copied jar could load other classes or resources, or the same ones in another order.
-  mutakt does not support such jars yet.
+- A copied jar whose manifest has a `Class-Path` attribute stops the run. Such references are resolved next to the
+  jar, can load files outside the copy, and are searched right after their jar, so a copied jar could load other
+  classes or resources, or the same ones in another order. mutakt does not support such jars yet. Jars from Gradle's
+  dependency store are read in place, so their `Class-Path` (as in `jaxb-runtime` 2.3) resolves as under `test`.
 - A link (symbolic link, Windows junction) inside a classpath directory stops the run; a classpath entry that is itself
   a link is copied from its target.
 - Not copied, and so still read live: files a test opens by path, `-javaagent` jars, files that configuration on the

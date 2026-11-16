@@ -593,6 +593,8 @@ class ForkedTestsTest {
         assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("classpath-kept", 30_000))
         // 아무 테스트도 돌지 않은 실행은 클래스를 읽지 않아 기록 없이 받음.
         assertEquals(RunResult.NoTestClasses, tests.run("no-tests", 30_000))
+        // 테스트가 시작하기 전에 시간 초과로 끝난 실행도 클래스를 읽지 않음. 판정을 멈추지 않고 재시도로 넘김.
+        assertEquals(RunResult.TimedOut, tests.run("1", 2_000))
         val absent = assertThrows(IllegalStateException::class.java) { tests.run("classpath-absent", 30_000) }
         assertTrue("without reporting that its tests ran on the classpath copy" in absent.message!!, absent.message)
         val crashed = assertThrows(IllegalStateException::class.java) { tests.run("2", 30_000) }

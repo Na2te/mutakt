@@ -237,14 +237,16 @@ class ClasspathSnapshotTest {
     }
 
     @Test
-    fun `a dependency store jar with a manifest Class-Path is not used in place either`(@TempDir dir: File) {
+    fun `a dependency store jar with a manifest Class-Path is used in place`(@TempDir dir: File) {
+        // 그 자리에서 읽으므로 Class-Path도 test 태스크와 똑같이 풀림(jaxb-runtime 2.3 등).
         val home = File(dir, "gradle-home")
         val placeholder = jar(File(home, "caches/modules-2/files-2.1/g/m/1.0/PLACEHOLDER/m-1.0.jar"), "m/M.class" to "M", classPath = "other.jar")
         val stored = File(placeholder.parentFile.parentFile, sha1(placeholder)).also { placeholder.parentFile.renameTo(it) }
             .let { File(it, "m-1.0.jar") }
 
-        val failure = assertThrows(SnapshotException::class.java) { take(dir, listOf(stored), gradleHome = home) }
-        assertTrue("manifest Class-Path" in failure.message!!, failure.message)
+        take(dir, listOf(stored), gradleHome = home).use { snapshot ->
+            assertEquals(listOf(stored.canonicalFile), snapshot.map(listOf(stored)).map { it.canonicalFile })
+        }
     }
 
     private fun take(dir: File, classpath: List<File>, limits: SnapshotLimits = SnapshotLimits(), gradleHome: File? = null) =

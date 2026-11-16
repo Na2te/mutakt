@@ -10,6 +10,7 @@ import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
+import java.nio.file.attribute.PosixFileAttributeView
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 
@@ -158,16 +159,18 @@ internal class ClasspathSnapshot private constructor(
         }
 
         /**
-         * 매니페스트에 `Class-Path`가 있는 jar가 있으면 실패함. 복사한 jar는 복사본(테스트가 실제로 읽는 바이트)을, 복사하지 않은
-         * 저장소 jar는 그 자리의 파일을 읽음.
+         * 복사한 jar 중 매니페스트에 `Class-Path`가 있는 것이 있으면 실패함. 복사본(테스트가 실제로 읽는 바이트)을 읽음.
          *
          * `Class-Path`는 jar가 있는 자리를 기준으로 풀리고, 가리킨 항목은 그 jar 바로 뒤에 끼어 클래스패스의 다른 항목보다 먼저
          * 찾힘. 절대 `file:` 경로는 복사본이 아닌 원본을 읽음. jar를 따로 옮기면 무엇을 읽는지와 같은 이름의 클래스·리소스 중
          * 무엇이 이기는지가 바뀔 수 있어, 그 순서와 대상을 지킨다고 보일 수 없는 동안은 받지 않음.
+         *
+         * 복사하지 않은 저장소 jar는 보지 않음. 그 자리에서 읽으므로 `Class-Path`도 `test` 태스크와 똑같이 풀림.
+         * `jaxb-runtime` 2.3처럼 저장소 jar에 `Class-Path`가 있는 일은 흔함.
          */
         private fun ClasspathSnapshot.checkManifestClassPaths() {
             for (entry in entries) {
-                if (entry.isDirectory) continue
+                if (entry.isDirectory || !entry.copied) continue
                 val jar = try {
                     java.util.jar.JarFile(entry.copy.toFile())
                 } catch (_: java.util.zip.ZipException) {
@@ -228,6 +231,7 @@ internal class ClasspathSnapshot private constructor(
                 budget.addFile(file)
                 val written = copy.resolve(relative)
                 files[relative] = streamCopy(file, written, budget)
+                copyPermissions(file, written)
                 Files.setLastModifiedTime(written, attributes.lastModifiedTime())
             }
             if (change != null) throw ChangedDuringCopy(change)
@@ -240,7 +244,7 @@ internal class ClasspathSnapshot private constructor(
             val copy = copyDir.resolve(source.fileName.toString())
             budget.addFile(source)
             val record = try {
-                streamCopy(source, copy, budget)
+                streamCopy(source, copy, budget).also { copyPermissions(source, copy) }
             } catch (e: IOException) {
                 throw ChangedDuringCopy(source)
             }
@@ -311,6 +315,15 @@ internal class ClasspathSnapshot private constructor(
                 }
             }
             return Record(size, hex(digest.digest()), null)
+        }
+
+        /**
+         * POSIX 파일 시스템이면 [source]의 권한을 [copy]에 줌. 새로 쓴 파일은 실행 비트가 없어, 리소스로 둔 스크립트나 도구를
+         * 실행하는 테스트가 복사본에서 실패하지 않게 함.
+         */
+        private fun copyPermissions(source: Path, copy: Path) {
+            val view = Files.getFileAttributeView(source, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS) ?: return
+            Files.setPosixFilePermissions(copy, view.readAttributes().permissions())
         }
 
         private fun record(file: Path, attributes: BasicFileAttributes, algorithm: String): Record {

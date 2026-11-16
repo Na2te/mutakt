@@ -73,7 +73,9 @@ class ForkedTests(
                 "of the test task may set its classpath or testClassesDirs; mutate cannot judge mutants on classes " +
                 "another build may change."
         }
-        check(!requireClasspathCheck || record != null || result == RunResult.NoTestClasses) {
+        // 시간 초과인데 기록이 없으면 테스트가 시작하기 전(별도 빌드의 설정 단계 등)에 끝난 것이라 어떤 클래스도 읽지 않음.
+        // 판정이 아니므로 받아서 원래대로 제한 시간을 늘려 다시 돌게 함.
+        check(!requireClasspathCheck || record != null || result == RunResult.NoTestClasses || result == RunResult.TimedOut) {
             "mutakt: the test task ended ($result) without reporting that its tests ran on the classpath copy mutakt gave " +
                 "it, so the result is not a verdict on that copy. Check the run's output for an error before the tests started."
         }

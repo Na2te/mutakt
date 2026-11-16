@@ -92,7 +92,11 @@ gradle.projectsEvaluated {
                 }
                 compare('classpath', task.classpath.files, expectedClasspath)
                 compare('testClassesDirs', task.testClassesDirs.files, entries('testClassesDir'))
-                new File(runDir, 'classpath-check.txt').text = problems.isEmpty() ? 'ok' : problems.join('; ')
+                // Write then rename, so a runner reading it at a timeout never sees a half-written record.
+                def partial = new File(runDir, 'classpath-check.txt.tmp')
+                partial.text = problems.isEmpty() ? 'ok' : problems.join('; ')
+                java.nio.file.Files.move(partial.toPath(), new File(runDir, 'classpath-check.txt').toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE)
             }
         }
         void afterSuite(org.gradle.api.tasks.testing.TestDescriptor descriptor, org.gradle.api.tasks.testing.TestResult result) {
