@@ -54,7 +54,32 @@ class ForkedTests(
     maxParallelForks: Int = 1,
     private val mainClass: String = "dev.mutakt.runner.TestRunMain",
     private val commandFactory: ((File, Path, Int, String) -> List<String>)? = null,
+    /**
+     * 참이면 테스트를 돌린 실행마다 그 테스트가 복사본 클래스패스로 돌았다는 기록([CLASSPATH_CHECK]이 `ok`)이 있어야 결과를
+     * 받음. Gradle 실행 방식은 별도 빌드의 `Test` 태스크가 이 기록을 남김. 테스트 클래스가 없어 아무것도 돌지 않은 실행만
+     * 기록 없이 받음.
+     */
+    private val requireClasspathCheck: Boolean = false,
 ) {
+    /**
+     * [result]를 받아도 되는지 실행 디렉터리 [runDir]의 기록으로 확인함. 기록이 `ok`가 아니거나, 판정을 내는 결과(끝남·
+     * 비정상 종료·시간 초과)인데 기록이 없으면 판정을 멈춤. 별도 빌드가 복사본 대신 원본을 읽었거나, 읽은 클래스패스를
+     * 알 수 없는 실행의 결과는 얼린 클래스의 판정이 아님.
+     */
+    private fun checkedClasspath(runDir: Path, result: RunResult): RunResult {
+        val record = runDir.resolve(CLASSPATH_CHECK).toFile().takeIf { it.exists() }?.readText()
+        check(record == null || record == "ok") {
+            "mutakt: the test task did not run on the classpath copy mutakt gave it ($record). A doFirst action or plugin " +
+                "of the test task may set its classpath or testClassesDirs; mutate cannot judge mutants on classes " +
+                "another build may change."
+        }
+        check(!requireClasspathCheck || record != null || result == RunResult.NoTestClasses) {
+            "mutakt: the test task ended ($result) without reporting that its tests ran on the classpath copy mutakt gave " +
+                "it, so the result is not a verdict on that copy. Check the run's output for an error before the tests started."
+        }
+        return result
+    }
+
     private val classes = ClassFingerprint(classpath, rootDir)
 
     // 클래스패스와 JVM 인자는 인자 파일로 넘김. 명령줄로 넘기면 Windows의 명령줄 길이 제한에 걸릴 수 있음.
@@ -191,18 +216,20 @@ class ForkedTests(
                 null -> process.waitFor().let { true }
                 else -> process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)
             }
-            if (!finished) return RunResult.TimedOut
+            if (!finished) return checkedClasspath(runDir, RunResult.TimedOut)
             if (!result.exists()) {
                 crashed = true
-                return RunResult.Crashed(
+                return checkedClasspath(runDir, RunResult.Crashed(
                     runDir.resolve("exit-code.txt").toFile().takeIf { it.exists() }?.readText()?.toInt() ?: process.exitValue(),
-                )
+                ))
             }
             val reported = result.readText()
-            if (reported == NO_TEST_CLASSES_RESULT) return RunResult.NoTestClasses
+            if (reported == NO_TEST_CLASSES_RESULT) return checkedClasspath(runDir, RunResult.NoTestClasses)
             val lines = reported.lines()
             val (succeeded, failed) = lines.first().split(' ').map(String::toLong)
-            return RunResult.Finished(succeeded, failed, lines.drop(1).filter { it.isNotBlank() }.map(::unescapeField))
+            return checkedClasspath(
+                runDir, RunResult.Finished(succeeded, failed, lines.drop(1).filter { it.isNotBlank() }.map(::unescapeField)),
+            )
         } finally {
             // 시간 초과이거나 기다리던 스레드가 중단돼 나온 경우에도 테스트 JVM과 그 하위 프로세스를 남기지 않음.
             // 테스트 JVM이 이미 끝나도 OS 그룹에는 그 자식들이 남아 있어 함께 끝낼 수 있음.

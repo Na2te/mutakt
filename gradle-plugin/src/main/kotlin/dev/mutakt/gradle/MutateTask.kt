@@ -256,6 +256,25 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     abstract val rootDir: Property<File>
 
     /**
+     * Gradle 사용자 홈. 러너는 그 안의 의존성 저장소(`caches/modules-2/files-2.1`)에 있고 내용이 이름과 맞는 jar만 복사하지
+     * 않음. 나머지 클래스패스는 복사해 테스트가 그 복사본을 읽음([MutaktExtension.snapshotMaxBytes]).
+     */
+    @get:Internal
+    abstract val gradleUserHome: Property<File>
+
+    /** 실행 전에 복사해 둘 테스트 클래스패스의 바이트 상한. 판정은 바꾸지 않아 입력으로 두지 않음. */
+    @get:Internal
+    abstract val snapshotMaxBytes: Property<Long>
+
+    /** 실행 전에 복사해 둘 테스트 클래스패스의 파일 수 상한. */
+    @get:Internal
+    abstract val snapshotMaxFiles: Property<Long>
+
+    /** `test` 태스크의 `testClassesDirs`. Gradle 실행 방식에서 별도 빌드가 이 디렉터리의 복사본에서 테스트를 찾음. */
+    @get:Internal
+    abstract val testClassesDirs: ConfigurableFileCollection
+
+    /**
      * 같은 모듈의 `mutate`가 다른 빌드에서 동시에 돌지 않게 잠그고 돌림([MutateLockFiles]).
      *
      * 두 빌드가 함께 돌면 뒤의 빌드가 앞 빌드의 결과 파일을 지우고, 앞 러너가 읽는 인자 파일과 실행 디렉터리를 덮어쓰거나
@@ -399,6 +418,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 entries("jvmArg", isolatedJvmArgs)
                 entries("runnerClasspath", runnerClasspath.files.map { it.path })
                 entries("testClasspath", testClasspath.files.map { it.path })
+                entries("testClassesDir", testClassesDirs.files.map { it.path })
                 entries("environment", testJvmEnvironment(processEnvironment.get()).map { (key, value) -> "$key=$value" })
                 setProperty("testJava", javaLauncher.get().executablePath.asFile.path)
                 setProperty("testWorkingDir", testWorkingDir.get().path)
@@ -430,6 +450,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--work-dir", temporaryDir.path,
                 "--lock-file", runnerLock.path,
                 "--root-dir", rootDir.get().path,
+                "--gradle-user-home", gradleUserHome.get().path,
+                "--snapshot-max-bytes", snapshotMaxBytes.get().toString(),
+                "--snapshot-max-files", snapshotMaxFiles.get().toString(),
                 "--max-parallel-forks", parallel.toString(),
                 "--log-charset", logCharset.get(),
             )

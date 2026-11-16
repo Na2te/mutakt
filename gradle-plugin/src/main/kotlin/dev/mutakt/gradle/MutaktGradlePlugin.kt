@@ -302,6 +302,8 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         val extension = target.extensions.create("mutakt", MutaktExtension::class.java)
         extension.maxParallelForks.convention(1)
         extension.logCharset.convention("auto")
+        extension.snapshotMaxBytes.convention(1L shl 30)
+        extension.snapshotMaxFiles.convention(200_000L)
         extension.testExecution.convention("auto")
         target.plugins.withId("org.jetbrains.kotlin.jvm") { kotlinPlugin ->
             // 변이를 넣은 코드가 `isMutantActive`를 부르므로 런타임이 필요함.
@@ -593,6 +595,10 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.maxParallelForks.convention(extension.maxParallelForks)
             task.maxConcurrentTestProcesses.convention(extension.maxConcurrentTestProcesses)
             task.logCharset.convention(extension.logCharset)
+            task.snapshotMaxBytes.convention(extension.snapshotMaxBytes)
+            task.snapshotMaxFiles.convention(extension.snapshotMaxFiles)
+            task.gradleUserHome.set(project.gradle.gradleUserHomeDir)
+            task.testClassesDirs.from(testTask.flatMap { test -> project.provider { test.testClassesDirs } })
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.layout.buildDirectory.file("$outputDir/catalog/mutants.tsv"))
             task.report.set(reportFile)
