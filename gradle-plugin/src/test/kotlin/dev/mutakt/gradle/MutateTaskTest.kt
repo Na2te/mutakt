@@ -350,7 +350,7 @@ class MutateTaskTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        assertEquals(listOf("KILLED", "SURVIVED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
+        assertEquals(listOf("KILLED", "SURVIVED", "KILLED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
         assertEquals(File(dir, "plain/AgeKt.class").readBytes().toList(),
             File(dir, "build/classes/kotlin/mutakt/AgeKt.class").readBytes().toList(), "the test did not overwrite the live classes")
     }
