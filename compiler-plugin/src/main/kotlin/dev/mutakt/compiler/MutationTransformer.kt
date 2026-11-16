@@ -658,14 +658,18 @@ class MutationTransformer(
     /**
      * [expression]의 반환값을 바꿀 연산자. `fun`으로 쓴 함수(지역·익명 함수 포함)와 직접 쓴 접근자의 반환만 바꿈.
      *
-     * inline 람다 안의 `return`은 바깥 함수의 반환이라 바꿈. 람다의 마지막 식과 `return@label`, 생성자, 컴파일러가
-     * 만든 함수(data class 멤버, 기본 접근자)는 바꾸지 않음. `Unit`·`Nothing`은 대상 타입이 아님.
+     * inline 람다 안의 `return`은 바깥 함수의 반환이라 바꿈. 람다의 마지막 식과 람다를 대상으로 하는 `return@label`,
+     * 생성자, `tailrec` 함수, 컴파일러가 만든 함수(data class 멤버, 기본 접근자)는 바꾸지 않음. `Unit`·`Nothing`은 대상
+     * 타입이 아님.
      */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun returnMutations(expression: IrReturn): List<ReturnOperator> {
         if (expression.startOffset == UNDEFINED_OFFSET || expression.value.type.isNothing()) return emptyList()
         val target = expression.returnTargetSymbol.owner as? IrSimpleFunction ?: return emptyList()
         if (target.origin != IrDeclarationOrigin.DEFINED && target.origin != IrDeclarationOrigin.LOCAL_FUNCTION) return emptyList()
+        // tailrec 함수의 반환값을 임시 변수에 담으면 재귀 호출이 꼬리 위치를 벗어나 루프로 바뀌지 않음. 변이체가 꺼져
+        // 있어도 깊은 재귀가 StackOverflowError로 끝남.
+        if (target.isTailrec) return emptyList()
         return RETURN_OPERATORS.filter { it.targets(target.returnType) && !it.alwaysEquals(expression.value) }
     }
 

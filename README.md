@@ -509,8 +509,9 @@ only the value that leaves the function; in a suspend function the replacement h
 A Java value that is `null` where the declared type is a non-null `Boolean` or number still throws before the
 replacement. They apply to the returns of functions declared with `fun` (top-level, member, local and anonymous
 functions, inline and suspend functions, custom getters), including expression bodies and a `return` inside an inline
-lambda that leaves the enclosing function. The result of a lambda, `return@label`, constructors, default accessors,
-compiler-generated members and returns of type `Unit` or `Nothing` are not mutated. Types not listed above (other
+lambda that leaves the enclosing function. The result of a lambda, a `return@label` that leaves the lambda,
+constructors, `tailrec` functions (wrapping the value would take the recursive call out of tail position), default
+accessors, compiler-generated members and returns of type `Unit` or `Nothing` are not mutated. Types not listed above (other
 references, `Char`, unsigned numbers, value classes, a type parameter `T` without `?`) keep their return values. A
 return of the same constant (`= true` for `TrueReturn`, `0` for `ZeroReturn`, `null` for `NullReturn`) gets no
 mutant, since no test could detect it; `-0.0` is still mutated to `0.0`. A mutant can still be equivalent when the

@@ -232,4 +232,16 @@ class ReturnMutationTest {
             assertEquals("NPE", code.call("safe", "l"), id)
         }
     }
+
+    @Test
+    fun `tailrec functions keep their tail calls and get no return mutants`() {
+        // 반환값을 임시 변수에 담으면 재귀 호출이 꼬리 위치를 벗어나 루프로 바뀌지 않음. 변이체가 꺼져 있어도 깊은 재귀가
+        // StackOverflowError로 끝나 기준 실행부터 실패함.
+        val code = compileReturns("""
+            tailrec fun sum(n: Long, acc: Long = 0): Long = if (n == 0L) acc else sum(n - 1, acc + n)
+            fun deep(): Long = sum(1_000_000)
+        """)
+        assertEquals(500_000_500_000L, code.call("deep"))
+        assertEquals(emptyList<Mutant>(), code.returns("sum"))
+    }
 }
