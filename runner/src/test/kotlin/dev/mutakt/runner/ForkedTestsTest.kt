@@ -39,6 +39,18 @@ object FakeTestRun {
                 exitProcess(19)
             }
             "1" -> Thread.sleep(Long.MAX_VALUE)
+            // 결과를 쓰고 나서 끝나지 않음. 바쁜 PC에서 종료가 늦어지는 것을 흉내 냄.
+            "result-then-hang" -> {
+                val part = File(result.path + ".part")
+                part.writeText("1 0")
+                Files.move(part.toPath(), result.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                Thread.sleep(Long.MAX_VALUE)
+            }
+            // 클래스패스 기록까지 남기고 끝나지 않음. 테스트가 시작된 뒤의 시간 초과를 흉내 냄.
+            "record-then-hang" -> {
+                File(result.parentFile, CLASSPATH_CHECK).writeText("ok")
+                Thread.sleep(Long.MAX_VALUE)
+            }
             "2" -> exitProcess(0)
             "3" -> result.writeText("1 1")
             // 작업 번호를 성공 수 자리에, 혼자 쓰는 빈 임시 디렉터리와 번호에 맞는 Gradle 프로퍼티를 받았는지를 실패 수
@@ -599,12 +611,29 @@ class ForkedTestsTest {
         assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("classpath-kept", 30_000))
         // 아무 테스트도 돌지 않은 실행은 클래스를 읽지 않아 기록 없이 받음.
         assertEquals(RunResult.NoTestClasses, tests.run("no-tests", 30_000))
-        // 테스트가 시작하기 전에 시간 초과로 끝난 실행도 클래스를 읽지 않음. 판정을 멈추지 않고 재시도로 넘김.
-        assertEquals(RunResult.TimedOut, tests.run("1", 2_000))
+        // 테스트가 시작하기 전에 시간 초과로 끝난 실행은 클래스를 읽지 않아 판정 근거가 아님. 판정을 멈추지 않고 알림.
+        assertEquals(RunResult.TimedOutBeforeTests, tests.run("1", 2_000))
         val absent = assertThrows(IllegalStateException::class.java) { tests.run("classpath-absent", 30_000) }
         assertTrue("without reporting that its tests ran on the classpath copy" in absent.message!!, absent.message)
         val crashed = assertThrows(IllegalStateException::class.java) { tests.run("2", 30_000) }
         assertTrue("Crashed" in crashed.message!!, crashed.message)
+    }
+
+    @Test
+    fun `a run that wrote its result but is slow to exit is judged by its result`(@TempDir dir: File) {
+        // 30초는 JVM이 뜨는 데 쓸 여유임. 시나리오가 영원히 막혀 결과와 무관하게 이 시간 뒤에 결과 파일을 읽음.
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), forkedTests(dir).run("result-then-hang", 30_000))
+    }
+
+    @Test
+    fun `a Gradle run that times out after its tests started is a timeout`(@TempDir dir: File) {
+        val tests = ForkedTests(
+            java = File(ProcessHandle.current().info().command().get()),
+            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+            workDir = dir, rootDir = dir, mainClass = FakeTestRun::class.java.name, requireClasspathCheck = true,
+        )
+
+        assertEquals(RunResult.TimedOut, tests.run("record-then-hang", 30_000))
     }
 
     @Test

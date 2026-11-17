@@ -121,9 +121,12 @@ gradle.projectsEvaluated {
     }
     gradle.buildFinished { build ->
         if (build.failure == null && completed.get()) {
-            resultFile.text = ran.get() ?
+            // Write then rename, so a runner reading it at a timeout never sees a half-written result.
+            def partial = new File(resultFile.path + '.part')
+            partial.text = ran.get() ?
                 ([successes.get().toString() + ' ' + failures.get().toString()] + failedTests.unique()).join('\n') :
                 'no-test-classes'
+            java.nio.file.Files.move(partial.toPath(), resultFile.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
         }
     }
 }

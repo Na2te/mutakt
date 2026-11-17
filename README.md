@@ -158,7 +158,7 @@ Android sources and Kotlin Multiplatform sources are not supported by this selec
 | Verdict | When | Caught |
 |---|---|---|
 | `KILLED` | The same test failures reproduced in an isolated repeat, with passing control runs without mutants before and after | yes |
-| `TIMED_OUT` | The run did not finish within the time limit, also when tried again with twice the limit ([time limits](#time-limits)) | yes |
+| `TIMED_OUT` | The run did not finish; repeated alone between runs without mutants, in two rounds in a row, it again did not finish and ran at least 4 × as long as the run without mutants after it ([time limits](#time-limits)) | yes |
 | `SURVIVED` | No test failed. Tests skipped or aborted under the mutant do not count | no |
 | `CRASHED` | The JVM ended without results; the exit code alone cannot establish whether the mutant or the execution environment caused it | unresolved |
 | `UNSTABLE` | Failure verification disagreed with the first run, or a control run failed and later recovered | unresolved |
@@ -196,6 +196,7 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
   mode actually used), `test_task_enabled`, `test_java_version`.
 - Settings that shaped the run: requested and effective parallel runs, test JVMs per run, process budget, test
   timeout, test filter arguments, and how many `test` filter patterns could not be applied.
+- `timeout_rule` (`relative-1`: the timeout verification described under [time limits](#time-limits)).
 - Scope: `test_class_count` with at most 20 `test_classes`, and `source_files_with_mutants` from the catalog.
 - Report/catalog relationship: project-relative `catalog` and `report` paths, `catalog_mutants`, `report_rows`,
   `unjudged_mutants`, `verdicts`, `unresolved`, `score` and `score_unavailable_reason`.
@@ -386,9 +387,9 @@ If a test changes classes in the copy during the run, `mutate` stops with
 | Run | Limit |
 |---|---|
 | Without mutants, first | Direct execution: your `test` task's `timeout` × its `maxParallelForks`, multiplied by 10 if it has a `filter`. Gradle execution: the actual task enforces its own timeout. Unset means no configured limit |
-| Mutant | L = 3 × the first run's time × effective mutation concurrency + 5 s |
-| Mutant again, after a timeout | 2 × L. With parallel runs, an isolated verification must confirm the timeout before it becomes `TIMED_OUT` |
-| Without mutants, after a run that timed out or ended without results | 2 × the limit of that run; if it times out, once more at 3 × that limit |
+| Mutant | L = 3 × the first run's time × effective mutation concurrency + 5 s. Running over it only starts timeout verification |
+| Without mutants, during timeout verification or after a run that ended without results | 2 × L; if it times out, once more at 3 × that limit |
+| Mutant, repeated during timeout verification | The larger of 2 × L and 6 × the time the run without mutants just before it took, + 5 s |
 
 For Gradle execution, the measured run time includes Gradle startup, and the actual `test` task's timeout still
 applies on every run. A timeout in a preparation task or a hook is subject to that task's own Gradle timeout.
@@ -399,17 +400,11 @@ stops with `mutakt: tests no longer pass without any mutant after the test JVM o
 they fail only once, `mutate` warns that a test may be flaky and goes on. Let fixtures tolerate leftovers (delete
 before create, `DROP TABLE IF EXISTS`), or keep their files under `@TempDir` or `java.io.tmpdir`.
 
-The retry absorbs short CPU stalls, for example from an antivirus. A run without mutants that exceeds its limit is
-run once more at 3 × that limit. If it passes, `mutate` warns and judging goes on. If it times out again, `mutate`
-stops with `... nor within ... when run once more ... The machine may be too busy, or state it left behind, such as a
-lock file, makes a test hang.` Run it again when the machine is quiet. A mutant that never ends costs about 3 × L plus
-two runs without mutants.
+A timeout is judged by comparison with runs without mutants made at the same time, with all other mutation runs paused: a run without mutants, the mutant again, then another run without mutants. A round confirms the timeout when the repeat hits its limit and that limit is at least 4 × what the run without mutants after it took. `TIMED_OUT` needs two such rounds in a row, each ended by a new run without mutants. A busy machine slows the runs without mutants as well, so it makes verification longer but does not turn a mutant that finishes into `TIMED_OUT`. If a round does not confirm, the verification goes on once more with the run without mutants after it as the new reference; if the next round does not confirm either, the mutant is `UNSTABLE` with `the timeout was not confirmed`. A repeat that finishes is judged by its result; with parallel runs it makes the mutant `UNSTABLE`. A run without mutants that fails, even if it passes when run again, makes the mutant `UNSTABLE` and leaves the score unavailable. Under Gradle execution, a run that reaches its limit before the `test` task started its tests never counts. A run that wrote its results before the limit but was slow to exit is judged by those results. A mutant that never ends costs L, two runs without mutants and at least two repeats of 2 × L or more; on a busy machine the repeats grow with the runs without mutants.
 
-When mutation runs are parallel, an initial timeout is verified with all other mutation runs paused:
-a passing control without mutants, a repeat of the mutant at 2 × L, then another passing control.
-Only a repeated timeout with both controls passing confirms `TIMED_OUT`. A repeat that finishes, or a control
-that fails and recovers on retry, makes the result `UNSTABLE` and leaves the score unavailable. Controls that
-cannot recover stop mutation testing. Controls that time out get the same one retry at 3 ×. Serial timeout retries keep the behavior described above.
+A run without mutants that exceeds its limit absorbs short CPU stalls, for example from an antivirus: it is run once more at 3 × that limit. If it passes, `mutate` warns and judging goes on. If it times out again, `mutate`
+stops with `... nor within ... when run once more ... The machine may be too busy, or state it left behind, such as a
+lock file, makes a test hang.` Run it again when the machine is quiet. Controls that cannot recover stop mutation testing.
 
 The first run puts all test classes in one JVM, one after another, while `test` can spread them over
 `maxParallelForks` JVMs at once, hence the factor. If it still runs over, `mutate` stops with `mutakt: tests did not
@@ -467,15 +462,16 @@ Each of these can make verdicts wrong. Turn parallel runs on only if your tests 
 |---|---|---|
 | Tests use a fixed file, directory or database (a file under the project directory, a SQLite file, a shared dev database) | Runs overwrite or lock each other | **UNSTABLE** if isolated verification disagrees; reproducible contamination can still cause **KILLED**. Rarely **SURVIVED** because a run read another run's data |
 | Tests open a fixed network port | Only one JVM can bind it | **UNSTABLE** if the failure disappears in isolation; a reproducible failure can still produce **KILLED** |
-| CPU contention | Runs get slower than the run without mutants, which runs alone. mutakt scales the time limit with effective mutation concurrency and verifies parallel timeouts in isolation, but a busy machine can still exceed it | **TIMED_OUT** if the isolated repeat also times out; otherwise **UNSTABLE** |
+| CPU contention | Runs get slower than the run without mutants, which runs alone. mutakt scales the time limit with effective mutation concurrency and verifies parallel timeouts in isolation, but a busy machine can still exceed it | **TIMED_OUT** only if the repeat times out in two rounds in a row, each at least 4 × as long as the run without mutants after it; **UNSTABLE** if the runs without mutants slow down during timeout verification. A load burst that starts right after one run without mutants, ends before the next and slows the machine at least 4–6 × in between can still look like a timeout |
 | Memory | Each concurrent mutation run has the heap described [above](#how-mutate-runs-your-tests). Gradle execution also starts a build process and up to `test.maxParallelForks` test JVMs per run. A JVM that runs out of memory ends without results | **CRASHED**, leaving the score unavailable |
 | Timing-sensitive tests | They fail more often under load | **UNSTABLE** if isolated verification disagrees; repeated coincidental failures can still produce **KILLED** |
 
 ### What mutakt does about it
 
 - The run without mutants always runs alone, and so does the extra run after a run that did not finish.
-- A parallel timeout is repeated between passing controls with other mutation runs paused; only a repeated
-  timeout is confirmed. See [Time limits](#time-limits).
+- A timeout is repeated alone between runs without mutants, with other mutation runs paused. It becomes `TIMED_OUT`
+  only when the repeat outlasts the run without mutants after it at least four times, in two rounds in a row. See
+  [Time limits](#time-limits).
 - The time limit is multiplied by effective mutation concurrency, so a mutant that never finishes is detected that much later.
   A slow mutant can finish within the longer limit and be `KILLED` or `SURVIVED` instead of `TIMED_OUT`.
 - Every test run gets a new, empty `java.io.tmpdir`, deleted when the run ends. Links inside it
@@ -619,6 +615,7 @@ source comparison then share the same mutant ID. This order is independent of th
 | On Linux and macOS, deleting `.gradle/mutakt/locks` while `mutate` runs (or `build/tmp/mutate`, such as with `clean`, while a runner started by hand runs) lets a second run start on the same files; on Windows the held lock files cannot be deleted | Do not delete `.gradle` or run `clean` while a run is in progress |
 | A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until a later `mutate` on the same machine, and for good when the folder was not recorded ([above](#parallel-runs-opt-in)) | Run `mutate` again; delete unrecorded folders by hand |
 | On Windows before 10 version 1809, or on file systems without that delete (FAT, some network shares), a run's `java.io.tmpdir` that holds hard links to read-only files stays | Clone with `--no-hardlinks`, or copy the files |
+| Under Gradle execution, a `test` task `timeout` exceeded on a busy machine, or a Gradle lock wait, ends a run without results (`CRASHED`, or a stopped run when it happens without mutants) | Raise the timeout or run when the machine is quiet |
 | A kill by a flaky test looks like any other ([more](#flaky-tests)) | Run twice and compare |
 
 ### Artifact isolation

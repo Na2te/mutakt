@@ -8,6 +8,12 @@ internal const val METADATA_VALUE_LIMIT = 300
 /** Most test class names listed in the run metadata; the total count is always recorded separately. */
 internal const val METADATA_CLASS_NAME_LIMIT = 20
 
+/**
+ * Version of the rule that judges a timeout: the verification against runs without mutants around the repeat. Raise it
+ * whenever the ratios or the number of rounds change.
+ */
+internal const val TIMEOUT_RULE = "relative-1"
+
 /** Marks a fact that mutakt cannot determine accurately. It is never replaced by a guess. */
 internal const val METADATA_UNKNOWN = "unknown"
 

@@ -10,6 +10,12 @@ sealed interface RunResult {
     /** 시간 제한을 넘겨 멈춤. */
     data object TimedOut : RunResult
 
+    /**
+     * 시간 제한을 넘겼는데 별도 빌드의 Test 태스크가 테스트를 시작하지 않았음. Gradle 실행 방식만. 변이 코드가 돌지 않아
+     * 판정 근거가 아님.
+     */
+    data object TimedOutBeforeTests : RunResult
+
     /** 결과를 남기지 못하고 끝남. 테스트나 대상 코드가 `System.exit`을 부른 경우 등임. */
     data class Crashed(val exitCode: Int) : RunResult
 }

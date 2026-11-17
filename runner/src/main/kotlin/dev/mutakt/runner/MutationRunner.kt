@@ -17,6 +17,15 @@ import kotlin.time.Duration.Companion.seconds
 internal const val DEFAULT_TIMEOUT_FLOOR_MILLIS = 5_000L
 private const val CONTROL_RETRY_FACTOR = 3L
 
+/** 시간 초과를 확인하는 반복 실행의 제한이 바로 앞 대조 실행 시간에 곱해 갖는 하한 배수. 조용한 PC에서는 2L이 더 커서 영향이 없음. */
+private const val REPEAT_LIMIT_RATIO = 6L
+
+/** 반복 실행의 제한이 바로 뒤 대조 실행 시간의 이만큼 이상이어야 그 라운드가 시간 초과를 확인함. */
+private const val TIMEOUT_CONFIRM_RATIO = 4L
+
+/** `TIMED_OUT`이 되려고 연달아 확인되어야 하는 라운드 수. 확인하지 못한 라운드는 한 번만 다시 돎. */
+private const val TIMEOUT_CONFIRM_ROUNDS = 2
+
 /**
  * 변이체마다 테스트를 돌리고 판정을 하나씩 결과 파일에 덧붙임.
  *
@@ -103,20 +112,14 @@ class MutationRunner(
         try {
             val statuses = mutants.map { mutant ->
                 executor.submit(Callable {
-                    // 시간 초과는 바쁜 PC에서 CPU를 잠깐 받지 못한 탓일 수도 있음. 그래서 시간 제한을 두 배로 늘려
-                    // 한 번 더 돌린 결과로 판정함. 정말 끝나지 않는 변이체는 그만큼 늦게 판정됨.
+                    // 시간 초과는 바쁜 PC에서 CPU를 잠깐 받지 못한 탓일 수도 있음. 그래서 앞뒤에 변이체 없이 돌린 대조 실행과
+                    // 비교해 확정함. 정말 끝나지 않는 변이체는 그만큼 늦게 판정됨.
                     val first = runMutant(mutant, timeoutMillis, lock)
-                    if (maxParallelForks > 1 && first == RunResult.TimedOut) {
-                        return@Callable lock.write { verifyParallelTimeout(mutant, cappedMultiply(timeoutMillis, 2)) }
-                    }
-                    val run = if (first == RunResult.TimedOut) runMutant(mutant, cappedMultiply(timeoutMillis, 2), lock) else first
-                    if (run is RunResult.Finished && run.failed > 0) {
-                        lock.write { verifyFailure(mutant, run, cappedMultiply(timeoutMillis, 2)) }
+                    if (isTimeout(first)) return@Callable lock.write { confirmTimeout(mutant, first, timeoutMillis) }
+                    if (first is RunResult.Finished && first.failed > 0) {
+                        lock.write { verifyFailure(mutant, first, timeoutMillis) }
                     } else {
-                        judge(run) to ((run as? RunResult.Finished)?.failedTests ?: buildList {
-                            if (run is RunResult.Crashed) add("JVM exited without results: exit code ${run.exitCode}; cause unconfirmed")
-                            addAll(testsRunningWhenInterrupted(mutant.id))
-                        })
+                        verdictOf(mutant, first)
                     }
                 })
             }
@@ -138,9 +141,9 @@ class MutationRunner(
     /** [mutant]를 켜고 테스트를 한 번 돌림. 끝까지 돌지 못했으면 남긴 상태가 없는지 바로 확인함. */
     private fun runMutant(mutant: Mutant, timeoutMillis: Long, lock: ReentrantReadWriteLock): RunResult {
         val run = lock.read { runWatched(mutant.id, timeoutMillis) }
-        // 변이체 없이 다시 돌리는 실행도 같은 테스트라 바쁜 PC에서는 똑같이 느림. 같은 제한이면 두 배로 다시 돌리기 전에
-        // 여기서 먼저 시간을 넘겨 mutate가 멈춤. 보통은 테스트 한 번이면 끝나서 제한을 늘려도 더 기다리지 않음.
-        if (run !is RunResult.Finished) lock.write { checkNothingLeftBehind(mutant, run, cappedMultiply(timeoutMillis, 2)) }
+        // 변이체 없이 다시 돌리는 실행도 같은 테스트라 바쁜 PC에서는 똑같이 느림. 그래서 제한은 두 배로 둠. 시간 초과는
+        // [confirmTimeout]의 앞 대조 실행이 남은 상태까지 함께 확인함.
+        if (run is RunResult.Crashed) lock.write { checkNothingLeftBehind(mutant, run, cappedMultiply(timeoutMillis, 2)) }
         return run
     }
 
@@ -151,15 +154,17 @@ class MutationRunner(
      * 테스트가 실패하면 다음 변이체가 잘못 잡힘. 다음 실행의 정리 코드가 그 상태를 치우기도 함. 그래서 모든 변이체를
      * 판정한 뒤에 확인하면 놓침.
      *
+     * [first]는 이미 돌린 대조 실행의 결과임. 있으면 첫 확인으로 다시 쓰고 또 돌리지 않음.
+     *
      * 테스트가 실패하거나 모두 건너뛰면 한 번 더 돌림. flaky 테스트가 한 번 실패한 것만으로 긴 실행을 멈추지 않게 함. 그때 통과하면
      * 경고만 하고 이어 감. 남은 상태가 있었더라도 이제는 테스트를 깨뜨리지 않음.
      */
-    private fun checkNothingLeftBehind(mutant: Mutant, run: RunResult, timeoutMillis: Long) {
+    private fun checkNothingLeftBehind(mutant: Mutant, run: RunResult, timeoutMillis: Long, first: RunResult? = null) {
         // 남은 잠금 파일 같은 상태로 테스트가 끝나지 않을 수 있어 시간 제한을 둠.
-        var again = runControl(mutant, timeoutMillis)
+        var again = first ?: runControl(mutant, timeoutMillis).result
         // 시간 초과는 runControl이 ×3으로 한 번 더 확인함. 여기서 또 돌리지 않음.
-        if (!passes(again) && again != RunResult.TimedOut) {
-            again = runControl(mutant, timeoutMillis)
+        if (!passes(again) && !isTimeout(again)) {
+            again = runControl(mutant, timeoutMillis).result
             if (passes(again)) {
                 warn(
                     "mutakt: tests did not pass in the extra run without mutants after mutant ${mutant.id} but passed when " +
@@ -170,11 +175,11 @@ class MutationRunner(
         }
         check(passes(again)) {
             val cause = when (run) {
-                RunResult.TimedOut -> "was killed at the time limit, so its @AfterEach methods, finally blocks and shutdown hooks did not run"
+                RunResult.TimedOut, RunResult.TimedOutBeforeTests -> "was killed at the time limit, so its @AfterEach methods, finally blocks and shutdown hooks did not run"
                 is RunResult.Finished -> "reported test failures; verification then found a failing control run"
                 else -> "ended without results, so its @AfterEach methods and finally blocks may not have run"
             }
-            if (again == RunResult.TimedOut) {
+            if (isTimeout(again)) {
                 // 끝나지 않은 것은 PC가 너무 바쁜 탓일 수도 있음. 남은 상태만 탓하면 없는 파일을 찾아 헤맴.
                 "mutakt: tests did not finish within ${timeoutMillis.milliseconds} even without any mutant, nor within " +
                     "${cappedMultiply(timeoutMillis, CONTROL_RETRY_FACTOR).milliseconds} when run once more, " +
@@ -195,39 +200,82 @@ class MutationRunner(
         }
     }
 
-    /** 병렬 자원 경쟁으로 생긴 시간 초과는 원본 대조 실행 사이에서 혼자 재현되어야 확정함. */
-    private fun verifyParallelTimeout(mutant: Mutant, timeoutMillis: Long): Pair<Status, List<String>> {
+    /**
+     * 시간 초과를 변이체 없는 대조 실행과 비교해 확정함. 부하는 대조 실행도 같이 늦춰서 판정에 남지 않음.
+     *
+     * 대조 실행(C1) → 혼자 돈 반복 실행(M′) → 대조 실행(C2)을 한 라운드로 돌려, M′이 제한에 걸리고 그 제한이 C2 시간의
+     * [TIMEOUT_CONFIRM_RATIO]배 이상이면 그 라운드가 시간 초과를 확인함. [TIMEOUT_CONFIRM_ROUNDS]번 연달아 확인되어야 `TIMED_OUT`임.
+     * 앞 라운드의 C2가 다음 라운드의 C1을 겸하고, 라운드마다 M′ 뒤에 새 대조 실행을 돌려 비교함. 확인하지 못한 라운드가
+     * 있으면 연속 횟수를 처음부터 세고 한 번만 더 돌아 보고 그래도 안 되면 `UNSTABLE`로 둠.
+     */
+    private fun confirmTimeout(mutant: Mutant, first: RunResult, timeoutMillis: Long): Pair<Status, List<String>> {
         fun unstable(reason: String): Pair<Status, List<String>> {
             warn("mutakt: mutant ${mutant.id} is UNSTABLE: $reason; the mutation score is unavailable")
             return Status.UNSTABLE to (listOf("verification: $reason") + testsRunningWhenInterrupted(mutant.id))
         }
-        if (!passes(runControl(mutant, timeoutMillis))) {
-            checkNothingLeftBehind(mutant, RunResult.TimedOut, timeoutMillis)
-            return unstable("the control run did not pass before isolated timeout verification")
+        val controlLimit = cappedMultiply(timeoutMillis, 2)
+        var before = runControl(mutant, controlLimit)
+        if (!passes(before.result)) {
+            checkNothingLeftBehind(mutant, first, controlLimit, before.result)
+            return unstable("the control run without mutants did not pass before timeout verification")
         }
-        val repeated = runWatched(mutant.id, timeoutMillis)
-        if (!passes(runControl(mutant, timeoutMillis))) {
-            checkNothingLeftBehind(mutant, repeated, timeoutMillis)
-            return unstable("the control run did not pass after isolated timeout verification")
+        var confirmed = 0
+        var retried = false
+        while (true) {
+            val limit = repeatLimit(timeoutMillis, before)
+            val repeated = runWatched(mutant.id, limit)
+            if (!isTimeout(repeated)) {
+                if (maxParallelForks > 1) return unstable("the parallel timeout did not reproduce in isolation ($repeated)")
+                if (repeated is RunResult.Finished && repeated.failed > 0) return verifyFailure(mutant, repeated, timeoutMillis)
+                if (repeated is RunResult.Crashed) checkNothingLeftBehind(mutant, repeated, controlLimit)
+                return verdictOf(mutant, repeated)
+            }
+            val after = runControl(mutant, controlLimit)
+            if (!passes(after.result)) {
+                checkNothingLeftBehind(mutant, repeated, controlLimit, after.result)
+                return unstable("the control run without mutants did not pass after timeout verification")
+            }
+            val reason = when {
+                repeated == RunResult.TimedOutBeforeTests ->
+                    "the timeout was not confirmed: the repeat timed out before its tests started"
+                limit < cappedMultiply(after.millis, TIMEOUT_CONFIRM_RATIO) ->
+                    "the timeout was not confirmed: the repeat was stopped at ${limit.milliseconds}, but the run without mutants " +
+                        "after it took ${after.millis.milliseconds}, more than a quarter of that; the machine may have slowed down"
+                else -> null
+            }
+            if (reason == null) {
+                if (++confirmed >= TIMEOUT_CONFIRM_ROUNDS) return Status.TIMED_OUT to testsRunningWhenInterrupted(mutant.id)
+            } else {
+                confirmed = 0
+                if (retried) return unstable(reason)
+                retried = true
+            }
+            before = after
         }
-        return if (repeated == RunResult.TimedOut) Status.TIMED_OUT to testsRunningWhenInterrupted(mutant.id)
-        else unstable("the parallel timeout did not reproduce in isolation ($repeated)")
     }
 
+    /** 끝까지 돈 [run]의 판정과 그 근거. 시간 초과는 [confirmTimeout]이 판정함. */
+    private fun verdictOf(mutant: Mutant, run: RunResult): Pair<Status, List<String>> =
+        judge(run) to ((run as? RunResult.Finished)?.failedTests ?: buildList {
+            if (run is RunResult.Crashed) add("JVM exited without results: exit code ${run.exitCode}; cause unconfirmed")
+            addAll(testsRunningWhenInterrupted(mutant.id))
+        })
+
     /** 실패 확인은 다른 변이 실행과 겹치지 않음. 원본과 재실행 결과가 일치하지 않으면 점수를 확정하지 않음. */
-    private fun verifyFailure(mutant: Mutant, first: RunResult.Finished, timeoutMillis: Long): Pair<Status, List<String>> {
+    private fun verifyFailure(mutant: Mutant, first: RunResult.Finished, baseTimeoutMillis: Long): Pair<Status, List<String>> {
+        val timeoutMillis = cappedMultiply(baseTimeoutMillis, 2)
         fun unstable(reason: String): Pair<Status, List<String>> {
             warn("mutakt: mutant ${mutant.id} is UNSTABLE: $reason; the mutation score is unavailable")
             return Status.UNSTABLE to (first.failedTests + "verification: $reason")
         }
         val before = runControl(mutant, timeoutMillis)
-        if (!passes(before)) {
+        if (!passes(before.result)) {
             checkNothingLeftBehind(mutant, first, timeoutMillis)
             return unstable("the control run without mutants did not pass before verification")
         }
-        val repeated = runWatched(mutant.id, timeoutMillis)
+        val repeated = runWatched(mutant.id, repeatLimit(baseTimeoutMillis, before))
         val after = runControl(mutant, timeoutMillis)
-        if (!passes(after)) {
+        if (!passes(after.result)) {
             checkNothingLeftBehind(mutant, repeated, timeoutMillis)
             return unstable("the control run without mutants did not pass after verification")
         }
@@ -243,25 +291,41 @@ class MutationRunner(
     /**
      * 변이체 없는 대조 실행. 시간 초과면 제한을 [CONTROL_RETRY_FACTOR]배로 올려 한 번만 다시 돌림. 잠깐의 부하로 긴 실행
      * 전체가 멈추지 않게 함. 측정값으로 제한을 바꾸지 않아 판정이 부하에 더 기대지 않음.
+     *
+     * 걸린 시간은 시도마다 잰 값의 최댓값임. 시간 초과로 버린 첫 시도도 넣어 "대조 실행도 그만큼 걸렸다"는 증거를 남김.
      */
-    private fun runControl(mutant: Mutant, timeoutMillis: Long): RunResult {
-        val first = runWatched(NO_MUTANT, timeoutMillis)
-        if (first != RunResult.TimedOut) return first
+    private fun runControl(mutant: Mutant, timeoutMillis: Long): Control {
+        var millis = 0L
+        fun attempt(limit: Long): RunResult {
+            val start = nanoTime()
+            val result = runWatched(NO_MUTANT, limit)
+            millis = maxOf(millis, TimeUnit.NANOSECONDS.toMillis(nanoTime() - start))
+            return result
+        }
+        val first = attempt(timeoutMillis)
+        if (!isTimeout(first)) return Control(first, millis)
         val escalated = cappedMultiply(timeoutMillis, CONTROL_RETRY_FACTOR)
-        val again = runWatched(NO_MUTANT, escalated)
+        val again = attempt(escalated)
         if (passes(again)) warn(
             "mutakt: the run without mutants after mutant ${mutant.id} did not finish within ${timeoutMillis.milliseconds} " +
                 "but passed within ${escalated.milliseconds} when run once more, so judging goes on. The machine may have been busy.",
         )
-        return again
+        return Control(again, millis)
     }
+
+    /** 시간 초과를 확인하는 반복 실행의 제한. 2L 이상이고, 바로 앞 대조 실행 시간의 [REPEAT_LIMIT_RATIO]배에 여유를 더한 값 이상임. */
+    private fun repeatLimit(timeoutMillis: Long, control: Control): Long =
+        maxOf(
+            cappedMultiply(timeoutMillis, 2),
+            cappedAdd(cappedMultiply(control.millis, REPEAT_LIMIT_RATIO), timeoutFloorMillis),
+        )
 
     private fun passes(run: RunResult) = run is RunResult.Finished && run.failed == 0L && run.succeeded > 0L
 
     /**
      * [runTests]로 테스트를 한 번 돌림. 실행이 [heartbeatMillis]보다 오래 걸리면 그 간격마다 [stillRunning]에 알림.
      *
-     * 끝나지 않는 변이체는 판정까지 시간 제한의 세 배와 변이체 없는 실행 두 번이 걸림. 판정은 목록 순서대로 찍어서
+     * 끝나지 않는 변이체는 판정까지 L, 대조 실행 두 번, 2L 이상의 반복 한 번이 걸림. 판정은 목록 순서대로 찍어서
      * 뒤의 판정도 그동안 찍히지 않음. 아무것도 찍지 않으면 출력 없는 작업을 10분 뒤에 끝내는 CI가 실행을 끊음.
      * 사용자도 멈춘 것과 구별하지 못함.
      */
@@ -294,8 +358,7 @@ class MutationRunner(
      * 계산이 Long 범위를 넘으면 가장 긴 제한으로 둠.
      */
     internal fun timeoutFor(baselineMillis: Long): Long {
-        val scaled = cappedMultiply(cappedMultiply(baselineMillis, 3), maxParallelForks.toLong())
-        return if (scaled > Long.MAX_VALUE - timeoutFloorMillis) Long.MAX_VALUE else scaled + timeoutFloorMillis
+        return cappedAdd(cappedMultiply(cappedMultiply(baselineMillis, 3), maxParallelForks.toLong()), timeoutFloorMillis)
     }
 
     private fun judge(run: RunResult): Status = when (run) {
@@ -303,10 +366,18 @@ class MutationRunner(
         // 변이체 때문에 테스트가 건너뛰어지기만 하면 실패가 아니므로 놓친 것으로 셈.
         is RunResult.Finished -> if (run.failed > 0) Status.KILLED else Status.SURVIVED
         RunResult.TimedOut -> Status.TIMED_OUT
+        RunResult.TimedOutBeforeTests -> Status.UNSTABLE
         // 종료 코드만으로 변이 결함과 JVM 기동/메모리/외부 환경 실패를 구분할 수 없음.
         is RunResult.Crashed -> Status.CRASHED
     }
 }
+
+/** 변이체 없는 실행 한 번의 결과와, 그 실행(시간 초과로 버린 시도 포함)이 걸린 시간(밀리초). */
+private class Control(val result: RunResult, val millis: Long)
+
+private fun isTimeout(run: RunResult) = run == RunResult.TimedOut || run == RunResult.TimedOutBeforeTests
+
+private fun cappedAdd(value: Long, addend: Long): Long = if (value > Long.MAX_VALUE - addend) Long.MAX_VALUE else value + addend
 
 /** 양수인 시간 제한을 늘리다가 Long 범위를 넘으면 음수 대신 표현할 수 있는 가장 긴 제한을 씀. */
 private fun cappedMultiply(value: Long, factor: Long): Long =
