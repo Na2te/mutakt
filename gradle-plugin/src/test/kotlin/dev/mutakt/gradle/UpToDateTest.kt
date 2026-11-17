@@ -107,6 +107,7 @@ class UpToDateTest {
             "MUTAKT_MUTANT" to "unused#$n",
             "CLAUDE_CODE_SESSION_ID" to "s$n", "CLAUDE_PID" to "$n", "CLAUDECODE" to "$n", "CODEX_COMPANION_SESSION_ID" to "s$n",
             "PASEO_AGENT_ID" to "a$n", "VSCODE_IPC_HOOK_CLI" to "/ipc$n", "SESSIONNAME" to "s$n",
+            "AI_AGENT" to "claude-code_2-1-$n" + "_agent", "EFC_${n}_123" to "1",
         ) + if (windows) mapOf("=Q:" to "Q:\\$n", "=ExitCode" to "0000000$n") else emptyMap()
 
         sample.gradle(*mutate(configurationCache)).withEnvironment(shell(1)).build()
@@ -132,6 +133,27 @@ class UpToDateTest {
         val strict = sample.gradle(*mutate(configurationCache))
             .withEnvironment(System.getenv() + mapOf("STRICT" to "1", "MY_SESSION_TOKEN" to "2")).build()
         assertRan(strict, dir, strong)
+    }
+
+    @Test
+    fun `a variable the build sets on the test task counts even if its name is ignored by default`(@TempDir dir: File) {
+        val sample = project(dir, "System.getenv(\"CLAUDE_FLAG\") == \"1\"")
+        // Gradle 속성으로 바꿈. 셸 변수로 바꾸면 그 변수 자체가 지문에 들어가 이 검사가 헛돎.
+        File(dir, "build.gradle.kts")
+            .appendText("\ntasks.test { environment(\"CLAUDE_FLAG\", providers.gradleProperty(\"flag\").get()) }\n")
+
+        assertRan(sample.gradle("mutate", "-Pmutakt=true", "-Pflag=0").build(), dir, weak)
+        assertRan(sample.gradle("mutate", "-Pmutakt=true", "-Pflag=1").build(), dir, strong)
+    }
+
+    @Test
+    fun `an ignored variable still reaches the test JVM`(@TempDir dir: File) {
+        val sample = project(dir, "System.getenv(\"MY_SESSION_TOKEN\") == \"seen\"")
+        File(dir, "build.gradle.kts").appendText("\nmutakt { ignoredEnvironmentVariables.add(\"MY_SESSION_*\") }\n")
+
+        val result = sample.gradle("mutate", "-Pmutakt=true").withEnvironment(System.getenv() + ("MY_SESSION_TOKEN" to "seen")).build()
+
+        assertRan(result, dir, strong)
     }
 
     @Test

@@ -79,8 +79,12 @@ private val SHELL_BOOKKEEPING = Regex("""OLDPWD|PWD|SHLVL|_|=.*|WT_SESSION|TERM_
  *
  * 에이전트나 IDE를 새로 열 때마다 세션 ID·PID·토큰·소켓 경로가 바뀜. 테스트가 읽을 변수가 아니라서, 넣으면 몇 시간 걸린
  * `mutate`가 세션이 바뀐 것만으로 처음부터 다시 돎. 빌드가 더 빼려면 [MutaktExtension.ignoredEnvironmentVariables]를 씀.
+ *
+ * `AI_AGENT`는 에이전트 이름과 버전(`claude-code_2-1-322_agent`)을 담아 에이전트가 업데이트되면 바뀜.
+ * `EFC_*`는 Windows 11이 로그온마다 `EFC_<탐색기 PID>_<해시>=1`로 만들어 이름이 바뀜.
  */
-private val SESSION_ENVIRONMENT_NAMES = listOf("CLAUDE_*", "CLAUDECODE", "CODEX_*", "PASEO_*", "VSCODE_*", "SESSIONNAME")
+private val SESSION_ENVIRONMENT_NAMES =
+    listOf("CLAUDE_*", "CLAUDECODE", "AI_AGENT", "CODEX_*", "PASEO_*", "VSCODE_*", "SESSIONNAME", "EFC_*")
 
 /** `*`만 와일드카드인 이름 패턴을 정규식으로 바꿈. 나머지 글자는 그대로 맞춤. */
 private fun nameGlob(pattern: String): Regex =
@@ -217,14 +221,16 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
      *
      * 값을 그대로 입력으로 두면 토큰 같은 값이 Gradle 실행 기록(`.gradle`)에 평문으로 남음.
      * [SHELL_BOOKKEEPING], [SESSION_ENVIRONMENT_NAMES], [ignoredEnvironmentVariables]에 맞는 이름은 뺌.
+     * 빌드가 `test`에 직접 정하거나([testEnvironment]) 뺀([removedTestEnvironment]) 이름은 패턴에 맞아도 늘 셈. 빌드가 고른 값이라 바뀌면 다시 돌아야 함.
      */
     @get:Input
     val testEnvironmentFingerprint: Provider<String>
         get() = processEnvironment.map { process ->
             // 러너가 실행마다 덮어쓰는 변이체 선택 값은 판정 입력이 아님.
             val ignored = (SESSION_ENVIRONMENT_NAMES + ignoredEnvironmentVariables.get()).map(::nameGlob)
+            val chosen = testEnvironment.get().keys + removedTestEnvironment.get()
             val tested = testJvmEnvironment(process).filterKeys { name ->
-                name != "MUTAKT_MUTANT" && !SHELL_BOOKKEEPING.matches(name) && ignored.none { it.matches(name) }
+                name != "MUTAKT_MUTANT" && (name in chosen || (!SHELL_BOOKKEEPING.matches(name) && ignored.none { it.matches(name) }))
             }
             val text = tested.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" }
             HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
