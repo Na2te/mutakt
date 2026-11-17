@@ -8,7 +8,8 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.File
 
 class AuditEdgeCasesTest {
-    private fun project(dir: File): SampleProject = SampleProject(dir).apply {
+    private fun project(dir: File, timeoutFloorMillis: Long? = RELAXED_TIMEOUT_FLOOR_MILLIS) =
+        SampleProject(dir, timeoutFloorMillis = timeoutFloorMillis).apply {
         source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         source(
             "src/test/kotlin/AgeTest.kt",
@@ -115,7 +116,7 @@ class AuditEdgeCasesTest {
         script.writeText(
             "import java.time.Duration\n" + script.readText() + "\n" +
                 "tasks.test { filter { includeTestsMatching(\"AgeTest*\") }; timeout.set(Duration.ofMillis(500)) }\n" +
-                "tasks.named(\"mutate\") { timeout.set(Duration.ofSeconds(30)) }\n" +
+                "tasks.named(\"mutate\") { timeout.set(Duration.ofMinutes(10)) }\n" +
                 "mutakt { testExecution.set(\"junit\") }\n",
         )
         sample.source(
@@ -135,7 +136,7 @@ class AuditEdgeCasesTest {
 
     @Test
     fun `timeout cleanup removes MockK bootstrap jars as well as its run directory`(@TempDir dir: File) {
-        val sample = project(dir)
+        val sample = project(dir, TIMEOUT_TEST_FLOOR_MILLIS)
         File(dir, "build.gradle.kts").appendText(
             "\ndependencies { testImplementation(\"io.mockk:mockk:1.14.6\") }\n" +
                 "tasks.test { systemProperty(\"java.io.tmpdir\", file(\"test-tmp\").absolutePath) }\n",

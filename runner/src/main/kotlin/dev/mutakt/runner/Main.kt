@@ -18,7 +18,8 @@ import kotlin.system.exitProcess
  * --classpath-file <파일> --jvm-args-file <파일> --java <java 실행 파일> --work-dir <작업 디렉터리>
  * --root-dir <빌드 루트 디렉터리> [--max-parallel-forks <수>] [--test-timeout-millis <밀리초>
  * --test-max-parallel-forks <수> --test-filter-timeout-multiplier <배수>] [--not-judged <미판정 이유 파일>]
- * [--lock-file <잠금 파일>] [--gradle-user-home <디렉터리>] [--snapshot-max-bytes <바이트>] [--snapshot-max-files <수>]`와
+ * [--timeout-floor-millis <밀리초>] [--lock-file <잠금 파일>] [--gradle-user-home <디렉터리>]
+ * [--snapshot-max-bytes <바이트>] [--snapshot-max-files <수>]`와
  * [TEST_SELECTION_OPTIONS]임. 클래스패스 파일에는 테스트 JVM의 클래스패스를 한 줄에
  * 하나씩, JVM 인자 파일에는 테스트 JVM의 인자를 NUL로 구분해 적음. 동시 실행 수는 주지 않으면 1임. `test` 태스크의 시간
  * 제한을 주지 않으면 기준 실행에 제한이 없음.
@@ -143,6 +144,7 @@ private fun runMutants(
     try {
         MutationRunner(
             tests::run,
+            timeoutFloorMillis = options["--timeout-floor-millis"]?.toLong() ?: DEFAULT_TIMEOUT_FLOOR_MILLIS,
             maxParallelForks = maxParallelForks,
             testTimeoutMillis = options["--test-timeout-millis"]?.toLong(),
             testMaxParallelForks = options["--test-max-parallel-forks"]?.toInt() ?: 1,

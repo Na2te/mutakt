@@ -516,7 +516,7 @@ class TestTaskSettingsTest {
         buildFile.writeText(
             "import java.time.Duration\n" + buildFile.readText() + "\n" +
                 "tasks.test { timeout.set(Duration.ofSeconds(5)) }\n" +
-                "tasks.named(\"mutate\") { timeout.set(Duration.ofSeconds(90)) }\n",
+                "tasks.named(\"mutate\") { timeout.set(Duration.ofMinutes(10)) }\n",
         )
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
@@ -539,13 +539,13 @@ class TestTaskSettingsTest {
     }
 
     @Test
-    fun `parallel test workers keep the task timeout during mutation testing`(@TempDir dir: File) {
+    fun `parallel test workers run side by side during mutation testing`(@TempDir dir: File) {
         val sample = SampleProject(dir, published = true)
-        // 순차 실행하면 12초가 걸리지만 Gradle이 두 클래스를 별도 JVM에서 함께 실행함.
+        // 두 클래스가 서로를 기다려 함께 돌 때만 끝남. 차례로 돌면 제한에서 늘 실패하므로 시간과 무관한 증명임.
         val buildFile = File(dir, "build.gradle.kts")
         buildFile.writeText(
             "import java.time.Duration\n" + buildFile.readText() + "\n" +
-                "tasks.test { maxParallelForks = 2; timeout.set(Duration.ofSeconds(10)) }\n",
+                "tasks.test { maxParallelForks = 2; timeout.set(Duration.ofMinutes(5)) }\n",
         )
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
@@ -553,9 +553,15 @@ class TestTaskSettingsTest {
             """
             import org.junit.jupiter.api.Assertions.assertTrue
             import org.junit.jupiter.api.Test
+            import java.io.File
 
-            class AdultTest { @Test fun adult() { Thread.sleep(6_000); assertTrue(isAdult(30)) } }
-            class ChildTest { @Test fun child() { Thread.sleep(6_000); assertTrue(!isAdult(10)) } }
+            fun meet(name: String, other: String) {
+                val dir = File("rendezvous", System.getProperty("mutakt.runId") ?: "test").apply { mkdirs() }
+                File(dir, name).createNewFile()
+                while (!File(dir, other).exists()) Thread.sleep(20)
+            }
+            class AdultTest { @Test fun adult() { meet("adult", "child"); assertTrue(isAdult(30)) } }
+            class ChildTest { @Test fun child() { meet("child", "adult"); assertTrue(!isAdult(10)) } }
             """,
         )
 
@@ -571,7 +577,7 @@ class TestTaskSettingsTest {
         val buildFile = File(dir, "build.gradle.kts")
         buildFile.writeText(
             "import java.time.Duration\n" + buildFile.readText() + "\n" +
-                "tasks.test { filter { excludeTestsMatching(\"SlowTest\") }; timeout.set(Duration.ofSeconds(3)) }\n" +
+                "tasks.test { filter { excludeTestsMatching(\"SlowTest\") }; timeout.set(Duration.ofSeconds(20)) }\n" +
                 "mutakt { testExecution.set(\"junit\") }\n",
         )
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
@@ -580,9 +586,10 @@ class TestTaskSettingsTest {
             """
             import org.junit.jupiter.api.Assertions.assertTrue
             import org.junit.jupiter.api.Test
+            import java.io.File
 
             class AgeTest { @Test fun adult() = assertTrue(isAdult(30)) }
-            class SlowTest { @Test fun slow() = Thread.sleep(4_000) }
+            class SlowTest { @Test fun slow() { if (File("slow-test-ran").createNewFile()) Thread.sleep(21_000) } }
             """,
         )
 

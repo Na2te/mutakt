@@ -120,7 +120,7 @@ class AndroidMutationTest {
     private fun androidGradle(dir: File, agp: String, vararg args: String) = GradleRunner.create().withProjectDir(dir).withArguments(
         *args, "-PmutaktVersion=${Properties().apply { AndroidMutationTest::class.java.getResourceAsStream("/mutakt.properties")!!.use(::load) }.getProperty("version")}",
         "-PmutaktRepository=${File(System.getProperty("mutakt.repo")).toURI()}",
-        "-PagpVersion=$agp", "--configuration-cache", "--stacktrace",
+        "-PagpVersion=$agp", "--configuration-cache", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace",
     ).forwardOutput().build()
 
     private fun ordinaryReportFiles(dir: File) = listOf("build/reports/tests", "build/test-results").flatMap { relative ->

@@ -88,6 +88,9 @@ tasks.test {
     val androidExample = rootProject.layout.projectDirectory.dir("examples/android")
     inputs.files(fileTree(androidExample) { exclude("build/**", ".gradle/**", ".kotlin/**", "local.properties") })
     systemProperty("mutakt.androidExample", androidExample.asFile.path)
+    // 멈춘 테스트가 CI 작업 제한까지 가지 않게 함. TestKit 호출은 interrupt에 반응한다는 보장이 없어 별도 스레드에서 잼.
+    systemProperty("junit.jupiter.execution.timeout.default", "30m")
+    systemProperty("junit.jupiter.execution.timeout.thread.mode.default", "SEPARATE_THREAD")
     // 테스트의 샘플 프로젝트가 빌드 안 저장소에서 mutakt 산출물을 받으므로 먼저 publish함.
     // 저장소 경로만 넘기면 Gradle이 산출물 변경을 몰라, 러너만 고쳤을 때 이 테스트를 건너뜀. jar를 입력으로 둠.
     listOf(":runtime", ":compiler-plugin", ":runner").forEach {
