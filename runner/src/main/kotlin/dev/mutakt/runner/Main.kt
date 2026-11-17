@@ -83,6 +83,7 @@ fun main(args: Array<String>) {
                 maxBytes = options["--snapshot-max-bytes"]?.toLong() ?: SnapshotLimits().maxBytes,
                 maxFiles = options["--snapshot-max-files"]?.toLong() ?: SnapshotLimits().maxFiles,
             ),
+            warn = System.err::println,
         ).also { taken ->
             try {
                 options["--test-class-names-file"]?.let { taken.requireClasses(File(it).readLines().filter(String::isNotBlank)) }
@@ -177,7 +178,7 @@ private fun runMutants(
     return 0
 }
 
-/** 작업 디렉터리 안에서 클래스패스 복사본을 두는 디렉터리. 짧은 이름이라 Windows 경로가 덜 길어짐. */
+/** 작업 디렉터리 안에서 클래스패스 복사본을 두는 디렉터리. 그 안에 실행마다 `<n>` 디렉터리를 둠. 짧은 이름이라 Windows 경로가 덜 길어짐. */
 internal const val SNAPSHOT_DIR = "cp"
 
 /** 다른 러너가 작업 디렉터리를 쓰고 있어 시작하지 않았을 때의 종료 코드. */

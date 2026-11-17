@@ -7,8 +7,11 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.abort
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.io.FileInputStream
 import java.math.BigInteger
 import java.nio.file.Files
 import java.security.MessageDigest
@@ -64,7 +67,7 @@ class ClasspathSnapshotTest {
 
         val mapped = snapshot.map(listOf(classes, File(dir, "missing"), alias))
         assertEquals(listOf(mapped[0], mapped[0]), mapped)
-        assertEquals(listOf("0"), File(dir, "work/cp").list()!!.toList())
+        assertEquals(listOf("0"), mapped[0].parentFile.list()!!.toList())
     }
 
     @Test
@@ -151,6 +154,58 @@ class ClasspathSnapshotTest {
         assertEquals(listOf("0"), File(dir, "work/cp").list()!!.toList())
         assertNotEquals(File(dir, "work/cp/7"), snapshot.map(listOf(classes)).single())
         snapshot.close()
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a copy an earlier run could not delete does not stop the next copy`(@TempDir dir: File) {
+        val classes = File(dir, "build/classes").apply { file("a/A.class", "A") }
+        // 백신이 파일을 잡고 있는 것과 같음. 열린 파일이 있는 디렉터리는 Windows에서 지워지지 않음.
+        val stale = File(dir, "work/cp/0/0/a/A.class").apply { parentFile.mkdirs(); writeText("stale") }
+        val warnings = mutableListOf<String>()
+        val held = FileInputStream(stale)
+        try {
+            val snapshot = ClasspathSnapshot.take(listOf(classes), File(dir, "work/cp"), null, warn = warnings::add)
+
+            val copy = snapshot.map(listOf(classes)).single()
+            assertFalse(copy.startsWith(File(dir, "work/cp/0")), "$copy is in the directory that could not be deleted")
+            assertEquals("A", File(copy, "a/A.class").readText())
+            assertTrue(stale.exists(), "the held file was deleted")
+            val path = File(dir, "work/cp/0").absolutePath
+            assertEquals(1, warnings.count { path in it }, warnings.toString())
+            snapshot.close()
+            assertTrue(File(dir, "work/cp").exists(), "the stale copy is gone")
+        } finally {
+            held.close()
+        }
+
+        ClasspathSnapshot.take(listOf(classes), File(dir, "work/cp"), null).close()
+        assertFalse(File(dir, "work/cp").exists())
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a first attempt that cannot be deleted does not stop the second attempt`(@TempDir dir: File) {
+        val classes = File(dir, "build/classes").apply { file("a/A.class", "old") }
+        val classFile = File(classes, "a/A.class")
+        var held: FileInputStream? = null
+        try {
+            val snapshot = ClasspathSnapshot.take(listOf(classes), File(dir, "work/cp"), null) { attempt ->
+                if (attempt == 0) {
+                    classFile.writeText("new")
+                    held = FileInputStream(File(dir, "work/cp/0/0/a/A.class"))
+                }
+            }
+
+            val copy = snapshot.map(listOf(classes)).single()
+            assertFalse(copy.startsWith(File(dir, "work/cp/0")), "$copy is in the directory that could not be deleted")
+            assertEquals("new", File(copy, "a/A.class").readText())
+            held?.close()
+            held = null
+            snapshot.close()
+        } finally {
+            held?.close()
+        }
     }
 
     @Test

@@ -3,6 +3,7 @@ package dev.mutakt.runner
 import java.io.File
 import java.io.IOException
 import java.math.BigInteger
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -28,8 +29,8 @@ internal data class SnapshotLimits(val maxBytes: Long = 1L shl 30, val maxFiles:
  *
  * 테스트 JVM은 클래스와 리소스를 빌드 디렉터리에서 그 자리로 읽음. 다른 빌드가 클래스를 지웠다 같은 바이트로 다시 쓰면
  * 그사이 돈 실행만 클래스를 찾지 못해 실패하고(잘못된 KILLED), 내용이 같아 [ClassFingerprint]로도 잡히지 않음. 루트 밖
- * included build의 jar나 mavenLocal 스냅숏도 실행 중에 바뀔 수 있음. 그래서 바뀔 수 있는 항목은 모두 [destination]에
- * 복사하고 테스트 JVM에는 그 복사본을 줌.
+ * included build의 jar나 mavenLocal 스냅숏도 실행 중에 바뀔 수 있음. 그래서 바뀔 수 있는 항목은 모두 `destination/<n>`에
+ * 복사하고 테스트 JVM에는 그 복사본을 줌. `<n>`은 실행마다 새로 만드는 정수 이름의 디렉터리임.
  *
  * 보장하는 것: 기준 실행과 변이체 실행이 같은, 복사할 때 읽은 바이트를 씀. 복사하는 동안 원본이 바뀐 것을 찾으면(복사 후
  * 모든 항목을 다시 읽어 목록과 비교) 한 번 다시 복사하고, 또 바뀌면 실패함. 서로 따로 쓰인 파일들이 한 빌드에서 나온
@@ -40,11 +41,16 @@ internal data class SnapshotLimits(val maxBytes: Long = 1L shl 30, val maxFiles:
  *   캐시(변환 결과 등)와 모든 디렉터리는 복사함.
  * - 없는 항목은 뺌. 나중에 생긴 디렉터리가 실행 중에 보이지 않음.
  * - 링크: 항목 자체가 링크면 그 실제 경로를 복사함. 디렉터리 안의 링크(심볼릭 링크·junction)는 따라가지 않고 실패함.
- * - 항목이 [destination]을 품으면(빌드 디렉터리 전체가 클래스패스에 있는 경우 등) [destination]은 빼고 복사함.
+ * - 항목이 `destination`을 품으면(빌드 디렉터리 전체가 클래스패스에 있는 경우 등) `destination`은 빼고 복사함.
  * - 같은 실제 경로는 한 번만 복사하고 순서는 그대로 둠.
+ * - `destination` 안의 기존 항목은 이전 러너의 것으로 보고 지움. 작업 디렉터리 잠금을 쥔 호출자만 [take]를 부를 것.
+ * - 지우지 못한 옛 복사본(취소·강제 종료나 백신이 쥔 파일)은 경고하고 남김. 실행을 막지 않고 다음 실행이 다시 지움.
  */
 internal class ClasspathSnapshot private constructor(
-    private val destination: Path,
+    /** 복사본을 두는 디렉터리(`cp`)의 실제 경로. 링크 제외와 정리에 씀. */
+    private val parent: Path,
+    /** 이번 실행의 복사본 디렉터리(`cp/<n>`)의 실제 경로. */
+    private val root: Path,
     /** 받은 항목의 경로(절대·정규화)마다 그때 읽은 실제 경로. 그때 없던 항목은 null. */
     private val originals: Map<Path, Path?>,
     /** 실제 경로마다 그 복사본(복사하지 않은 저장소 파일은 그 자신). */
@@ -79,8 +85,19 @@ internal class ClasspathSnapshot private constructor(
         )
     }
 
-    /** 복사본을 지움. 원본은 건드리지 않음. */
-    override fun close() = clear(destination)
+    /** 이번 실행의 복사본 디렉터리. 이 아래의 클래스패스 항목이 복사본임. */
+    internal val copyRoot: File get() = root.toFile()
+
+    /**
+     * 복사본을 지움. 원본은 건드리지 않음. 1초 안에 못 지우면 [SnapshotException]을 던지고 다음 실행이 지움.
+     * 취소나 강제 종료 경로에서는 부르지 않음. 그 사이 도는 테스트 JVM이 지워진 복사본을 읽어 잘못된 KILLED를 남길 수 있음.
+     */
+    override fun close() {
+        if (!RunTempDirectories.deleteUntil(root, RunTempDirectories.deadlineAfterOneSecond())) {
+            throw SnapshotException("mutakt: cannot delete the classpath copy $root; the next run deletes it")
+        }
+        removeIfEmpty(parent)
+    }
 
     private class Entry(
         val source: Path,
@@ -99,7 +116,8 @@ internal class ClasspathSnapshot private constructor(
 
     companion object {
         /**
-         * [classpath]를 [destination]에 복사함. 원본이 복사 중에 바뀌면 한 번 다시 하고, 그래도 바뀌면 [SnapshotException].
+         * [classpath]를 [destination] 안의 새 디렉터리 `<n>`에 복사함. [destination]에 있던 항목은 먼저 지우고, 못 지운 것은
+         * [warn]으로 알리고 남김. 원본이 복사 중에 바뀌면 새 디렉터리에 한 번 다시 하고, 그래도 바뀌면 [SnapshotException].
          * 실패하면 반쯤 만든 복사본을 지움.
          */
         fun take(
@@ -107,35 +125,78 @@ internal class ClasspathSnapshot private constructor(
             destination: File,
             gradleUserHome: File?,
             limits: SnapshotLimits = SnapshotLimits(),
+            warn: (String) -> Unit = {},
             beforeValidation: (attempt: Int) -> Unit = {},
         ): ClasspathSnapshot {
-            val target = destination.toPath().toAbsolutePath().normalize()
+            val parent = destination.toPath().toAbsolutePath().normalize()
             val store = gradleUserHome?.let { realPath(it.toPath().resolve("caches/modules-2/files-2.1")) }
             var changed: Path? = null
             repeat(2) { attempt ->
-                clear(target)
+                var target: Path? = null
                 try {
-                    val snapshot = copy(classpath, target, store, limits)
+                    target = freshDirectory(parent, warn)
+                    val snapshot = copy(classpath, parent.toRealPath(), target.toRealPath(), store, limits)
                     snapshot.checkManifestClassPaths()
                     beforeValidation(attempt)
                     changed = snapshot.firstChange() ?: return snapshot
+                    discard(target, warn)
                 } catch (e: ChangedDuringCopy) {
                     changed = e.path
+                    target?.let { discard(it, warn) }
                 } catch (e: Throwable) {
-                    clear(target)
+                    target?.let { discard(it, warn) }
+                    removeIfEmpty(parent)
                     throw e
                 }
             }
-            clear(target)
+            removeIfEmpty(parent)
             throw SnapshotException(
                 "mutakt: $changed changed while mutakt was copying the test classpath, twice. Another build may be writing it; " +
                     "run mutate again when no other build of this project is running.",
             )
         }
 
-        private fun copy(classpath: List<File>, target: Path, store: Path?, limits: SnapshotLimits): ClasspathSnapshot {
-            Files.createDirectories(target)
-            val targetReal = target.toRealPath()
+        /**
+         * [parent]의 기존 항목을 지우고(못 지운 것은 [warn]) 아직 없는 `<n>` 디렉터리를 만듦. 못 지운 옛 복사본이 새 복사본의
+         * 자리를 막지 않도록 실행마다 다른 이름을 씀.
+         */
+        private fun freshDirectory(parent: Path, warn: (String) -> Unit): Path {
+            Files.createDirectories(parent)
+            val stale = Files.newDirectoryStream(parent).use { it.toList() }
+            for (child in stale) {
+                if (!RunTempDirectories.deleteUntil(child, RunTempDirectories.deadlineAfterOneSecond())) {
+                    warn("mutakt: could not delete $child, a classpath copy left by an earlier run; a later run deletes it")
+                }
+            }
+            var n = 0
+            while (true) {
+                try {
+                    return Files.createDirectory(parent.resolve(n.toString()))
+                } catch (_: FileAlreadyExistsException) {
+                    n++
+                }
+            }
+        }
+
+        /** 실패한 시도의 복사본을 지움. 못 지워도 [warn]만 하고 던지지 않음. */
+        private fun discard(target: Path, warn: (String) -> Unit) {
+            val deleted = try {
+                RunTempDirectories.deleteUntil(target, RunTempDirectories.deadlineAfterOneSecond())
+            } catch (_: Exception) {
+                false
+            }
+            if (!deleted) warn("mutakt: could not delete $target, a classpath copy of a failed attempt; a later run deletes it")
+        }
+
+        /** [parent]가 비었으면 지움. 남은 항목이 있거나 못 지우면 그대로 둠. */
+        private fun removeIfEmpty(parent: Path) {
+            try {
+                Files.deleteIfExists(parent)
+            } catch (_: IOException) {
+            }
+        }
+
+        private fun copy(classpath: List<File>, parent: Path, targetReal: Path, store: Path?, limits: SnapshotLimits): ClasspathSnapshot {
             val budget = Budget(limits)
             val originals = LinkedHashMap<Path, Path?>()
             val mapping = LinkedHashMap<Path, Path>()
@@ -146,7 +207,7 @@ internal class ClasspathSnapshot private constructor(
                 if (source == null || source in mapping) continue
                 val attributes = Files.readAttributes(source, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
                 val entry = when {
-                    attributes.isDirectory -> copyDirectory(source, targetReal.resolve(entries.size.toString()), targetReal, budget)
+                    attributes.isDirectory -> copyDirectory(source, targetReal.resolve(entries.size.toString()), parent, budget)
                     attributes.isRegularFile && store != null && isContentAddressed(source, store) ->
                         Entry(source, source, copied = false, mapOf("" to record(source, attributes, "SHA-1")), isDirectory = false)
                     attributes.isRegularFile -> copyFile(source, targetReal.resolve(entries.size.toString()), budget)
@@ -155,7 +216,7 @@ internal class ClasspathSnapshot private constructor(
                 mapping[source] = entry.copy
                 entries += entry
             }
-            return ClasspathSnapshot(target, originals, mapping, entries)
+            return ClasspathSnapshot(parent, targetReal, originals, mapping, entries)
         }
 
         /**
@@ -204,7 +265,7 @@ internal class ClasspathSnapshot private constructor(
         }?.key ?: entries.firstNotNullOfOrNull { entry ->
             if (entry.isDirectory) {
                 val now = LinkedHashMap<String, Record>()
-                val excluded = destination.toRealPath()
+                val excluded = parent
                 val change = walk(entry.source, excluded) { relative, file, attributes ->
                     now[relative] = record(file, attributes, "SHA-256")
                 }
@@ -357,16 +418,6 @@ internal class ClasspathSnapshot private constructor(
 
         /** 링크를 풀어 낸 실제 경로. 없으면 null. */
         private fun realPath(path: Path): Path? = runCatching { path.toAbsolutePath().toRealPath() }.getOrNull()
-
-        /** 복사본을 지움. 링크를 따라가지 않음. */
-        private fun clear(target: Path) {
-            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-                RunTempDirectories.deleteUntil(target, RunTempDirectories.deadlineAfterOneSecond())
-                if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-                    throw SnapshotException("mutakt: cannot delete the earlier classpath copy $target; close programs using it and retry")
-                }
-            }
-        }
     }
 
     /** 복사한 파일 수와 바이트를 세어 [limits]를 넘으면 그 자리에서 실패함. */
