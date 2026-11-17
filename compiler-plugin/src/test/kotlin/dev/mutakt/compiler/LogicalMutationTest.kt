@@ -200,9 +200,16 @@ class LogicalMutationTest {
             catalog,
             output = output,
         )
-        assertEquals(emptyList<Mutant>(), MutantCatalog.read(catalog))
-        // `&&` 600개와 `return c`의 반환값 변이 하나.
-        assertTrue("function many not mutated: 601 mutation points" in output, "$output")
+        // `&&` 600개(2~601행)와 `return c`의 반환값 변이 하나가 지점 601개임. 앞의 500개(2~501행)만 변이하고 `&&`마다
+        // ReplaceLogical 하나뿐임.
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(List(500) { "ReplaceLogical" }, mutants.map { it.operator })
+        assertEquals((2..501).toList(), mutants.map { it.line })
+        assertTrue(
+            "function many partly mutated: 500 of 601 mutation points fit safely in its JVM method; " +
+                "points from line 502 on are not mutated" in output,
+            "$output",
+        )
     }
 }
 

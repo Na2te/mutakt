@@ -47,7 +47,7 @@ class ScopeRecordTest {
         compile("fun isAdult(age: Int) = age >= 18", catalog, exclude = listOf(compileRoot.toFile()))
 
         val table = File(dir, SCOPE_FILE_NAME).readLines().drop(1).map { it.split('\t') }
-        assertEquals(listOf("source", "excluded"), table.filter { it[0] == "source" }.map { listOf(it[0], it[4]) })
+        assertEquals(listOf(listOf("source", "excluded")), table.filter { it[0] == "source" }.map { listOf(it[0], it[4]) })
         assertEquals(emptyList<List<String>>(), table.filter { it[0] == "suppressed" || it[0] == "size_limit" || it[0] == "bytecode_fallback" })
     }
 
@@ -58,9 +58,9 @@ class ScopeRecordTest {
         assertEquals("kind\tfile\tline\tname\tdetail\n", target.readText())
 
         val record = ScopeRecord()
-        record.add("source", "a\b\tc\nd\re", 3, "n", "d")
+        record.add("source", "a\\b\tc\nd\re", 3, "n", "d")
         record.write(target)
-        assertEquals("kind\tfile\tline\tname\tdetail\nsource\ta\\b\tc\nd\re\t3\tn\td\n", target.readText())
+        assertEquals("kind\tfile\tline\tname\tdetail\nsource\ta\\\\b\\tc\\nd\\re\t3\tn\td\n", target.readText())
 
         ScopeFile.append(target, "bytecode_fallback", "", 0, "BigKt.big(I)I", "bytes=70123;removed=37")
         assertEquals("bytecode_fallback\t\t0\tBigKt.big(I)I\tbytes=70123;removed=37", target.readLines().last())
