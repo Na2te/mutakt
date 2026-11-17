@@ -82,6 +82,9 @@ const val RELAXED_TIMEOUT_FLOOR_MILLIS = 600_000L
 /** `TIMED_OUT` 판정을 기대하는 E2E의 여유. 시나리오가 영원히 막혀서 이 정도면 늘 시간을 넘김. */
 const val TIMEOUT_TEST_FLOOR_MILLIS = 60_000L
 
+/** 바쁜 PC를 흉내 내는 E2E의 여유. 제한이 기준 실행 시간에 비례해 서야 시나리오가 짧아짐. 기본 여유(10분)를 쓰면 제한이 10분 이상이 됨. */
+const val BUSY_TEST_FLOOR_MILLIS = 10_000L
+
 /** 숨은 여유 설정을 Gradle 인자로 바꿈. `null`이면 아무것도 넘기지 않음. */
 internal fun floorArgs(millis: Long?) = listOfNotNull(millis?.let { "-P$TIMEOUT_FLOOR_PROPERTY=$it" }).toTypedArray()
 

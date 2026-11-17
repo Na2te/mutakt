@@ -517,6 +517,61 @@ class MutateTaskTest {
     }
 
     @Test
+    fun `a busy machine slows the runs without mutants too, so a surviving mutant is not timed out`(@TempDir dir: File) {
+        val sample = SampleProject(dir, timeoutFloorMillis = BUSY_TEST_FLOOR_MILLIS)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+        // 모든 시간이 같은 실행에서 잰 제한 L에 비례함: 첫 실행은 L에서, 그 뒤 대조 실행은 2L에서 끊김.
+        // 반복 실행은 (몇 번째 라운드든) 그 대조 실행이 쓴 시간(2L)의 1.5배인 3L을 자고 끝남. 제한은 최소 12L이라 반복이 시간을 넘길 수 없고,
+        // 결과로 판정하면 SURVIVED. 제한이 2L로 고정된 규칙에서는 두 라운드 모두 확정되어 TIMED_OUT이 됨.
+        sample.source(
+            "src/test/kotlin/BusyTest.kt",
+            """
+            import org.junit.jupiter.api.Test
+            import java.io.File
+            import java.util.concurrent.CountDownLatch
+
+            class BusyTest {
+                @Test fun busy() {
+                    val mutant = System.getProperty("mutakt.mutant").orEmpty()
+                    val log = File("busy-runs.txt")
+                    val previous = if (log.exists()) log.readLines() else emptyList()
+                    java.io.FileWriter(log, true).use { it.appendLine(mutant + ";" + System.currentTimeMillis()) }
+                    val ones = previous.count { it.startsWith(":#1;") }
+                    when {
+                        previous.isEmpty() -> Unit
+                        mutant == ":#1" && ones == 0 -> CountDownLatch(1).await()
+                        mutant.isEmpty() && ones == 1 && previous.last().startsWith(":#1;") -> CountDownLatch(1).await()
+                        mutant == ":#1" && ones >= 1 -> {
+                            val first = previous.indexOfFirst { it.startsWith(":#1;") }
+                            val (hung, retried) = previous.subList(first + 1, first + 3).map { it.substringAfter(';').toLong() }
+                            Thread.sleep((retried - hung) * 3 / 2)
+                        }
+                    }
+                }
+            }
+            """,
+        )
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+
+        val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('	')[4] }
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses, output)
+        assertTrue("did not finish within" in output, output)
+        assertFalse("timed out (counted as killed)" in output, output)
+    }
+
+    @Test
     fun `the score is printed again when nothing changed, but not after a failed run`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
