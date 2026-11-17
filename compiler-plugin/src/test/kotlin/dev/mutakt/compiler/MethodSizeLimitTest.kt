@@ -18,18 +18,9 @@ class MethodSizeLimitTest {
         val catalog = File(dir, "mutants.tsv")
         val output = StringBuilder()
         val loader = compile(
-            "fun isAdult(age: Int) = age >= 18
-" +
-                "fun count(x: Int): Int {
-var c = 0
-${numberedLines(1000) { "if (x < $it) c++" }}
-return c
-}
-" +
-                "fun pick(x: Int) = if (x < 0) -1 else when (x) {
-${numberedLines(600) { "$it -> $it" }}
-else -> -1
-}",
+            "fun isAdult(age: Int) = age >= 18\n" +
+                "fun count(x: Int): Int {\nvar c = 0\n${numberedLines(1000) { "if (x < $it) c++" }}\nreturn c\n}\n" +
+                "fun pick(x: Int) = if (x < 0) -1 else when (x) {\n${numberedLines(600) { "$it -> $it" }}\nelse -> -1\n}",
             catalog,
             output = output,
             // 이 경고로 -Werror(allWarningsAsErrors)를 켠 빌드가 실패하면 안 됨.
@@ -67,10 +58,7 @@ else -> -1
             val output = StringBuilder()
             // 반환값이 없고 `sink++`는 변이 대상이 아니라, 지점은 비교뿐임.
             compile(
-                "var sink = 0
-fun f(x: Int) {
-${numberedLines(points) { "if (x < $it) sink++" }}
-}",
+                "var sink = 0\nfun f(x: Int) {\n${numberedLines(points) { "if (x < $it) sink++" }}\n}",
                 catalog,
                 output = output,
                 arguments = listOf("-Werror"),
@@ -93,15 +81,9 @@ ${numberedLines(points) { "if (x < $it) sink++" }}
         val catalog = File(dir, "mutants.tsv")
         val output = StringBuilder()
         compile(
-            "fun isAdult(age: Int) = age >= 18
-" +
-                "val seed = System.nanoTime().toInt()
-${numberedLines(1000) { "val top$it = seed < $it" }}
-" +
-                "class Flags(x: Int) {
-init { check(x > -1) }
-${numberedLines(1000) { "val f$it = x < $it" }}
-}",
+            "fun isAdult(age: Int) = age >= 18\n" +
+                "val seed = System.nanoTime().toInt()\n${numberedLines(1000) { "val top$it = seed < $it" }}\n" +
+                "class Flags(x: Int) {\ninit { check(x > -1) }\n${numberedLines(1000) { "val f$it = x < $it" }}\n}",
             catalog,
             output = output,
         )
@@ -121,16 +103,10 @@ ${numberedLines(1000) { "val f$it = x < $it" }}
         val catalog = File(dir, "mutants.tsv")
         val output = StringBuilder()
         compile(
-            "fun isAdult(age: Int) = age >= 18
-" +
-                "fun countAll(xs: List<Int>): Int {
-var c = 0
-" +
-                "${numberedLines(300) { "xs.forEach { if (it < $it) c++ }" }}
-" +
-                "${numberedLines(300) { "IntArray(1) { if (it < $it) c++; it }" }}
-return c
-}",
+            "fun isAdult(age: Int) = age >= 18\n" +
+                "fun countAll(xs: List<Int>): Int {\nvar c = 0\n" +
+                "${numberedLines(300) { "xs.forEach { if (it < $it) c++ }" }}\n" +
+                "${numberedLines(300) { "IntArray(1) { if (it < $it) c++; it }" }}\nreturn c\n}",
             catalog,
             output = output,
         )
@@ -151,13 +127,8 @@ return c
         val catalog = File(dir, "mutants.tsv")
         val output = StringBuilder()
         val loader = compile(
-            "inline fun twice(block: (Int) -> Unit) { block(1); block(2) }
-" +
-                "fun countAll(): Int {
-var c = 0
-${numberedLines(300) { "twice { if (it < $it) c++ }" }}
-return c
-}",
+            "inline fun twice(block: (Int) -> Unit) { block(1); block(2) }\n" +
+                "fun countAll(): Int {\nvar c = 0\n${numberedLines(300) { "twice { if (it < $it) c++ }" }}\nreturn c\n}",
             catalog,
             output = output,
             arguments = listOf("-Werror"),
