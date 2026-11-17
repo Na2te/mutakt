@@ -44,4 +44,22 @@ class ClassFingerprintTest {
 
         fingerprint.checkUnchanged()
     }
+
+    @Test
+    fun `a jar in the classpath copy is watched wherever the build directory is`(@TempDir dir: File) {
+        val project = File(dir, "project")
+        val jar = File(dir, "included/lib.jar").apply { parentFile.mkdirs() }.apply { writeText("lib") }
+        val snapshot = ClasspathSnapshot.take(listOf(jar), File(dir, "elsewhere/tmp/mutate/cp"), null)
+        try {
+            val mapped = snapshot.map(listOf(jar))
+            val fingerprint = ClassFingerprint(mapped, rootDir = project, copyRoot = snapshot.copyRoot)
+
+            mapped.single().writeText("lib edited")
+
+            val error = assertThrows<IllegalStateException> { fingerprint.checkUnchanged() }
+            assertTrue(mapped.single().path in error.message!!, error.message)
+        } finally {
+            snapshot.close()
+        }
+    }
 }

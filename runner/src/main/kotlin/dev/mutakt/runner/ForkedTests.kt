@@ -43,6 +43,7 @@ import kotlin.streams.toList
  * @param rootDir 빌드의 루트 디렉터리. 이 안의 jar도 바뀌는지 지켜봄.
  * @param maxParallelForks 동시에 띄울 수 있는 테스트 JVM 수.
  * @param mainClass 테스트 JVM의 진입점. 테스트에서 가짜 진입점을 넣을 때만 바꿈.
+ * @param copyRoot 클래스패스 복사본의 루트([ClasspathSnapshot.copyRoot]). 빌드 루트 밖이어도 이 아래의 jar가 바뀌는지 지켜봄.
  */
 class ForkedTests(
     private val java: File,
@@ -60,6 +61,7 @@ class ForkedTests(
      * 기록 없이 받음.
      */
     private val requireClasspathCheck: Boolean = false,
+    copyRoot: File? = null,
 ) {
     /**
      * [result]를 받아도 되는지 실행 디렉터리 [runDir]의 기록으로 확인함. 기록이 `ok`가 아니거나, 판정을 내는 결과(끝남·
@@ -82,7 +84,7 @@ class ForkedTests(
         return result
     }
 
-    private val classes = ClassFingerprint(classpath, rootDir)
+    private val classes = ClassFingerprint(classpath, rootDir, copyRoot)
 
     // 클래스패스와 JVM 인자는 인자 파일로 넘김. 명령줄로 넘기면 Windows의 명령줄 길이 제한에 걸릴 수 있음.
     private val classpathAndJvmArgs = writeArgFiles(listOf("-cp", classpath.joinToString(File.pathSeparator)) + jvmArgs, workDir)
