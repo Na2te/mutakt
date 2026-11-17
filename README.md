@@ -499,8 +499,8 @@ Each of these can make verdicts wrong. Turn parallel runs on only if your tests 
   Worker numbers are reused. Use `mutakt.runId` or `MUTAKT_RUN_ID` for a fresh resource namespace on every
   attempt, adding `org.gradle.test.worker` for separate Gradle forks. Tests must use that namespace themselves:
   mutakt does not create isolated external databases or change fixed ports and paths automatically.
-- The `mutate` tasks of different modules run one after another, also with `--parallel` or the configuration
-  cache. A `test` task in the same invocation, or another Gradle invocation, can still overlap: run `mutate` alone.
+- The `mutate` tasks of different modules, and of builds joined with `includeBuild` in one invocation, run one
+  after another, also with `--parallel` or the configuration cache. A `test` task in the same invocation, or another Gradle invocation, can still overlap: run `mutate` alone.
 - A warning is printed whenever more than one test JVM may run at once.
 
 ### How to decide
@@ -699,9 +699,12 @@ configurations of the module.
 
 ### Composite builds
 
-The `mutate` tasks of one build take turns, but those of builds joined with `includeBuild` can run at once and
-collide on ports or files their tests choose. Run each build's `mutate` in its own Gradle invocation. Jars of
-included builds are copied with the rest of the test classpath before the run, so rebuilding them during the run does
+The `mutate` tasks of one build take turns, and so do those of builds joined with `includeBuild` in one invocation
+(for example `./gradlew mutate :lib:mutate --parallel`). A `mutate` that finds another build's `mutate` running in the
+same Gradle daemon prints "waiting for the mutate task of another build in this composite build to finish" and
+starts when it ends. The lock file `mutakt/locks/build-tree-<pid>.lock` in the Gradle user home belongs to the daemon
+process and is not deleted. A `test` task in the same invocation, or another Gradle invocation, can still overlap: run
+`mutate` alone. Jars of included builds are copied with the rest of the test classpath before the run, so rebuilding them during the run does
 not change the verdicts.
 
 Two runners never work on the same module's `build/tmp/mutate` at once, whether started from two terminals, from an
