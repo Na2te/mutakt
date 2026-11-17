@@ -178,6 +178,13 @@ private fun runMutants(
         // `test`에서 통과하는 테스트가 여기서만 실패하는 흔한 이유임. 이 설정들은 `mutate`가 따르지 못함.
         // `forkEvery`·`maxParallelForks`로 여러 JVM에 나눠 돌던 클래스는 JVM 하나에 모여 정적 상태가 섞이거나 힙이 모자랄 수 있음.
         // 기준 실행이 이미 통과한 뒤의 실패(강제로 끝난 실행 뒤의 확인 등)에는 맞지 않아 붙이지 않음.
+        // ArchUnit 규칙이 모든 변이 지점이 부르는 MutantSwitch를 막으면 기준 실행이 실패함. 사용자 코드의 진짜 위반만 있으면 붙이지 않음.
+        if (e is BaselineFailedException && architectureRuleRejectsMutantSwitch(tests.baselineLog)) {
+            System.err.println(
+                "mutakt: an architecture rule rejects dev.mutakt.runtime.MutantSwitch, which every mutation point calls; " +
+                    "allow \"dev.mutakt.runtime..\" or leave architecture tests out of mutated builds (README: Architecture rules)",
+            )
+        }
         if (e is BaselineFailedException && gradle == null) {
             System.err.println(
                 "mutakt: if the tests pass under the test task, check its forkEvery, maxParallelForks, doFirst and doLast; " +
@@ -187,6 +194,24 @@ private fun runMutants(
         return 1
     }
     return 0
+}
+
+/**
+ * [log]에 ArchUnit의 위반 보고("Architecture Violation")와 `MutantSwitch`의 이름이 모두 있는지. 줄 단위로 읽어 큰 로그도
+ * 메모리에 올리지 않음. 두 문구는 ASCII라 어떤 문자셋으로 읽어도 같음.
+ */
+internal fun architectureRuleRejectsMutantSwitch(log: File): Boolean {
+    if (!log.exists()) return false
+    var violation = false
+    var switch = false
+    log.bufferedReader(Charsets.ISO_8859_1).useLines { lines ->
+        for (line in lines) {
+            if ("Architecture Violation" in line) violation = true
+            if ("dev.mutakt.runtime.MutantSwitch" in line) switch = true
+            if (violation && switch) return true
+        }
+    }
+    return false
 }
 
 /** 작업 디렉터리 안에서 클래스패스 복사본을 두는 디렉터리. 그 안에 실행마다 `<n>` 디렉터리를 둠. 짧은 이름이라 Windows 경로가 덜 길어짐. */

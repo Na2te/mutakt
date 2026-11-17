@@ -47,6 +47,19 @@ object FakeGradleDaemon {
 
 class MainTest {
     @Test
+    fun `an architecture violation naming MutantSwitch is recognized`(@TempDir dir: File) {
+        val rule = "Architecture Violation [Priority: MEDIUM] - Rule 'classes should only depend on ...' was violated (1 times):"
+        val call = "Method <app.AgeKt.isAdult(int)> calls method <dev.mutakt.runtime.MutantSwitch.isMutantActive(int)>"
+        fun log(vararg lines: String) = File(dir, "baseline-${lines.contentHashCode()}.log").apply { writeText(lines.joinToString("\n")) }
+
+        assertTrue(architectureRuleRejectsMutantSwitch(log(rule, call)))
+        // 규칙 위반이 사용자 코드에만 있거나 MutantSwitch가 다른 맥락이면 안내하지 않음.
+        assertEquals(false, architectureRuleRejectsMutantSwitch(log(rule, "Method <app.BadKt.bad()> calls <java.util.UUID.randomUUID()>")))
+        assertEquals(false, architectureRuleRejectsMutantSwitch(log("AssertionFailedError", call)))
+        assertEquals(false, architectureRuleRejectsMutantSwitch(File(dir, "missing.log")))
+    }
+
+    @Test
     fun `an explicit charset resolves bytes that are valid in two encodings`(@TempDir dir: File) {
         val log = File(dir, "ambiguous.log")
         val bytes = byteArrayOf(0xc2.toByte(), 0xa3.toByte())
