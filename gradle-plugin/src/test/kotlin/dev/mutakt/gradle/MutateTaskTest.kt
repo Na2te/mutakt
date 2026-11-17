@@ -655,4 +655,46 @@ class MutateTaskTest {
 
         assertTrue("-Pmutakt=true" in output, output)
     }
+
+    @Test
+    fun `failureRepeats reaches the runner, is recorded and is an input`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.io.File
+
+            class AgeTest {
+                @Test fun adult() {
+                    Runtime.getRuntime().addShutdownHook(Thread { File("hook-ran.txt").appendText("x\n") })
+                    assertTrue(isAdult(30))
+                }
+            }
+            """,
+        )
+        val script = File(dir, "build.gradle.kts")
+        script.appendText("\nmutakt { failureRepeats.set(2) }\n")
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        // 1 + M + K x (n + 2) with M = 4 mutants, K = 2 mutants that fail first and n = 2.
+        assertEquals(13, File(dir, "hook-ran.txt").readLines().size)
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('	')[4] })
+        val metadata = File(dir, "build/mutakt/run-metadata.tsv").readLines().drop(1).associate { it.substringBefore('	') to it.substringAfter('	') }
+        assertEquals("2", metadata["failure_repeats"])
+
+        val same = sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals(TaskOutcome.UP_TO_DATE, same.task(":mutate")?.outcome)
+
+        script.writeText(script.readText().replace("failureRepeats.set(2)", "failureRepeats.set(3)"))
+        val changed = sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals(TaskOutcome.SUCCESS, changed.task(":mutate")?.outcome)
+
+        script.writeText(script.readText().replace("failureRepeats.set(3)", "failureRepeats.set(0)"))
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+        assertTrue("between 1 and 5" in output, output)
+    }
 }

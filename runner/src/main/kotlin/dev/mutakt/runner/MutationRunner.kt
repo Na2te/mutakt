@@ -46,6 +46,8 @@ private const val TIMEOUT_CONFIRM_ROUNDS = 2
  * @param stillRunning 실행 하나가 [heartbeatMillis]보다 오래 걸리면 그 간격마다 어떤 실행이 얼마나 돌았는지와 시간
  *   제한을 알리는 줄을 받음. 실행마다 띄우는 스레드에서 불려 동시에 불릴 수 있음.
  * @param heartbeatMillis [stillRunning]을 부르는 간격(밀리초). 이보다 빨리 끝나는 실행은 알리지 않음.
+ * @param failureRepeats 실패한 변이체를 연달아 다시 돌리는 횟수(1~5). 모두 같은 실패여야 `KILLED`임. 2 이상이면 실행마다 결과가
+ *   번갈아 바뀌는 테스트가 만드는 틀린 `KILLED`를 `UNSTABLE`로 잡음.
  * @param nanoTime 기준 실행과 [stillRunning]의 경과 시간을 재는 시계. 테스트가 가짜 시계를 넣어 기준 실행 시간과 heartbeat가
  *   벽시계·부하에 기대지 않게 함.
  * @param awaitHeartbeat 실행이 끝나기를 [heartbeatMillis] 동안 기다려 끝났으면 참. 테스트가 가짜 시계와 함께 바꿈.
@@ -62,12 +64,14 @@ class MutationRunner(
     private val stillRunning: (message: String) -> Unit = {},
     private val heartbeatMillis: Long = 60_000,
     private val testsRunningWhenInterrupted: (String) -> List<String> = { emptyList() },
+    private val failureRepeats: Int = 1,
     private val nanoTime: () -> Long = System::nanoTime,
     private val awaitHeartbeat: (finished: CountDownLatch, millis: Long) -> Boolean =
         { finished, millis -> finished.await(millis, TimeUnit.MILLISECONDS) },
 ) {
     init {
         require(maxParallelForks >= 1) { "mutakt: maxParallelForks must be at least 1, but was $maxParallelForks" }
+        require(failureRepeats in 1..5) { "mutakt: failureRepeats must be between 1 and 5, but was $failureRepeats" }
         require(testMaxParallelForks >= 1 && testFilterTimeoutMultiplier >= 1)
         require(timeoutFloorMillis >= 0 && (testTimeoutMillis == null || testTimeoutMillis >= 0))
     }
@@ -261,7 +265,11 @@ class MutationRunner(
             addAll(testsRunningWhenInterrupted(mutant.id))
         })
 
-    /** 실패 확인은 다른 변이 실행과 겹치지 않음. 원본과 재실행 결과가 일치하지 않으면 점수를 확정하지 않음. */
+    /**
+     * 실패 확인은 다른 변이 실행과 겹치지 않음. 대조 실행 → 변이 반복 [failureRepeats]번(연달아) → 대조 실행 순서로 돎.
+     * 반복은 처음 어긋난 곳에서 멈추지만 뒤 대조 실행은 그대로 돎. 모든 반복이 첫 실패를 그대로 되풀이해야 `KILLED`이고
+     * 아니면 점수를 확정하지 않음. 반복의 제한은 바로 앞 대조 실행에 맞춘 [repeatLimit]임.
+     */
     private fun verifyFailure(mutant: Mutant, first: RunResult.Finished, baseTimeoutMillis: Long): Pair<Status, List<String>> {
         val timeoutMillis = cappedMultiply(baseTimeoutMillis, 2)
         fun unstable(reason: String): Pair<Status, List<String>> {
@@ -273,20 +281,31 @@ class MutationRunner(
             checkNothingLeftBehind(mutant, first, timeoutMillis)
             return unstable("the control run without mutants did not pass before verification")
         }
-        val repeated = runWatched(mutant.id, repeatLimit(baseTimeoutMillis, before))
+        val limit = repeatLimit(baseTimeoutMillis, before)
+        var mismatch: RunResult? = null
+        var last: RunResult = first
+        for (k in 1..failureRepeats) {
+            last = runWatched(mutant.id, limit)
+            if (!sameFailure(first, last)) {
+                mismatch = last
+                break
+            }
+        }
         val after = runControl(mutant, timeoutMillis)
         if (!passes(after.result)) {
-            checkNothingLeftBehind(mutant, repeated, timeoutMillis)
+            checkNothingLeftBehind(mutant, last, timeoutMillis)
             return unstable("the control run without mutants did not pass after verification")
         }
-        val sameFailure = repeated is RunResult.Finished && repeated.failed > 0 &&
-            repeated.failed == first.failed && repeated.succeeded == first.succeeded &&
-            repeated.failedTests.toSet() == first.failedTests.toSet()
-        return if (sameFailure) Status.KILLED to first.failedTests
-        else unstable("the isolated repeat did not reproduce the same test failures ($repeated)").let { (status, diagnostics) ->
-            status to (diagnostics + if (repeated is RunResult.Finished) emptyList() else testsRunningWhenInterrupted(mutant.id))
+        if (mismatch == null) return Status.KILLED to first.failedTests
+        return unstable("the isolated repeat did not reproduce the same test failures ($mismatch)").let { (status, diagnostics) ->
+            status to (diagnostics + if (mismatch is RunResult.Finished) emptyList() else testsRunningWhenInterrupted(mutant.id))
         }
     }
+
+    private fun sameFailure(first: RunResult.Finished, repeated: RunResult) =
+        repeated is RunResult.Finished && repeated.failed > 0 &&
+            repeated.failed == first.failed && repeated.succeeded == first.succeeded &&
+            repeated.failedTests.toSet() == first.failedTests.toSet()
 
     /**
      * 변이체 없는 대조 실행. 시간 초과면 제한을 [CONTROL_RETRY_FACTOR]배로 올려 한 번만 다시 돌림. 잠깐의 부하로 긴 실행

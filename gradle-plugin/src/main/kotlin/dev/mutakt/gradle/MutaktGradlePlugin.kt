@@ -308,6 +308,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         extension.snapshotMaxBytes.convention(1L shl 30)
         extension.snapshotMaxFiles.convention(200_000L)
         extension.testExecution.convention("auto")
+        extension.failureRepeats.convention(2)
         target.plugins.withId("org.jetbrains.kotlin.jvm") { kotlinPlugin ->
             // 변이를 넣은 코드가 `isMutantActive`를 부르므로 런타임이 필요함.
             if (target.mutantsEnabled) {
@@ -597,6 +598,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.inputs.files(testTask.flatMap { test -> project.provider { test.inputs.files } }).withPropertyName("testTaskInputFiles")
             task.maxParallelForks.convention(extension.maxParallelForks)
             task.maxConcurrentTestProcesses.convention(extension.maxConcurrentTestProcesses)
+            task.failureRepeats.convention(extension.failureRepeats)
             task.logCharset.convention(extension.logCharset)
             task.ignoredEnvironmentVariables.convention(extension.ignoredEnvironmentVariables)
             task.snapshotMaxBytes.convention(extension.snapshotMaxBytes)
