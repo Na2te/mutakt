@@ -122,9 +122,7 @@ class UpToDateTest {
         @TempDir dir: File,
     ) {
         val sample = project(dir, "System.getenv(\"STRICT\") == \"1\"")
-        File(dir, "build.gradle.kts").appendText("
-mutakt { ignoredEnvironmentVariables.add(\"MY_SESSION_*\") }
-")
+        File(dir, "build.gradle.kts").appendText("\nmutakt { ignoredEnvironmentVariables.add(\"MY_SESSION_*\") }\n")
         val shell = System.getenv() + ("STRICT" to "0")
 
         assertRan(sample.gradle(*mutate(configurationCache)).withEnvironment(shell + ("MY_SESSION_TOKEN" to "1")).build(), dir, weak)
