@@ -100,36 +100,125 @@ class RuntimeDependencyTest {
         assertTrue("org.junit.jupiter:junit-jupiter:6.1.3=" in written, written)
     }
 
+    private fun ageSources(sample: SampleProject) {
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+    }
+
+    private val strict = "dependencyLocking { lockAllConfigurations(); lockMode.set(LockMode.STRICT) }"
+
     @Test
-    fun `mutakt applied after a locked configuration was resolved warns only in a mutated build`(@TempDir dir: File) {
+    fun `mutakt applied after a locked configuration was resolved shares the lockfile without warnings`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         // Gradle은 잠근 구성을 처음 해석할 때 잠금 설정을 굳힘. 이 스크립트는 그 뒤에 mutakt를 적용함.
-        // 변이 빌드는 `implementation`에 런타임을 더함. 그 전에 `compileClasspath`를 해석하면 Gradle이 이 변경을 막음.
-        // 그래서 따로 만든 구성을 해석함.
-        fun buildScript(locking: String) = sample.source(
+        // 변이 런타임은 사용자 구성이 아닌 전용 구성에 있어 늦은 적용에도 잠금 파일이 같음.
+        sample.source(
             "build.gradle.kts",
             """
             plugins {
                 kotlin("jvm")
                 id("io.github.na2te.mutakt") apply false
             }
-            dependencyLocking { $locking }
+            $strict
             println(configurations.create("tools").files)
             apply(plugin = "io.github.na2te.mutakt")
+            dependencies {
+                testImplementation(platform("org.junit:junit-bom:6.1.3"))
+                testImplementation("org.junit.jupiter:junit-jupiter")
+            }
+            tasks.test { useJUnitPlatform() }
             """,
         )
-        val ignore = "ignoredDependencies.add(\"io.github.na2te:mutakt-*\")"
-        buildScript("lockAllConfigurations()")
-        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        ageSources(sample)
+        val lockfile = File(dir, "gradle.lockfile")
 
-        val regular = sample.gradle("assemble").build().output
-        assertFalse("mutakt:" in regular, regular)
-        val mutated = sample.gradle("help", "-Pmutakt=true").build().output
-        assertTrue(ignore in mutated, mutated)
+        sample.gradle("dependencies", "--write-locks").build()
+        val regular = lockfile.readText()
+        sample.gradle("dependencies", "--write-locks", "-Pmutakt=true").build()
+        assertEquals(regular, lockfile.readText())
 
-        // 안내대로 해석 전에 직접 빼면 더 알리지 않음.
-        buildScript("lockAllConfigurations(); $ignore")
-        val fixed = sample.gradle("help", "-Pmutakt=true").build().output
-        assertFalse("mutakt:" in fixed, fixed)
+        val mutated = sample.gradle("mutate", "-Pmutakt=true").build().output
+        assertFalse("before mutakt was applied" in mutated, mutated)
+        val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses)
+    }
+
+    @Test
+    fun `a user ignoredDependencies setting does not put mutakt artifacts into the lockfile`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\n$strict\ndependencyLocking { ignoredDependencies.set(emptySet()) }\n")
+        ageSources(sample)
+        val lockfile = File(dir, "gradle.lockfile")
+
+        sample.gradle("dependencies", "--write-locks").build()
+        val regular = lockfile.readText()
+        sample.gradle("dependencies", "--write-locks", "-Pmutakt=true").build()
+
+        assertEquals(regular, lockfile.readText())
+        assertFalse("io.github.na2te" in regular, regular)
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses)
+    }
+
+    @Test
+    fun `a module without mutakt that depends on one with mutakt keeps its lockfile`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        ageSources(sample)
+        File(dir, "settings.gradle.kts").appendText("\ninclude(\":app\")\n")
+        sample.source(
+            "app/build.gradle.kts",
+            """
+            plugins { kotlin("jvm") }
+            dependencies {
+                implementation(project(":"))
+                testImplementation(platform("org.junit:junit-bom:6.1.3"))
+                testImplementation("org.junit.jupiter:junit-jupiter")
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            tasks.test { useJUnitPlatform() }
+            $strict
+            """,
+        )
+        sample.source(
+            "app/src/test/kotlin/AppTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AppTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+            """,
+        )
+        val lockfile = File(dir, "app/gradle.lockfile")
+
+        sample.gradle(":app:dependencies", "--write-locks").build()
+        val regular = lockfile.readText()
+        sample.gradle(":app:dependencies", "--write-locks", "-Pmutakt=true").build()
+
+        assertEquals(regular, lockfile.readText())
+        assertFalse("mutakt" in regular, regular)
+        sample.gradle(":app:test", "-Pmutakt=true").build()
+    }
+
+    @Test
+    fun `the mutation runtime stays out of the test configurations`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        ageSources(sample)
+
+        val output = sample.gradle("dependencies", "--configuration", "testRuntimeClasspath", "-Pmutakt=true").build().output
+
+        assertFalse("mutakt-runtime" in output, output)
     }
 }
