@@ -94,7 +94,7 @@ class UpToDateTest {
 
     @ParameterizedTest
     @ValueSource(booleans = [false, true])
-    fun `shell variables that follow the directory or the terminal do not make it run again`(
+    fun `shell variables that follow the directory, the terminal or an agent or IDE session do not make it run again`(
         configurationCache: Boolean,
         @TempDir dir: File,
     ) {
@@ -105,12 +105,35 @@ class UpToDateTest {
             "OLDPWD" to "/a$n", "PWD" to "/b$n", "SHLVL" to "$n", "_" to "/bin/c$n",
             "WT_SESSION" to "$n", "TERM_SESSION_ID" to "$n", "ITERM_SESSION_ID" to "$n", "TMUX_PANE" to "%$n",
             "MUTAKT_MUTANT" to "unused#$n",
+            "CLAUDE_CODE_SESSION_ID" to "s$n", "CLAUDE_PID" to "$n", "CLAUDECODE" to "$n", "CODEX_COMPANION_SESSION_ID" to "s$n",
+            "PASEO_AGENT_ID" to "a$n", "VSCODE_IPC_HOOK_CLI" to "/ipc$n", "SESSIONNAME" to "s$n",
         ) + if (windows) mapOf("=Q:" to "Q:\\$n", "=ExitCode" to "0000000$n") else emptyMap()
 
         sample.gradle(*mutate(configurationCache)).withEnvironment(shell(1)).build()
         val again = sample.gradle(*mutate(configurationCache)).withEnvironment(shell(2)).build()
 
         assertEquals(TaskOutcome.UP_TO_DATE, again.task(":mutate")?.outcome, again.output)
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `a variable ignored in the build script does not make it run again, another one still does`(
+        configurationCache: Boolean,
+        @TempDir dir: File,
+    ) {
+        val sample = project(dir, "System.getenv(\"STRICT\") == \"1\"")
+        File(dir, "build.gradle.kts").appendText("
+mutakt { ignoredEnvironmentVariables.add(\"MY_SESSION_*\") }
+")
+        val shell = System.getenv() + ("STRICT" to "0")
+
+        assertRan(sample.gradle(*mutate(configurationCache)).withEnvironment(shell + ("MY_SESSION_TOKEN" to "1")).build(), dir, weak)
+        val same = sample.gradle(*mutate(configurationCache)).withEnvironment(shell + ("MY_SESSION_TOKEN" to "2")).build()
+        assertEquals(TaskOutcome.UP_TO_DATE, same.task(":mutate")?.outcome, same.output)
+
+        val strict = sample.gradle(*mutate(configurationCache))
+            .withEnvironment(System.getenv() + mapOf("STRICT" to "1", "MY_SESSION_TOKEN" to "2")).build()
+        assertRan(strict, dir, strong)
     }
 
     @Test

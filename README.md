@@ -256,7 +256,13 @@ ranges, full settings snapshots and expanded failure-log retention remain future
 - A changed environment variable that the tests see, also one from your shell, makes `mutate` judge everything again.
   Variables that shells and terminals set per folder, session or command do not count: `PWD`, `OLDPWD`, `SHLVL`, `_`,
   `WT_SESSION`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `TMUX_PANE` and names starting with `=` (cmd.exe's `=C:`,
-  `=ExitCode`). Other variables count, so switching between an IDE and a terminal can judge everything again.
+  `=ExitCode`). Variables that change with every agent or IDE session do not count either, because they would make a
+  run of hours start over whenever the session changes: `CLAUDE_*`, `CLAUDECODE`, `CODEX_*`, `PASEO_*`, `VSCODE_*`
+  and `SESSIONNAME`. Other variables count, so switching between an IDE and a terminal can judge everything again.
+  To ignore more, list names (`*` matches any characters) in `ignoredEnvironmentVariables`; the test JVM still
+  receives them:
+  `mutakt { ignoredEnvironmentVariables.add("MY_SESSION_*") }`
+  Ignore only variables your tests do not read: if a test reads one, `mutate` reuses a stale verdict after it changes.
 - To reproduce a reported failure, run `test` with that mutant on:
   `MUTAKT_MUTANT=':app#3' ./gradlew :app:test --rerun -Pmutakt=true`
 

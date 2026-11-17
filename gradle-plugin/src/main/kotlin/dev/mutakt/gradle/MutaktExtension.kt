@@ -1,6 +1,7 @@
 package dev.mutakt.gradle
 
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.SetProperty
 
 /** 빌드 스크립트의 `mutakt { … }` 설정. */
 abstract class MutaktExtension {
@@ -36,4 +37,13 @@ abstract class MutaktExtension {
 
     /** 실행 전에 복사해 둘 테스트 클래스패스의 파일 수 상한. 기본값 200,000. 넘으면 `mutate`가 실패함([snapshotMaxBytes]). */
     abstract val snapshotMaxFiles: Property<Long>
+
+    /**
+     * 값이 바뀌어도 `mutate`를 다시 돌리지 않을 환경 변수의 이름. `*`는 아무 글자나 맞음. 기본값은 빈 집합.
+     *
+     * 에이전트·IDE 세션 변수(`CLAUDE_*`, `CODEX_*`, `PASEO_*`, `VSCODE_*` 등)와 셸 변수는 늘 빠지고, 여기 적은 이름이 더해짐.
+     * 테스트 JVM은 이 변수를 그대로 받음. 테스트가 읽지 않는 변수에만 쓸 것. 테스트가 읽는 변수를 넣으면 값이 바뀌어도
+     * 이전 판정을 재사용해 틀린 점수가 남음.
+     */
+    abstract val ignoredEnvironmentVariables: SetProperty<String>
 }

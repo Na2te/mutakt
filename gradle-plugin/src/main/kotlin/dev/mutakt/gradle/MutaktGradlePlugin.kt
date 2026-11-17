@@ -595,6 +595,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.maxParallelForks.convention(extension.maxParallelForks)
             task.maxConcurrentTestProcesses.convention(extension.maxConcurrentTestProcesses)
             task.logCharset.convention(extension.logCharset)
+            task.ignoredEnvironmentVariables.convention(extension.ignoredEnvironmentVariables)
             task.snapshotMaxBytes.convention(extension.snapshotMaxBytes)
             task.snapshotMaxFiles.convention(extension.snapshotMaxFiles)
             task.gradleUserHome.set(project.gradle.gradleUserHomeDir)
