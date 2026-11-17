@@ -14,6 +14,9 @@ import kotlin.concurrent.write
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
+internal const val DEFAULT_TIMEOUT_FLOOR_MILLIS = 5_000L
+private const val CONTROL_RETRY_FACTOR = 3L
+
 /**
  * 변이체마다 테스트를 돌리고 판정을 하나씩 결과 파일에 덧붙임.
  *
@@ -34,10 +37,13 @@ import kotlin.time.Duration.Companion.seconds
  * @param stillRunning 실행 하나가 [heartbeatMillis]보다 오래 걸리면 그 간격마다 어떤 실행이 얼마나 돌았는지와 시간
  *   제한을 알리는 줄을 받음. 실행마다 띄우는 스레드에서 불려 동시에 불릴 수 있음.
  * @param heartbeatMillis [stillRunning]을 부르는 간격(밀리초). 이보다 빨리 끝나는 실행은 알리지 않음.
+ * @param nanoTime 기준 실행과 [stillRunning]의 경과 시간을 재는 시계. 테스트가 가짜 시계를 넣어 기준 실행 시간과 heartbeat가
+ *   벽시계·부하에 기대지 않게 함.
+ * @param awaitHeartbeat 실행이 끝나기를 [heartbeatMillis] 동안 기다려 끝났으면 참. 테스트가 가짜 시계와 함께 바꿈.
  */
 class MutationRunner(
     private val runTests: (mutant: String, timeoutMillis: Long?) -> RunResult,
-    private val timeoutFloorMillis: Long = 5_000,
+    private val timeoutFloorMillis: Long = DEFAULT_TIMEOUT_FLOOR_MILLIS,
     private val maxParallelForks: Int = 1,
     private val testTimeoutMillis: Long? = null,
     private val testMaxParallelForks: Int = 1,
@@ -47,6 +53,9 @@ class MutationRunner(
     private val stillRunning: (message: String) -> Unit = {},
     private val heartbeatMillis: Long = 60_000,
     private val testsRunningWhenInterrupted: (String) -> List<String> = { emptyList() },
+    private val nanoTime: () -> Long = System::nanoTime,
+    private val awaitHeartbeat: (finished: CountDownLatch, millis: Long) -> Boolean =
+        { finished, millis -> finished.await(millis, TimeUnit.MILLISECONDS) },
 ) {
     init {
         require(maxParallelForks >= 1) { "mutakt: maxParallelForks must be at least 1, but was $maxParallelForks" }
@@ -63,7 +72,7 @@ class MutationRunner(
         val baselineTimeoutMillis = testTimeoutMillis?.let {
             cappedMultiply(cappedMultiply(it, testMaxParallelForks.toLong()), testFilterTimeoutMultiplier.toLong())
         }
-        val start = System.nanoTime()
+        val start = nanoTime()
         val baseline = runWatched(NO_MUTANT, baselineTimeoutMillis)
         if (baseline == RunResult.NoTestClasses) throw NoTestClassesException()
         // JUnit은 `OutOfMemoryError`를 테스트 실패로 세지 않고 다시 던져 메모리가 모자란 JVM도 결과 없이 끝남.
@@ -85,7 +94,7 @@ class MutationRunner(
         checkBaseline(baseline.succeeded > 0L) {
             "mutakt: no test passed without any mutant (all skipped, disabled or aborted), so no mutant can be killed"
         }
-        val timeoutMillis = timeoutFor(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
+        val timeoutMillis = timeoutFor(TimeUnit.NANOSECONDS.toMillis(nanoTime() - start))
 
         // 변이체 실행끼리는 읽기 잠금을 나눠 쥐어 함께 돎. 변이체 없이 다시 돌리는 실행은 쓰기 잠금을 쥐어 혼자 돎.
         // 공정 모드라 쓰기 잠금을 기다리는 동안 새 변이체 실행이 시작되지 않음.
@@ -147,10 +156,10 @@ class MutationRunner(
      */
     private fun checkNothingLeftBehind(mutant: Mutant, run: RunResult, timeoutMillis: Long) {
         // 남은 잠금 파일 같은 상태로 테스트가 끝나지 않을 수 있어 시간 제한을 둠.
-        var again = runWatched(NO_MUTANT, timeoutMillis)
-        // 시간 초과는 다시 돌리지 않음. 바쁜 PC는 두 배의 제한으로 이미 감안함. 남은 잠금 파일 탓이면 그만큼 또 기다리기만 함.
+        var again = runControl(mutant, timeoutMillis)
+        // 시간 초과는 runControl이 ×3으로 한 번 더 확인함. 여기서 또 돌리지 않음.
         if (!passes(again) && again != RunResult.TimedOut) {
-            again = runWatched(NO_MUTANT, timeoutMillis)
+            again = runControl(mutant, timeoutMillis)
             if (passes(again)) {
                 warn(
                     "mutakt: tests did not pass in the extra run without mutants after mutant ${mutant.id} but passed when " +
@@ -167,7 +176,8 @@ class MutationRunner(
             }
             if (again == RunResult.TimedOut) {
                 // 끝나지 않은 것은 PC가 너무 바쁜 탓일 수도 있음. 남은 상태만 탓하면 없는 파일을 찾아 헤맴.
-                "mutakt: tests did not finish within ${timeoutMillis.milliseconds} even without any mutant " +
+                "mutakt: tests did not finish within ${timeoutMillis.milliseconds} even without any mutant, nor within " +
+                    "${cappedMultiply(timeoutMillis, CONTROL_RETRY_FACTOR).milliseconds} when run once more, " +
                     "after the test JVM of mutant ${mutant.id} $cause. " +
                     "The machine may be too busy, or state it left behind, such as a lock file, makes a test hang."
             } else {
@@ -191,12 +201,12 @@ class MutationRunner(
             warn("mutakt: mutant ${mutant.id} is UNSTABLE: $reason; the mutation score is unavailable")
             return Status.UNSTABLE to (listOf("verification: $reason") + testsRunningWhenInterrupted(mutant.id))
         }
-        if (!passes(runWatched(NO_MUTANT, timeoutMillis))) {
+        if (!passes(runControl(mutant, timeoutMillis))) {
             checkNothingLeftBehind(mutant, RunResult.TimedOut, timeoutMillis)
             return unstable("the control run did not pass before isolated timeout verification")
         }
         val repeated = runWatched(mutant.id, timeoutMillis)
-        if (!passes(runWatched(NO_MUTANT, timeoutMillis))) {
+        if (!passes(runControl(mutant, timeoutMillis))) {
             checkNothingLeftBehind(mutant, repeated, timeoutMillis)
             return unstable("the control run did not pass after isolated timeout verification")
         }
@@ -210,13 +220,13 @@ class MutationRunner(
             warn("mutakt: mutant ${mutant.id} is UNSTABLE: $reason; the mutation score is unavailable")
             return Status.UNSTABLE to (first.failedTests + "verification: $reason")
         }
-        val before = runWatched(NO_MUTANT, timeoutMillis)
+        val before = runControl(mutant, timeoutMillis)
         if (!passes(before)) {
             checkNothingLeftBehind(mutant, first, timeoutMillis)
             return unstable("the control run without mutants did not pass before verification")
         }
         val repeated = runWatched(mutant.id, timeoutMillis)
-        val after = runWatched(NO_MUTANT, timeoutMillis)
+        val after = runControl(mutant, timeoutMillis)
         if (!passes(after)) {
             checkNothingLeftBehind(mutant, repeated, timeoutMillis)
             return unstable("the control run without mutants did not pass after verification")
@@ -228,6 +238,22 @@ class MutationRunner(
         else unstable("the isolated repeat did not reproduce the same test failures ($repeated)").let { (status, diagnostics) ->
             status to (diagnostics + if (repeated is RunResult.Finished) emptyList() else testsRunningWhenInterrupted(mutant.id))
         }
+    }
+
+    /**
+     * 변이체 없는 대조 실행. 시간 초과면 제한을 [CONTROL_RETRY_FACTOR]배로 올려 한 번만 다시 돌림. 잠깐의 부하로 긴 실행
+     * 전체가 멈추지 않게 함. 측정값으로 제한을 바꾸지 않아 판정이 부하에 더 기대지 않음.
+     */
+    private fun runControl(mutant: Mutant, timeoutMillis: Long): RunResult {
+        val first = runWatched(NO_MUTANT, timeoutMillis)
+        if (first != RunResult.TimedOut) return first
+        val escalated = cappedMultiply(timeoutMillis, CONTROL_RETRY_FACTOR)
+        val again = runWatched(NO_MUTANT, escalated)
+        if (passes(again)) warn(
+            "mutakt: the run without mutants after mutant ${mutant.id} did not finish within ${timeoutMillis.milliseconds} " +
+                "but passed within ${escalated.milliseconds} when run once more, so judging goes on. The machine may have been busy.",
+        )
+        return again
     }
 
     private fun passes(run: RunResult) = run is RunResult.Finished && run.failed == 0L && run.succeeded > 0L
@@ -243,13 +269,13 @@ class MutationRunner(
         val what = if (mutant == NO_MUTANT) "the test run without mutants" else "mutant $mutant"
         // 1분마다 찍는 줄이라 초 아래는 버림.
         val limit = timeoutMillis?.let { "time limit ${(it / 1000).seconds}" } ?: "no time limit"
-        val start = System.nanoTime()
+        val start = nanoTime()
         val finished = CountDownLatch(1)
         // 실행을 부른 스레드는 결과를 기다리느라 막혀 있어 따로 띄운 스레드가 알림. 데몬이라 러너 JVM이 끝나는 것을
         // 막지 않음.
         thread(isDaemon = true) {
-            while (!finished.await(heartbeatMillis, TimeUnit.MILLISECONDS)) {
-                val elapsed = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start).seconds
+            while (!awaitHeartbeat(finished, heartbeatMillis)) {
+                val elapsed = TimeUnit.NANOSECONDS.toSeconds(nanoTime() - start).seconds
                 stillRunning("mutakt: $what is still running after $elapsed ($limit)")
             }
         }

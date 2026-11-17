@@ -62,6 +62,8 @@ class ForkedTests(
      */
     private val requireClasspathCheck: Boolean = false,
     copyRoot: File? = null,
+    /** 종료 직후 파일 핸들을 기다리는 최대 시간(밀리초). 테스트만 바꿈. */
+    private val cleanupWaitMillis: Long = 1_000,
 ) {
     /**
      * [result]를 받아도 되는지 실행 디렉터리 [runDir]의 기록으로 확인함. 기록이 `ok`가 아니거나, 판정을 내는 결과(끝남·
@@ -113,7 +115,7 @@ class ForkedTests(
         if (!Files.isDirectory(it)) Files.createDirectories(it)
     }
 
-    private val tmpDirs = RunTempDirectories(tmpBase)
+    private val tmpDirs = RunTempDirectories(tmpBase, cleanupWaitMillis)
 
     init {
         // 강제로 끝난 러너는 실행 디렉터리와 임시 디렉터리를 지우지 못함. 다음 실행에 보이지는 않지만 쌓이지 않게 지움.
@@ -122,7 +124,7 @@ class ForkedTests(
         // 확인할 수 없어 따라 지우지 않고, 사용자가 직접 지울 수 있게 기록과 실행 디렉터리를 그대로 둠.
         val (legacy, leftover) = workDir.listFiles().orEmpty().filter { it.name.startsWith("run-") }
             .partition { File(it, LEGACY_TMP_DIR_RECORD).isFile }
-        leftover.forEach { RunTempDirectories.deleteUntil(it.toPath(), RunTempDirectories.deadlineAfterOneSecond()) }
+        leftover.forEach { RunTempDirectories.deleteUntil(it.toPath(), RunTempDirectories.deadlineAfter(cleanupWaitMillis)) }
         if (legacy.isNotEmpty()) {
             System.err.println(
                 "mutakt: ${legacy.size} run folder(s) from an older mutakt version name temp folders it no longer deletes; " +
@@ -179,7 +181,7 @@ class ForkedTests(
                 else running.readLines().filter { it.isNotBlank() }.map { "running at last checkpoint: ${unescapeField(it)}" }
             }
         } finally {
-            val deadline = RunTempDirectories.deadlineAfterOneSecond()
+            val deadline = RunTempDirectories.deadlineAfter(cleanupWaitMillis)
             tmpDir?.let { tmpDirs.release(it, deadline) }
             RunTempDirectories.deleteUntil(runDir, deadline)
         }

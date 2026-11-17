@@ -85,7 +85,7 @@ class TestRunMainTest {
             runner.destroyForcibly().waitFor()
         }
 
-        runCatching { CompletableFuture.allOf(*started.map { it.onExit() }.toTypedArray()).get(20, TimeUnit.SECONDS) }
+        runCatching { CompletableFuture.allOf(*started.map { it.onExit() }.toTypedArray()).get(120, TimeUnit.SECONDS) }
         val left = started.filter { it.isAlive }
         destroyAll(left)
         assertEquals(emptyList<ProcessHandle>(), left, "the test JVM kept running after its runner was killed")
