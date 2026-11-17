@@ -3,6 +3,7 @@ package dev.mutakt.compiler
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
+import org.jetbrains.kotlin.config.KotlinCompilerVersion
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.visitors.transformChildrenVoid
 import java.io.File
@@ -26,8 +27,16 @@ class MutaktIrGenerationExtension(
 ) : IrGenerationExtension {
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
         val operators = listOf(NegateComparison, ConditionalBoundary, NegateEquality, ReplaceArithmetic, RemoveBooleanNegation, RemoveUnitCall)
-        val transformer = MutationTransformer(pluginContext, operators, module, excludedRoots, messages)
+        val scope = ScopeRecord()
+        (operators.map { it.toString() } + ReplaceLogical.toString() + RETURN_OPERATORS.map { it.toString() })
+            .forEach { scope.add("operator", name = it) }
+        scope.add("kotlin", name = KotlinCompilerVersion.VERSION)
+        val transformer = MutationTransformer(pluginContext, operators, module, excludedRoots, messages, scope)
         moduleFragment.transformChildrenVoid(transformer)
-        catalog?.let { MutantCatalog.write(it, transformer.mutants) }
+        catalog?.let {
+            MutantCatalog.write(it, transformer.mutants)
+            // 코드 생성 단계의 [OversizedMethodFallback]이 이 파일에 되돌림을 덧붙이므로 항상 새로 씀.
+            scope.write(it.resolveSibling(SCOPE_FILE_NAME))
+        }
     }
 }

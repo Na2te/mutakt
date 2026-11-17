@@ -14,13 +14,22 @@ import java.io.File
  */
 class MethodSizeLimitTest {
     @Test
-    fun `a function with too many comparisons is left unmutated, other functions keep their mutants`(@TempDir dir: File) {
+    fun `a function over the limit mutates its first points and reports where skipping starts`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         val output = StringBuilder()
         val loader = compile(
-            "fun isAdult(age: Int) = age >= 18\n" +
-                "fun count(x: Int): Int {\nvar c = 0\n${numberedLines(1000) { "if (x < $it) c++" }}\nreturn c\n}\n" +
-                "fun pick(x: Int) = if (x < 0) -1 else when (x) {\n${numberedLines(600) { "$it -> $it" }}\nelse -> -1\n}",
+            "fun isAdult(age: Int) = age >= 18
+" +
+                "fun count(x: Int): Int {
+var c = 0
+${numberedLines(1000) { "if (x < $it) c++" }}
+return c
+}
+" +
+                "fun pick(x: Int) = if (x < 0) -1 else when (x) {
+${numberedLines(600) { "$it -> $it" }}
+else -> -1
+}",
             catalog,
             output = output,
             // 이 경고로 -Werror(allWarningsAsErrors)를 켠 빌드가 실패하면 안 됨.
@@ -28,16 +37,55 @@ class MethodSizeLimitTest {
         )
 
         assertEquals(994, loader.call("count", 5))
-        // switch가 되는 `when (x)`의 분기 비교는 변이하지 않으니 세지도 않아야 함. 세면 `pick`이 거짓 경고와 함께 변이체 둘을 잃음.
-        // 상한을 넣기 전에도 통과하는 검사로, 세는 기준이 변이 기준과 어긋나지 않게 지킴.
-        // `isAdult`의 비교 둘과 Boolean 반환 둘, `pick`의 `x < 0` 둘과 Int 반환 하나. `count`의 `return c`도 지점으로 셈.
+        // `count`는 2~1005행이고 비교는 4~1003행임. 앞 500개(4~503행)만 NegateComparison과 ConditionalBoundary를 받고 마지막의
+        // `return c`(1004행)는 지점 1001번째라 빠짐.
+        val mutants = MutantCatalog.read(catalog)
+        val inCount = mutants.filter { it.line in 2..1005 }
+        assertEquals((4..503).flatMap { listOf(it to "NegateComparison", it to "ConditionalBoundary") }, inCount.map { it.line to it.operator })
+        // switch가 되는 `when (x)`의 분기 비교는 변이하지 않으니 세지도 않아야 함. 세면 `pick`이 거짓 경고와 함께 변이체를 잃음.
+        // `isAdult`의 비교 둘과 Boolean 반환 둘, `pick`의 `x < 0` 둘과 Int 반환 하나.
         assertEquals(
-            listOf("NegateComparison", "ConditionalBoundary", "TrueReturn", "FalseReturn",
-                "NegateComparison", "ConditionalBoundary", "ZeroReturn"),
-            MutantCatalog.read(catalog).map { it.operator },
+            listOf("NegateComparison", "ConditionalBoundary", "TrueReturn", "FalseReturn"),
+            mutants.filter { it.line == 1 }.map { it.operator },
         )
-        assertTrue("Source.kt:2:1: warning: mutakt: function count not mutated: 1001 mutation points" in output, "$output")
+        assertEquals(
+            listOf("NegateComparison", "ConditionalBoundary", "ZeroReturn"),
+            mutants.filter { it.line > 1005 }.map { it.operator },
+        )
+        assertTrue(
+            "Source.kt:2:1: warning: mutakt: function count partly mutated: 500 of 1001 mutation points fit safely in its " +
+                "JVM method; points from line 504 on are not mutated" in output,
+            "$output",
+        )
         assertFalse("function pick" in output, "$output")
+    }
+
+    @Test
+    fun `exactly the limit is fully mutated and one more is cut at the last point`(@TempDir dir: File) {
+        for ((points, expectedLines) in listOf(500 to 500, 501 to 500)) {
+            val catalog = File(dir, "mutants$points.tsv")
+            val output = StringBuilder()
+            // 반환값이 없고 `sink++`는 변이 대상이 아니라, 지점은 비교뿐임.
+            compile(
+                "var sink = 0
+fun f(x: Int) {
+${numberedLines(points) { "if (x < $it) sink++" }}
+}",
+                catalog,
+                output = output,
+                arguments = listOf("-Werror"),
+            )
+
+            val mutants = MutantCatalog.read(catalog)
+            assertEquals(expectedLines * 2, mutants.size)
+            assertEquals((3 until 3 + expectedLines).toList(), mutants.map { it.line }.distinct())
+            if (points == 500) {
+                assertFalse("mutakt" in output, "$output")
+            } else {
+                assertTrue("function f partly mutated: 500 of 501 mutation points" in output, "$output")
+                assertTrue("points from line 503 on are not mutated" in output, "$output")
+            }
+        }
     }
 
     @Test
@@ -45,33 +93,86 @@ class MethodSizeLimitTest {
         val catalog = File(dir, "mutants.tsv")
         val output = StringBuilder()
         compile(
-            "fun isAdult(age: Int) = age >= 18\n" +
-                "val seed = System.nanoTime().toInt()\n${numberedLines(1000) { "val top$it = seed < $it" }}\n" +
-                "class Flags(x: Int) {\ninit { check(x > -1) }\n${numberedLines(1000) { "val f$it = x < $it" }}\n}",
+            "fun isAdult(age: Int) = age >= 18
+" +
+                "val seed = System.nanoTime().toInt()
+${numberedLines(1000) { "val top$it = seed < $it" }}
+" +
+                "class Flags(x: Int) {
+init { check(x > -1) }
+${numberedLines(1000) { "val f$it = x < $it" }}
+}",
             catalog,
             output = output,
         )
 
-        // 프로퍼티 하나에는 비교가 하나뿐이라 하나씩 세면 모두 변이되어 컴파일이 실패함.
-        assertEquals(listOf("NegateComparison", "ConditionalBoundary", "TrueReturn", "FalseReturn"), MutantCatalog.read(catalog).map { it.operator })
-        assertTrue("Source.kt:2:1: warning: mutakt: initializers of Source.kt not mutated: 1000 mutation points" in output, "$output")
-        assertTrue("Source.kt:1004:1: warning: mutakt: initializers of Flags not mutated: 1001 mutation points" in output, "$output")
+        // 프로퍼티 하나에는 비교가 하나뿐이라 하나씩 세면 모두 변이되어 컴파일이 실패함. 함께 세면 500개만 앞에서부터 변이함.
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(listOf("NegateComparison", "ConditionalBoundary", "TrueReturn", "FalseReturn"), mutants.filter { it.line == 1 }.map { it.operator })
+        assertEquals((3..502).toList(), mutants.filter { it.line in 3..1002 }.map { it.line }.distinct())
+        // `init`의 `x > -1`이 먼저이고 `f0`~`f498`이 이어서 500개임.
+        assertEquals(listOf(1004) + (1005..1503), mutants.filter { it.line >= 1004 }.map { it.line }.distinct())
+        assertTrue("Source.kt:2:1: warning: mutakt: initializers of Source.kt partly mutated: 500 of 1000 mutation points" in output, "$output")
+        assertTrue("Source.kt:1004:1: warning: mutakt: initializers of Flags partly mutated: 500 of 1001 mutation points" in output, "$output")
     }
 
     @Test
     fun `lambdas inlined into a function count toward that function`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
+        val output = StringBuilder()
         compile(
-            "fun isAdult(age: Int) = age >= 18\n" +
-                "fun countAll(xs: List<Int>): Int {\nvar c = 0\n" +
-                "${numberedLines(300) { "xs.forEach { if (it < $it) c++ }" }}\n" +
-                "${numberedLines(300) { "IntArray(1) { if (it < $it) c++; it }" }}\nreturn c\n}",
+            "fun isAdult(age: Int) = age >= 18
+" +
+                "fun countAll(xs: List<Int>): Int {
+var c = 0
+" +
+                "${numberedLines(300) { "xs.forEach { if (it < $it) c++ }" }}
+" +
+                "${numberedLines(300) { "IntArray(1) { if (it < $it) c++; it }" }}
+return c
+}",
             catalog,
+            output = output,
         )
 
         // `forEach`와 `IntArray(1) { }`의 람다는 `countAll`의 메서드 안에 펼쳐짐. 람다마다 따로 세면 모두 변이되어 컴파일이
-        // 실패함.
-        assertEquals(listOf("NegateComparison", "ConditionalBoundary", "TrueReturn", "FalseReturn"), MutantCatalog.read(catalog).map { it.operator })
+        // 실패함. 함께 세면 앞의 500개(4~503행)만 변이하고 504행부터는 빠짐. 마지막 `return c`는 601번째 지점임.
+        val mutants = MutantCatalog.read(catalog).filter { it.line > 1 }
+        assertEquals((4..503).flatMap { listOf(it to "NegateComparison", it to "ConditionalBoundary") }, mutants.map { it.line to it.operator })
+        assertTrue(
+            "function countAll partly mutated: 500 of 601 mutation points fit safely in its JVM method; " +
+                "points from line 504 on are not mutated" in output,
+            "$output",
+        )
+    }
+
+    @Test
+    fun `inlined lambda copies are charged per copy when cutting`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val output = StringBuilder()
+        val loader = compile(
+            "inline fun twice(block: (Int) -> Unit) { block(1); block(2) }
+" +
+                "fun countAll(): Int {
+var c = 0
+${numberedLines(300) { "twice { if (it < $it) c++ }" }}
+return c
+}",
+            catalog,
+            output = output,
+            arguments = listOf("-Werror"),
+        )
+
+        // 람다 하나가 두 번 펼쳐져 비교 하나가 지점 둘로 셈. 500은 250개이고 251번째(254행)부터는 람다 안의 비교도 변이하지 않음.
+        // 켜진 변이체가 없으면 `it`이 1과 2일 때만 세어 595임.
+        assertEquals(595, loader.call("countAll"))
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals((4..253).flatMap { listOf(it to "NegateComparison", it to "ConditionalBoundary") }, mutants.map { it.line to it.operator })
+        assertTrue(
+            "function countAll partly mutated: 500 of 601 mutation points fit safely in its JVM method; " +
+                "points from line 254 on are not mutated" in output,
+            "$output",
+        )
     }
 
     @Test
@@ -112,10 +213,16 @@ class MethodSizeLimitTest {
         // 람다는 따로 메서드가 되어 람다만 상한을 넘음. `build`에 더해 세면 `build`도 변이체를 잃음. 람다를 따로 검사하지
         // 않으면 모두 변이되어 컴파일이 실패함. 익명 객체의 초기값은 그 객체의 생성자에 들어감. `build`에 더하면 600개로
         // 상한을 넘음. 비교 600개의 변이체 1200개, 마지막 `+` 둘, `build`의 Int 반환 하나. 람다의 결과 `d`는 대상이 아님.
+        // 람다는 앞의 500개 비교(607~1106행)만 변이해 변이체 1000개를 더함.
         val mutants = MutantCatalog.read(catalog)
-        assertEquals(1203, mutants.size)
+        assertEquals(2203, mutants.size)
+        assertEquals((607..1106).toList(), mutants.filter { it.line in 607..1606 }.map { it.line }.distinct())
         assertEquals(listOf("ReplaceArithmetic", "ReplaceArithmetic", "ZeroReturn"), mutants.takeLast(3).map { it.operator })
-        assertTrue("Source.kt:605:27: warning: mutakt: lambda not mutated: 1000 mutation points" in output, "$output")
+        assertTrue(
+            "Source.kt:605:27: warning: mutakt: lambda partly mutated: 500 of 1000 mutation points fit safely in its JVM " +
+                "method; points from line 1107 on are not mutated" in output,
+            "$output",
+        )
         assertFalse("function build" in output, "$output")
     }
 
@@ -136,9 +243,12 @@ class MethodSizeLimitTest {
         )
 
         // 에뮬레이터 핵심부 같은 분기 함수. 비교는 450개로 500개 아래지만 원래 코드가 커서, 모두 변이하면 메서드가 64KB를 넘어
-        // 컴파일이 실패함.
-        assertEquals(listOf("NegateComparison", "ConditionalBoundary", "TrueReturn", "FalseReturn"), MutantCatalog.read(catalog).map { it.operator })
-        assertTrue("Source.kt:2:1: warning: mutakt: function step not mutated: 450 mutation points" in output, "$output")
+        // 컴파일이 실패함. 컴파일이 끝났다는 것이 검사임. 앞에서부터 상한 안만 변이하므로 경고의 개수와 목록이 같아야 함.
+        val used = Regex("function step partly mutated: (\\d+) of 450 mutation points").find(output)?.groupValues?.get(1)?.toInt()
+        assertTrue(used != null && used in 1 until 450, "$output")
+        val step = MutantCatalog.read(catalog).filter { it.line > 1 }
+        assertEquals(used!! * 2, step.size)
+        assertTrue("Source.kt:2:1: warning: mutakt: function step partly mutated" in output, "$output")
     }
 
     /** [count]줄의 소스. 줄마다 0부터 센 순번으로 [line]을 불러 만듦. */
