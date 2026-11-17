@@ -3,6 +3,8 @@ package dev.mutakt.compiler
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -243,5 +245,23 @@ class ReturnMutationTest {
         """)
         assertEquals(500_000_500_000L, code.call("deep"))
         assertEquals(emptyList<Mutant>(), code.returns("sum"))
+    }
+
+    @Test
+    fun `nullable return types keep the boxed value when no mutant is active`() {
+        // 반환 타입이 nullable이고 식 타입이 원시 Int여도 변이체가 꺼져 있으면 값을 풀었다 다시 감싸지 않아야 함.
+        // 다시 감싸면 128 이상 Integer의 동일성이 바뀌고, 힙 오염으로 들어온 null은 NPE가 됨.
+        val code = compileReturns("""
+            fun anyOf(xs: List<Int>): Any? = xs[0]
+            fun nullableOf(xs: List<Int>): Int? = xs[0]
+        """)
+        val boxed = java.lang.Integer::class.java.getConstructor(Int::class.javaPrimitiveType).newInstance(1000)
+        @Suppress("UNCHECKED_CAST")
+        val polluted = listOf<Int?>(null) as List<Int>
+        activeMutant = NO_MUTANT
+        assertSame(boxed, code.call("anyOf", listOf(boxed)), "anyOf")
+        assertSame(boxed, code.call("nullableOf", listOf(boxed)), "nullableOf")
+        assertNull(code.call("anyOf", polluted), "anyOf null")
+        assertNull(code.call("nullableOf", polluted), "nullableOf null")
     }
 }
