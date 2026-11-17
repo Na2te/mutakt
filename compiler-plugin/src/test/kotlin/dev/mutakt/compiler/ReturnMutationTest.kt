@@ -252,9 +252,14 @@ class ReturnMutationTest {
         // 반환 타입이 nullable이고 식 타입이 원시 Int여도 변이체가 꺼져 있으면 값을 풀었다 다시 감싸지 않아야 함.
         // 다시 감싸면 128 이상 Integer의 동일성이 바뀌고, 힙 오염으로 들어온 null은 NPE가 됨.
         val code = compileReturns("""
+            import dev.mutakt.compiler.JavaNumbers
             fun anyOf(xs: List<Int>): Any? = xs[0]
             fun nullableOf(xs: List<Int>): Int? = xs[0]
+            fun boxedLying(): Double? = JavaNumbers.lyingNotNullDouble()
         """)
+        // 변이체가 아예 없어서 아래 검사가 헛돌지 않게 함.
+        assertEquals(listOf("NullReturn"), code.returns("anyOf").map { it.operator })
+        assertEquals(listOf("NullReturn"), code.returns("nullableOf").map { it.operator })
         val boxed = java.lang.Integer::class.java.getConstructor(Int::class.javaPrimitiveType).newInstance(1000)
         @Suppress("UNCHECKED_CAST")
         val polluted = listOf<Int?>(null) as List<Int>
@@ -263,5 +268,7 @@ class ReturnMutationTest {
         assertSame(boxed, code.call("nullableOf", listOf(boxed)), "nullableOf")
         assertNull(code.call("anyOf", polluted), "anyOf null")
         assertNull(code.call("nullableOf", polluted), "nullableOf null")
+        // Java가 `@NotNull`이라 해 놓고 null을 돌려줘도 반환 타입이 nullable이면 기준 실행은 null을 그대로 돌려줌.
+        assertNull(code.call("boxedLying"), "boxedLying")
     }
 }
