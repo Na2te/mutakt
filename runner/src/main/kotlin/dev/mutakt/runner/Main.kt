@@ -141,6 +141,15 @@ private fun runMutants(
         requireClasspathCheck = gradle != null,
     )
     val mutants = MutantCatalog.read(File(options.getValue("--catalog")))
+    fun mutantCount(count: Int) = "$count ${if (count == 1) "mutant is" else "mutants are"}"
+    // 판정할 수 없을 때 빈 결과와 사유를 남기고 정상으로 끝남. 사유는 `mutate`가 읽어 알림.
+    fun notJudged(reason: String) {
+        val report = File(options.getValue("--report"))
+        report.parentFile?.mkdirs()
+        report.writeText("")
+        options["--not-judged"]?.let { File(it).apply { parentFile?.mkdirs() }.writeText(reason) }
+        println("mutakt: $reason")
+    }
     try {
         MutationRunner(
             tests::run,
@@ -158,12 +167,9 @@ private fun runMutants(
             testsRunningWhenInterrupted = tests::testsRunningWhenInterrupted,
         ).run(mutants, File(options.getValue("--report")))
     } catch (_: NoTestClassesException) {
-        val reason = "no test classes found, so ${mutants.size} ${if (mutants.size == 1) "mutant is" else "mutants are"} not judged"
-        val report = File(options.getValue("--report"))
-        report.parentFile?.mkdirs()
-        report.writeText("")
-        options["--not-judged"]?.let { File(it).apply { parentFile?.mkdirs() }.writeText(reason) }
-        println("mutakt: $reason")
+        notJudged("no test classes found, so ${mutantCount(mutants.size)} not judged")
+    } catch (_: TestTaskSkippedException) {
+        notJudged("the test task was skipped because an onlyIf condition is false, so ${mutantCount(mutants.size)} not judged")
     } catch (e: IllegalStateException) {
         System.err.println(e.message)
         // 실패한 테스트는 기준 실행 출력의 끝에 있음. 로그를 열지 않아도 원인이 보이게 함.

@@ -186,4 +186,95 @@ class GradleTestExecutionTest {
         assertEquals(26, File(dir, "prepare-runs.txt").readLines().size)
         assertEquals(26, File(dir, "finish-runs.txt").readLines().size)
     }
+
+    private fun metadata(dir: File) = File(dir, "build/mutakt/run-metadata.tsv").readLines().drop(1).filter { it.isNotEmpty() }
+        .associate { it.substringBefore('	') to it.substringAfter('	') }
+
+    private fun ageSources(sample: SampleProject) {
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source("src/test/kotlin/AgeTest.kt", """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            class AgeTest { @Test fun adult() = assertTrue(isAdult(30)) }
+        """)
+    }
+
+    @Test
+    fun `a finalizer of the test task runs the test task in a separate build for every run`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        File(dir, "build.gradle.kts").appendText("""
+            val finish = tasks.register("finishTest") { doLast { file("finish-runs.txt").appendText("done\n") } }
+            tasks.test { finalizedBy(finish) }
+        """)
+        ageSources(sample)
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+        assertEquals("gradle", metadata(dir)["execution_mode"])
+        assertTrue("because of its finalizedBy (:finishTest)" in output, output)
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('	')[4] })
+        // 1 baseline + 4 mutants + 2 failing mutants x (control + 2 repeats + control) with failureRepeats = 2.
+        assertEquals(13, File(dir, "finish-runs.txt").readLines().size)
+    }
+
+    @Test
+    fun `a JaCoCo report finalizer keeps direct execution`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("""
+            apply(plugin = "jacoco")
+            tasks.test { finalizedBy("jacocoTestReport") }
+        """)
+        ageSources(sample)
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals("junit", metadata(dir)["execution_mode"])
+    }
+
+    @Test
+    fun `a plain test task runs directly in auto mode`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        ageSources(sample)
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals("junit", metadata(dir)["execution_mode"])
+    }
+
+    @Test
+    fun `onlyIf on the test task is honored by running the test task`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { onlyIf { true } }\n")
+        ageSources(sample)
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals("gradle", metadata(dir)["execution_mode"])
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('	')[4] })
+    }
+
+    @Test
+    fun `an onlyIf that is false on the test task leaves the mutants unjudged with that reason`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { onlyIf { false } }\n")
+        ageSources(sample)
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals(emptyList<String>(), File(dir, "build/mutakt/report.tsv").readLines().filter { it.isNotBlank() })
+        assertTrue("onlyIf condition is false" in File(dir, "build/mutakt/not-judged.txt").readText())
+        assertEquals("not_judged", metadata(dir)["status"])
+    }
+
+    @Test
+    fun `forced direct execution warns about test task settings it does not apply`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("""
+            val finish = tasks.register("finishTest") { doLast { file("finish-runs.txt").appendText("done\n") } }
+            tasks.test {
+                maxParallelForks = 2
+                doFirst { systemProperty("from.hook", "ready") }
+                finalizedBy(finish)
+                onlyIf { true }
+            }
+            mutakt { testExecution.set("junit") }
+        """)
+        ageSources(sample)
+        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
+        assertTrue("direct JUnit execution does not apply" in output, output)
+        for (setting in listOf("doFirst/doLast actions", "finalizedBy (:finishTest)", "onlyIf", "maxParallelForks")) {
+            assertTrue(setting in output, "$setting in $output")
+        }
+    }
 }
+

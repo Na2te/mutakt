@@ -20,15 +20,7 @@ internal fun configureGradleTestExecution(
     mutate.configure { task ->
         task.useGradleTest.set(project.provider {
             val test = testTask.get()
-            val knownActions = 1 + (if (project.providers.gradleProperty("mutakt").orNull == "true") 1 else 0) +
-                (if (project.plugins.hasPlugin("jacoco")) 1 else 0)
-            val selectors = when (val options = test.options) {
-                is JUnitOptions -> if (options.includeCategories.isNotEmpty() || options.excludeCategories.isNotEmpty())
-                    "JUnit 4 categories" else null
-                is TestNGOptions -> if (options.includeGroups.isNotEmpty() || options.excludeGroups.isNotEmpty())
-                    "TestNG groups" else null
-                else -> null
-            }
+            val selectors = selectorSettings(test)
             when (val mode = extension.testExecution.get()) {
                 "gradle" -> true
                 "junit" -> {
@@ -38,12 +30,11 @@ internal fun configureGradleTestExecution(
                     )
                     false
                 }
-                "auto" -> selectors != null || preferGradle || test.forkEvery > 0 || test.maxParallelForks > 1 ||
-                    test.actions.size > knownActions || test.filter.includePatterns.isNotEmpty() ||
-                    test.filter.excludePatterns.isNotEmpty()
+                "auto" -> preferGradle || nativeOnlySettings(project, test).isNotEmpty()
                 else -> error("mutakt: testExecution must be auto, gradle or junit, but was $mode")
             }
         })
+        task.testExecutionSettings.set(project.provider { nativeOnlySettings(project, testTask.get()) })
         task.gradleTestSettings.set(project.provider {
             val test = testTask.get()
             val settings = linkedMapOf(
@@ -77,3 +68,51 @@ internal fun configureGradleTestExecution(
         })
     }
 }
+
+private fun selectorSettings(test: Test): String? = when (val options = test.options) {
+    is JUnitOptions -> if (options.includeCategories.isNotEmpty() || options.excludeCategories.isNotEmpty())
+        "JUnit 4 categories" else null
+    is TestNGOptions -> if (options.includeGroups.isNotEmpty() || options.excludeGroups.isNotEmpty())
+        "TestNG groups" else null
+    else -> null
+}
+
+/**
+ * 직접 JUnit 실행이 따르지 못하고 `test` 태스크를 돌려야 지켜지는 설정의 이름. 비어 있으면 직접 실행으로 충분함.
+ * 순서는 고정이라 로그와 경고가 같은 글이 됨.
+ */
+internal fun nativeOnlySettings(project: Project, test: Test): List<String> {
+    // mutakt와 JaCoCo 플러그인이 더하는 doFirst 동작은 직접 실행이 이미 대신함.
+    val knownActions = 1 + (if (project.providers.gradleProperty("mutakt").orNull == "true") 1 else 0) +
+        (if (project.plugins.hasPlugin("jacoco")) 1 else 0)
+    return buildList {
+        selectorSettings(test)?.let(::add)
+        if (test.forkEvery > 0) add("forkEvery")
+        if (test.maxParallelForks > 1) add("maxParallelForks")
+        if (test.actions.size > knownActions) add("doFirst/doLast actions")
+        if (test.filter.includePatterns.isNotEmpty() || test.filter.excludePatterns.isNotEmpty()) add("filter")
+        // JaCoCo 리포트는 중첩 빌드가 이미 꺼서(init script) 직접 실행에서 빠져도 같음.
+        val finalizers = test.finalizedBy.getDependencies(test)
+            .filterNot { it is org.gradle.testing.jacoco.tasks.JacocoReportBase }.map { it.path }.sorted()
+        if (finalizers.isNotEmpty()) add("finalizedBy (${finalizers.joinToString(", ")})")
+        if (hasOnlyIfConditions(test) == true) add("onlyIf")
+    }
+}
+
+/**
+ * [task]에 사용자가 더한 `onlyIf` 조건이 있는지. Gradle 내부 API인 `getOnlyIf`를 반사로 읽어서 읽지 못하면 `null`(모름)임.
+ * 모를 때는 조건이 없는 것으로 다룸.
+ *
+ * Gradle은 모든 태스크에 `enabled`를 확인하는 조건을 `AbstractTask`에서 늘 하나 넣어 둠. 그래서 조건이 둘 이상이고 그중
+ * `AbstractTask`가 만든 것이 아닌 조건이 있어야 더한 것이 있음.
+ */
+internal fun hasOnlyIfConditions(task: Task): Boolean? = runCatching {
+    val onlyIf = task.javaClass.getMethod("getOnlyIf").apply { isAccessible = true }.invoke(task) ?: return@runCatching null
+    val raw = onlyIf.javaClass.getMethod("getSpecs").apply { isAccessible = true }.invoke(onlyIf)
+    val specs: List<Any?> = when {
+        raw is Collection<*> -> raw.toList()
+        raw != null && raw.javaClass.isArray -> (0 until java.lang.reflect.Array.getLength(raw)).map { java.lang.reflect.Array.get(raw, it) }
+        else -> return@runCatching null
+    }
+    specs.size > 1 && specs.any { it != null && !it.javaClass.name.startsWith("org.gradle.api.internal.AbstractTask") }
+}.getOrNull()

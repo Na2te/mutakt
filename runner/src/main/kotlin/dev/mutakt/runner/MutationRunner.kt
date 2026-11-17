@@ -88,6 +88,7 @@ class MutationRunner(
         val start = nanoTime()
         val baseline = runWatched(NO_MUTANT, baselineTimeoutMillis)
         if (baseline == RunResult.NoTestClasses) throw NoTestClassesException()
+        if (baseline == RunResult.TestTaskSkipped) throw TestTaskSkippedException()
         // JUnit은 `OutOfMemoryError`를 테스트 실패로 세지 않고 다시 던져 메모리가 모자란 JVM도 결과 없이 끝남.
         checkBaseline(baseline !is RunResult.Crashed) {
             "mutakt: the test JVM ended without reporting results even without any mutant; " +
@@ -145,6 +146,7 @@ class MutationRunner(
     /** [mutant]를 켜고 테스트를 한 번 돌림. 끝까지 돌지 못했으면 남긴 상태가 없는지 바로 확인함. */
     private fun runMutant(mutant: Mutant, timeoutMillis: Long, lock: ReentrantReadWriteLock): RunResult {
         val run = lock.read { runWatched(mutant.id, timeoutMillis) }
+        check(run != RunResult.TestTaskSkipped) { TEST_TASK_SKIPPED_MESSAGE }
         // 변이체 없이 다시 돌리는 실행도 같은 테스트라 바쁜 PC에서는 똑같이 느림. 그래서 제한은 두 배로 둠. 시간 초과는
         // [confirmTimeout]의 앞 대조 실행이 남은 상태까지 함께 확인함.
         if (run is RunResult.Crashed) lock.write { checkNothingLeftBehind(mutant, run, cappedMultiply(timeoutMillis, 2)) }
@@ -382,6 +384,7 @@ class MutationRunner(
 
     private fun judge(run: RunResult): Status = when (run) {
         RunResult.NoTestClasses -> error("mutakt: test classes disappeared after the baseline; cannot judge mutants")
+        RunResult.TestTaskSkipped -> error(TEST_TASK_SKIPPED_MESSAGE)
         // 변이체 때문에 테스트가 건너뛰어지기만 하면 실패가 아니므로 놓친 것으로 셈.
         is RunResult.Finished -> if (run.failed > 0) Status.KILLED else Status.SURVIVED
         RunResult.TimedOut -> Status.TIMED_OUT
@@ -412,6 +415,12 @@ internal class BaselineFailedException(message: String) : IllegalStateException(
 
 /** 실행할 테스트 클래스가 없어서 판정을 건너뜀. 실행했지만 전부 중단된 테스트와 구별함. */
 internal class NoTestClassesException : IllegalStateException()
+
+/** `test` 태스크의 `onlyIf`가 거짓이라 기준 실행에서 태스크가 건너뛰어져 판정을 건너뜀. */
+internal class TestTaskSkippedException : IllegalStateException()
+
+private const val TEST_TASK_SKIPPED_MESSAGE = "mutakt: the test task was skipped during mutation testing although it ran " +
+    "without mutants; an onlyIf condition of the test task changed between runs"
 
 /** [check]처럼 조건이 거짓이면 멈추되 [BaselineFailedException]을 던짐. */
 private inline fun checkBaseline(value: Boolean, message: () -> String) {

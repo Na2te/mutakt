@@ -878,4 +878,21 @@ class MutationRunnerTest {
     fun `fewer than one parallel run is rejected`() {
         assertThrows<IllegalArgumentException> { MutationRunner({ _, _ -> passing }, maxParallelForks = 0) }
     }
+
+    @Test
+    fun `a test task skipped without mutants leaves the mutants unjudged`(@TempDir dir: File) {
+        assertThrows<TestTaskSkippedException> {
+            MutationRunner({ _, _ -> RunResult.TestTaskSkipped }).run(listOf(Mutant("#0", "NegateComparison", "A.kt", 1, 1)), File(dir, "report.tsv"))
+        }
+    }
+
+    @Test
+    fun `a test task skipped during mutation runs stops judging`(@TempDir dir: File) {
+        val failure = assertThrows<IllegalStateException> {
+            MutationRunner({ id, _ -> if (id == NO_MUTANT) RunResult.Finished(1, 0) else RunResult.TestTaskSkipped })
+                .run(listOf(Mutant("#0", "NegateComparison", "A.kt", 1, 1)), File(dir, "report.tsv"))
+        }
+        assertTrue("onlyIf" in failure.message!!, failure.message)
+    }
 }
+

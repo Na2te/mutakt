@@ -22,6 +22,7 @@ gradle.projectsEvaluated {
     def runningTests = [:]
     def ran = new java.util.concurrent.atomic.AtomicBoolean()
     def completed = new java.util.concurrent.atomic.AtomicBoolean()
+    def skipped = new java.util.concurrent.atomic.AtomicBoolean()
     def escape = { value -> value.replace('\\', '\\\\').replace('\t', '\\t').replace('\r', '\\r').replace('\n', '\\n') }
     def checkpoint = { descriptor, started ->
         synchronized (runningTests) {
@@ -117,7 +118,11 @@ gradle.projectsEvaluated {
         }
     })
     gradle.taskGraph.afterTask { executed, state ->
-        if (executed == task) completed.set(state.failure == null)
+        if (executed == task) {
+            completed.set(state.failure == null)
+            // An onlyIf condition that is false skips the task with 'SKIPPED'; NO-SOURCE and UP-TO-DATE keep their own messages.
+            if (state.skipped && state.skipMessage == 'SKIPPED') skipped.set(true)
+        }
     }
     gradle.buildFinished { build ->
         if (build.failure == null && completed.get()) {
@@ -125,7 +130,7 @@ gradle.projectsEvaluated {
             def partial = new File(resultFile.path + '.part')
             partial.text = ran.get() ?
                 ([successes.get().toString() + ' ' + failures.get().toString()] + failedTests.unique()).join('\n') :
-                'no-test-classes'
+                (skipped.get() ? 'test-task-skipped' : 'no-test-classes')
             java.nio.file.Files.move(partial.toPath(), resultFile.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
         }
     }

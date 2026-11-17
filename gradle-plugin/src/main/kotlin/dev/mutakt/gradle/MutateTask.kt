@@ -182,6 +182,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     abstract val useGradleTest: Property<Boolean>
 
+    /** 직접 JUnit 실행이 따르지 못하고 `test` 태스크를 돌려야 지켜지는 설정의 이름(예: `finalizedBy (:report)`). 경고와 안내용이라 입력이 아님. */
+    @get:Internal
+    abstract val testExecutionSettings: ListProperty<String>
+
     @get:Internal
     abstract val gradleTestSettings: MapProperty<String, String>
 
@@ -429,6 +433,17 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         if (testForkEvery.get() > 0 && !useGradleTest.get()) {
             logger.warn("mutakt: forkEvery of the test task is not applied, so all test classes of a run share one JVM")
         }
+        val nativeOnly = testExecutionSettings.getOrElse(emptyList())
+        if (useGradleTest.get() && nativeOnly.isNotEmpty()) {
+            logger.lifecycle("mutakt: running the test task in a separate Gradle build for every run because of its ${nativeOnly.joinToString(", ")}")
+        } else if (!useGradleTest.get()) {
+            // forkEvery와 filter는 위에서 이미 알렸음.
+            val unapplied = nativeOnly.filterNot { it == "forkEvery" || it == "filter" }
+            if (unapplied.isNotEmpty()) logger.warn(
+                "mutakt: direct JUnit execution does not apply these settings of the test task: ${unapplied.joinToString(", ")}; " +
+                    "use testExecution.set(\"auto\") or testExecution.set(\"gradle\")",
+            )
+        }
         val classNamesFile = File(temporaryDir, "test-class-names.txt").apply { writeText(classNames.joinToString("\n")) }
         // 테스트 JVM은 사용자 테스트 클래스패스에 러너(TestRunMain·JUnit Launcher)를 더해 띄움.
         val classpathFile = File(temporaryDir, "test-classpath.txt").apply {
@@ -512,7 +527,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             throw GradleException("mutakt: the runner judged $judged of ${mutants(mutantCount)} and stopped")
         }
         Files.move(workingReport.toPath(), reportFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        writeMetadata(metadataFile, catalogFile, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, "completed")
+        // 러너가 판정할 수 없다고 알린 경우(테스트 클래스 없음, `test`의 `onlyIf`가 거짓)도 판정한 것이 없음.
+        val status = if (judged == 0 && notJudgedFile.isFile) "not_judged" else "completed"
+        writeMetadata(metadataFile, catalogFile, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, status)
     }
 
     /**
