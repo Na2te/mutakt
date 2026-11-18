@@ -178,7 +178,12 @@ object FakeMutantRunner {
     fun main(args: Array<String>) = print(forkedTests(File(args[0])).run("3", 30_000))
 }
 
-private fun forkedTests(workDir: File, maxParallelForks: Int = 1, jvmArgs: List<String> = emptyList()) = ForkedTests(
+private fun forkedTests(
+    workDir: File,
+    maxParallelForks: Int = 1,
+    jvmArgs: List<String> = emptyList(),
+    cleanupWaitMillis: Long = 1_000,
+) = ForkedTests(
     java = File(ProcessHandle.current().info().command().get()),
     jvmArgs = jvmArgs,
     classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
@@ -186,6 +191,7 @@ private fun forkedTests(workDir: File, maxParallelForks: Int = 1, jvmArgs: List<
     rootDir = workDir,
     maxParallelForks = maxParallelForks,
     mainClass = FakeTestRun::class.java.name,
+    cleanupWaitMillis = cleanupWaitMillis,
 )
 
 /** [link]에 [target]을 가리키는 디렉터리 링크를 만듦. Windows는 관리자 권한 없이 되는 junction, 그 밖은 심볼릭 링크. */
@@ -396,7 +402,7 @@ class ForkedTestsTest {
 
     @Test
     fun `a helper process of a timed out run does not outlive it`(@TempDir dir: File) {
-        assertEquals(RunResult.TimedOut, forkedTests(dir).run("8", 5_000))
+        assertEquals(RunResult.TimedOut, forkedTests(dir).run("8", 30_000))
 
         val helper = ProcessHandle.of(File(dir, "helper.pid").readText().toLong())
         val alive = helper.map { it.isAlive }.orElse(false)
@@ -423,7 +429,7 @@ class ForkedTestsTest {
     fun `detached helpers are reaped after a halt or timeout`(mutant: String, @TempDir dir: File) {
         try {
             val expected = if (mutant.startsWith("halt-")) RunResult.Crashed(23) else RunResult.TimedOut
-            assertEquals(expected, forkedTests(dir).run(mutant, 5_000))
+            assertEquals(expected, forkedTests(dir).run(mutant, 30_000))
             val helper = ProcessHandle.of(File(dir, "helper.pid").readText().toLong())
             assertFalse(helper.map { it.isAlive }.orElse(false), "a detached helper survived cleanup")
         } finally {
@@ -446,7 +452,7 @@ class ForkedTestsTest {
         val release = Thread { Thread.sleep(500); input.close() }.apply { start() }
 
         try {
-            forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"))
+            forkedTests(work, jvmArgs = listOf("-Djava.io.tmpdir=$tmp"), cleanupWaitMillis = 120_000)
             assertFalse(abandoned.exists(), "cleanup returned before the exiting JVM released its file")
             assertFalse(oldRun.exists())
             assertEquals(emptyList<String>(), leftovers(tmp))

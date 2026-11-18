@@ -38,7 +38,7 @@ import kotlin.random.Random
  * 디렉터리는 기록 없이 씀. 실행이 끝나면 똑같이 지우지만, 러너가 강제로 끝나면 남음. 디렉터리를 만든 뒤 기록을 쓰기
  * 전에 러너가 끝나도 마찬가지임.
  */
-internal class RunTempDirectories(private val base: Path) {
+internal class RunTempDirectories(private val base: Path, private val cleanupWaitMillis: Long = 1_000) {
     private val self: UserPrincipal? = currentUser(base)
     private val ledger: Path? = self?.let { openLedger(base, it) }
 
@@ -60,7 +60,7 @@ internal class RunTempDirectories(private val base: Path) {
     }
 
     /** 이 러너가 만든 [dir]을 지움. 다 지운 뒤에만 기록을 지워 다음 러너가 다시 시도하게 함. */
-    fun release(dir: Path, deadline: Long = deadlineAfterOneSecond()) {
+    fun release(dir: Path, deadline: Long = deadlineAfter(cleanupWaitMillis)) {
         if (deleteUntil(dir, deadline)) forget(dir.fileName.toString())
     }
 
@@ -83,7 +83,7 @@ internal class RunTempDirectories(private val base: Path) {
                 runCatching { Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS) }.getOrNull() == self &&
                 identity(dir) == record.id && readToken(dir) == record.token
             // 디렉터리가 없거나 같은 것으로 확인되지 않으면 그 디렉터리는 두고 기록만 지움.
-            if (!ours || deleteUntil(dir, deadlineAfterOneSecond())) runCatching { Files.delete(record.file) }
+            if (!ours || deleteUntil(dir, deadlineAfter(cleanupWaitMillis))) runCatching { Files.delete(record.file) }
         }
     }
 
@@ -233,7 +233,9 @@ internal class RunTempDirectories(private val base: Path) {
             return abs(actual - recorded) < 1000
         }
 
-        fun deadlineAfterOneSecond() = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+        fun deadlineAfter(millis: Long) = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis)
+
+        fun deadlineAfterOneSecond() = deadlineAfter(1_000)
 
         /**
          * [path]를 [deadline]까지 되풀이해 지움. 다 지웠으면 참.

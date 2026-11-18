@@ -388,7 +388,7 @@ If a test changes classes in the copy during the run, `mutate` stops with
 | Without mutants, first | Direct execution: your `test` task's `timeout` × its `maxParallelForks`, multiplied by 10 if it has a `filter`. Gradle execution: the actual task enforces its own timeout. Unset means no configured limit |
 | Mutant | L = 3 × the first run's time × effective mutation concurrency + 5 s |
 | Mutant again, after a timeout | 2 × L. With parallel runs, an isolated verification must confirm the timeout before it becomes `TIMED_OUT` |
-| Without mutants, after a run that timed out or ended without results | 2 × the limit of that run |
+| Without mutants, after a run that timed out or ended without results | 2 × the limit of that run; if it times out, once more at 3 × that limit |
 
 For Gradle execution, the measured run time includes Gradle startup, and the actual `test` task's timeout still
 applies on every run. A timeout in a preparation task or a hook is subject to that task's own Gradle timeout.
@@ -399,16 +399,17 @@ stops with `mutakt: tests no longer pass without any mutant after the test JVM o
 they fail only once, `mutate` warns that a test may be flaky and goes on. Let fixtures tolerate leftovers (delete
 before create, `DROP TABLE IF EXISTS`), or keep their files under `@TempDir` or `java.io.tmpdir`.
 
-The retry absorbs short CPU stalls, for example from an antivirus. If the machine stays too busy, the extra run
-times out and `mutate` stops with `... The machine may be too busy, or state it left behind, such as a lock file,
-makes a test hang.` Run it again when the machine is quiet. A mutant that never ends costs about 3 × L plus two
-runs without mutants.
+The retry absorbs short CPU stalls, for example from an antivirus. A run without mutants that exceeds its limit is
+run once more at 3 × that limit. If it passes, `mutate` warns and judging goes on. If it times out again, `mutate`
+stops with `... nor within ... when run once more ... The machine may be too busy, or state it left behind, such as a
+lock file, makes a test hang.` Run it again when the machine is quiet. A mutant that never ends costs about 3 × L plus
+two runs without mutants.
 
 When mutation runs are parallel, an initial timeout is verified with all other mutation runs paused:
 a passing control without mutants, a repeat of the mutant at 2 × L, then another passing control.
 Only a repeated timeout with both controls passing confirms `TIMED_OUT`. A repeat that finishes, or a control
 that fails and recovers on retry, makes the result `UNSTABLE` and leaves the score unavailable. Controls that
-cannot recover stop mutation testing. Serial timeout retries keep the behavior described above.
+cannot recover stop mutation testing. Controls that time out get the same one retry at 3 ×. Serial timeout retries keep the behavior described above.
 
 The first run puts all test classes in one JVM, one after another, while `test` can spread them over
 `maxParallelForks` JVMs at once, hence the factor. If it still runs over, `mutate` stops with `mutakt: tests did not

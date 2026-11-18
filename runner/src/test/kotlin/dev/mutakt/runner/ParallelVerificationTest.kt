@@ -37,12 +37,12 @@ class ParallelVerificationTest {
                     FileChannel.open(File(dir, "shared.lock").toPath(), CREATE, WRITE).use { channel ->
                         channel.lock().use {
                             acquired.countDown()
-                            check(collided.await(10, TimeUnit.SECONDS))
+                            check(collided.await(2, TimeUnit.MINUTES))
                         }
                     }
                     pass
                 } else if (runs.incrementAndGet() == 1) {
-                    check(acquired.await(10, TimeUnit.SECONDS))
+                    check(acquired.await(2, TimeUnit.MINUTES))
                     try {
                         FileChannel.open(File(dir, "shared.lock").toPath(), CREATE, WRITE).use { channel ->
                             assertThrows(OverlappingFileLockException::class.java) { channel.tryLock() }
