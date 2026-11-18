@@ -643,7 +643,7 @@ class TestTaskSettingsTest {
     }
 
     @Test
-    fun `tasks the test task depends on run first, but the test task and its finalizers do not`(@TempDir dir: File) {
+    fun `tasks the test task depends on run first, but the test task does not`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         File(dir, "build.gradle.kts").appendText(
             """
@@ -653,10 +653,8 @@ class TestTaskSettingsTest {
                 outputs.file(out)
                 doLast { out.get().asFile.writeText("ok") }
             }
-            val report = tasks.register("reportTest") { doLast { println("report") } }
             tasks.test {
                 dependsOn(prepare)
-                finalizedBy(report)
             }
             """.trimIndent(),
         )
@@ -680,7 +678,6 @@ class TestTaskSettingsTest {
         assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
         assertEquals(TaskOutcome.SUCCESS, result.task(":prepareTest")?.outcome)
         assertNull(result.task(":test"), result.output)
-        assertNull(result.task(":reportTest"), result.output)
     }
 
     @Test

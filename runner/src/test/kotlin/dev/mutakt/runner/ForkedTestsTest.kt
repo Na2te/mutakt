@@ -141,6 +141,7 @@ object FakeTestRun {
             // 테스트를 돌렸다고 결과를 남기지만 클래스패스 기록은 남기지 않음.
             "classpath-absent" -> result.writeText("1 0")
             "no-tests" -> result.writeText(NO_TEST_CLASSES_RESULT)
+            "task-skipped" -> result.writeText(TEST_TASK_SKIPPED_RESULT)
             "classpath-kept" -> {
                 File(result.parentFile, CLASSPATH_CHECK).writeText("ok")
                 result.writeText("1 0")
@@ -611,6 +612,8 @@ class ForkedTestsTest {
         assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("classpath-kept", 30_000))
         // 아무 테스트도 돌지 않은 실행은 클래스를 읽지 않아 기록 없이 받음.
         assertEquals(RunResult.NoTestClasses, tests.run("no-tests", 30_000))
+        // onlyIf가 거짓이라 건너뛴 실행도 클래스를 읽지 않아 기록 없이 받음.
+        assertEquals(RunResult.TestTaskSkipped, tests.run("task-skipped", 30_000))
         // 테스트가 시작하기 전에 시간 초과로 끝난 실행은 클래스를 읽지 않아 판정 근거가 아님. 판정을 멈추지 않고 알림.
         assertEquals(RunResult.TimedOutBeforeTests, tests.run("1", 2_000))
         val absent = assertThrows(IllegalStateException::class.java) { tests.run("classpath-absent", 30_000) }

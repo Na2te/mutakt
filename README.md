@@ -277,9 +277,10 @@ Every test run, including baseline, mutant and verification runs, starts fresh J
 from one run into the next, but files and databases on disk do. By default, mutakt uses the JUnit Platform
 Launcher directly for simple suites. When `test` has include/exclude method filters, JUnit 4 categories,
 TestNG groups, `forkEvery`,
-`maxParallelForks > 1`, or extra task actions
-such as `doFirst`/`doLast`, it runs the actual Gradle `test` task in a separate build for each run. This preserves
-class splitting, per-worker heaps, hooks, task dependencies and finalizers, at the cost of Gradle startup time.
+`maxParallelForks > 1`, extra task actions such as `doFirst`/`doLast`, `finalizedBy` (except JaCoCo reports) or
+`onlyIf`, it runs the actual Gradle `test` task in a separate build for each run and logs which setting made it
+choose that. This preserves class splitting, per-worker heaps, hooks, task dependencies and finalizers, at the cost
+of Gradle startup time. If an `onlyIf` of `test` is false, the mutants are not judged and the reason says so.
 
 Set `mutakt { testExecution.set("gradle") }` to always use the actual task, including Gradle method filters,
 JUnit 4 categories, TestNG groups and `onlyIf`. `"junit"` uses the direct Launcher and rejects configured
@@ -308,10 +309,10 @@ Limitations of direct JUnit execution (use `testExecution.set("gradle")` when th
 | Setting | Effect, and what to do |
 |---|---|
 | `filter { includeTestsMatching(...) }` | The tests it leaves out run too. mutakt warns and multiplies the first run's configured time limit by 10 |
-| `forkEvery`, `maxParallelForks` | All test classes of a run share one JVM and its heap ([more heap](#troubleshooting)). mutakt warns about `forkEvery` |
-| `doFirst`, `doLast` | Never run for `mutate`, so settings made inside `doFirst { }` do not reach the tests. Set them at configuration time |
-| `finalizedBy` | Add it to `mutate` too, for example to stop a test server: `tasks.named("mutate") { finalizedBy(stopServer) }` |
-| `onlyIf { }` | Cannot be read. To skip the module, also disable `mutate`: `tasks.named("mutate") { enabled = false }` |
+| `forkEvery`, `maxParallelForks` | All test classes of a run share one JVM and its heap ([more heap](#troubleshooting)). mutakt warns about both |
+| `doFirst`, `doLast` | Never run for `mutate`, so settings made inside `doFirst { }` do not reach the tests. Forced `"junit"` warns about them. Set them at configuration time |
+| `finalizedBy` | `"auto"` selects Gradle execution (except for JaCoCo reports); forced `"junit"` warns that it is not applied |
+| `onlyIf { }` | `"auto"` selects Gradle execution; forced `"junit"` warns that it is not applied and runs the tests anyway |
 | JUnit 4 categories, TestNG groups | Direct execution rejects these selectors. Use `"auto"` or `"gradle"` |
 
 With either mode, JaCoCo runtime APIs remain available with `output=none`. Mutation runs do not write ordinary
@@ -609,7 +610,7 @@ source comparison then share the same mutant ID. This order is independent of th
 
 | Limit | What to do |
 |---|---|
-| Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters, categories, groups, hooks and class splitting select it automatically |
+| Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters, categories, groups, hooks, finalizers (except JaCoCo reports), `onlyIf` and class splitting select it automatically; forced `"junit"` warns |
 | A POSIX process that explicitly creates a new session (`setsid`) can escape the test's process group | Stop it in the test; ordinary children and Windows Job descendants are terminated automatically |
 | A build that finishes writing some class files before mutakt copies them and others after can leave a copy that mixes two builds when each file was stable while it was checked; later changes no longer matter ([more](#how-mutate-runs-your-tests)) | Start `mutate` when no other build of the project runs |
 | Files the tests read by path, `-javaagent` jars and absolute paths in classpath configuration (Robolectric) are not copied and are read live | Do not build the project while `mutate` runs |
