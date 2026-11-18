@@ -228,7 +228,8 @@ class IsolationTest {
                     val java = ProcessHandle.current().info().command().get()
                     val helper = ProcessBuilder(java, "-cp", System.getProperty("java.class.path"), "SleeperKt")
                         .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
-                    File("helper.pid").appendText(helper.pid().toString() + "\n")
+                    val started = helper.toHandle().info().startInstant().map { it.toEpochMilli() }.orElse(-1L)
+                    File("helper.pid").appendText("${'$'}{helper.pid()} ${'$'}started\n")
                     assertTrue(isAdult(30))
                 }
             }
@@ -237,12 +238,18 @@ class IsolationTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        val helpers = File(dir, "helper.pid").readLines().map { it.toLong() }
-        val alive = helpers.filter { pid -> ProcessHandle.of(pid).map { it.isAlive }.orElse(false) }
-        alive.forEach { pid -> ProcessHandle.of(pid).ifPresent { it.destroyForcibly() } }
+        val helpers = File(dir, "helper.pid").readLines()
+        // 바쁜 PC에서는 끝난 보조 프로세스의 번호를 다른 프로세스가 곧 다시 받음. 시작 시각까지 같아야 같은 프로세스로 봄.
+        // 번호만 보면 남지 않은 보조 프로세스를 살아 있다고 보고 남의 프로세스를 끝냄.
+        val alive = helpers.mapNotNull { line ->
+            val (pid, started) = line.split(" ").map { it.toLong() }
+            ProcessHandle.of(pid).filter { it.isAlive && it.info().startInstant().map { s -> s.toEpochMilli() }.orElse(-1L) == started }
+                .orElse(null)
+        }
+        alive.forEach { it.destroyForcibly() }
         // Baseline + four mutants + control + 2 repeats + control for each of the two failing mutants (failureRepeats = 2).
         assertEquals(13, helpers.size)
-        assertEquals(emptyList<Long>(), alive)
+        assertEquals(emptyList<Long>(), alive.map { it.pid() })
     }
 
     @Test

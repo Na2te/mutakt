@@ -96,7 +96,7 @@ object FakeTestRun {
                     listOf(ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
                     FakeHelper::class.java.name) + if (mutant.endsWith("-detached")) listOf(ready.path) else emptyList(),
                 ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
-                File(result.parentFile.parentFile, "helper.pid").writeText(helper.pid().toString())
+                File(result.parentFile.parentFile, "helper.pid").writeText(processId(helper.toHandle()))
                 if (mutant.endsWith("-detached")) while (!ready.exists()) Thread.sleep(5)
                 if (mutant.startsWith("halt-")) Runtime.getRuntime().halt(23)
                 Thread.sleep(Long.MAX_VALUE)
@@ -417,7 +417,7 @@ class ForkedTestsTest {
     fun `a helper process of a timed out run does not outlive it`(@TempDir dir: File) {
         assertEquals(RunResult.TimedOut, forkedTests(dir).run("8", 30_000))
 
-        val helper = ProcessHandle.of(File(dir, "helper.pid").readText().toLong())
+        val helper = helperProcess(File(dir, "helper.pid").readText())
         val alive = helper.map { it.isAlive }.orElse(false)
         helper.ifPresent { it.destroyForcibly() }
         assertFalse(alive, "the helper process is still running")
@@ -427,11 +427,11 @@ class ForkedTestsTest {
     fun `halting immediately after starting a helper does not leave it running`(@TempDir dir: File) {
         try {
             assertEquals(RunResult.Crashed(23), forkedTests(dir).run("halt-with-helper", 30_000))
-            val helper = ProcessHandle.of(File(dir, "helper.pid").readText().toLong())
+            val helper = helperProcess(File(dir, "helper.pid").readText())
             assertFalse(helper.map { it.isAlive }.orElse(false), "Runtime.halt orphaned the helper")
         } finally {
-            File(dir, "helper.pid").takeIf { it.exists() }?.readText()?.toLong()?.let { pid ->
-                ProcessHandle.of(pid).ifPresent { destroyAll(listOf(it)) }
+            File(dir, "helper.pid").takeIf { it.exists() }?.readText()?.let { id ->
+                helperProcess(id).ifPresent { destroyAll(listOf(it)) }
             }
         }
     }
@@ -443,11 +443,11 @@ class ForkedTestsTest {
         try {
             val expected = if (mutant.startsWith("halt-")) RunResult.Crashed(23) else RunResult.TimedOut
             assertEquals(expected, forkedTests(dir).run(mutant, 30_000))
-            val helper = ProcessHandle.of(File(dir, "helper.pid").readText().toLong())
+            val helper = helperProcess(File(dir, "helper.pid").readText())
             assertFalse(helper.map { it.isAlive }.orElse(false), "a detached helper survived cleanup")
         } finally {
-            File(dir, "helper.pid").takeIf { it.exists() }?.readText()?.toLong()?.let { pid ->
-                ProcessHandle.of(pid).ifPresent { destroyAll(listOf(it)) }
+            File(dir, "helper.pid").takeIf { it.exists() }?.readText()?.let { id ->
+                helperProcess(id).ifPresent { destroyAll(listOf(it)) }
             }
         }
     }
@@ -737,4 +737,17 @@ class ForkedTestsTest {
         }
         error("the test JVM did not leave its marker")
     }
+}
+
+/** 보조 프로세스를 번호와 시작 시각(ms)으로 적음. 번호만 적으면 끝난 뒤 다른 프로세스가 같은 번호를 받아도 구별하지 못함. */
+private fun processId(process: ProcessHandle): String =
+    "${process.pid()} ${process.info().startInstant().map { it.toEpochMilli() }.orElse(-1L)}"
+
+/**
+ * [processId]로 적은 보조 프로세스. 번호가 같아도 시작 시각이 다르면 다른 프로세스라 없는 것으로 봄. 바쁜 PC에서는
+ * 끝난 프로세스의 번호를 곧 다른 프로세스가 받아, 번호만 보면 남지 않은 보조 프로세스를 살아 있다고 보고 남의 프로세스를 끝냄.
+ */
+private fun helperProcess(id: String): java.util.Optional<ProcessHandle> {
+    val (pid, started) = id.trim().split(" ").map { it.toLong() }
+    return ProcessHandle.of(pid).filter { it.info().startInstant().map { s -> s.toEpochMilli() }.orElse(-1L) == started }
 }
