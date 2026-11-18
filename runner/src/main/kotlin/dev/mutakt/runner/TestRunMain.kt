@@ -12,6 +12,8 @@ import org.junit.platform.launcher.listeners.SummaryGeneratingListener
 import java.io.File
 import java.io.PrintWriter
 import java.lang.reflect.Modifier
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import kotlin.streams.toList
 import kotlin.system.exitProcess
 
@@ -50,7 +52,7 @@ fun main(args: Array<String>) {
         .filter { it.isNotBlank() && (testNg || !runsOnlyThroughEnclosingClass(it, loader)) }
         .map { selectClass(it) }
     if (selectors.isEmpty()) {
-        File(options.getValue("--result")).writeText(NO_TEST_CLASSES_RESULT)
+        writeResult(File(options.getValue("--result")), NO_TEST_CLASSES_RESULT)
         exitProcess(0)
     }
     val request = LauncherDiscoveryRequestBuilder.request().selectors(selectors).filters(*filters(options)).build()
@@ -87,6 +89,15 @@ fun main(args: Array<String>) {
     }.apply { isDaemon = true }.start()
     // `exit`는 테스트가 등록한 shutdown hook을 돌리고, 테스트가 남긴 일반 스레드는 기다리지 않음.
     exitProcess(0)
+}
+
+/**
+ * 결과를 [file] 옆 `.part`에 쓴 뒤 옮김. 러너가 시간 초과 시점에 결과 파일을 읽어도 반쯤 쓴 내용을 보지 않음.
+ */
+private fun writeResult(file: File, text: String) {
+    val part = File(file.path + ".part")
+    part.writeText(text)
+    Files.move(part.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
 }
 
 /** 테스트 JVM을 끝낼 때 shutdown hook을 기다리는 시간. */

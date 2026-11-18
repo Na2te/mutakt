@@ -132,6 +132,7 @@ class RunMetadataTest {
         val values = values(metadataFile)
         assertEquals("junit", values["execution_mode"])
         assertEquals("completed", values["status"])
+        assertEquals("relative-1", values["timeout_rule"])
         assertEquals("1", values["test_class_count"])
         assertEquals("AgeTest", values["test_classes"])
         assertEquals("build/mutakt/report.tsv", values["report"])

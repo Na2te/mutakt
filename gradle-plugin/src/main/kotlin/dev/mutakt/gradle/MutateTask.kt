@@ -546,6 +546,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             "test_jvms_per_run" to forksPerRun.toString(),
             "max_concurrent_test_processes" to (budget?.toString() ?: "none"),
             "test_timeout_millis" to timeout,
+            "timeout_rule" to TIMEOUT_RULE,
             "test_filter_args" to testFilterArgs.get().joinToString(" "),
             "ignored_test_filter_patterns" to ignoredTestFilterPatterns.get().size.toString(),
             "test_class_count" to classNames.size.toString(),
