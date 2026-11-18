@@ -686,16 +686,16 @@ tasks.test {
 
 ### Dependency locking
 
-One lockfile serves regular and `-Pmutakt=true` builds. mutakt keeps `io.github.na2te:mutakt-*` out of the lock
-state, and its separate mutation compilation follows the original configurations' resolved versions without
-adding configurations to the lockfile. If you set `dependencyLocking.ignoredDependencies` yourself, use
-`add(...)`, not `set(...)`. A
-module that does not apply mutakt but depends on one that does gets `mutakt-runtime` in `-Pmutakt=true` builds;
-if it locks its configurations, resolve them only in regular builds.
+One lockfile serves regular and `-Pmutakt=true` builds, including with `LockMode.STRICT`. mutakt's runtime, compiler
+plugin and runner live in configurations of their own with locking turned off, so no configuration of yours gets a
+`io.github.na2te:mutakt-*` entry, whether mutakt is applied in `plugins { }`, applied late with `apply(plugin = ...)`
+after a locked configuration was resolved, or you replace `dependencyLocking.ignoredDependencies` with `set(...)`. Its
+separate mutation compilation follows the original configurations' resolved versions without adding configurations
+to the lockfile. A module that does not apply mutakt but depends on one that does keeps its lockfile as is.
 
-mutakt can keep its artifacts out only if it is applied before any locked configuration is resolved, as with
-`plugins { }`. Otherwise add `ignoredDependencies.add("io.github.na2te:mutakt-*")` to `dependencyLocking { }`
-before that resolution. Until you do, `-Pmutakt=true` builds print a warning.
+mutakt adds the mutation runtime to the test classpath directly, so `-Pmutakt=true` tests need Gradle: running them
+from an IDE source set classpath without Gradle does not find `MutantSwitch`. Apply mutakt before resolving the test
+configurations of the module.
 
 ### Composite builds
 

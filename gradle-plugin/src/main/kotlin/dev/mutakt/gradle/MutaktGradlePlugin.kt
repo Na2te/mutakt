@@ -3,6 +3,7 @@ package dev.mutakt.gradle
 import org.gradle.api.GradleException
 import org.gradle.api.Plugin
 import org.gradle.api.Project
+import org.gradle.api.artifacts.Configuration
 import org.gradle.api.Task
 import org.gradle.api.artifacts.ResolveException
 import org.gradle.api.attributes.java.TargetJvmVersion
@@ -26,6 +27,7 @@ import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
 import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmExtension
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmCompilerOptions
+import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
 import java.io.File
 import java.net.URI
 import java.net.URLEncoder
@@ -390,9 +392,14 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         val mutants = kotlin.target.compilations.create("mutakt")
         mutants.defaultSourceSet.dependsOn(main.defaultSourceSet)
         mutants.associateWith(main)
-        project.dependencies.add(mutants.defaultSourceSet.implementationConfigurationName, "$GROUP:mutakt-runtime:$VERSION")
-        project.dependencies.add("testRuntimeOnly", "$GROUP:mutakt-runtime:$VERSION")
+        // 사용자 구성(잠금 대상)에 넣지 않는 전용 구성. 변이 컴파일 라이브러리와 테스트 클래스패스에만 직접 붙임.
+        val runtimeConfig = project.configurations.create("mutaktSwitchRuntime").apply {
+            isCanBeConsumed = false
+        }
+        keepOutOfLocks(project, runtimeConfig)
+        project.dependencies.add(runtimeConfig.name, "$GROUP:mutakt-runtime:$VERSION")
         mutants.compileTaskProvider.configure { task ->
+            (task as KotlinJvmCompile).libraries.from(runtimeConfig)
             task.outputs.dir(project.catalogDir()).withPropertyName("mutaktCatalog")
             val original = main.compileTaskProvider.get().compilerOptions as KotlinJvmCompilerOptions
             val options = task.compilerOptions as KotlinJvmCompilerOptions
@@ -429,7 +436,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
                 }
             }
             project.tasks.withType(Test::class.java).configureEach { test ->
-                test.classpath = mutants.output.classesDirs + test.classpath
+                test.classpath = mutants.output.classesDirs + test.classpath + runtimeConfig
             }
             val tests = kotlin.target.compilations.getByName("test")
             tests.associateWith(mutants)
@@ -439,14 +446,20 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
     }
 
     /**
-     * mutakt 산출물을 의존성 잠금에서 뺌.
+     * [configuration]을 의존성 잠금에서 뺌. 평가가 끝난 뒤에 끔. 사용자의 `lockAllConfigurations()`는 이미 있는 구성에 바로
+     * 잠금을 켜서 그보다 먼저 끄면 도로 켜짐.
+     */
+    private fun keepOutOfLocks(project: Project, configuration: Configuration) {
+        val deactivate = { configuration.resolutionStrategy.deactivateDependencyLocking(); Unit }
+        if (project.state.executed) deactivate() else project.afterEvaluate { deactivate() }
+    }
+
+    /**
+     * mutakt 산출물을 의존성 잠금에서 뺌. 방어용임.
      *
-     * 의존성 잠금은 해석 결과가 잠금 파일과 다르면 빌드를 멈춤. mutakt 런타임과 컴파일러 플러그인은 `-Pmutakt=true`일 때만
-     * 붙어서 잠금에서 뺌. `mutaktRunner`에는 평소 빌드에도 mutakt 산출물이 있어 이때도 빼야 변이 빌드와 잠금 파일이 같아짐.
-     *
-     * Gradle은 잠근 구성을 처음 해석할 때 `ignoredDependencies`를 굳힘. 그 뒤에 더하면 예외를 던짐. 구성을 해석한 뒤
-     * `apply(plugin = ...)`로 mutakt를 적용하는 빌드 스크립트가 그런 경우임. 이때는 빼지 않고 넘어감. 평소 빌드는 사용자
-     * 구성에 mutakt 산출물을 붙이지 않아 그대로 돎. 변이 빌드만 잠금 파일과 어긋날 수 있어 고칠 방법을 알림.
+     * 변이 런타임과 컴파일러 플러그인은 잠금을 끈 전용 구성에만 있어 사용자 구성에는 mutakt 산출물이 들어가지 않음.
+     * 그래도 `ignoredDependencies`에 더해 둠. Gradle은 잠근 구성을 처음 해석할 때 이 설정을 굳히므로 늦게 적용하면 더할 수
+     * 없지만, 그때도 잠금 파일은 같으므로 조용히 넘어감.
      */
     private fun excludeFromDependencyLocking(project: Project) {
         val artifacts = "$GROUP:mutakt-*"
@@ -454,16 +467,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         try {
             ignored.add(artifacts)
         } catch (e: IllegalStateException) {
-            // 사용자가 해석 전에 직접 뺐으면 알릴 것이 없음.
-            if (project.mutantsEnabled && artifacts !in ignored.get()) {
-                project.logger.warn(
-                    "mutakt: ${project.displayName} resolved a locked configuration before mutakt was applied, so " +
-                        "mutakt cannot leave its own artifacts out of the dependency locks. Regular builds and " +
-                        "-Pmutakt=true builds may then need different lockfiles. Apply mutakt in the plugins { } " +
-                        "block, or add dependencyLocking { ignoredDependencies.add(\"$artifacts\") } before the " +
-                        "configuration is resolved.",
-                )
-            }
+            // 늦게 적용해 굳은 뒤라 더할 수 없음. mutakt 산출물은 잠긴 구성에 들어가지 않으므로 알릴 것이 없음.
         }
     }
 
@@ -533,6 +537,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         // 이 모듈의 `mutate`만 쓰는 구성임. 다른 모듈에 노출되면 그 모듈을 평소처럼 컴파일할 때도 Gradle이 이 구성을 살펴서
         // 아래 `withDependencies`까지 돌고, 이 모듈의 테스트 의존성을 해석함.
         runner.isCanBeConsumed = false
+        keepOutOfLocks(project, runner)
         project.dependencies.add(runner.name, "$GROUP:mutakt-runner:$VERSION")
         val runtimeName = androidVariant?.let { "${it}UnitTestRuntimeClasspath" }
             ?: project.extensions.getByType(SourceSetContainer::class.java).getByName("test").runtimeClasspathConfigurationName
