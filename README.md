@@ -673,8 +673,19 @@ runs follow the policy under [time limits](#time-limits). Each repeat has the ti
 In mutated builds every mutation point calls `dev.mutakt.runtime.MutantSwitch.isMutantActive`. Rules that allow
 only listed packages (`onlyDependOnClassesThat().resideInAnyPackage(...)`,
 `noClasses()...resideOutsideOfPackages(...)`) then fail the run without mutants. Layer rules limited to your
-layers or packages, and cycle rules, still pass. Allow `"dev.mutakt.runtime.."`, or leave architecture tests out
-of mutated builds. They cannot kill a mutant anyway, since every run has the same bytecode:
+layers or packages, and cycle rules, still pass. The rule only sees the mutation calls when it reads the mutated
+classes: in a mutated build they come first on the test classpath, and ArchUnit's `importPackages` reads the later,
+original copy of a class that is on the classpath twice, so such a rule passes. When the run without mutants fails with an "Architecture
+Violation" that names `dev.mutakt.runtime.MutantSwitch`, `mutate` says so. Either allow the runtime package:
+
+```kotlin
+classes().that().resideInAPackage("app..")
+    .should().onlyDependOnClassesThat()
+    .resideInAnyPackage("app..", "java.lang..", "kotlin..", "org.jetbrains.annotations..", "dev.mutakt.runtime..")
+```
+
+or leave architecture tests out of mutated builds. They cannot kill a mutant anyway, since every run has the same
+bytecode. Tag them (`@Tag("architecture")`) and exclude the tag when mutating:
 
 ```kotlin
 tasks.test {
@@ -683,6 +694,10 @@ tasks.test {
     }
 }
 ```
+
+Both variants are checked in `ArchitectureRulesTest`. Allowing the runtime package does not hide real violations:
+a dependency of your code on another package still fails `test` and `mutate`, and no hint about `MutantSwitch` is
+printed for it.
 
 ### Dependency locking
 
