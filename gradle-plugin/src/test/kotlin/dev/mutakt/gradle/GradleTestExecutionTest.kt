@@ -276,5 +276,84 @@ class GradleTestExecutionTest {
             assertTrue(setting in output, "$setting in $output")
         }
     }
-}
 
+    private fun gradleExecutionProject(dir: File, testScript: String, ageTest: String): SampleProject {
+        val sample = SampleProject(dir, published = true)
+        File(dir, "build.gradle.kts").appendText("\nmutakt { testExecution.set(\"gradle\") }\n" + testScript)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source("src/test/kotlin/AgeTest.kt", ageTest)
+        return sample
+    }
+
+    @Test
+    fun `a test task timeout under Gradle execution only bounds the run without mutants`(@TempDir dir: File) {
+        // 20초 제한을 지우지 않으면 40초를 자는 :#1이 태스크 제한에 걸려 판정되지 못함. mutakt의 제한은 최소 600초라 결정적임.
+        val sample = gradleExecutionProject(dir, """
+            tasks.test {
+                timeout.set(java.time.Duration.ofSeconds(20))
+                doFirst { file("timeouts.txt").appendText(systemProperties["mutakt.mutant"].toString() + "=" + timeout.orNull + "\n") }
+            }
+        """, """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            class AgeTest {
+                @Test fun adult() {
+                    if (System.getProperty("mutakt.mutant") == ":#1") Thread.sleep(40_000)
+                    assertTrue(isAdult(30))
+                }
+            }
+        """)
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"),
+            File(dir, "build/mutakt/report.tsv").readLines().map { it.split('	')[4] })
+        val timeouts = File(dir, "timeouts.txt").readLines()
+        assertEquals(1, timeouts.count { it.endsWith("=PT20S") }, timeouts.toString())
+        assertTrue(timeouts.size > 1 && timeouts.all { it.endsWith("=PT20S") || it.endsWith("=null") }, timeouts.toString())
+    }
+
+    @Test
+    fun `under Gradle execution, a run without mutants stopped by the test task timeout says so`(@TempDir dir: File) {
+        val sample = gradleExecutionProject(dir, """
+            tasks.test { timeout.set(java.time.Duration.ofSeconds(5)) }
+        """, """
+            import org.junit.jupiter.api.Test
+            class AgeTest {
+                @Test fun hangs() { java.util.concurrent.CountDownLatch(1).await() }
+            }
+        """)
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+
+        assertTrue("did not finish within 5s" in output, output)
+        assertTrue("timeout of the test task" in output, output)
+        assertTrue("System.exit" !in output, output)
+    }
+
+    @Test
+    fun `a Gradle lock wait in a mutant run is not a verdict and does not stop the run`(@TempDir dir: File) {
+        // 별도 빌드의 설정 단계에서 :#1을 켠 첫 실행에만 LockTimeoutException을 던짐. 생성자는 (String, File)임.
+        val sample = gradleExecutionProject(dir, """
+            val configurationFile = System.getProperty("mutakt.test.configuration")
+            if (configurationFile != null) {
+                val nested = java.util.Properties().apply { File(configurationFile).inputStream().use(::load) }
+                if (nested.getProperty("mutant") == ":#1" && File(rootDir, "lock-once").createNewFile()) {
+                    val type = gradle.javaClass.classLoader.loadClass("org.gradle.cache.LockTimeoutException")
+                    throw type.getConstructor(String::class.java, File::class.java)
+                        .newInstance("Timeout waiting to lock the test cache", File(rootDir, "x.lock")) as Throwable
+                }
+            }
+        """, """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            class AgeTest { @Test fun adult() = assertTrue(isAdult(30)) }
+        """)
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertTrue(File(dir, "lock-once").exists(), "the lock wait was never simulated")
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"),
+            File(dir, "build/mutakt/report.tsv").readLines().map { it.split('	')[4] })
+    }
+}
