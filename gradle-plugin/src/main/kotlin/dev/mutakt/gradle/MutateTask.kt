@@ -296,6 +296,11 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Internal
     abstract val snapshotMaxFiles: Property<Long>
 
+    /** mutakt 자체 테스트만 쓰는 숨은 설정. 시간 초과 판정을 바꿀 수 있어 입력. */
+    @get:Input
+    @get:Optional
+    abstract val timeoutFloorMillis: Property<Long>
+
     /** `test` 태스크의 `testClassesDirs`. Gradle 실행 방식에서 별도 빌드가 이 디렉터리의 복사본에서 테스트를 찾음. */
     @get:Internal
     abstract val testClassesDirs: ConfigurableFileCollection
@@ -483,6 +488,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--log-charset", logCharset.get(),
             )
             it.args(testFilterArgs.get())
+            timeoutFloorMillis.orNull?.let { floor -> it.args("--timeout-floor-millis", floor.toString()) }
             gradleConfiguration?.let { config -> it.args("--gradle-test-configuration", config.path) }
             it.isIgnoreExitValue = true
             testTimeout.orNull?.takeUnless { useGradleTest.get() }?.let { limit ->

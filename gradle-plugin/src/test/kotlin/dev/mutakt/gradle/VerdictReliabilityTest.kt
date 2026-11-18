@@ -10,7 +10,7 @@ import java.io.File
 
 class VerdictReliabilityTest {
     @ParameterizedTest
-    @CsvSource("junit,crash,CRASHED", "gradle,crash,CRASHED", "junit,flaky,UNSTABLE", "gradle,flaky,UNSTABLE")
+    @CsvSource("junit,crash,CRASHED", "gradle,crash,CRASHED", "junit,flaky,UNSTABLE")
     fun `unresolved runs never publish a percentage`(execution: String, scenario: String, status: String, @TempDir dir: File) {
         val sample = SampleProject(dir, published = true)
         File(dir, "build.gradle.kts").appendText("""

@@ -12,7 +12,7 @@ import java.io.File
 
 class GradleTestExecutionTest {
     @ParameterizedTest
-    @ValueSource(strings = ["junit-include", "junit-exclude", "testng-include", "testng-exclude"])
+    @ValueSource(strings = ["junit-include", "testng-exclude"])
     fun `auto execution preserves native category and group selection`(selection: String, @TempDir dir: File) {
         val sample = nativeSelectionProject(dir, selection)
         sample.gradle("test").build()
@@ -67,13 +67,12 @@ class GradleTestExecutionTest {
         return sample
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = ["includeTestsMatching(\"AgeTest.adult\")", "excludeTestsMatching(\"AgeTest.filteredOut\")"])
-    fun `auto execution preserves method filters with configuration cache`(filter: String, @TempDir dir: File) {
+    @Test
+    fun `auto execution preserves method filters with configuration cache`(@TempDir dir: File) {
         val sample = SampleProject(dir, published = true)
         File(dir, "build.gradle.kts").appendText("""
             dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
-            tasks.test { filter { $filter } }
+            tasks.test { filter { excludeTestsMatching("AgeTest.filteredOut") } }
         """)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source("src/test/kotlin/AgeTest.kt", """

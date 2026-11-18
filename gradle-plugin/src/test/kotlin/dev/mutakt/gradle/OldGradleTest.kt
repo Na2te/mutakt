@@ -133,6 +133,6 @@ class OldGradleTest {
     private fun gradle(dir: File, vararg args: String) = GradleRunner.create()
         .withProjectDir(dir)
         .withGradleVersion(OLD_GRADLE)
-        .withArguments(*args, "--stacktrace")
+        .withArguments(*args, *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
         .forwardOutput()
 }

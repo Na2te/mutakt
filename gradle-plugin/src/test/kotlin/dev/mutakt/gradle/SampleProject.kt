@@ -9,8 +9,15 @@ import java.util.Properties
  * 테스트용 Kotlin/JVM 프로젝트. mutakt를 적용하고 빌드 안 저장소에서 산출물을 받음.
  *
  * @param junit 샘플이 쓰는 JUnit 버전. Launcher는 일부러 선언하지 않음(mutakt가 붙여야 함).
+ * @param timeoutFloorMillis 러너의 시간 제한에 더하는 여유. 기본은 부하가 시간 초과 판정을 바꾸지 않을 만큼 넉넉함. `null`이면
+ *   설정을 넘기지 않음.
  */
-class SampleProject(val dir: File, private val junit: String = "6.1.3", private val published: Boolean = false) {
+class SampleProject(
+    val dir: File,
+    private val junit: String = "6.1.3",
+    private val published: Boolean = false,
+    private val timeoutFloorMillis: Long? = RELAXED_TIMEOUT_FLOOR_MILLIS,
+) {
     private val coordinates = Properties().apply {
         SampleProject::class.java.getResourceAsStream("/mutakt.properties")!!.use(::load)
     }
@@ -65,9 +72,18 @@ class SampleProject(val dir: File, private val junit: String = "6.1.3", private 
     fun gradle(vararg args: String) = GradleRunner.create()
         .withProjectDir(dir)
         .apply { if (!published) withPluginClasspath() }
-        .withArguments(*args, "--stacktrace")
+        .withArguments(*args, *floorArgs(timeoutFloorMillis), "--stacktrace")
         .forwardOutput()
 }
+
+/** 시간 초과를 보지 않는 E2E의 여유. 부하가 판정을 바꾸지 않게 넉넉하게 둠. */
+const val RELAXED_TIMEOUT_FLOOR_MILLIS = 600_000L
+
+/** `TIMED_OUT` 판정을 기대하는 E2E의 여유. 시나리오가 영원히 막혀서 이 정도면 늘 시간을 넘김. */
+const val TIMEOUT_TEST_FLOOR_MILLIS = 60_000L
+
+/** 숨은 여유 설정을 Gradle 인자로 바꿈. `null`이면 아무것도 넘기지 않음. */
+internal fun floorArgs(millis: Long?) = listOfNotNull(millis?.let { "-P$TIMEOUT_FLOOR_PROPERTY=$it" }).toTypedArray()
 
 /**
  * [SampleProject.gradle]의 출력에 보이는 [text]. 이 JVM의 기본 인코딩에 없는 글자는 `?`가 됨.

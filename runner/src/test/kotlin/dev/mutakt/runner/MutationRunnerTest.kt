@@ -477,10 +477,13 @@ class MutationRunnerTest {
         val running = AtomicInteger()
         val mostAtOnce = AtomicInteger()
         val oneDone = CountDownLatch(1)
+        val zeroStarted = CountDownLatch(1)
         val runTests = { mutant: String, _: Long? ->
             mostAtOnce.accumulateAndGet(running.incrementAndGet(), ::maxOf)
-            // #0은 #1이 끝나기를 기다려 둘이 겹치고, 뒤 변이체가 먼저 끝남.
+            if (mutant == "#0") zeroStarted.countDown()
+            // #0은 #1이 끝나기를, #1은 #0이 시작하기를 기다려 둘이 반드시 겹치고, 뒤 변이체가 먼저 끝남.
             if (mutant == "#0") assertTrue(oneDone.await(2, TimeUnit.MINUTES), "#1 did not run beside #0")
+            if (mutant == "#1") assertTrue(zeroStarted.await(2, TimeUnit.MINUTES), "#0 did not run beside #1")
             running.decrementAndGet()
             if (mutant == "#1") oneDone.countDown()
             if (mutant == "#1") failing else passing

@@ -69,7 +69,7 @@ class PublishedPluginTest {
 
         GradleRunner.create()
             .withProjectDir(dir)
-            .withArguments("mutate", "-Pmutakt=true", "--stacktrace")
+            .withArguments("mutate", "-Pmutakt=true", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
             .forwardOutput()
             .build()
 
@@ -135,7 +135,7 @@ class PublishedPluginTest {
 
         val result = GradleRunner.create()
             .withProjectDir(dir)
-            .withArguments("mutate", "-Pmutakt=true", "--stacktrace")
+            .withArguments("mutate", "-Pmutakt=true", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
             .forwardOutput()
             .build()
 

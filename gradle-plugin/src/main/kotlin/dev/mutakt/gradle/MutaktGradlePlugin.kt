@@ -55,6 +55,9 @@ internal fun checkKotlinVersion(projectKotlin: String, builtFor: String = BUILT_
     }
 }
 
+/** mutakt 자체 테스트만 쓰는 숨은 Gradle 프로퍼티. 시간 제한에 늘 더하는 여유(밀리초). */
+internal const val TIMEOUT_FLOOR_PROPERTY = "mutakt.internal.timeoutFloorMillis"
+
 /** mutakt가 도는 가장 낮은 Gradle. 8.3에 생긴 `Project.getBuildTreePath()`를 씀. */
 internal val MINIMUM_GRADLE: GradleVersion = GradleVersion.version("8.3")
 
@@ -598,6 +601,10 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.ignoredEnvironmentVariables.convention(extension.ignoredEnvironmentVariables)
             task.snapshotMaxBytes.convention(extension.snapshotMaxBytes)
             task.snapshotMaxFiles.convention(extension.snapshotMaxFiles)
+            task.timeoutFloorMillis.set(project.providers.gradleProperty(TIMEOUT_FLOOR_PROPERTY).map { value ->
+                value.toLongOrNull()?.takeIf { it >= 0 }
+                    ?: throw GradleException("mutakt: $TIMEOUT_FLOOR_PROPERTY must be a whole number of milliseconds, 0 or more, but was $value")
+            })
             task.gradleUserHome.set(project.gradle.gradleUserHomeDir)
             task.testClassesDirs.from(testTask.flatMap { test -> project.provider { test.testClassesDirs } })
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.

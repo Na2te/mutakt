@@ -454,8 +454,45 @@ class MutateTaskTest {
     }
 
     @Test
-    fun `the summary shows which mutants timed out`(@TempDir dir: File) {
+    fun `the time limit floor for mutakt's own tests reaches the runner`(@TempDir dir: File) {
         val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        // 설정이 러너까지 가지 않으면 제한이 기준 실행의 3배에 5초라 약 8~14초이고, 30초를 자는 :#1이 TIMED_OUT이 됨.
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+
+            class AgeTest {
+                @Test fun adult() {
+                    if (System.getProperty("mutakt.mutant") == ":#1") Thread.sleep(30_000)
+                    assertTrue(isAdult(30))
+                }
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(
+            listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"),
+            File(dir, "build/mutakt/report.tsv").readLines().map { it.split('	')[4] },
+        )
+    }
+
+    @Test
+    fun `an invalid time limit floor fails with a message`(@TempDir dir: File) {
+        val sample = SampleProject(dir, timeoutFloorMillis = null)
+
+        val output = sample.gradle("mutate", "-Pmutakt=true", "-Pmutakt.internal.timeoutFloorMillis=soon").buildAndFail().output
+
+        assertTrue("must be a whole number of milliseconds" in output, output)
+    }
+
+    @Test
+    fun `the summary shows which mutants timed out`(@TempDir dir: File) {
+        val sample = SampleProject(dir, timeoutFloorMillis = TIMEOUT_TEST_FLOOR_MILLIS)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         // 경계 변이체(:#1)를 켜면 끝나지 않아 두 배의 제한으로 다시 돌려도 시간을 넘김.
         sample.source(
@@ -466,7 +503,7 @@ class MutateTaskTest {
 
             class AgeTest {
                 @Test fun adult() {
-                    if (System.getProperty("mutakt.mutant") == ":#1") Thread.sleep(600_000)
+                    if (System.getProperty("mutakt.mutant") == ":#1") java.util.concurrent.CountDownLatch(1).await()
                     assertTrue(isAdult(30))
                 }
             }
