@@ -210,7 +210,7 @@ class GradleTestExecutionTest {
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
         assertEquals("gradle", metadata(dir)["execution_mode"])
         assertTrue("because of its finalizedBy (:finishTest)" in output, output)
-        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('	')[4] })
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
         // 1 baseline + 4 mutants + 2 failing mutants x (control + 2 repeats + control) with failureRepeats = 2.
         assertEquals(13, File(dir, "finish-runs.txt").readLines().size)
     }
@@ -242,7 +242,7 @@ class GradleTestExecutionTest {
         ageSources(sample)
         sample.gradle("mutate", "-Pmutakt=true").build()
         assertEquals("gradle", metadata(dir)["execution_mode"])
-        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('	')[4] })
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
     }
 
     @Test
@@ -279,7 +279,10 @@ class GradleTestExecutionTest {
 
     private fun gradleExecutionProject(dir: File, testScript: String, ageTest: String): SampleProject {
         val sample = SampleProject(dir, published = true)
-        File(dir, "build.gradle.kts").appendText("\nmutakt { testExecution.set(\"gradle\") }\n" + testScript)
+        // 빌드 스크립트 블록 안의 `java`는 Gradle의 java 확장이라 `java.time.…`처럼 쓸 수 없음. 맨 위에 import를 둠.
+        val script = File(dir, "build.gradle.kts")
+        script.writeText("import java.time.Duration\nimport java.util.Properties\n" + script.readText() +
+            "\nmutakt { testExecution.set(\"gradle\") }\n" + testScript)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source("src/test/kotlin/AgeTest.kt", ageTest)
         return sample
@@ -290,7 +293,7 @@ class GradleTestExecutionTest {
         // 20초 제한을 지우지 않으면 40초를 자는 :#1이 태스크 제한에 걸려 판정되지 못함. mutakt의 제한은 최소 600초라 결정적임.
         val sample = gradleExecutionProject(dir, """
             tasks.test {
-                timeout.set(java.time.Duration.ofSeconds(20))
+                timeout.set(Duration.ofSeconds(20))
                 doFirst { file("timeouts.txt").appendText(systemProperties["mutakt.mutant"].toString() + "=" + timeout.orNull + "\n") }
             }
         """, """
@@ -307,7 +310,7 @@ class GradleTestExecutionTest {
         sample.gradle("mutate", "-Pmutakt=true").build()
 
         assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"),
-            File(dir, "build/mutakt/report.tsv").readLines().map { it.split('	')[4] })
+            File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
         val timeouts = File(dir, "timeouts.txt").readLines()
         assertEquals(1, timeouts.count { it.endsWith("=PT20S") }, timeouts.toString())
         assertTrue(timeouts.size > 1 && timeouts.all { it.endsWith("=PT20S") || it.endsWith("=null") }, timeouts.toString())
@@ -316,7 +319,7 @@ class GradleTestExecutionTest {
     @Test
     fun `under Gradle execution, a run without mutants stopped by the test task timeout says so`(@TempDir dir: File) {
         val sample = gradleExecutionProject(dir, """
-            tasks.test { timeout.set(java.time.Duration.ofSeconds(5)) }
+            tasks.test { timeout.set(Duration.ofSeconds(5)) }
         """, """
             import org.junit.jupiter.api.Test
             class AgeTest {
@@ -337,7 +340,7 @@ class GradleTestExecutionTest {
         val sample = gradleExecutionProject(dir, """
             val configurationFile = System.getProperty("mutakt.test.configuration")
             if (configurationFile != null) {
-                val nested = java.util.Properties().apply { File(configurationFile).inputStream().use(::load) }
+                val nested = Properties().apply { File(configurationFile).inputStream().use(::load) }
                 if (nested.getProperty("mutant") == ":#1" && File(rootDir, "lock-once").createNewFile()) {
                     val type = gradle.javaClass.classLoader.loadClass("org.gradle.cache.LockTimeoutException")
                     throw type.getConstructor(String::class.java, File::class.java)
@@ -354,6 +357,6 @@ class GradleTestExecutionTest {
 
         assertTrue(File(dir, "lock-once").exists(), "the lock wait was never simulated")
         assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"),
-            File(dir, "build/mutakt/report.tsv").readLines().map { it.split('	')[4] })
+            File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
     }
 }
