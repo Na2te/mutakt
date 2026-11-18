@@ -279,9 +279,7 @@ class GradleTestExecutionTest {
 
     private fun gradleExecutionProject(dir: File, testScript: String, ageTest: String): SampleProject {
         val sample = SampleProject(dir, published = true)
-        File(dir, "build.gradle.kts").appendText("
-mutakt { testExecution.set(\"gradle\") }
-" + testScript)
+        File(dir, "build.gradle.kts").appendText("\nmutakt { testExecution.set(\"gradle\") }\n" + testScript)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source("src/test/kotlin/AgeTest.kt", ageTest)
         return sample
@@ -293,8 +291,7 @@ mutakt { testExecution.set(\"gradle\") }
         val sample = gradleExecutionProject(dir, """
             tasks.test {
                 timeout.set(java.time.Duration.ofSeconds(20))
-                doFirst { file("timeouts.txt").appendText(systemProperties["mutakt.mutant"].toString() + "=" + timeout.orNull + "
-") }
+                doFirst { file("timeouts.txt").appendText(systemProperties["mutakt.mutant"].toString() + "=" + timeout.orNull + "\n") }
             }
         """, """
             import org.junit.jupiter.api.Assertions.assertTrue
