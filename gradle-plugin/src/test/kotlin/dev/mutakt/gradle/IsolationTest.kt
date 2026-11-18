@@ -243,8 +243,11 @@ class IsolationTest {
         // 번호만 보면 남지 않은 보조 프로세스를 살아 있다고 보고 남의 프로세스를 끝냄.
         val alive = helpers.mapNotNull { line ->
             val (pid, started) = line.split(" ").map { it.toLong() }
-            ProcessHandle.of(pid).filter { it.isAlive && it.info().startInstant().map { s -> s.toEpochMilli() }.orElse(-1L) == started }
-                .orElse(null)
+            ProcessHandle.of(pid).filter { handle ->
+                val actual = handle.info().startInstant().map { it.toEpochMilli() }.orElse(-1L)
+                // 어느 쪽이든 읽지 못했으면 번호만 봄. Linux는 JVM마다 시작 시각이 1초까지 다를 수 있음.
+                handle.isAlive && (started < 0 || actual < 0 || kotlin.math.abs(started - actual) <= 1000)
+            }.orElse(null)
         }
         alive.forEach { it.destroyForcibly() }
         // Baseline + four mutants + control + 2 repeats + control for each of the two failing mutants (failureRepeats = 2).

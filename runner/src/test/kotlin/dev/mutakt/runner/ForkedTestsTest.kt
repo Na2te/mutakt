@@ -749,5 +749,12 @@ private fun processId(process: ProcessHandle): String =
  */
 private fun helperProcess(id: String): java.util.Optional<ProcessHandle> {
     val (pid, started) = id.trim().split(" ").map { it.toLong() }
-    return ProcessHandle.of(pid).filter { it.info().startInstant().map { s -> s.toEpochMilli() }.orElse(-1L) == started }
+    return ProcessHandle.of(pid).filter { sameStart(started, it.info().startInstant().map { s -> s.toEpochMilli() }.orElse(-1L)) }
 }
+
+/**
+ * 같은 프로세스의 시작 시각인지 봄. 어느 쪽이든 읽지 못했으면(-1) 번호만으로 판단함(예전처럼 엄격함 쪽). Linux는 부팅 시각을
+ * 초 단위로 읽어 JVM마다 1초까지 다를 수 있어 그만큼 허용함. 번호를 받은 다른 프로세스가 1초 안에 시작할 일은 없음.
+ */
+private fun sameStart(recorded: Long, actual: Long): Boolean =
+    recorded < 0 || actual < 0 || kotlin.math.abs(recorded - actual) <= 1000
