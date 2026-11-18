@@ -389,6 +389,8 @@ class MutationRunner(
         is RunResult.Finished -> if (run.failed > 0) Status.KILLED else Status.SURVIVED
         RunResult.TimedOut -> Status.TIMED_OUT
         RunResult.TimedOutBeforeTests -> Status.UNSTABLE
+        // Gradle이 스스로 멈춘 실행은 변이 코드의 동작이 아니라 판정 근거가 아님.
+        is RunResult.StoppedByGradle -> Status.UNSTABLE
         // 종료 코드만으로 변이 결함과 JVM 기동/메모리/외부 환경 실패를 구분할 수 없음.
         is RunResult.Crashed -> Status.CRASHED
     }
