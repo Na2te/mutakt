@@ -24,6 +24,16 @@ abstract class MutaktExtension {
      */
     abstract val maxParallelForks: Property<Int>
 
+    /**
+     * 실패한 변이체를 변이체 없는 실행 사이에서 연달아 다시 돌리는 횟수(1~5). 기본값 2. 모두 첫 실패와 같아야 `KILLED`임.
+     *
+     * 1이면 한 번만 다시 돌림. 그러면 ① 우연히 겹친 간헐 실패(변이체당 확률 약 p^2(1-p)^2)와 ② 통과한 실행이 남긴
+     * 상태로 다음 실행이 실패하고 실패한 실행이 그 상태를 치워 결과가 번갈아 바뀌는 테스트가 틀린 `KILLED`를 만듦. ②는
+     * 순서가 정해져 있어 모든 변이체가 `KILLED`가 될 수 있고 두 번 돌려 비교해도 잡히지 않음. 2 이상이면 ②를 `UNSTABLE`로
+     * 잡고 ①을 p^(n+1)로 줄임. 비용은 처음 실패한 변이체마다 테스트 n+2회임.
+     */
+    abstract val failureRepeats: Property<Int>
+
     /** Optional budget for configured test JVM slots across mutation runs; excludes Gradle and helper JVMs. */
     abstract val maxConcurrentTestProcesses: Property<Int>
 

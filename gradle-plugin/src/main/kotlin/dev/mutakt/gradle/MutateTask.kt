@@ -172,6 +172,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Optional
     abstract val maxConcurrentTestProcesses: Property<Int>
 
+    /** 실패한 변이체를 연달아 다시 돌리는 횟수. 기본값은 [MutaktExtension.failureRepeats]를 따름. 판정이 달라져 입력. */
+    @get:Input
+    abstract val failureRepeats: Property<Int>
+
     @get:Input
     abstract val logCharset: Property<String>
 
@@ -346,6 +350,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
         val requestedParallel = maxParallelForks.get()
         if (requestedParallel < 1) throw GradleException("mutakt: maxParallelForks must be at least 1, but was $requestedParallel")
+        val repeats = failureRepeats.get()
+        if (repeats !in 1..5) throw GradleException("mutakt: failureRepeats must be between 1 and 5, but was $repeats")
         val forksPerRun = if (useGradleTest.get()) testMaxParallelForks.get() else 1
         val budget = maxConcurrentTestProcesses.orNull
         if (budget != null && budget < forksPerRun) throw GradleException(
@@ -486,6 +492,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--snapshot-max-files", snapshotMaxFiles.get().toString(),
                 "--max-parallel-forks", parallel.toString(),
                 "--log-charset", logCharset.get(),
+                "--failure-repeats", repeats.toString(),
             )
             it.args(testFilterArgs.get())
             timeoutFloorMillis.orNull?.let { floor -> it.args("--timeout-floor-millis", floor.toString()) }
@@ -547,6 +554,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             "max_concurrent_test_processes" to (budget?.toString() ?: "none"),
             "test_timeout_millis" to timeout,
             "timeout_rule" to TIMEOUT_RULE,
+            "failure_repeats" to failureRepeats.get().toString(),
             "test_filter_args" to testFilterArgs.get().joinToString(" "),
             "ignored_test_filter_patterns" to ignoredTestFilterPatterns.get().size.toString(),
             "test_class_count" to classNames.size.toString(),

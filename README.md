@@ -157,7 +157,7 @@ Android sources and Kotlin Multiplatform sources are not supported by this selec
 
 | Verdict | When | Caught |
 |---|---|---|
-| `KILLED` | The same test failures reproduced in an isolated repeat, with passing control runs without mutants before and after | yes |
+| `KILLED` | The same test failures in every one of `failureRepeats` isolated repeats run back to back, with passing control runs without mutants before and after | yes |
 | `TIMED_OUT` | The run did not finish; repeated alone between runs without mutants, in two rounds in a row, it again did not finish and ran at least 4 × as long as the run without mutants after it ([time limits](#time-limits)) | yes |
 | `SURVIVED` | No test failed. Tests skipped or aborted under the mutant do not count | no |
 | `CRASHED` | The JVM ended without results; the exit code alone cannot establish whether the mutant or the execution environment caused it | unresolved |
@@ -196,7 +196,8 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
   mode actually used), `test_task_enabled`, `test_java_version`.
 - Settings that shaped the run: requested and effective parallel runs, test JVMs per run, process budget, test
   timeout, test filter arguments, and how many `test` filter patterns could not be applied.
-- `timeout_rule` (`relative-1`: the timeout verification described under [time limits](#time-limits)).
+- `timeout_rule` (`relative-1`: the timeout verification described under [time limits](#time-limits)) and
+  `failure_repeats` (see [flaky tests](#flaky-tests)).
 - Scope: `test_class_count` with at most 20 `test_classes`, and `source_files_with_mutants` from the catalog.
 - Report/catalog relationship: project-relative `catalog` and `report` paths, `catalog_mutants`, `report_rows`,
   `unjudged_mutants`, `verdicts`, `unresolved`, `score` and `score_unavailable_reason`.
@@ -616,7 +617,7 @@ source comparison then share the same mutant ID. This order is independent of th
 | A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until a later `mutate` on the same machine, and for good when the folder was not recorded ([above](#parallel-runs-opt-in)) | Run `mutate` again; delete unrecorded folders by hand |
 | On Windows before 10 version 1809, or on file systems without that delete (FAT, some network shares), a run's `java.io.tmpdir` that holds hard links to read-only files stays | Clone with `--no-hardlinks`, or copy the files |
 | Under Gradle execution, a `test` task `timeout` exceeded on a busy machine, or a Gradle lock wait, ends a run without results (`CRASHED`, or a stopped run when it happens without mutants) | Raise the timeout or run when the machine is quiet |
-| A kill by a flaky test looks like any other ([more](#flaky-tests)) | Run twice and compare |
+| A kill by a flaky test looks like any other ([more](#flaky-tests)) | Raise `failureRepeats`; recheck single mutants with `MUTAKT_MUTANT` |
 
 ### Artifact isolation
 
@@ -634,15 +635,37 @@ source comparison then share the same mutant ID. This order is independent of th
 
 ### Flaky tests
 
-Each mutant runs the whole test suite. A failing run is repeated alone, with control runs without mutants before
-and after. Only matching failure identities and counts with passing controls produce `KILLED`; disagreements
-produce `UNSTABLE`. Persistent control failures stop the run. This adds three suite executions for each initially
-failing mutant. Finite repeats cannot prove that a suite is free of flakiness: repeated coincidental failures may
-still agree. The report names failing tests. For JVM exits without results, the last 64 KiB of output is retained
-under `build/tmp/mutate/crashes` and referenced by the report; exit codes do not prove a mutation kill.
-Re-check a suspicious mutant with `MUTAKT_MUTANT` ([reading the results](#reading-the-results)). A flaky failure in
-the first run without mutants stops `mutate`. A recovered control failure during failure verification makes that
-mutant `UNSTABLE`; recovery checks after interrupted runs follow the policy under [time limits](#time-limits).
+Each mutant runs the whole test suite. A failing run is repeated alone, `failureRepeats` times back to back
+(default 2, 1 to 5), between control runs without mutants:
+
+```kotlin
+mutakt { failureRepeats = 2 }
+```
+
+Only a mutant whose every repeat reproduces the same failure identities and counts, with passing controls before
+and after, is `KILLED`. A repeat that differs stops the repeating, the control after it still runs, and the mutant
+is `UNSTABLE`. Persistent control failures stop the run. Each initially failing mutant costs `failureRepeats + 2`
+suite executions, so a run executes `1 + M + K x (failureRepeats + 2)` suites for `M` mutants of which `K` fail
+at first. The value is an input of `mutate` and is recorded in the [run metadata](#run-metadata).
+
+Two kinds of flakiness can still make a kill wrong, and `failureRepeats` addresses them differently:
+
+- A test that fails at random with probability `p` fails in the first run and in all `n` repeats of a mutant that
+  should have survived with a probability of about `p^(n+1) (1-p)^2`. One repeat gives `p^2 (1-p)^2`; each further
+  repeat multiplies the risk by `p`.
+- A test whose result alternates (a passing run leaves state that makes the next run fail, and the failing run
+  removes it) fails in every mutant run and passes in every control run, because the runs are laid out control,
+  mutant, control, mutant. All mutants would be `KILLED`, a score of 100%, and running twice and comparing gives the
+  same result. With `failureRepeats` of 2 or more the second repeat passes and the mutant is `UNSTABLE`.
+
+Finite repeats cannot prove that a suite is free of flakiness: a test that fails with a period longer than the
+repeats, or coincidentally in every repeat, can still produce a wrong `KILLED`. The report names failing tests.
+For JVM exits without results, the last 64 KiB of output is retained under `build/tmp/mutate/crashes` and referenced
+by the report; exit codes do not prove a mutation kill. Re-check a suspicious mutant with `MUTAKT_MUTANT`
+([reading the results](#reading-the-results)). A flaky failure in the first run without mutants stops `mutate`. A
+recovered control failure during failure verification makes that mutant `UNSTABLE`; recovery checks after interrupted
+runs follow the policy under [time limits](#time-limits). Each repeat has the time limit of
+[time limits](#time-limits) for repeated mutant runs, relative to the control run before it.
 
 ### Architecture rules (ArchUnit)
 
