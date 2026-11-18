@@ -331,6 +331,26 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
      */
     @TaskAction
     fun mutate() {
+        // composite의 모든 빌드는 한 데몬 JVM에서 돎. 한 호출 안에서 빌드끼리 mutate가 겹치지 않게 차례를 기다림.
+        buildTreeLock().use { mutateExclusive() }
+    }
+
+    /** 이 JVM의 모든 빌드가 나눠 쓰는 잠금을 기다려 잡음. 다른 호출(다른 프로세스)과는 경쟁하지 않음. */
+    private fun buildTreeLock(): MutateFileLock {
+        val file = File(gradleUserHome.get(), "mutakt/locks/build-tree-${ProcessHandle.current().pid()}.lock")
+        file.parentFile.mkdirs()
+        var announced = false
+        while (true) {
+            MutateFileLock.acquire(file)?.let { return it }
+            if (!announced) {
+                logger.lifecycle("mutakt: waiting for the mutate task of another build in this composite build to finish")
+                announced = true
+            }
+            Thread.sleep(200)
+        }
+    }
+
+    private fun mutateExclusive() {
         val locks = MutateLockFiles(rootDir.get(), temporaryDir)
         val taskLock = MutateFileLock.acquire(locks.task) ?: throw GradleException(
             "mutakt: another mutate of this project is running (lock ${locks.task}); wait for it to finish. " +
