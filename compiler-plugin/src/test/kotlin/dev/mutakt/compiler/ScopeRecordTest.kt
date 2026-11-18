@@ -1,0 +1,68 @@
+package dev.mutakt.compiler
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.jetbrains.kotlin.config.KotlinCompilerVersion
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+
+/** 컴파일러가 변이 범위를 카탈로그 옆 `scope.tsv`에 남기는지 봄. */
+class ScopeRecordTest {
+    @Test
+    fun `scope file lists operators, sources, suppressed and size-limited code`(@TempDir dir: File) {
+        val catalog = File(dir, "catalog/mutants.tsv")
+        val scope = File(dir, "catalog/$SCOPE_FILE_NAME")
+        catalog.parentFile.mkdirs()
+        // 이전 빌드가 남긴 기록. 새로 컴파일하면 덮어써야 함.
+        scope.writeText("stale\n")
+        val source = "fun isAdult(age: Int) = age >= 18\n" +
+            "@Suppress(\"mutakt\") fun s(x: Int) = x > 1\n" +
+            "fun big(x: Int): Int {\nvar c = 0\n${(0 until 1000).joinToString("\n") { "if (x < $it) c++" }}\nreturn c\n}"
+        compile(source, catalog)
+
+        val rows = scope.readLines()
+        assertEquals("kind\tfile\tline\tname\tdetail", rows.first())
+        val path = rows.first { it.startsWith("source\t") }.split('\t')[1]
+        val table = rows.drop(1).map { it.split('\t') }
+        assertEquals(
+            listOf("NegateComparison", "ConditionalBoundary", "NegateEquality", "ReplaceArithmetic", "RemoveBooleanNegation",
+                "RemoveUnitCall", "ReplaceLogical", "TrueReturn", "FalseReturn", "ZeroReturn", "NullReturn"),
+            table.filter { it[0] == "operator" }.map { it[3] },
+        )
+        assertEquals(listOf(listOf("kotlin", "-", "-", KotlinCompilerVersion.VERSION, "-")), table.filter { it[0] == "kotlin" })
+        assertEquals(listOf(listOf("source", path, "-", "-", "included")), table.filter { it[0] == "source" })
+        assertEquals(listOf(listOf("suppressed", path, "2", "function s", "-")), table.filter { it[0] == "suppressed" })
+        // `big`은 3행에서 시작하고 비교는 5~1004행임. 앞 500개(5~504행)를 변이하고 505행부터 뺌. `return c`는 지점 1001번째임.
+        assertEquals(
+            listOf(listOf("size_limit", path, "3", "function big", "mutated=500;points=1001;first_skipped_line=505")),
+            table.filter { it[0] == "size_limit" },
+        )
+        assertFalse(rows.any { it == "stale" })
+    }
+
+    @Test
+    fun `an excluded source is recorded and a run without skipped code leaves only the facts`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        compile("fun isAdult(age: Int) = age >= 18", catalog, exclude = listOf(compileRoot.toFile()))
+
+        val table = File(dir, SCOPE_FILE_NAME).readLines().drop(1).map { it.split('\t') }
+        assertEquals(listOf(listOf("source", "excluded")), table.filter { it[0] == "source" }.map { listOf(it[0], it[4]) })
+        assertEquals(emptyList<List<String>>(), table.filter { it[0] == "suppressed" || it[0] == "size_limit" || it[0] == "bytecode_fallback" })
+    }
+
+    @Test
+    fun `an empty record is only the header and values are escaped`(@TempDir dir: File) {
+        val target = File(dir, "x/$SCOPE_FILE_NAME")
+        ScopeRecord().write(target)
+        assertEquals("kind\tfile\tline\tname\tdetail\n", target.readText())
+
+        val record = ScopeRecord()
+        record.add("source", "a\\b\tc\nd\re", 3, "n", "d")
+        record.write(target)
+        assertEquals("kind\tfile\tline\tname\tdetail\nsource\ta\\\\b\\tc\\nd\\re\t3\tn\td\n", target.readText())
+
+        ScopeFile.append(target, "bytecode_fallback", "", 0, "BigKt.big(I)I", "bytes=70123;removed=37")
+        assertEquals("bytecode_fallback\t\t0\tBigKt.big(I)I\tbytes=70123;removed=37", target.readLines().last())
+    }
+}
