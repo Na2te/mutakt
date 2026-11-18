@@ -423,13 +423,41 @@ Processes your tests start get the mutant through `MUTAKT_MUTANT`, so a test tha
 can kill its mutants. Code runs without the mutant where the variable cannot reach: a child started with a
 cleared environment, a container, another machine. Mutants that only such tests could kill show as `SURVIVED`.
 
+- A child that gets a cleared or replaced environment must be given the mutant again. Pass the variable on:
+
+  ```kotlin
+  val builder = ProcessBuilder(command)
+  builder.environment().clear()
+  builder.environment()["MUTAKT_MUTANT"] = System.getenv("MUTAKT_MUTANT").orEmpty()
+  ```
+
+  If it cannot take an environment, pass the property and the classpath of the test JVM. That classpath is the copy
+  that holds the mutated classes:
+
+  ```kotlin
+  ProcessBuilder(java, "-Dmutakt.mutant=${System.getProperty("mutakt.mutant")}",
+      "-cp", System.getProperty("java.class.path"), "MainKt")
+  ```
+
+  `IsolationTest` checks both: a child without the variable runs without the mutant, and with the property it is
+  killed.
+- Code in a container or on another machine cannot be killed by a mutant, because it does not run the mutated
+  classes: passing the number is not enough. Tag such tests and leave them out of mutated builds, as with
+  [architecture rules](#architecture-rules-archunit).
 - To run one child without the mutant, give it `-Dmutakt.mutant=`. The property beats the variable.
 - With `MUTAKT_MUTANT` exported in your shell, every `test -Pmutakt=true` runs with that mutant on. `mutate` is
   not affected.
 
-Test JVMs and their children are contained before user JVM agents start: a Windows Job Object or a POSIX process
-group. The group is terminated even after `Runtime.halt`, JVM crashes, timeouts or runner cancellation. A POSIX
-process that explicitly leaves the group with `setsid` needs cleanup by the test itself.
+What happens to processes a test leaves running depends on the OS. Test JVMs and their descendants are contained
+before user JVM agents start, and terminated after `Runtime.halt`, JVM crashes, timeouts or runner cancellation:
+
+- Windows: a Job Object, with no breakaway allowed.
+- Linux: a process group, plus a subreaper that adopts orphans. Descendants that left the group with `setsid` or a
+  double fork are found and terminated too.
+- macOS: a process group only. A process that leaves it with `setsid`, or that launchd adopted, can remain
+  (not verified; CI has no macOS).
+- All systems: a process started through another service (Docker, `systemd-run`, ssh, the Windows task scheduler or
+  WMI) is not a descendant and is not stopped. Stop it in the test.
 
 ## Parallel runs (opt-in)
 
@@ -611,7 +639,7 @@ source comparison then share the same mutant ID. This order is independent of th
 | Limit | What to do |
 |---|---|
 | Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters, categories, groups, hooks, finalizers (except JaCoCo reports), `onlyIf` and class splitting select it automatically; forced `"junit"` warns |
-| A POSIX process that explicitly creates a new session (`setsid`) can escape the test's process group | Stop it in the test; ordinary children and Windows Job descendants are terminated automatically |
+| On macOS, a process that left the test's process group with `setsid`, and on every OS a process started through another service (Docker, `systemd-run`, ssh, Windows task scheduler or WMI) | Stop it in the test; descendants are terminated automatically on Windows (Job Object) and Linux (subreaper) |
 | A build that finishes writing some class files before mutakt copies them and others after can leave a copy that mixes two builds when each file was stable while it was checked; later changes no longer matter ([more](#how-mutate-runs-your-tests)) | Start `mutate` when no other build of the project runs |
 | Files the tests read by path, `-javaagent` jars and absolute paths in classpath configuration (Robolectric) are not copied and are read live | Do not build the project while `mutate` runs |
 | On Linux and macOS, deleting `.gradle/mutakt/locks` while `mutate` runs (or `build/tmp/mutate`, such as with `clean`, while a runner started by hand runs) lets a second run start on the same files; on Windows the held lock files cannot be deleted | Do not delete `.gradle` or run `clean` while a run is in progress |

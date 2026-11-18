@@ -281,5 +281,45 @@ class IsolationTest {
         assertEquals(List(4) { "KILLED" }, statuses(dir))
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = ["removed", "property"])
+    fun `a child JVM without MUTAKT_MUTANT runs without the mutant unless it is passed on`(how: String, @TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source(
+            "src/main/kotlin/Cli.kt",
+            """
+            fun isAdult(age: Int) = age >= 18
+            fun main(args: Array<String>) = println(if (isAdult(args[0].toInt())) "adult" else "child")
+            """,
+        )
+        // 환경에서 변이 번호를 지운 자식은 시스템 프로퍼티를 직접 넘겨받아야 변이체를 켬. 환경 전체를 비우지 않는 것은
+        // Windows JVM이 SystemRoot를 요구하기 때문임.
+        val passProperty = if (how == "property") "\"-Dmutakt.mutant=${'$'}{System.getProperty(\"mutakt.mutant\")}\"," else ""
+        sample.source(
+            "src/test/kotlin/CliTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+
+            class CliTest {
+                private fun cli(arg: String): String {
+                    val java = ProcessHandle.current().info().command().get()
+                    val command = listOf(java, $passProperty "-cp", System.getProperty("java.class.path"), "CliKt", arg)
+                    val builder = ProcessBuilder(command)
+                    builder.environment().remove("MUTAKT_MUTANT")
+                    return builder.start().inputStream.bufferedReader().readText().trim()
+                }
+
+                @Test fun adult() = assertEquals("adult", cli("18"))
+                @Test fun child() = assertEquals("child", cli("17"))
+            }
+            """,
+        )
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(List(4) { if (how == "property") "KILLED" else "SURVIVED" }, statuses(dir))
+    }
+
     private fun statuses(projectDir: File) = File(projectDir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
 }
