@@ -643,8 +643,7 @@ class MutationTransformer(
         expression.value = builder.irBlock(resultType = type) {
             // Java가 돌려준 `Boolean!`·`@NotNull Integer` 같은 값은 원래 반환처럼 여기서 풀려, 널이면 변이체와 상관없이
             // NPE가 남.
-            val original = irTemporary(if (type.isPrimitiveType()) value.implicitCastIfNeededTo(type) else value,
-                irType = if (type.isPrimitiveType()) type else value.type)
+            val original = irTemporary(value.implicitCastIfNeededTo(type), irType = type)
             +targeting.fold<ReturnOperator, IrExpression>(irGet(original)) { current, operator ->
                 // 식 본문(`fun f() = a`)의 반환은 식 끝에 놓여서, 줄·열은 `return`이나 식이 시작하는 앞쪽 자리로 적음.
                 val index = mutantIndex(expression, operator.toString(), call = null,
