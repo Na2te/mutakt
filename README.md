@@ -94,8 +94,9 @@ mutakt: report at file:/home/me/app/build/mutakt/report.tsv
 `Age.kt` holds `fun isAdult(age: Int) = age >= 18`, and the only test checks `isAdult(30)`. One survivor turned
 `>=` into `>`, and no test checks `isAdult(18)`; the other always returns `true`, and no test expects `false`.
 Before retries, a serial run takes about
-(mutants + 1 + 3 × initially failing mutants) × (time of the test suite + JVM startup time).
-Each initially failing mutant is repeated between two control runs without mutations.
+(mutants + 1 + 4 × initially failing mutants) × (time of the test suite + JVM startup time).
+Each initially failing mutant is repeated `failureRepeats` times (default 2) between two control runs without
+mutations ([flaky tests](#flaky-tests)).
 
 Only builds with `-Pmutakt=true` compile mutants in. `compileMutaktKotlin` writes separate test-only classes;
 ordinary `compileKotlin`, JARs and distributions keep the original code. See [artifact isolation](#artifact-isolation).
@@ -611,14 +612,16 @@ Where they apply:
 | `when` without a subject (`when { x == 1 -> ... }`), guard conditions, other `when (x)` branch checks (`limit ->`, a `Long` subject) | Code the compiler generates (data class members, the null checks of `?.` and `?:`, the `,` and guard joins of `when (x)` branches), `when (x)` branch checks it turns into a switch (only constants: two or more `Int`, `Char` or `UInt` values, three or more `String`s), `when (x)` branch checks on a `Double` or `Float` subject, and most enum `when (x)` checks against entries or properties |
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |
 | | Functions, classes and files marked `@Suppress("mutakt")`, with all they contain |
-| | Functions with more than 500 mutation points, or fewer if very long |
+| | Mutation points of a function beyond what fits in its JVM method (about 500, fewer if very long) |
 
-A JVM method holds at most 64 KB of bytecode, so a function with more than 500 mutation points is not mutated, nor a
-very long one with fewer. Neither are the property initializers and `init` blocks of one class, object or file when
-together they are too big, as they share one method. Lambdas that are not inlined, local functions and local classes
+A JVM method holds at most 64 KB of bytecode, so a function with more than 500 mutation points, or a very long one
+with fewer, is mutated only up to what fits: its first points in source order get mutants and the rest stay as
+written. The same applies to the property initializers and `init` blocks of one class, object or file, as they share
+one method. When not even the first point fits, the function is not mutated at all. Lambdas that are not inlined, local functions and local classes
 count on their own, since they compile to separate methods. Inlined lambdas count each copy made by an inline
-function whose body is available; constant expressions that fold to one value count as one node. The compiler then warns (`mutakt: function f not
-mutated: 1000 mutation points, ...`, or `lambda not mutated`), and `-Werror` does not turn this into an error. The
+function whose body is available; constant expressions that fold to one value count as one node. The compiler then warns (`mutakt: function f partly
+mutated: 480 of 1000 mutation points fit safely in its JVM method; points from line 42 on are not mutated`, or
+`function f not mutated` when none fit), and records the size-limited code in `scope.tsv` next to the catalog, and `-Werror` does not turn this into an error. The
 warning shows only when `compileMutaktKotlin` runs, not when it is up to date or from the build cache.
 
 `@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything
