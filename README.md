@@ -351,7 +351,9 @@ resources, the mutant compilation) and every jar except verified artifacts of Gr
 (`<Gradle user home>/caches/modules-2/files-2.1/<group>/<module>/<version>/<SHA-1>/<file>` whose content has that
 SHA-1; their names are their content, so mutakt treats them as unchanging). Other files under Gradle's caches, jars of
 included builds, `mavenLocal` and other modules are copied. So another build that deletes classes and writes them back,
-or rewrites a jar, during the run no longer changes the verdicts.
+or rewrites a jar, during the run no longer changes the verdicts. A cancelled or killed `mutate` leaves the copy; the next
+`mutate` (or `clean`) deletes it, and a copy it cannot delete yet, such as one a virus scanner still holds, does not stop
+that run.
 
 What this guarantees: the run without mutants and all mutant runs read the same bytes, the ones read while copying.
 After copying, mutakt reads every source again; if anything changed, it copies once more, and if it changed again,

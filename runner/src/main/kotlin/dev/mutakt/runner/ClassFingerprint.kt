@@ -17,12 +17,16 @@ import java.util.Base64
  * 테스트 JVM은 빌드 디렉터리의 클래스를 그 자리에서 읽음. 같은 프로젝트의 다른 빌드나 테스트가 띄운 중첩 Gradle
  * 빌드(`@QuarkusTest` 등)가 실행 중에 변이 없이 다시 컴파일할 수 있음. 그러면 그 뒤 변이체는 모두 살아남은 것처럼 보임.
  *
- * 디렉터리에서는 클래스 파일만 봄. 테스트가 리소스 디렉터리에 쓰는 파일은 판정과 무관함. jar는 [rootDir] 안의 것만 봄.
- * 밖의 jar는 대개 Gradle 캐시처럼 내용이 바뀌지 않는 곳에 있음. 루트 밖 included build의 jar와 mavenLocal 스냅숏은
- * 바뀌어도 잡지 못함.
+ * 디렉터리에서는 클래스 파일만 봄. 테스트가 리소스 디렉터리에 쓰는 파일은 판정과 무관함. jar는 [rootDir] 안과 [copyRoot](클래스패스
+ * 복사본) 아래의 것을 봄. 복사하지 않은 Gradle 저장소 jar는 보지 않음. 내용 주소로 고정된 파일임.
+ *
+ * @param copyRoot 클래스패스 복사본의 루트. 그 아래의 항목은 빌드 디렉터리가 [rootDir] 밖이어도 지켜봄. 매핑된 경로와 이 값은
+ *   둘 다 실제 경로여야 함.
  */
-internal class ClassFingerprint(classpath: List<File>, rootDir: File) {
-    private val roots = classpath.map(File::toPath).filter { Files.isDirectory(it) || it.startsWith(rootDir.toPath()) }
+internal class ClassFingerprint(classpath: List<File>, rootDir: File, copyRoot: File? = null) {
+    private val roots = classpath.map(File::toPath).filter {
+        Files.isDirectory(it) || it.startsWith(rootDir.toPath()) || (copyRoot != null && it.startsWith(copyRoot.toPath()))
+    }
 
     /** 마지막으로 본 크기와 수정 시각. */
     private var seen = scan()

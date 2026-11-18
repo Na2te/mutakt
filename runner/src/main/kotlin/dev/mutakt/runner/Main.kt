@@ -83,6 +83,7 @@ fun main(args: Array<String>) {
                 maxBytes = options["--snapshot-max-bytes"]?.toLong() ?: SnapshotLimits().maxBytes,
                 maxFiles = options["--snapshot-max-files"]?.toLong() ?: SnapshotLimits().maxFiles,
             ),
+            warn = System.err::println,
         ).also { taken ->
             try {
                 options["--test-class-names-file"]?.let { taken.requireClasses(File(it).readLines().filter(String::isNotBlank)) }
@@ -100,7 +101,7 @@ fun main(args: Array<String>) {
     // main에서 돌아감.
     var failure: Throwable? = null
     val status = try {
-        runMutants(options, workDir, maxParallelForks, gradle, snapshot.map(classpath), logCharset)
+        runMutants(options, workDir, maxParallelForks, gradle, snapshot.map(classpath), logCharset, snapshot.copyRoot)
     } catch (e: Throwable) {
         failure = e
         throw e
@@ -123,6 +124,7 @@ private fun runMutants(
     gradle: GradleTestCommand?,
     classpath: List<File>,
     logCharset: Charset?,
+    copyRoot: File,
 ): Int {
     val tests = ForkedTests(
         java = File(options.getValue("--java")),
@@ -133,6 +135,7 @@ private fun runMutants(
         rootDir = File(options.getValue("--root-dir")),
         maxParallelForks = maxParallelForks,
         commandFactory = gradle?.let { it::command },
+        copyRoot = copyRoot,
         // Gradle 실행 방식은 별도 빌드가 복사본으로 돌았다는 기록을 남겨야 결과를 받음.
         requireClasspathCheck = gradle != null,
     )
@@ -177,7 +180,7 @@ private fun runMutants(
     return 0
 }
 
-/** 작업 디렉터리 안에서 클래스패스 복사본을 두는 디렉터리. 짧은 이름이라 Windows 경로가 덜 길어짐. */
+/** 작업 디렉터리 안에서 클래스패스 복사본을 두는 디렉터리. 그 안에 실행마다 `<n>` 디렉터리를 둠. 짧은 이름이라 Windows 경로가 덜 길어짐. */
 internal const val SNAPSHOT_DIR = "cp"
 
 /** 다른 러너가 작업 디렉터리를 쓰고 있어 시작하지 않았을 때의 종료 코드. */
