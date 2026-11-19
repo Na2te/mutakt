@@ -249,7 +249,13 @@ class IsolationTest {
                 handle.isAlive && (started < 0 || actual < 0 || kotlin.math.abs(started - actual) <= 1000)
             }.orElse(null)
         }
-        alive.forEach { it.destroyForcibly() }
+        // 시작 시각을 양쪽 다 읽어 확실히 같은 프로세스만 끝냄. 확실하지 않으면 남의 프로세스일 수 있어 실패로만 알림.
+        alive.filter { handle ->
+            val line = helpers.first { it.startsWith("${handle.pid()} ") }
+            val started = line.substringAfter(' ').toLong()
+            val actual = handle.info().startInstant().map { it.toEpochMilli() }.orElse(-1L)
+            started >= 0 && actual >= 0
+        }.forEach { it.destroyForcibly() }
         // Baseline + four mutants + control + 2 repeats + control for each of the two failing mutants (failureRepeats = 2).
         assertEquals(13, helpers.size)
         assertEquals(emptyList<Long>(), alive.map { it.pid() })

@@ -419,7 +419,7 @@ class ForkedTestsTest {
 
         val helper = helperProcess(File(dir, "helper.pid").readText())
         val alive = helper.map { it.isAlive }.orElse(false)
-        helper.ifPresent { it.destroyForcibly() }
+        certainHelper(File(dir, "helper.pid").readText()).ifPresent { it.destroyForcibly() }
         assertFalse(alive, "the helper process is still running")
     }
 
@@ -431,7 +431,7 @@ class ForkedTestsTest {
             assertFalse(helper.map { it.isAlive }.orElse(false), "Runtime.halt orphaned the helper")
         } finally {
             File(dir, "helper.pid").takeIf { it.exists() }?.readText()?.let { id ->
-                helperProcess(id).ifPresent { destroyAll(listOf(it)) }
+                certainHelper(id).ifPresent { destroyAll(listOf(it)) }
             }
         }
     }
@@ -447,7 +447,7 @@ class ForkedTestsTest {
             assertFalse(helper.map { it.isAlive }.orElse(false), "a detached helper survived cleanup")
         } finally {
             File(dir, "helper.pid").takeIf { it.exists() }?.readText()?.let { id ->
-                helperProcess(id).ifPresent { destroyAll(listOf(it)) }
+                certainHelper(id).ifPresent { destroyAll(listOf(it)) }
             }
         }
     }
@@ -758,3 +758,12 @@ private fun helperProcess(id: String): java.util.Optional<ProcessHandle> {
  */
 private fun sameStart(recorded: Long, actual: Long): Boolean =
     recorded < 0 || actual < 0 || kotlin.math.abs(recorded - actual) <= 1000
+
+/** 시작 시각을 양쪽 다 읽었고 맞는 보조 프로세스만. 강제로 끝낼 때만 씀. 확실하지 않으면 남의 프로세스일 수 있어 건드리지 않음. */
+private fun certainHelper(id: String): java.util.Optional<ProcessHandle> {
+    val (pid, started) = id.trim().split(" ").map { it.toLong() }
+    return ProcessHandle.of(pid).filter {
+        val actual = it.info().startInstant().map { s -> s.toEpochMilli() }.orElse(-1L)
+        started >= 0 && actual >= 0 && kotlin.math.abs(started - actual) <= 1000
+    }
+}
