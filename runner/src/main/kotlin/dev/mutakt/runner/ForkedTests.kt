@@ -248,6 +248,9 @@ class ForkedTests(
             if (!finished) {
                 // 결과를 이미 썼으면 JVM이 끝나는 데만 늦은 것임. 바쁜 PC에서 shutdown hook·빌드 종료가 늦어도 판정은 결과 파일에 있음.
                 if (result.exists()) return readResult(runDir, result)
+                // 별도 빌드가 스스로 멈췄다고 기록한 뒤 JVM 종료만 늦어 제한에 걸렸을 수도 있음. 그 기록이 있으면 시간 초과로
+                // 읽지 않음(시간 초과로 읽으면 확인 반복에서 점수에 들어갈 수 있음).
+                readGradleStop(runDir)?.let { return checkedClasspath(runDir, it) }
                 // Gradle 실행은 Test 태스크가 시작될 때 기록을 남김. 기록이 없으면 변이 코드가 돌지 않았음.
                 val started = !requireClasspathCheck || runDir.resolve(CLASSPATH_CHECK).toFile().exists()
                 return checkedClasspath(runDir, if (started) RunResult.TimedOut else RunResult.TimedOutBeforeTests)

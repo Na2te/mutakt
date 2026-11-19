@@ -58,6 +58,12 @@ object FakeTestRun {
                 File(result.parentFile, GRADLE_STOP).writeText("task-timeout	5000")
                 exitProcess(1)
             }
+            // 멈춤 기록을 남기고도 JVM이 늦게 끝남: 러너의 제한에 걸려 죽어도 시간 초과가 아니라 Gradle의 멈춤으로 읽어야 함.
+            "gradle-stop-then-linger" -> {
+                File(result.parentFile, CLASSPATH_CHECK).writeText("ok")
+                File(result.parentFile, GRADLE_STOP).writeText("lock-timeout")
+                Thread.sleep(Long.MAX_VALUE)
+            }
             // 설정 단계의 잠금 대기: 클래스패스 기록 없이 멈춤 기록만 남김.
             "gradle-lock-timeout" -> {
                 File(result.parentFile, GRADLE_STOP).writeText("lock-timeout")
@@ -644,6 +650,17 @@ class ForkedTestsTest {
         assertEquals(RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null), tests.run("gradle-lock-timeout", 30_000))
         // 기록 없이 끝난 실행은 그대로 중단함.
         assertThrows(IllegalStateException::class.java) { tests.run("2", 30_000) }
+    }
+
+    @Test
+    fun `a stop recorded before mutakt's own limit killed the run is not a timeout`(@TempDir dir: File) {
+        val tests = ForkedTests(
+            java = File(ProcessHandle.current().info().command().get()),
+            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+            workDir = dir, rootDir = dir, mainClass = FakeTestRun::class.java.name, requireClasspathCheck = true,
+        )
+        // 30초는 JVM이 뜨는 데 쓸 여유임. 시나리오는 기록을 남긴 뒤 영원히 막히므로 이 시간 뒤에 제한에 걸림.
+        assertEquals(RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null), tests.run("gradle-stop-then-linger", 30_000))
     }
 
     @Test

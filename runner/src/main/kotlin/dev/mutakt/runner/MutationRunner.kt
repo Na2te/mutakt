@@ -254,7 +254,8 @@ class MutationRunner(
             val limit = repeatLimit(timeoutMillis, before)
             val repeated = runWatched(mutant.id, limit)
             if (!isTimeout(repeated)) {
-                if (maxParallelForks > 1) return unstable("the parallel timeout did not reproduce in isolation ($repeated)")
+                // 첫 실행을 Gradle이 멈춘 것이면 병렬 부하의 시간 초과가 아님. 혼자 돈 반복을 직렬일 때와 똑같이 판정함.
+                if (maxParallelForks > 1 && first !is RunResult.StoppedByGradle) return unstable("the parallel timeout did not reproduce in isolation ($repeated)")
                 if (repeated is RunResult.Finished && repeated.failed > 0) return verifyFailure(mutant, repeated, timeoutMillis)
                 if (repeated is RunResult.Crashed) checkNothingLeftBehind(mutant, repeated, controlLimit)
                 return verdictOf(mutant, repeated)
@@ -311,8 +312,16 @@ class MutationRunner(
         val limit = repeatLimit(baseTimeoutMillis, before)
         var mismatch: RunResult? = null
         var last: RunResult = first
+        var gradleStopped = false
         for (k in 1..failureRepeats) {
             last = runWatched(mutant.id, limit)
+            // Gradle이 멈춘 반복은 판정이 아님. 그 반복만 한 번 더 돌고, 또 멈추면 점수를 확정하지 않음.
+            if (last is RunResult.StoppedByGradle) last = runWatched(mutant.id, limit)
+            if (last is RunResult.StoppedByGradle) {
+                gradleStopped = true
+                mismatch = last
+                break
+            }
             if (!sameFailure(first, last)) {
                 mismatch = last
                 break
@@ -324,7 +333,12 @@ class MutationRunner(
             return unstable("the control run without mutants did not pass after verification")
         }
         if (mismatch == null) return Status.KILLED to first.failedTests
-        return unstable("the isolated repeat did not reproduce the same test failures ($mismatch)").let { (status, diagnostics) ->
+        val reason = if (gradleStopped) {
+            "Gradle stopped the isolated repeat twice ($mismatch), not mutakt's limit; the failure could not be reproduced"
+        } else {
+            "the isolated repeat did not reproduce the same test failures ($mismatch)"
+        }
+        return unstable(reason).let { (status, diagnostics) ->
             status to (diagnostics + if (mismatch is RunResult.Finished) emptyList() else testsRunningWhenInterrupted(mutant.id))
         }
     }

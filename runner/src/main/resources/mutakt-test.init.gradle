@@ -71,9 +71,20 @@ gradle.projectsEvaluated {
     }
     // mutakt bounds every run but the first with its own limits; the task's own timeout must not stop them or be read as a verdict.
     if (config.getProperty('clearTaskTimeout') == 'true') {
-        task.timeout.set((java.time.Duration) null)
+        // set(null) alone would fall back to a convention the build may have set, so clear the convention as well.
+        // A property that is already finalized throws IllegalStateException on any change. Then the timeout stays; the run is
+        // stopped by Gradle at it, which the runner reads as 'not a verdict', and the failed clearing is recorded for diagnosis.
+        def clearTimeout = {
+            try {
+                task.timeout.convention((java.time.Duration) null)
+                task.timeout.set((java.time.Duration) null)
+            } catch (IllegalStateException e) {
+                new File(runDir, 'timeout-not-cleared.txt').text = String.valueOf(e.message)
+            }
+        }
+        clearTimeout()
         // Another plugin may set it again while the task graph is built; TimeoutStep reads it only when the task runs.
-        gradle.taskGraph.whenReady { task.timeout.set((java.time.Duration) null) }
+        gradle.taskGraph.whenReady { clearTimeout() }
     }
     task.ignoreFailures = true
     task.outputs.upToDateWhen { false }
