@@ -3,11 +3,53 @@ package dev.mutakt.gradle
 import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 
 class CompilerWiringTest {
+    @Test
+    fun `mutation follows the production task's filtered and generated sources`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\n" + """
+            val generated = tasks.register<Copy>("generateSample") {
+                from("templates")
+                into(layout.buildDirectory.dir("generated/sample"))
+            }
+            tasks.compileKotlin {
+                source("custom", generated)
+                if (!providers.gradleProperty("withOmitted").isPresent) exclude("**/Omitted.kt")
+            }
+        """.trimIndent())
+        sample.source("templates/Generated.kt", "fun threshold() = 18")
+        sample.source("custom/Added.kt", "fun added(age: Int) = age >= Mixed.limit()")
+        sample.source("src/main/java/Mixed.java", "public class Mixed { public static int limit() { return GeneratedKt.threshold(); } }")
+        sample.source("src/main/kotlin/Omitted.kt", "fun omitted(age: Int) = age < 18")
+        sample.source("src/test/kotlin/AddedTest.kt", """
+            import org.junit.jupiter.api.Test
+            import org.junit.jupiter.api.Assertions.assertTrue
+            class AddedTest { @Test fun adult() = assertTrue(added(30)) }
+        """)
+        val args = arrayOf("mutate", "-Pmutakt=true", "--configuration-cache")
+        val first = sample.gradle(*args).build()
+        assertEquals(TaskOutcome.SUCCESS, first.task(":generateSample")?.outcome)
+        fun classes(name: String): Set<String> {
+            val root = File(dir, "build/classes/kotlin/$name")
+            return root.walk().filter { it.extension == "class" }.map { it.relativeTo(root).path }.toSet()
+        }
+        assertEquals(setOf("AddedKt.class", "GeneratedKt.class"), classes("main"))
+        assertEquals(classes("main"), classes("mutakt"))
+        val catalog = File(dir, "build/mutakt/catalog/mutants.tsv")
+        assertTrue(catalog.readLines().drop(1).all { "Added.kt" in it }, catalog.readText())
+        assertTrue(File(dir, "build/mutakt/report.tsv").readLines().any { "Added.kt" in it && "\tKILLED\t" in it })
+        sample.gradle(*args, "-PwithOmitted=true").build()
+        assertEquals(classes("main"), classes("mutakt"))
+        assertTrue("Omitted.kt" in catalog.readText())
+        val reused = sample.gradle(*args, "-PwithOmitted=true").build()
+        assertTrue("Reusing configuration cache" in reused.output, reused.output)
+    }
+
     @Test
     fun `mutants are compiled in only when requested`(@TempDir dir: File) {
         val sample = SampleProject(dir)

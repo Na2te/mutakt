@@ -32,7 +32,8 @@ abstract class MutateAggregateTask : DefaultTask() {
         val target = report.get().asFile
         val metadata = taskReport.get().asFile
         val runMetadataFiles = metadataPaths.get().values.map { File(it).canonicalFile }
-        val inputs = (reportFiles.files + catalogFiles.files + reasonFiles.files).map { it.canonicalFile }.toSet() + runMetadataFiles
+        val compilerFiles = catalogFiles.files + catalogFiles.files.flatMap(::scopeFiles)
+        val inputs = (reportFiles.files + compilerFiles + reasonFiles.files).map { it.canonicalFile }.toSet() + runMetadataFiles
         if (target.canonicalFile in inputs || metadata.canonicalFile in inputs || target.canonicalFile == metadata.canonicalFile) {
             throw GradleException("mutakt: aggregate outputs must not overwrite input reports, catalogs or each other")
         }

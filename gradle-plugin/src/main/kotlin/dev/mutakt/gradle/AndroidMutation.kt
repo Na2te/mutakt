@@ -64,7 +64,8 @@ private fun createAndroidMutants(project: Project, factory: KotlinJvmFactory, te
         resolutionStrategy.deactivateDependencyLocking()
     }
     if (compiler.dependencies.isEmpty()) project.dependencies.add(compiler.name, "$GROUP:mutakt-compiler-plugin:$VERSION")
-    val catalog = project.layout.buildDirectory.file("mutakt/$variant/catalog/mutants.tsv")
+    val catalogDir = project.layout.buildDirectory.dir("mutakt/$variant/catalog")
+    val catalog = catalogDir.map { it.file("mutants.tsv") }
     val kotlin = project.extensions.getByName("kotlin") as KotlinTopLevelExtensionConfig
     // The factory creates separate options with conventions from the original; changing them cannot mutate the APK compilation.
     val mutants = factory.registerKotlinJvmCompileTask("compileMutakt${suffix}Kotlin", original.get().compilerOptions,
@@ -82,7 +83,7 @@ private fun createAndroidMutants(project: Project, factory: KotlinJvmFactory, te
         task.useModuleDetection.set(true)
         task.multiPlatformEnabled.set(false)
         task.destinationDirectory.set(project.layout.buildDirectory.dir("mutakt/$variant/classes"))
-        task.outputs.file(catalog).withPropertyName("mutaktCatalog")
+        task.outputs.dir(catalogDir).withPropertyName("mutaktCatalog")
         task.javaClass.getMethod("setIncremental", Boolean::class.javaPrimitiveType).invoke(task, false)
         task.compilerOptions.freeCompilerArgs.addAll(PLUGINS_AFTER_MUTAKT.map { "-Xcompiler-plugin-order=dev.mutakt>$it" })
         task.compilerOptions.freeCompilerArgs.add("-Xcompiler-plugin-order=org.jetbrains.kotlin.powerassert>dev.mutakt")

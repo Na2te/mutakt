@@ -7,6 +7,7 @@ import org.gradle.api.artifacts.Configuration
 import org.gradle.api.Task
 import org.gradle.api.artifacts.ResolveException
 import org.gradle.api.attributes.java.TargetJvmVersion
+import org.gradle.api.file.FileCollection
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
 import org.gradle.api.publish.ivy.tasks.PublishToIvyRepository
@@ -376,6 +377,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             project.tasks.withType(Test::class.java).configureEach { test -> test.classpath = classes + test.classpath }
             project.tasks.named("mutate", MutateTask::class.java).configure { task ->
                 task.catalog.set(source.catalogFile())
+                task.scopeModule.set(source.buildTreePath)
                 // 제외 범위와 그 기준은 실제로 변이한 소스 프로젝트의 것임. 소비 프로젝트의 빌드 디렉터리가 아님.
                 task.excludedSourceRoots.set(source.layout.buildDirectory.map { listOf(it.asFile.path) })
                 task.sourceProjectDir.set(source.projectDir)
@@ -390,7 +392,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         val kotlin = project.extensions.getByType(KotlinJvmExtension::class.java)
         val main = kotlin.target.compilations.getByName("main")
         val mutants = kotlin.target.compilations.create("mutakt")
-        mutants.defaultSourceSet.dependsOn(main.defaultSourceSet)
+        mutants.defaultSourceSet.kotlin.setSrcDirs(emptyList<Any>())
         mutants.associateWith(main)
         // 사용자 구성(잠금 대상)에 넣지 않는 전용 구성. 변이 컴파일 라이브러리와 테스트 클래스패스에만 직접 붙임.
         val runtimeConfig = project.configurations.create("mutaktSwitchRuntime").apply {
@@ -399,7 +401,11 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         keepOutOfLocks(project, runtimeConfig)
         project.dependencies.add(runtimeConfig.name, "$GROUP:mutakt-runtime:$VERSION")
         mutants.compileTaskProvider.configure { task ->
-            (task as KotlinJvmCompile).libraries.from(runtimeConfig)
+            task as KotlinJvmCompile
+            // The production task's filtered inputs include task-level source/exclude and source producers.
+            task.source(main.compileTaskProvider.map { (it as KotlinJvmCompile).sources })
+            task.source(main.compileTaskProvider.map { it.javaClass.getMethod("getJavaSources").invoke(it) as FileCollection })
+            task.libraries.from(runtimeConfig)
             task.outputs.dir(project.catalogDir()).withPropertyName("mutaktCatalog")
             val original = main.compileTaskProvider.get().compilerOptions as KotlinJvmCompilerOptions
             val options = task.compilerOptions as KotlinJvmCompilerOptions
@@ -616,6 +622,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.testClassesDirs.from(testTask.flatMap { test -> project.provider { test.testClassesDirs } })
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.layout.buildDirectory.file("$outputDir/catalog/mutants.tsv"))
+            task.scopeModule.set(project.buildTreePath + (androidVariant?.let { ":$it" } ?: ""))
             task.report.set(reportFile)
             task.notJudged.set(project.layout.buildDirectory.file("$outputDir/not-judged.txt"))
             task.runMetadata.set(project.layout.buildDirectory.file("$outputDir/run-metadata.tsv"))
@@ -658,6 +665,8 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.report.set(mutate.flatMap { it.report })
             task.notJudged.set(mutate.flatMap { it.notJudged })
             task.runMetadata.set(mutate.flatMap { it.runMetadata })
+            task.catalog.set(mutate.flatMap { it.catalog })
+            task.scopeModule.set(mutate.flatMap { it.scopeModule })
             task.projectDir.set(project.projectDir)
             task.usesService(currentReports)
             task.onlyIf("mutate ran or was up to date") { executed -> (executed as MutateSummaryTask).report.get().asFile in currentReports.get() }

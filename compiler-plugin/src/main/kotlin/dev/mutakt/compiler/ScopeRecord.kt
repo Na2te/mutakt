@@ -23,8 +23,10 @@ class ScopeRecord {
     /** 머리글과 지금까지의 줄로 [target]을 새로 씀. */
     fun write(target: File) {
         target.parentFile?.mkdirs()
-        target.writeText(rows.joinToString("") { "$it\n" }.let { HEADER + "\n" + it })
+        target.writeText(render())
     }
+
+    internal fun render() = rows.joinToString("", prefix = "$HEADER\n") { "$it\n" }
 
     internal companion object {
         const val HEADER = "kind\tfile\tline\tname\tdetail"

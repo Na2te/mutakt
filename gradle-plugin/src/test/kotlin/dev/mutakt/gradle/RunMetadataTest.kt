@@ -105,6 +105,35 @@ class RunMetadataTest {
         assertTrue(lines[2].length < METADATA_VALUE_LIMIT + 50)
     }
 
+    @Test
+    fun `scope facts belong to an exact module catalog and scope pair`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv").apply { writeText("id\toperator\tfile\tline\tcolumn\n") }
+        val (scope, manifest) = scopeFiles(catalog)
+        fun hash(file: File) = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(file.readBytes()))
+        fun status(module: String = ":lib:freeDebug") = CompilerScope.read(catalog, module).entries(emptyMap()).toMap().getValue("compiler_scope")
+        fun writeScope(version: String) = scope.writeText(
+            "kind\tfile\tline\tname\tdetail\nformat\t-\t-\t$version\t-\nmodule\t-\t-\t:lib:freeDebug\t-\n" +
+                "catalog_sha256\t-\t-\t${hash(catalog)}\t-\noperator\t-\t-\tTrueReturn\t-\n")
+        fun seal() = manifest.writeText("catalog\t${hash(catalog)}\nscope\t${hash(scope)}\n")
+        assertTrue("missing" in status())
+        writeScope("0")
+        assertTrue("unsupported" in status())
+        writeScope("1")
+        assertTrue("missing" in status())
+        seal()
+        assertEquals("verified", status())
+        assertTrue("module or variant" in status(":lib:paidDebug"))
+        assertTrue("module or variant" in status(":other:freeDebug"))
+        scope.appendText("source\tHidden.kt\t-\t-\tsuppressed\n")
+        assertTrue("scope.sha256" in status())
+        seal()
+        assertEquals("verified", status())
+        catalog.appendText(":lib:freeDebug#0\tTrueReturn\tSome.kt\t1\t1\n")
+        assertTrue("catalog hash" in status())
+        scope.writeText("invalid")
+        assertTrue("header" in status())
+    }
+
     private fun ageProject(dir: File): SampleProject {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun adult(age: Int) = age >= 18")
@@ -126,6 +155,8 @@ class RunMetadataTest {
     @Test
     fun `mutate writes exact bounded run metadata without environment or command line`(@TempDir dir: File) {
         val sample = ageProject(dir)
+        sample.source("src/main/kotlin/Hidden.kt", "@file:Suppress(\"mutakt\")\nfun hidden(n: Int) = n > 1")
+        sample.source("src/main/kotlin/Helper.kt", "@Suppress(\"mutakt\") fun skipped(n: Int) = n < 1")
         val built = sample.gradle("mutate", "-Pmutakt=true").withEnvironment(System.getenv() + ("MUTAKT_SECRET_PROBE" to "s3cr3t-value")).build()
         val metadataFile = File(dir, "build/mutakt/run-metadata.tsv")
         val text = metadataFile.readText()
@@ -149,12 +180,17 @@ class RunMetadataTest {
         assertEquals("build", values["excluded_roots"])
         assertTrue(values.getValue("operators_in_catalog").let { ops -> ops.split(",").sumOf { it.substringAfter("=").toInt() } == 4 }, values.toString())
         assertTrue(values.getValue("source_coverage").startsWith("unknown"), values.toString())
-        assertTrue(values.getValue("suppressed_declarations").startsWith("unknown"))
-        assertTrue(values.getValue("compiler_skipped_code").startsWith("unknown"))
+        assertEquals("verified", values["compiler_scope"])
+        assertEquals("11", values["active_operators"])
+        assertEquals("2", values["source_files_included"])
+        assertEquals("1", values["source_files_suppressed"])
+        assertEquals("1", values["suppressed_declarations"])
+        assertEquals("size_limit=0,bytecode_fallback=0", values["compiler_skipped_code"])
         assertEquals("none", values["variant"])
         assertEquals("none", values["target_project"])
         assertTrue("mutakt: scope: catalog coverage only; source coverage" in built.output, built.output)
         assertTrue("excluded (intentional) build" in built.output, built.output)
+        assertTrue("11 active operators" in built.output && "suppressed=1" in built.output, built.output)
         assertFalse("s3cr3t-value" in text || "MUTAKT_SECRET_PROBE" in text, "environment must not be recorded")
         assertFalse(dir.path in text, "absolute project paths must not be recorded")
         assertTrue(text.length < 4096, "metadata must stay small")
@@ -178,6 +214,39 @@ class RunMetadataTest {
     }
 
     @Test
+    fun `a mismatched scope invalidates the metadata but preserves the judged report`(@TempDir dir: File) {
+        val sample = ageProject(dir)
+        val args = arrayOf("mutate", "-Pmutakt=true", "--configuration-cache")
+        sample.gradle(*args).build()
+        val output = File(dir, "build/mutakt")
+        val report = File(output, "report.tsv").readText()
+        val chosen = File(dir, "chosen")
+        File(output, "catalog").copyRecursively(chosen)
+        File(dir, "build.gradle.kts").appendText("\ntasks.named<dev.mutakt.gradle.MutateTask>(\"mutate\") { catalog.set(layout.projectDirectory.file(\"chosen/mutants.tsv\")) }\n")
+        sample.gradle(*args).build()
+        val metadata = File(output, "run-metadata.tsv")
+        assertEquals("verified", values(metadata)["compiler_scope"])
+        val (input, manifest) = scopeFiles(File(chosen, "mutants.tsv"))
+        val originalScope = input.readBytes()
+        val originalManifest = manifest.readBytes()
+        input.writeBytes(originalManifest)
+        manifest.writeBytes(originalScope)
+        sample.gradle(*args).build()
+        assertTrue("invalid scope.tsv header" in values(metadata).getValue("compiler_scope"))
+        input.writeBytes(originalScope)
+        manifest.writeBytes(originalManifest)
+        input.appendText("source\tDifferent.kt\t-\t-\tsuppressed\n")
+        val stale = sample.gradle(*args).build()
+        assertTrue("scope.sha256 does not match" in stale.output, stale.output)
+        assertEquals("50%", values(metadata)["score"])
+        assertEquals(report, File(output, "report.tsv").readText())
+        val before = input.readText()
+        File(dir, "build.gradle.kts").appendText("\ntasks.named<dev.mutakt.gradle.MutateTask>(\"mutate\") { runMetadata.set(layout.projectDirectory.file(\"chosen/scope.tsv\")) }\n")
+        assertTrue("must use different files" in sample.gradle(*args).buildAndFail().output)
+        assertEquals(before, input.readText())
+    }
+
+    @Test
     fun `target project metadata names the excluded roots of the selected source not the consumer`(@TempDir dir: File) {
         val sample = SampleProject(dir, published = true)
         sample.module("core")
@@ -193,6 +262,7 @@ class RunMetadataTest {
         sample.gradle(":app:mutate", "-Pmutakt=true").build()
         val values = values(File(dir, "app/build/mutakt/run-metadata.tsv"))
         assertEquals(":core", values["target_project"])
+        assertEquals("verified", values["compiler_scope"])
         // Relative to the source project, whose build directory is the one the compiler excluded, not app/build.
         assertEquals("out", values["excluded_roots"])
     }

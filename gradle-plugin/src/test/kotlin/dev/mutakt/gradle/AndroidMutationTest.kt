@@ -33,7 +33,8 @@ class AndroidMutationTest {
         val aar = File(dir, "build/outputs/aar/mutakt-android-example-debug.aar")
         val original = classFromAar(aar, "example/mutakt/AgeKt.class")
         assertFalse(original.toString(Charsets.ISO_8859_1).contains("MutantSwitch"))
-        val result = gradle("mutateDebug", "bundleDebugAar", "-Pmutakt=true")
+        val args = arrayOf("mutateDebug", "bundleDebugAar", "-Pmutakt=true", "--build-cache")
+        val result = gradle(*args)
         assertEquals(TaskOutcome.SUCCESS, result.task(":compileMutaktDebugKotlin")?.outcome)
         val report = File(dir, "build/mutakt/debug/report.tsv").readLines()
         assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), report.map { it.split('\t')[4] })
@@ -43,9 +44,30 @@ class AndroidMutationTest {
         ordinaryReports.forEach { (name, bytes) -> assertArrayEquals(bytes, File(dir, name).readBytes(), name) }
         assertTrue(File(dir, "build/mutakt/debug/classes/example/mutakt/AgeKt.class").readBytes()
             .toString(Charsets.ISO_8859_1).contains("MutantSwitch"))
-        val repeat = gradle("mutateDebug", "bundleDebugAar", "-Pmutakt=true")
+        val compilerDir = File(dir, "build/mutakt/debug/catalog")
+        fun hashes() = listOf("mutants.tsv", "scope.tsv", "scope.sha256").associateWith {
+            java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(File(compilerDir, it).readBytes()))
+        }
+        fun summaries(output: String) = output.lineSequence().filter { it.startsWith("mutakt: scope:") }.toList()
+        val compiled = hashes()
+        val summary = summaries(result.output)
+        assertTrue(summary.any { "11 active operators" in it }, result.output)
+        val repeat = gradle(*args)
         assertTrue(repeat.output.contains("Configuration cache entry reused"), repeat.output)
         assertEquals(TaskOutcome.UP_TO_DATE, repeat.task(":mutateDebug")?.outcome)
+        assertEquals(TaskOutcome.UP_TO_DATE, repeat.task(":compileMutaktDebugKotlin")?.outcome)
+        assertEquals(compiled, hashes())
+        assertEquals(summary, summaries(repeat.output))
+        assertTrue(File(compilerDir, "scope.tsv").delete())
+        val repaired = gradle(*args)
+        assertTrue(repaired.task(":compileMutaktDebugKotlin")?.outcome in setOf(TaskOutcome.FROM_CACHE, TaskOutcome.SUCCESS), repaired.output)
+        assertEquals(compiled, hashes())
+        assertEquals(summary, summaries(repaired.output))
+        assertTrue(compilerDir.deleteRecursively())
+        val restored = gradle(*args)
+        assertEquals(TaskOutcome.FROM_CACHE, restored.task(":compileMutaktDebugKotlin")?.outcome, restored.output)
+        assertEquals(compiled, hashes())
+        assertEquals(summary, summaries(restored.output))
     }
 
     @Test
@@ -96,6 +118,8 @@ class AndroidMutationTest {
             val report = File(dir, "build/mutakt/$variant/report.tsv").readLines()
             assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), report.map { it.split('\t')[4] })
             assertTrue(report.all { it.startsWith("::$variant#") }, report.toString())
+            assertTrue("module\t-\t-\t::$variant\t-" in File(dir, "build/mutakt/$variant/catalog/scope.tsv").readText())
+            assertTrue("compiler_scope\tverified" in File(dir, "build/mutakt/$variant/run-metadata.tsv").readText())
         }
         originals.forEach { (apk, bytes) ->
             assertArrayEquals(bytes, apk.readBytes(), apk.path)

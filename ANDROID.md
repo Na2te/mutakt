@@ -31,7 +31,9 @@ Do not apply `org.jetbrains.kotlin.android` alongside built-in Kotlin.
 ./gradlew mutate -Pmutakt=true           # all enabled local unit-test variants
 ```
 
-Each variant writes `build/mutakt/<variant>/catalog/mutants.tsv` and `build/mutakt/<variant>/report.tsv`.
+Each variant writes `build/mutakt/<variant>/report.tsv`. Its compiler output directory
+`build/mutakt/<variant>/catalog/` contains `mutants.tsv`, `scope.tsv` and their verification record
+`scope.sha256`. Gradle restores the three files together from the build cache.
 For the sample, the baseline passes, negating `>=` and returning `false` are KILLED, replacing `>=` with `>` and returning `true` SURVIVE, and the score is
 50%. A variant without tests or without mutants follows the ordinary mutakt skip reporting.
 

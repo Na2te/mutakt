@@ -80,6 +80,7 @@ jobs:
           node-version: '22'
       - name: Verify release packaging and isolated installation
         run: |
+          node --test scripts/example-report.test.mjs
           ./gradlew releaseBundle -PreleaseVersion=0.0.0-ci -PunsignedRelease=true --no-configuration-cache
           node scripts/verify-release.mjs build/release-repository 0.0.0-ci --unsigned
           node scripts/release-smoke.mjs prepare "$RUNNER_TEMP/mutakt-install"
