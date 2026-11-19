@@ -282,7 +282,7 @@ listeners or ordering options, `forkEvery`,
 `maxParallelForks > 1`, extra task actions such as `doFirst`/`doLast`, `finalizedBy` (except JaCoCo reports) or
 `onlyIf`, it runs the actual Gradle `test` task in a separate build for each run and logs which setting made it
 choose that. This preserves class splitting, per-worker heaps, hooks, task dependencies and finalizers, at the cost
-of Gradle startup time. A test task with `dryRun` enabled, including `gradle test --test-dry-run mutate`,
+of Gradle startup time. A test task with `dryRun` enabled, including `./gradlew test --test-dry-run mutate -Pmutakt=true`,
 produces an empty mutation report and records the dry-run reason in every execution mode. Its test bodies run
 zero times. If an `onlyIf` of `test` is false, the mutants are not judged and the reason says so.
 With `auto` or `gradle`, a user-supplied `onlyIf` (or an unreadable condition list) makes each invocation run the
