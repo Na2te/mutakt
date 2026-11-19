@@ -5,6 +5,49 @@ def entries = { name ->
     (0..<config.getProperty(name + '.count', '0').toInteger()).collect { config.getProperty(name + '.' + it) }
 }
 
+def resultFile = new File(config.getProperty('result'))
+def runDir = new File(config.getProperty('run'))
+def successes = new java.util.concurrent.atomic.AtomicLong()
+def failures = new java.util.concurrent.atomic.AtomicLong()
+def failedTests = java.util.Collections.synchronizedList([])
+def ran = new java.util.concurrent.atomic.AtomicBoolean()
+def completed = new java.util.concurrent.atomic.AtomicBoolean()
+def skipped = new java.util.concurrent.atomic.AtomicBoolean()
+// Set when Gradle stopped the test task at the task's own timeout; holds that timeout in milliseconds.
+def taskTimeoutMillis = new java.util.concurrent.atomic.AtomicReference<Long>()
+
+// A cause chain can loop, so stop after a visited cause.
+def causes = { Throwable failure ->
+    def chain = []
+    def seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap())
+    for (Throwable cause = failure; cause != null && seen.add(cause); cause = cause.cause) chain << cause
+    chain
+}
+def writeAtomically = { String name, String text ->
+    def partial = new File(runDir, name + '.tmp')
+    partial.text = text
+    java.nio.file.Files.move(partial.toPath(), new File(runDir, name).toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+}
+
+// Registered here, not after projectsEvaluated, so a lock wait during configuration is recorded too.
+gradle.buildFinished { build ->
+    if (build.failure == null && completed.get()) {
+        // Write then rename, so a runner reading it at a timeout never sees a half-written result.
+        def partial = new File(resultFile.path + '.part')
+        partial.text = ran.get() ?
+            ([successes.get().toString() + ' ' + failures.get().toString()] + failedTests.unique()).join('\n') :
+            (skipped.get() ? 'test-task-skipped' : 'no-test-classes')
+        java.nio.file.Files.move(partial.toPath(), resultFile.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+    } else if (!resultFile.exists()) {
+        // Gradle stopped the build by itself. The runner reads this as 'not a verdict'; anything else stays a crash.
+        if (causes(build.failure).any { it.getClass().name == 'org.gradle.cache.LockTimeoutException' }) {
+            writeAtomically('gradle-stop.txt', 'lock-timeout')
+        } else if (taskTimeoutMillis.get() != null) {
+            writeAtomically('gradle-stop.txt', 'task-timeout\t' + taskTimeoutMillis.get())
+        }
+    }
+}
+
 gradle.projectsEvaluated {
     // Coverage finalizers must not replace reports from ordinary tests with a mutation run's output.
     gradle.allprojects { project ->
@@ -14,15 +57,7 @@ gradle.projectsEvaluated {
     if (!(task instanceof org.gradle.api.tasks.testing.Test)) {
         throw new GradleException('mutakt: expected a Test task at ' + config.getProperty('testTask'))
     }
-    def resultFile = new File(config.getProperty('result'))
-    def runDir = new File(config.getProperty('run'))
-    def successes = new java.util.concurrent.atomic.AtomicLong()
-    def failures = new java.util.concurrent.atomic.AtomicLong()
-    def failedTests = java.util.Collections.synchronizedList([])
     def runningTests = [:]
-    def ran = new java.util.concurrent.atomic.AtomicBoolean()
-    def completed = new java.util.concurrent.atomic.AtomicBoolean()
-    def skipped = new java.util.concurrent.atomic.AtomicBoolean()
     def escape = { value -> value.replace('\\', '\\\\').replace('\t', '\\t').replace('\r', '\\r').replace('\n', '\\n') }
     def checkpoint = { descriptor, started ->
         synchronized (runningTests) {
@@ -33,6 +68,23 @@ gradle.projectsEvaluated {
             java.nio.file.Files.move(staging, new File(runDir, 'running-tests.txt').toPath(),
                 java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
         }
+    }
+    // mutakt bounds every run but the first with its own limits; the task's own timeout must not stop them or be read as a verdict.
+    if (config.getProperty('clearTaskTimeout') == 'true') {
+        // set(null) alone would fall back to a convention the build may have set, so clear the convention as well.
+        // A property that is already finalized throws IllegalStateException on any change. Then the timeout stays; the run is
+        // stopped by Gradle at it, which the runner reads as 'not a verdict', and the failed clearing is recorded for diagnosis.
+        def clearTimeout = {
+            try {
+                task.timeout.convention((java.time.Duration) null)
+                task.timeout.set((java.time.Duration) null)
+            } catch (IllegalStateException e) {
+                new File(runDir, 'timeout-not-cleared.txt').text = String.valueOf(e.message)
+            }
+        }
+        clearTimeout()
+        // Another plugin may set it again while the task graph is built; TimeoutStep reads it only when the task runs.
+        gradle.taskGraph.whenReady { clearTimeout() }
     }
     task.ignoreFailures = true
     task.outputs.upToDateWhen { false }
@@ -122,16 +174,12 @@ gradle.projectsEvaluated {
             completed.set(state.failure == null)
             // An onlyIf condition that is false skips the task with 'SKIPPED'; NO-SOURCE and UP-TO-DATE keep their own messages.
             if (state.skipped && state.skipMessage == 'SKIPPED') skipped.set(true)
-        }
-    }
-    gradle.buildFinished { build ->
-        if (build.failure == null && completed.get()) {
-            // Write then rename, so a runner reading it at a timeout never sees a half-written result.
-            def partial = new File(resultFile.path + '.part')
-            partial.text = ran.get() ?
-                ([successes.get().toString() + ' ' + failures.get().toString()] + failedTests.unique()).join('\n') :
-                (skipped.get() ? 'test-task-skipped' : 'no-test-classes')
-            java.nio.file.Files.move(partial.toPath(), resultFile.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            // The timeout step fails with a plain GradleException; its message is a constant in every supported Gradle.
+            // Count it only while the task still has a timeout, so a failure that merely mentions it is not taken for one.
+            if (state.failure != null && task.timeout.present &&
+                    causes(state.failure).any { it.getClass() == org.gradle.api.GradleException && it.message == 'Timeout has been exceeded' }) {
+                taskTimeoutMillis.set(task.timeout.get().toMillis())
+            }
         }
     }
 }

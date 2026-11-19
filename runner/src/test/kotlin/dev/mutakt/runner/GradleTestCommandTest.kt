@@ -48,4 +48,26 @@ class GradleTestCommandTest {
             partial.close()
         }
     }
+
+    @Test
+    fun `whether the task timeout is cleared reaches the nested build through its properties`(@TempDir dir: File) {
+        File(dir, "lib").mkdirs()
+        File(dir, "lib/gradle-gradle-cli-main-1.0.jar").writeText("jar")
+        val configuration = File(dir, "gradle-test.properties")
+        Properties().apply {
+            setProperty("gradleHome", dir.path)
+            setProperty("gradleJava", "java")
+            setProperty("projectDir", dir.path)
+            setProperty("gradleUserHome", dir.path)
+            setProperty("testTask", ":test")
+        }.let { properties -> configuration.outputStream().use { properties.store(it, null) } }
+        val command = GradleTestCommand(configuration)
+
+        for (clear in listOf(true, false)) {
+            val run = File(dir, "run-$clear").apply { mkdirs() }
+            command.command(File(run, "result.txt"), dir.toPath(), 1, "1", clear)
+            val written = Properties().apply { File(run, "test.properties").inputStream().use(::load) }
+            assertEquals(clear.toString(), written.getProperty("clearTaskTimeout"))
+        }
+    }
 }

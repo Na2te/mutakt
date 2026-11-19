@@ -85,8 +85,25 @@ class MutationRunner(
         val baselineTimeoutMillis = testTimeoutMillis?.let {
             cappedMultiply(cappedMultiply(it, testMaxParallelForks.toLong()), testFilterTimeoutMultiplier.toLong())
         }
-        val start = nanoTime()
-        val baseline = runWatched(NO_MUTANT, baselineTimeoutMillis)
+        var start = nanoTime()
+        var baseline = runWatched(NO_MUTANT, baselineTimeoutMillis)
+        // 잠금 대기는 다른 Gradle 빌드와 겹친 탓이라 한 번만 다시 돌림. 기다린 시간은 시간 제한을 정하는 측정에 넣지 않음.
+        if (baseline is RunResult.StoppedByGradle && baseline.cause == GradleStop.LOCK_TIMEOUT) {
+            start = nanoTime()
+            baseline = runWatched(NO_MUTANT, baselineTimeoutMillis)
+        }
+        if (baseline is RunResult.StoppedByGradle) {
+            // Gradle이 스스로 멈춘 것은 System.exit·메모리 부족이 아님. 그 안내를 하면 없는 원인을 찾게 됨.
+            throw BaselineFailedException(
+                when (baseline.cause) {
+                    GradleStop.TASK_TIMEOUT -> "mutakt: tests did not finish within " +
+                        "${(baseline.taskTimeoutMillis ?: testTimeoutMillis)?.milliseconds} even without any mutant; a test may hang, " +
+                        "or the machine was busy. The limit is the timeout of the test task"
+                    GradleStop.LOCK_TIMEOUT -> "mutakt: Gradle timed out waiting for a lock held by another Gradle build, " +
+                        "even without any mutant; run it again when the other build has finished"
+                },
+            )
+        }
         if (baseline == RunResult.NoTestClasses) throw NoTestClassesException()
         if (baseline == RunResult.TestTaskSkipped) throw TestTaskSkippedException()
         // JUnit은 `OutOfMemoryError`를 테스트 실패로 세지 않고 다시 던져 메모리가 모자란 JVM도 결과 없이 끝남.
@@ -182,10 +199,16 @@ class MutationRunner(
         check(passes(again)) {
             val cause = when (run) {
                 RunResult.TimedOut, RunResult.TimedOutBeforeTests -> "was killed at the time limit, so its @AfterEach methods, finally blocks and shutdown hooks did not run"
+                is RunResult.StoppedByGradle -> "was stopped by Gradle (${run.cause}), so its @AfterEach methods, finally blocks and shutdown hooks may not have run"
                 is RunResult.Finished -> "reported test failures; verification then found a failing control run"
                 else -> "ended without results, so its @AfterEach methods and finally blocks may not have run"
             }
-            if (isTimeout(again)) {
+            if (again is RunResult.StoppedByGradle) {
+                // Gradle이 멈춘 것은 남은 상태나 부하가 아니라 별도 빌드의 제한임. 판정 근거가 아니라 멈춤.
+                "mutakt: the run without mutants after mutant ${mutant.id} was stopped by Gradle " +
+                    "(${again.cause}) again when run once more, so it is not a verdict. Run it again when no other Gradle build " +
+                    "holds a lock, and check the timeout of the test task."
+            } else if (isTimeout(again)) {
                 // 끝나지 않은 것은 PC가 너무 바쁜 탓일 수도 있음. 남은 상태만 탓하면 없는 파일을 찾아 헤맴.
                 "mutakt: tests did not finish within ${timeoutMillis.milliseconds} even without any mutant, nor within " +
                     "${cappedMultiply(timeoutMillis, CONTROL_RETRY_FACTOR).milliseconds} when run once more, " +
@@ -231,7 +254,8 @@ class MutationRunner(
             val limit = repeatLimit(timeoutMillis, before)
             val repeated = runWatched(mutant.id, limit)
             if (!isTimeout(repeated)) {
-                if (maxParallelForks > 1) return unstable("the parallel timeout did not reproduce in isolation ($repeated)")
+                // 첫 실행을 Gradle이 멈춘 것이면 병렬 부하의 시간 초과가 아님. 혼자 돈 반복을 직렬일 때와 똑같이 판정함.
+                if (maxParallelForks > 1 && first !is RunResult.StoppedByGradle) return unstable("the parallel timeout did not reproduce in isolation ($repeated)")
                 if (repeated is RunResult.Finished && repeated.failed > 0) return verifyFailure(mutant, repeated, timeoutMillis)
                 if (repeated is RunResult.Crashed) checkNothingLeftBehind(mutant, repeated, controlLimit)
                 return verdictOf(mutant, repeated)
@@ -242,6 +266,8 @@ class MutationRunner(
                 return unstable("the control run without mutants did not pass after timeout verification")
             }
             val reason = when {
+                repeated is RunResult.StoppedByGradle ->
+                    "the timeout was not confirmed: Gradle stopped the repeat (${repeated.cause}), not mutakt's limit"
                 repeated == RunResult.TimedOutBeforeTests ->
                     "the timeout was not confirmed: the repeat timed out before its tests started"
                 limit < cappedMultiply(after.millis, TIMEOUT_CONFIRM_RATIO) ->
@@ -286,8 +312,16 @@ class MutationRunner(
         val limit = repeatLimit(baseTimeoutMillis, before)
         var mismatch: RunResult? = null
         var last: RunResult = first
+        var gradleStopped = false
         for (k in 1..failureRepeats) {
             last = runWatched(mutant.id, limit)
+            // Gradle이 멈춘 반복은 판정이 아님. 그 반복만 한 번 더 돌고, 또 멈추면 점수를 확정하지 않음.
+            if (last is RunResult.StoppedByGradle) last = runWatched(mutant.id, limit)
+            if (last is RunResult.StoppedByGradle) {
+                gradleStopped = true
+                mismatch = last
+                break
+            }
             if (!sameFailure(first, last)) {
                 mismatch = last
                 break
@@ -299,7 +333,12 @@ class MutationRunner(
             return unstable("the control run without mutants did not pass after verification")
         }
         if (mismatch == null) return Status.KILLED to first.failedTests
-        return unstable("the isolated repeat did not reproduce the same test failures ($mismatch)").let { (status, diagnostics) ->
+        val reason = if (gradleStopped) {
+            "Gradle stopped the isolated repeat twice ($mismatch), not mutakt's limit; the failure could not be reproduced"
+        } else {
+            "the isolated repeat did not reproduce the same test failures ($mismatch)"
+        }
+        return unstable(reason).let { (status, diagnostics) ->
             status to (diagnostics + if (mismatch is RunResult.Finished) emptyList() else testsRunningWhenInterrupted(mutant.id))
         }
     }
@@ -328,8 +367,13 @@ class MutationRunner(
         val escalated = cappedMultiply(timeoutMillis, CONTROL_RETRY_FACTOR)
         val again = attempt(escalated)
         if (passes(again)) warn(
-            "mutakt: the run without mutants after mutant ${mutant.id} did not finish within ${timeoutMillis.milliseconds} " +
-                "but passed within ${escalated.milliseconds} when run once more, so judging goes on. The machine may have been busy.",
+            if (first is RunResult.StoppedByGradle) {
+                "mutakt: the run without mutants after mutant ${mutant.id} was stopped by Gradle (${first.cause}) " +
+                    "but passed when run once more, so judging goes on. Another Gradle build may have held a lock."
+            } else {
+                "mutakt: the run without mutants after mutant ${mutant.id} did not finish within ${timeoutMillis.milliseconds} " +
+                    "but passed within ${escalated.milliseconds} when run once more, so judging goes on. The machine may have been busy."
+            },
         )
         return Control(again, millis)
     }
@@ -389,6 +433,8 @@ class MutationRunner(
         is RunResult.Finished -> if (run.failed > 0) Status.KILLED else Status.SURVIVED
         RunResult.TimedOut -> Status.TIMED_OUT
         RunResult.TimedOutBeforeTests -> Status.UNSTABLE
+        // Gradle이 스스로 멈춘 실행은 변이 코드의 동작이 아니라 판정 근거가 아님.
+        is RunResult.StoppedByGradle -> Status.UNSTABLE
         // 종료 코드만으로 변이 결함과 JVM 기동/메모리/외부 환경 실패를 구분할 수 없음.
         is RunResult.Crashed -> Status.CRASHED
     }
@@ -397,7 +443,9 @@ class MutationRunner(
 /** 변이체 없는 실행 한 번의 결과와, 그 실행(시간 초과로 버린 시도 포함)이 걸린 시간(밀리초). */
 private class Control(val result: RunResult, val millis: Long)
 
-private fun isTimeout(run: RunResult) = run == RunResult.TimedOut || run == RunResult.TimedOutBeforeTests
+/** 시간 제한에 걸렸거나, 판정 근거가 아니라 확인해야 하는 실행. Gradle이 스스로 멈춘 실행도 포함함. */
+private fun isTimeout(run: RunResult) =
+    run == RunResult.TimedOut || run == RunResult.TimedOutBeforeTests || run is RunResult.StoppedByGradle
 
 private fun cappedAdd(value: Long, addend: Long): Long = if (value > Long.MAX_VALUE - addend) Long.MAX_VALUE else value + addend
 

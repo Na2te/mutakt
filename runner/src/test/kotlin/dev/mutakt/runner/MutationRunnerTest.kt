@@ -894,5 +894,127 @@ class MutationRunnerTest {
         }
         assertTrue("onlyIf" in failure.message!!, failure.message)
     }
-}
 
+    @Test
+    fun `a baseline stopped by the task timeout is told apart from a JVM that ended without results`(@TempDir dir: File) {
+        val failure = assertThrows<BaselineFailedException> {
+            MutationRunner({ _, _ -> RunResult.StoppedByGradle(GradleStop.TASK_TIMEOUT, 5_000) }, testTimeoutMillis = 5_000)
+                .run(mutants, File(dir, "report.tsv"))
+        }
+        assertTrue("did not finish within 5s" in failure.message!!, failure.message)
+        assertFalse("System.exit" in failure.message!!, failure.message)
+    }
+
+    @Test
+    fun `a baseline stopped by a lock wait is run once more and then judging goes on`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        var baselineRuns = 0
+        MutationRunner({ mutant, _ ->
+            if (mutant == NO_MUTANT && baselineRuns++ == 0) RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null) else passing
+        }).run(mutants, report)
+        assertEquals(List(4) { Status.SURVIVED }, MutationReport.read(report).map { it.status })
+
+        val failure = assertThrows<BaselineFailedException> {
+            MutationRunner({ _, _ -> RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null) }).run(mutants, File(dir, "again.tsv"))
+        }
+        assertTrue("waiting for a lock held by another Gradle build" in failure.message!!, failure.message)
+        assertFalse("System.exit" in failure.message!!, failure.message)
+    }
+
+    @Test
+    fun `a mutant run stopped by a lock wait is not a verdict and a passing repeat judges it`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        var firstTry = true
+        val runTests = { mutant: String, _: Long? ->
+            if (mutant == "#1" && firstTry) { firstTry = false; RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null) } else passing
+        }
+
+        MutationRunner(runTests, nanoTime = { 0L }).run(mutants, report)
+
+        assertEquals(List(4) { Status.SURVIVED }, MutationReport.read(report).map { it.status })
+    }
+
+    @Test
+    fun `a repeat that Gradle keeps stopping is unstable, never a confirmed timeout`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        val warnings = mutableListOf<String>()
+        val runTests = { mutant: String, _: Long? ->
+            if (mutant == "#1") RunResult.StoppedByGradle(GradleStop.TASK_TIMEOUT, 5_000) else passing
+        }
+
+        MutationRunner(runTests, warn = { warnings += it }, nanoTime = { 0L }).run(mutants, report)
+
+        assertEquals(listOf(Status.SURVIVED, Status.UNSTABLE, Status.SURVIVED, Status.SURVIVED), MutationReport.read(report).map { it.status })
+        assertTrue(warnings.any { "Gradle stopped the repeat" in it && "not mutakt's limit" in it }, warnings.toString())
+    }
+
+    @Test
+    fun `a control run stopped by Gradle once warns and judging goes on`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        val warnings = mutableListOf<String>()
+        var controls = 0
+        val runTests = { mutant: String, _: Long? ->
+            when {
+                mutant == NO_MUTANT -> if (controls++ == 1) RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null) else passing
+                mutant == "#1" -> failing
+                else -> passing
+            }
+        }
+
+        MutationRunner(runTests, warn = { warnings += it }, nanoTime = { 0L }).run(mutants, report)
+
+        assertEquals(listOf(Status.SURVIVED, Status.KILLED, Status.SURVIVED, Status.SURVIVED), MutationReport.read(report).map { it.status })
+        assertTrue(warnings.any { "stopped by Gradle" in it && "mutant #1" in it }, warnings.toString())
+    }
+
+    @Test
+    fun `with parallel runs a first run stopped by Gradle is judged by its isolated repeat like a serial run`(@TempDir dir: File) {
+        val runsOfFirstMutant = AtomicInteger()
+        val runTests = { mutant: String, _: Long? ->
+            if (mutant == "#1" && runsOfFirstMutant.incrementAndGet() == 1) RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null) else passing
+        }
+
+        MutationRunner(runTests, maxParallelForks = 2, nanoTime = { 0L }).run(mutants, File(dir, "report.tsv"))
+
+        assertEquals(List(4) { Status.SURVIVED }, MutationReport.read(File(dir, "report.tsv")).map { it.status })
+    }
+
+    @Test
+    fun `a failure repeat stopped by Gradle once is run again and the failure still kills`(@TempDir dir: File) {
+        val runsOfFirstMutant = AtomicInteger()
+        val runTests = { mutant: String, _: Long? ->
+            when {
+                // 첫 실행과 둘째 반복의 재실행은 같은 실패, 첫 반복은 Gradle이 멈춤.
+                mutant == "#1" -> if (runsOfFirstMutant.incrementAndGet() == 2) RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null) else failing
+                else -> passing
+            }
+        }
+
+        MutationRunner(runTests, nanoTime = { 0L }).run(mutants, File(dir, "report.tsv"))
+
+        assertEquals(
+            listOf(Status.SURVIVED, Status.KILLED, Status.SURVIVED, Status.SURVIVED),
+            MutationReport.read(File(dir, "report.tsv")).map { it.status },
+        )
+    }
+
+    @Test
+    fun `a failure repeat that Gradle stops twice is unstable and names the Gradle stop`(@TempDir dir: File) {
+        val warnings = Collections.synchronizedList(mutableListOf<String>())
+        val runsOfFirstMutant = AtomicInteger()
+        val runTests = { mutant: String, _: Long? ->
+            when {
+                mutant == "#1" -> if (runsOfFirstMutant.incrementAndGet() == 1) failing else RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null)
+                else -> passing
+            }
+        }
+
+        MutationRunner(runTests, warn = { warnings += it }, nanoTime = { 0L }).run(mutants, File(dir, "report.tsv"))
+
+        assertEquals(
+            listOf(Status.SURVIVED, Status.UNSTABLE, Status.SURVIVED, Status.SURVIVED),
+            MutationReport.read(File(dir, "report.tsv")).map { it.status },
+        )
+        assertTrue(warnings.any { "Gradle stopped the isolated repeat" in it }, warnings.toString())
+    }
+}

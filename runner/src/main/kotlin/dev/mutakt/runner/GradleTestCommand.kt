@@ -38,7 +38,11 @@ internal class GradleTestCommand(configuration: File) {
     /** 시험에서 별도 빌드에 넘길 설정을 보려고 씀. 사본이라 바꿔도 이 객체에 영향이 없음. */
     internal fun settingsForTest(): Properties = Properties().apply { putAll(settings) }
 
-    fun command(result: File, tmp: Path, worker: Int, mutant: String): List<String> {
+    /**
+     * [clearTaskTimeout]이 참이면 별도 빌드가 `test` 태스크의 `timeout`을 지움. mutakt가 제한을 거는 실행(대조·변이·반복)은
+     * 그 제한이 실행을 끊어야 하고, 사용자 `timeout`이 먼저 끊으면 판정이 아님([RunResult.StoppedByGradle]).
+     */
+    fun command(result: File, tmp: Path, worker: Int, mutant: String, clearTaskTimeout: Boolean): List<String> {
         val run = result.parentFile
         val config = File(run, "test.properties")
         val properties = Properties().apply {
@@ -49,6 +53,7 @@ internal class GradleTestCommand(configuration: File) {
             setProperty("runId", mutationRunId(run.toPath()))
             setProperty("mutant", mutant)
             setProperty("run", run.path)
+            setProperty("clearTaskTimeout", clearTaskTimeout.toString())
         }
         config.outputStream().use { properties.store(it, "mutakt test execution") }
         val init = File(run, "test.init.gradle")

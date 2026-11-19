@@ -19,6 +19,14 @@ sealed interface RunResult {
      */
     data object TimedOutBeforeTests : RunResult
 
+    /**
+     * 별도 빌드가 스스로 멈춰 결과를 남기지 못함. Gradle 실행 방식만. [cause]는 init script가 [GRADLE_STOP]에 적은 값임.
+     * 변이 코드의 동작이 아니라 Gradle의 제한이라 판정 근거가 아님.
+     *
+     * @param taskTimeoutMillis [GradleStop.TASK_TIMEOUT]일 때 `test` 태스크의 `timeout`(밀리초).
+     */
+    data class StoppedByGradle(val cause: GradleStop, val taskTimeoutMillis: Long?) : RunResult
+
     /** 결과를 남기지 못하고 끝남. 테스트나 대상 코드가 `System.exit`을 부른 경우 등임. */
     data class Crashed(val exitCode: Int) : RunResult
 }
@@ -28,3 +36,15 @@ internal const val NO_TEST_CLASSES_RESULT = "no-test-classes"
 
 /** `test` 태스크의 `onlyIf`가 거짓이라 건너뛴 실행의 결과 파일 값. */
 internal const val TEST_TASK_SKIPPED_RESULT = "test-task-skipped"
+
+/** 별도 빌드가 스스로 멈춘 이유. */
+enum class GradleStop {
+    /** 사용자가 `test` 태스크에 건 `timeout`이 지남. */
+    TASK_TIMEOUT,
+
+    /** 다른 Gradle 빌드가 쥔 잠금을 기다리다 시간이 지남(`LockTimeoutException`). */
+    LOCK_TIMEOUT,
+}
+
+/** 별도 빌드가 스스로 멈췄을 때 init script가 실행 디렉터리에 남기는 기록의 파일 이름. `task-timeout<TAB><밀리초>` 또는 `lock-timeout`. */
+internal const val GRADLE_STOP = "gradle-stop.txt"

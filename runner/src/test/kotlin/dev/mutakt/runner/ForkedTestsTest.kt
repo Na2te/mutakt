@@ -52,6 +52,23 @@ object FakeTestRun {
                 Thread.sleep(Long.MAX_VALUE)
             }
             "2" -> exitProcess(0)
+            // 별도 빌드가 태스크 시간 제한으로 스스로 멈춤: 클래스패스 기록과 멈춤 기록을 남기고 결과 없이 끝남.
+            "gradle-task-timeout" -> {
+                File(result.parentFile, CLASSPATH_CHECK).writeText("ok")
+                File(result.parentFile, GRADLE_STOP).writeText("task-timeout	5000")
+                exitProcess(1)
+            }
+            // 멈춤 기록을 남기고도 JVM이 늦게 끝남: 러너의 제한에 걸려 죽어도 시간 초과가 아니라 Gradle의 멈춤으로 읽어야 함.
+            "gradle-stop-then-linger" -> {
+                File(result.parentFile, CLASSPATH_CHECK).writeText("ok")
+                File(result.parentFile, GRADLE_STOP).writeText("lock-timeout")
+                Thread.sleep(Long.MAX_VALUE)
+            }
+            // 설정 단계의 잠금 대기: 클래스패스 기록 없이 멈춤 기록만 남김.
+            "gradle-lock-timeout" -> {
+                File(result.parentFile, GRADLE_STOP).writeText("lock-timeout")
+                exitProcess(1)
+            }
             "3" -> result.writeText("1 1")
             // 작업 번호를 성공 수 자리에, 혼자 쓰는 빈 임시 디렉터리와 번호에 맞는 Gradle 프로퍼티를 받았는지를 실패 수
             // 자리에 적음. 동시에 도는 실행과 임시 디렉터리를 같이 쓰면 그 실행이 남긴 파일도 보임.
@@ -620,6 +637,30 @@ class ForkedTestsTest {
         assertTrue("without reporting that its tests ran on the classpath copy" in absent.message!!, absent.message)
         val crashed = assertThrows(IllegalStateException::class.java) { tests.run("2", 30_000) }
         assertTrue("Crashed" in crashed.message!!, crashed.message)
+    }
+
+    @Test
+    fun `a stop recorded by the Gradle build is not a crash`(@TempDir dir: File) {
+        val tests = ForkedTests(
+            java = File(ProcessHandle.current().info().command().get()),
+            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+            workDir = dir, rootDir = dir, mainClass = FakeTestRun::class.java.name, requireClasspathCheck = true,
+        )
+        assertEquals(RunResult.StoppedByGradle(GradleStop.TASK_TIMEOUT, 5_000), tests.run("gradle-task-timeout", 30_000))
+        assertEquals(RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null), tests.run("gradle-lock-timeout", 30_000))
+        // 기록 없이 끝난 실행은 그대로 중단함.
+        assertThrows(IllegalStateException::class.java) { tests.run("2", 30_000) }
+    }
+
+    @Test
+    fun `a stop recorded before mutakt's own limit killed the run is not a timeout`(@TempDir dir: File) {
+        val tests = ForkedTests(
+            java = File(ProcessHandle.current().info().command().get()),
+            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+            workDir = dir, rootDir = dir, mainClass = FakeTestRun::class.java.name, requireClasspathCheck = true,
+        )
+        // 30초는 JVM이 뜨는 데 쓸 여유임. 시나리오는 기록을 남긴 뒤 영원히 막히므로 이 시간 뒤에 제한에 걸림.
+        assertEquals(RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null), tests.run("gradle-stop-then-linger", 30_000))
     }
 
     @Test
