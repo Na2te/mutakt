@@ -210,7 +210,7 @@ class GradleTestExecutionTest {
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
         assertEquals("gradle", metadata(dir)["execution_mode"])
         assertTrue("because of its finalizedBy (:finishTest)" in output, output)
-        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('	')[4] })
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
         // 1 baseline + 4 mutants + 2 failing mutants x (control + 2 repeats + control) with failureRepeats = 2.
         assertEquals(13, File(dir, "finish-runs.txt").readLines().size)
     }
@@ -242,7 +242,7 @@ class GradleTestExecutionTest {
         ageSources(sample)
         sample.gradle("mutate", "-Pmutakt=true").build()
         assertEquals("gradle", metadata(dir)["execution_mode"])
-        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('	')[4] })
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
     }
 
     @Test
@@ -276,5 +276,111 @@ class GradleTestExecutionTest {
             assertTrue(setting in output, "$setting in $output")
         }
     }
-}
 
+    private fun gradleExecutionProject(dir: File, testScript: String, ageTest: String): SampleProject {
+        val sample = SampleProject(dir, published = true)
+        // 빌드 스크립트 블록 안의 `java`는 Gradle의 java 확장이라 `java.time.…`처럼 쓸 수 없음. 맨 위에 import를 둠.
+        val script = File(dir, "build.gradle.kts")
+        script.writeText("import java.time.Duration\nimport java.util.Properties\n" + script.readText() +
+            "\nmutakt { testExecution.set(\"gradle\") }\n" + testScript)
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source("src/test/kotlin/AgeTest.kt", ageTest)
+        return sample
+    }
+
+    @Test
+    fun `a test task timeout under Gradle execution only bounds the run without mutants`(@TempDir dir: File) {
+        // 제한을 지우지 않으면 후속 실행의 timeouts.txt 줄이 null이 아님. 바쁜 PC가 제한에 걸리지 않게 넉넉히 10분으로 둠.
+        val sample = gradleExecutionProject(dir, """
+            tasks.test {
+                timeout.set(Duration.ofMinutes(10))
+                doFirst { file("timeouts.txt").appendText(systemProperties["mutakt.mutant"].toString() + "=" + timeout.orNull + "\n") }
+            }
+        """, """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            class AgeTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+        """)
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"),
+            File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
+        // 줄은 `<켜진 변이체>=<timeout>`임. 변이체 없는 첫 실행(기준)만 설정값을 지키고, 이후 모든 줄은 변이체 줄이든
+        // 변이체 없는 대조 줄이든 null임. 줄 수나 위치가 아니라 기록된 변이체 값으로 주인을 가림.
+        val timeouts = File(dir, "timeouts.txt").readLines()
+        val baselines = timeouts.filter { it.startsWith("=") }
+        val mutantRuns = timeouts.filterNot { it.startsWith("=") }
+        assertEquals("=PT10M", timeouts.first(), timeouts.toString())
+        assertTrue(baselines.drop(1).all { it == "=null" }, timeouts.toString())
+        assertTrue(mutantRuns.size >= 4 && mutantRuns.all { it.endsWith("=null") }, timeouts.toString())
+    }
+
+    @Test
+    fun `under Gradle execution, a run without mutants stopped by the test task timeout says so`(@TempDir dir: File) {
+        val sample = gradleExecutionProject(dir, """
+            tasks.test {
+                timeout.set(Duration.ofSeconds(5))
+                doFirst { systemProperty("marker.path", file("entered.txt").absolutePath) }
+            }
+        """, """
+            import org.junit.jupiter.api.Test
+            class AgeTest {
+                @Test fun hangs() {
+                    java.io.File(System.getProperty("marker.path")).writeText("entered")
+                    java.util.concurrent.CountDownLatch(1).await()
+                }
+            }
+        """)
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+
+        // 5초가 워커 기동 중에 지나 테스트 본문에 들어가지 못했다면 이 시험의 전제가 깨진 것임.
+        assertTrue(File(dir, "entered.txt").exists(), "the test body was never entered: " + output)
+        assertTrue("did not finish within 5s" in output, output)
+        assertTrue("timeout of the test task" in output, output)
+        // 직접 실행의 안내에는 없고 Gradle 실행의 안내에만 있는 문구임.
+        assertTrue("or the machine was busy" in output, output)
+        assertTrue("System.exit" !in output, output)
+    }
+
+    @Test
+    fun `a Gradle lock wait in a mutant run is not a verdict and does not stop the run`(@TempDir dir: File) {
+        // 별도 빌드의 설정 단계에서 :#1을 켠 첫 실행에만 LockTimeoutException을 던짐. 생성자는 (String, File)임.
+        val sample = gradleExecutionProject(dir, """
+            val configurationFile = System.getProperty("mutakt.test.configuration")
+            if (configurationFile != null) {
+                val nested = Properties().apply { File(configurationFile).inputStream().use(::load) }
+                if (nested.getProperty("mutant") == ":#1" && File(rootDir, "lock-once").createNewFile()) {
+                    File(rootDir, "stopped-1.txt").writeText("stopped")
+                    val type = gradle.javaClass.classLoader.loadClass("org.gradle.cache.LockTimeoutException")
+                    throw type.getConstructor(String::class.java, File::class.java)
+                        .newInstance("Timeout waiting to lock the test cache", File(rootDir, "x.lock")) as Throwable
+                }
+            }
+            tasks.test {
+                doFirst {
+                    if (systemProperties["mutakt.mutant"] == ":#1") {
+                        val after = if (file("stopped-1.txt").exists()) "after-stop" else "before-stop"
+                        file("test-runs-1.txt").appendText(after + "\n")
+                    }
+                }
+            }
+        """, """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            class AgeTest { @Test fun adult() = assertTrue(isAdult(30)) }
+        """)
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertTrue(File(dir, "lock-once").exists(), "the lock wait was never simulated")
+        assertTrue(File(dir, "stopped-1.txt").exists(), "the first :#1 run was not stopped")
+        val testRuns = File(dir, "test-runs-1.txt").readLines()
+        assertTrue(testRuns.isNotEmpty() && testRuns.all { it == "after-stop" }, "the next :#1 run did not complete: " + testRuns)
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"),
+            File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
+    }
+}
