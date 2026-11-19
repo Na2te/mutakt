@@ -2,6 +2,7 @@ package dev.mutakt.compiler
 
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.jvm.extensions.ClassGeneratorExtension
+import org.jetbrains.kotlin.codegen.extensions.ClassFileFactoryFinalizerExtension
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.config.MessageCollectorAccess
@@ -25,12 +26,14 @@ class MutaktCompilerPluginRegistrar : CompilerPluginRegistrar() {
         val catalog = configuration.get(CATALOG_KEY)?.let(::File)
         val excludedRoots = configuration.getList(EXCLUDED_ROOTS_KEY).map(::File)
         val module = configuration.get(MODULE_KEY) ?: ""
+        val finalizer = catalog?.let { MutationCatalogFinalizer(it, module, configuration.messageCollector) }
+        if (finalizer != null) ClassFileFactoryFinalizerExtension.registerExtension(finalizer)
         IrGenerationExtension.registerExtension(
-            MutaktIrGenerationExtension(catalog, module, excludedRoots, configuration.messageCollector),
+            MutaktIrGenerationExtension(finalizer, module, excludedRoots, configuration.messageCollector),
         )
         val originals = configuration.getList(ORIGINAL_CLASSES_KEY).map(::File)
         if (originals.isNotEmpty()) {
-            ClassGeneratorExtension.registerExtension(OversizedMethodFallback(originals, catalog, configuration.messageCollector))
+            ClassGeneratorExtension.registerExtension(OversizedMethodFallback(originals, finalizer, configuration.messageCollector))
         }
     }
 }

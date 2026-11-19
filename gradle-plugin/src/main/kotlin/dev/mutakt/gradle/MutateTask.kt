@@ -97,6 +97,12 @@ private fun nameGlob(pattern: String): Regex =
  */
 @DisableCachingByDefault(because = "Runs the whole test suite once per mutant; caching the report is rarely a win")
 abstract class MutateTask @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
+    @get:Internal
+    internal val testValueInputs = TestValueInputs()
+
+    @get:Input
+    val testValueHashes: Map<String, String> get() = testValueInputs.hashes()
+
     /** 러너와 JUnit Launcher. 러너 JVM의 클래스패스이고, 테스트 JVM의 클래스패스에도 덧붙음. */
     @get:Classpath
     abstract val runnerClasspath: ConfigurableFileCollection
@@ -115,6 +121,12 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:InputFiles
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val catalog: RegularFileProperty
+
+    @get:Optional @get:Input
+    abstract val scopeModule: Property<String>
+
+    @get:InputFiles @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    val compilerScopeFiles: List<File> get() = catalog.orNull?.asFile?.let(::scopeFiles).orEmpty()
 
     @get:OutputFile
     abstract val report: RegularFileProperty
@@ -394,7 +406,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             "not-judged" to notJudged.get().asFile,
             "run metadata" to runMetadata.get().asFile,
         )
-        val owners = (outputs + ("catalog" to catalogFile)).groupBy { it.second.canonicalFile }
+        val compilerFiles = listOf("catalog" to catalogFile) + scopeFiles(catalogFile).map { it.name to it }
+        val owners = (outputs + compilerFiles).groupBy { it.second.canonicalFile }
         owners.values.firstOrNull { it.size > 1 }?.let { clash ->
             throw GradleException("mutakt: ${clash.joinToString(" and ") { it.first }} must use different files: ${clash.first().second}")
         }
@@ -604,6 +617,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         ) + reportRelationship(catalogRows.map { it.first() }, rows, reason) + scopeEntries(
             catalogRows.mapNotNull { it.getOrNull(1) }, excludedSourceRoots.get().map(::File), sourceProjectDir.orNull ?: base,
             variant.orNull, targetProjectPath.orNull, System.getProperty("os.name"), System.getProperty("native.encoding"), logCharset.get(),
+            CompilerScope.read(catalogFile, scopeModule.orNull), rows.filter { it.size >= 6 }.associate { it[0] to it[4] },
         )
         metadataFile.parentFile.mkdirs()
         metadataFile.writeText(renderRunMetadata(entries))
@@ -646,6 +660,12 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
  */
 @DisableCachingByDefault(because = "Only prints the report of mutate")
 abstract class MutateSummaryTask : DefaultTask() {
+    @get:Optional @get:InputFiles @get:PathSensitive(PathSensitivity.NONE)
+    abstract val catalog: RegularFileProperty
+
+    @get:Optional @get:Input
+    abstract val scopeModule: Property<String>
+
     @get:InputFiles
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val report: RegularFileProperty
@@ -670,9 +690,11 @@ abstract class MutateSummaryTask : DefaultTask() {
         // 결과 파일의 열은 id·연산자·파일·줄·판정·열 번호 순임(러너의 MutationReport 형식).
         val rows = if (reportFile.exists()) reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
         // 판정한 변이체가 없으면 점수도 없음. 판정하지 못한 변이체가 있으면 그 까닭을 매번 알림.
+        val metadata = runMetadata.orNull?.asFile?.takeIf { it.isFile }?.readLines()?.drop(1).orEmpty()
+            .associate { it.substringBefore('\t') to it.substringAfter('\t') }
         if (rows.isEmpty()) {
             notJudged.get().asFile.takeIf { it.exists() }?.let { logger.warn("mutakt: ${it.readText()}") }
-            printScope()
+            if (metadata.isNotEmpty()) scopeSummaryLines(metadata).forEach { logger.lifecycle(it) }
             return
         }
         // 시간 초과도 잡은 것으로 셈.
@@ -685,11 +707,16 @@ abstract class MutateSummaryTask : DefaultTask() {
         val timedOut = rows.filter { it[4] == "TIMED_OUT" }
         val timedOutNote = if (timedOut.isEmpty()) "" else ", ${timedOut.size} timed out (counted as killed)"
         logger.lifecycle("mutakt: ${mutants(rows.size)}, ${survivors.size} survived$timedOutNote, $scoreNote")
-        survivors.forEach { logger.lifecycle("  survived  ${location(it)}  ${it[1]}") }
-        timedOut.forEach { logger.lifecycle("  timed out  ${location(it)}  ${it[1]}") }
-        unresolved.forEach { logger.lifecycle("  ${it[4].lowercase()}  ${location(it)}  ${it[1]}") }
+        val partial = if ((metadata["partial_mutants"]?.toIntOrNull() ?: 0) > 0)
+            catalog.orNull?.asFile?.let { CompilerScope.read(it, scopeModule.orNull).partialIds }.orEmpty() else emptySet()
+        for (row in rows) {
+            if (row[0] in partial) logger.lifecycle("  partial ${row[4]}  ${location(row)}  ${row[1]}  ${row[0]}")
+        }
+        survivors.filter { it[0] !in partial }.forEach { logger.lifecycle("  survived  ${location(it)}  ${it[1]}") }
+        timedOut.filter { it[0] !in partial }.forEach { logger.lifecycle("  timed out  ${location(it)}  ${it[1]}") }
+        unresolved.filter { it[0] !in partial }.forEach { logger.lifecycle("  ${it[4].lowercase()}  ${location(it)}  ${it[1]}") }
         logger.lifecycle("mutakt: report at ${reportFile.toURI()}")
-        printScope()
+        if (metadata.isNotEmpty()) scopeSummaryLines(metadata).forEach { logger.lifecycle(it) }
     }
 
     /**
@@ -727,12 +754,10 @@ internal fun scopeSummaryLines(values: Map<String, String>): List<String> {
     fun value(key: String) = values[key] ?: METADATA_UNKNOWN
     return listOf(
         "mutakt: scope: operators with mutants ${value("operators_in_catalog")}; excluded (intentional) ${value("excluded_roots")}",
-        "mutakt: scope: catalog coverage only; source coverage, @Suppress skips and compiler-skipped code are unknown",
-    )
-}
-
-private fun MutateSummaryTask.printScope() {
-    val file = runMetadata.orNull?.asFile?.takeIf { it.isFile } ?: return
-    val values = file.readLines().drop(1).filter { it.isNotEmpty() }.associate { it.substringBefore('\t') to it.substringAfter('\t') }
-    scopeSummaryLines(values).forEach { logger.lifecycle(it) }
+        "mutakt: scope: catalog coverage only; source coverage ${value("source_coverage")}",
+    ) + if (values["compiler_scope"] == "verified") listOf(
+        "mutakt: scope: ${value("active_operators")} active operators: ${value("operator_contract")}",
+        "mutakt: scope: files included=${value("source_files_included")}, excluded=${value("source_files_excluded")}, suppressed=${value("source_files_suppressed")}; suppressed declarations=${value("suppressed_declarations")}",
+        "mutakt: scope: ${value("compiler_skipped_code")}, partial=${value("partial_mutants")} (${value("partial_verdicts")})",
+    ) else listOf("mutakt: compiler scope: ${value("compiler_scope")}")
 }

@@ -28,8 +28,8 @@ Gradle `test` task. Android local unit tests are supported with AGP 9 built-in K
 Multiplatform mutation execution are not supported.
 
 The [release procedure](RELEASING.md) publishes all artifacts and the plugin marker to Maven Central.
-See [releases](https://github.com/Na2te/mutakt/releases) for published versions. The installation examples
-target the initial `0.1.0` release; before it is published, use the local candidate procedure in that guide.
+The installation example uses the published `0.1.0`. To check a development build, use the local candidate procedure.
+See the [published releases](https://github.com/Na2te/mutakt/releases).
 
 ## Usage
 
@@ -79,20 +79,19 @@ tasks.test { useJUnitPlatform() }
 
 ```
 > Task :mutate
-mutakt: judging 4 mutants; the tests run once without mutants, then once per mutant
-mutakt: judged 1 of 4 mutants
-...
-mutakt: judged 4 of 4 mutants
+mutakt: judging 2 mutants; the tests run once without mutants, then once per mutant
+mutakt: judged 1 of 2 mutants
+mutakt: judged 2 of 2 mutants
 
 > Task :mutateSummary
-mutakt: 4 mutants, 2 survived, score 50%
+mutakt: 2 mutants, 1 survived, score 50%
   survived  src/main/kotlin/Age.kt:1:25  ConditionalBoundary
-  survived  src/main/kotlin/Age.kt:1:25  TrueReturn
 mutakt: report at file:/home/me/app/build/mutakt/report.tsv
 ```
 
-`Age.kt` holds `fun isAdult(age: Int) = age >= 18`, and the only test checks `isAdult(30)`. One survivor turned
-`>=` into `>`, and no test checks `isAdult(18)`; the other always returns `true`, and no test expects `false`.
+`Age.kt` holds `fun isAdult(age: Int) = age >= 18`, and the only test checks `isAdult(30)`. In 0.1.0
+the survivor changes `>=` to `>`. A test for `isAdult(18)` detects it. The development version also
+generates two return-value mutants. Two of its four mutants survive until the suite checks both 18 and 17.
 Before retries, a serial run takes about
 (mutants + 1 + (failureRepeats + 2) × initially failing mutants) × (time of the test suite + JVM startup time).
 Each initially failing mutant is repeated `failureRepeats` times (default 2) between two control runs without
@@ -203,13 +202,13 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
 - Report/catalog relationship: project-relative `catalog` and `report` paths, `catalog_mutants`, `report_rows`,
   `unjudged_mutants`, `verdicts`, `unresolved`, `score` and `score_unavailable_reason`.
 
-- Scope and limits: `operators_in_catalog` (operators that have at least one mutant, with counts), `excluded_roots`
-  (the build directory, an intentional exclusion of generated code), `variant`, `target_project`, `os_name`,
-  `native_encoding` and `log_charset`. The summary prints two `mutakt: scope:` lines from these.
-  This is **catalog coverage**, not source coverage: mutakt does not persist which files had no mutation point, which
-  declarations `@Suppress("mutakt")` skipped, or which oversized methods or initializers were left unmutated (the
-  oversized-method fallback only drops catalog IDs; none of it is stored as ranges). `suppressed_declarations`, `compiler_skipped_code`, `source_coverage` and
-  `operator_contract` are therefore `unknown`, not zero. Unsupported platforms stay under [Known limits](#known-limits).
+- `operators_in_catalog` counts mutants by operator. `operator_contract` lists every active compiler operator.
+  The summary shows included, excluded and file-suppressed source counts, separately suppressed declarations,
+  size-limited declarations, restored JVM methods and partial mutants with their verdicts. The compiler counts a
+  suppressed file once. `source_coverage` stays `unknown` because the runner does not measure executed source lines.
+- `compiler_scope` records whether the compiler files match the selected module and variant. Missing, legacy or
+  inconsistent scope files produce `unknown` with a reason for the affected facts. The judged report still determines
+  the score. Metadata also records `excluded_roots`, `variant`, `target_project`, `os_name`, `native_encoding` and `log_charset`.
 
 `score` is `unavailable` with a reason when nothing was judged (`not judged: …`), the catalog has no mutation
 points, results are unresolved, or catalog mutants have no report row. No mutants is never reported as 100%
@@ -220,7 +219,7 @@ Bounded output policy: values are cut at 300 characters and the file stays a few
 system properties, JVM arguments, command lines and test output are never recorded. Paths inside the project are
 relative; a path outside it (another drive, a custom report location above the project) is written as `external`.
 The metadata file does not follow a custom `report` path: set `runMetadata` on the task to move it. It must differ
-from the report, catalog and not-judged files (the task fails before deleting anything) and from aggregate outputs.
+from the report, compiler catalog, scope files, not-judged file and aggregate outputs.
 The score is also withheld when report rows are malformed, duplicated, have an unknown verdict, or name mutant IDs
 the catalog does not list. The file stays in the build directory, is never uploaded, and `clean` removes it.
 
@@ -282,6 +281,10 @@ TestNG groups, `forkEvery`,
 `onlyIf`, it runs the actual Gradle `test` task in a separate build for each run and logs which setting made it
 choose that. This preserves class splitting, per-worker heaps, hooks, task dependencies and finalizers, at the cost
 of Gradle startup time. If an `onlyIf` of `test` is false, the mutants are not judged and the reason says so.
+With `auto` or `gradle`, a user-supplied `onlyIf` (or an unreadable condition list) makes each invocation run the
+real test task again, including after a previous successful run. With forced `junit`, mutakt warns and runs directly.
+Changes to registered scalar test inputs also invalidate the previous verdict. Mutakt fingerprints supported values
+with SHA-256 and reruns when a value cannot be tracked. A suite with stable inputs and no custom condition can stay up to date.
 
 Set `mutakt { testExecution.set("gradle") }` to always use the actual task, including Gradle method filters,
 JUnit 4 categories, TestNG groups and `onlyIf`. `"junit"` uses the direct Launcher and rejects configured
@@ -625,14 +628,18 @@ function whose body is available; constant expressions that fold to one value co
 on are not mutated`, `lambda` instead of `function f` for lambdas, or `not mutated` when none fit). `-Werror` does
 not turn this into an error. The compiler also writes `scope.tsv` next to the mutant catalog, a tab-separated
 `kind  file  line  name  detail` table with rows of kind `operator` (enabled operators), `kotlin`, `source`,
-`suppressed`, `size_limit` (code cut by this limit) and `bytecode_fallback` (methods restored after the check below). The
+`suppressed`, `size_limit` (code cut by this limit), `bytecode_fallback` (restored methods) and `partial` (surviving
+copies of an inline mutation). The scope includes its format version, module and catalog digest. The compiler writes
+`scope.sha256` last to bind the catalog and scope together. Gradle caches these files together for each compilation. The
 warning shows only when `compileMutaktKotlin` runs, not when it is up to date or from the build cache.
 
 `@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything
 inside and without a warning. It needs no dependency and does nothing on properties or expressions. It is also the
 way to exclude code intentionally. The Gradle integration also checks generated JVM instructions after external
 inline bodies have been expanded. If a method can exceed 64 KB, it restores that method's original compiled body,
-removes its mutant IDs from the catalog and prints a warning. The early source estimate can still conservatively
+and prints a warning. After all classes have been generated, only IDs that disappeared in every copy are removed
+from the catalog. If a switch survives elsewhere, its source location and restored method are recorded, and the
+summary shows `partial` beside its verdict. The early source estimate can still conservatively
 skip a method that would fit. Sources that already exceed the JVM limit without mutations must be reduced first.
 
 With `-Pmutakt=true`, mutakt runs before kotlinx.serialization, Compose, atomicfu and parcelize so their generated

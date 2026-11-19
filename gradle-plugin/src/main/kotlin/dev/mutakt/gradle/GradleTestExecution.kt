@@ -66,8 +66,18 @@ internal fun configureGradleTestExecution(
             tree.include("**/*.gradle", "**/*.gradle.kts", "**/gradle.properties", "gradle/*.toml")
             tree.exclude("**/build/**", "**/.gradle/**", "**/.git/**")
         })
+        // The dependency graph is built after user configuration, including late Test input registrations.
+        val configurationCache = project.gradle.startParameter.isConfigurationCacheRequested
+        task.dependsOn(java.util.concurrent.Callable { task.testValueInputs.bind(testTask.get(), configurationCache) })
+        task.outputs.upToDateWhen { current -> (current as MutateTask).canReuseTestResult() }
+        task.outputs.doNotCacheIf("test execution conditions or values must be evaluated again") { current ->
+            !(current as MutateTask).canReuseTestResult()
+        }
     }
 }
+
+private fun MutateTask.canReuseTestResult(): Boolean =
+    !(useGradleTest.get() && "onlyIf" in testExecutionSettings.get()) && UNTRACKED_VALUE !in testValueHashes.values
 
 private fun selectorSettings(test: Test): String? = when (val options = test.options) {
     is JUnitOptions -> if (options.includeCategories.isNotEmpty() || options.excludeCategories.isNotEmpty())
@@ -95,13 +105,13 @@ internal fun nativeOnlySettings(project: Project, test: Test): List<String> {
         val finalizers = test.finalizedBy.getDependencies(test)
             .filterNot { it is org.gradle.testing.jacoco.tasks.JacocoReportBase }.map { it.path }.sorted()
         if (finalizers.isNotEmpty()) add("finalizedBy (${finalizers.joinToString(", ")})")
-        if (hasOnlyIfConditions(test) == true) add("onlyIf")
+        if (hasOnlyIfConditions(test) != false) add("onlyIf")
     }
 }
 
 /**
  * [task]에 사용자가 더한 `onlyIf` 조건이 있는지. Gradle 내부 API인 `getOnlyIf`를 반사로 읽어서 읽지 못하면 `null`(모름)임.
- * 모를 때는 조건이 없는 것으로 다룸.
+ * 확인할 수 없으면 실제 테스트 태스크에서 다시 평가함.
  *
  * Gradle은 모든 태스크에 `enabled`를 확인하는 조건을 `AbstractTask`에서 늘 하나 넣어 둠. 그래서 조건이 둘 이상이고 그중
  * `AbstractTask`가 만든 것이 아닌 조건이 있어야 더한 것이 있음.

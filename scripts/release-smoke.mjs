@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { verifyExampleReport } from './example-report.mjs';
 
 const [command, destination] = process.argv.slice(2);
 assert(destination, 'Usage: node scripts/release-smoke.mjs prepare|verify DIRECTORY');
@@ -20,8 +21,7 @@ if (command === 'prepare') {
   fs.chmodSync(path.join(target, 'gradlew'), 0o755);
   console.log(`Created independent example at ${target}`);
 } else if (command === 'verify') {
-  const report = fs.readFileSync(path.join(target, 'build/mutakt/report.tsv'), 'utf8').trim().split(/\r?\n/);
-  assert.deepEqual(report.map(line => line.split('\t')[4]), ['KILLED', 'SURVIVED']);
+  verifyExampleReport(fs.readFileSync(path.join(target, 'build/mutakt/report.tsv'), 'utf8'));
   const jars = fs.readdirSync(path.join(target, 'build/libs')).filter(file => file.endsWith('.jar'));
   assert.equal(jars.length, 1);
   const javap = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', process.platform === 'win32' ? 'javap.exe' : 'javap') : 'javap';

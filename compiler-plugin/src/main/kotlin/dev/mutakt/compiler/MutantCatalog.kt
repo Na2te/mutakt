@@ -23,10 +23,11 @@ object MutantCatalog {
 
     fun write(target: File, mutants: List<Mutant>) {
         target.parentFile?.mkdirs()
-        target.writeText(
-            mutants.joinToString("\n", prefix = "$HEADER\n") { "${it.id}\t${it.operator}\t${it.file}\t${it.line}\t${it.column}" },
-        )
+        target.writeText(render(mutants))
     }
+
+    internal fun render(mutants: List<Mutant>) =
+        mutants.joinToString("\n", prefix = "$HEADER\n") { "${it.id}\t${it.operator}\t${it.file}\t${it.line}\t${it.column}" }
 
     fun read(source: File): List<Mutant> = source.readLines().drop(1).filter { it.isNotBlank() }.map { line ->
         val (id, operator, file, number, column) = line.split('\t')
