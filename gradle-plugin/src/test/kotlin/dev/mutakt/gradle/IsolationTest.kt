@@ -228,7 +228,8 @@ class IsolationTest {
                     val java = ProcessHandle.current().info().command().get()
                     val helper = ProcessBuilder(java, "-cp", System.getProperty("java.class.path"), "SleeperKt")
                         .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
-                    File("helper.pid").appendText(helper.pid().toString() + "\n")
+                    val started = helper.toHandle().info().startInstant().map { it.toEpochMilli() }.orElse(-1L)
+                    File("helper.pid").appendText("${'$'}{helper.pid()} ${'$'}started\n")
                     assertTrue(isAdult(30))
                 }
             }
@@ -237,12 +238,27 @@ class IsolationTest {
 
         sample.gradle("mutate", "-Pmutakt=true").build()
 
-        val helpers = File(dir, "helper.pid").readLines().map { it.toLong() }
-        val alive = helpers.filter { pid -> ProcessHandle.of(pid).map { it.isAlive }.orElse(false) }
-        alive.forEach { pid -> ProcessHandle.of(pid).ifPresent { it.destroyForcibly() } }
+        val helpers = File(dir, "helper.pid").readLines()
+        // 바쁜 PC에서는 끝난 보조 프로세스의 번호를 다른 프로세스가 곧 다시 받음. 시작 시각까지 같아야 같은 프로세스로 봄.
+        // 번호만 보면 남지 않은 보조 프로세스를 살아 있다고 보고 남의 프로세스를 끝냄.
+        val alive = helpers.mapNotNull { line ->
+            val (pid, started) = line.split(" ").map { it.toLong() }
+            ProcessHandle.of(pid).filter { handle ->
+                val actual = handle.info().startInstant().map { it.toEpochMilli() }.orElse(-1L)
+                // 어느 쪽이든 읽지 못했으면 번호만 봄. Linux는 JVM마다 시작 시각이 1초까지 다를 수 있음.
+                handle.isAlive && (started < 0 || actual < 0 || kotlin.math.abs(started - actual) <= 1000)
+            }.orElse(null)
+        }
+        // 시작 시각을 양쪽 다 읽어 확실히 같은 프로세스만 끝냄. 확실하지 않으면 남의 프로세스일 수 있어 실패로만 알림.
+        alive.filter { handle ->
+            val line = helpers.first { it.startsWith("${handle.pid()} ") }
+            val started = line.substringAfter(' ').toLong()
+            val actual = handle.info().startInstant().map { it.toEpochMilli() }.orElse(-1L)
+            started >= 0 && actual >= 0
+        }.forEach { it.destroyForcibly() }
         // Baseline + four mutants + control + 2 repeats + control for each of the two failing mutants (failureRepeats = 2).
         assertEquals(13, helpers.size)
-        assertEquals(emptyList<Long>(), alive)
+        assertEquals(emptyList<Long>(), alive.map { it.pid() })
     }
 
     @Test
