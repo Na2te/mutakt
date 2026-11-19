@@ -60,6 +60,7 @@ class GradleCompatibilityTest {
             "build.gradle.kts",
             """
             plugins { id("conv") }
+            tasks.test { useJUnitPlatform() }
             dependencies {
                 testImplementation(platform("org.junit:junit-bom:6.1.3"))
                 testImplementation("org.junit.jupiter:junit-jupiter")

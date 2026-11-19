@@ -47,9 +47,10 @@ fun main(args: Array<String>) {
     // 클래스를 하나씩 받아야 테스트를 찾는 엔진(Kotest 6.0~6.1.7)은 테스트를 찾지 못함.
     val loader = Thread.currentThread().contextClassLoader
     // `useTestNG()`의 `test`는 안쪽 클래스도 따로 돌려 빼지 않음.
-    val testNg = options["--test-framework"] == "testng"
+    val framework = options["--test-framework"]
     val selectors = File(options.getValue("--test-class-names-file")).readLines()
-        .filter { it.isNotBlank() && (testNg || !runsOnlyThroughEnclosingClass(it, loader)) }
+        .filter { it.isNotBlank() && (framework == "testng" || !runsOnlyThroughEnclosingClass(it, loader)) }
+        .filter { framework != "junit4" || isGradleJUnit4Test(it, loader) }
         .map { selectClass(it) }
     if (selectors.isEmpty()) {
         writeResult(File(options.getValue("--result")), NO_TEST_CLASSES_RESULT)
@@ -180,6 +181,25 @@ private fun isInsideEnclosedRunner(testClass: Class<*>, loader: ClassLoader): Bo
     val runner = runWith.getMethod("value").invoke(annotation) as Class<*>
     return runner.name == "org.junit.experimental.runners.Enclosed"
 }
+
+/** Gradle의 JUnit 4 탐지는 클래스·상위 클래스의 TestCase, @RunWith, @Test를 인정함. suite()만 있으면 제외함. */
+private fun isGradleJUnit4Test(name: String, loader: ClassLoader): Boolean {
+    try {
+        val candidate = Class.forName(name, false, loader)
+        if (Modifier.isAbstract(candidate.modifiers)) return false
+        return generateSequence<Class<*>>(candidate) { it.superclass }.takeWhile { it != Any::class.java }.any { type ->
+            type.name in junit3CaseClasses ||
+                type.declaredAnnotations.any { it.annotationClass.java.name == "org.junit.runner.RunWith" } ||
+                type.declaredMethods.any { method -> method.declaredAnnotations.any { it.annotationClass.java.name == "org.junit.Test" } }
+        }
+    } catch (e: Exception) {
+        throw IllegalStateException("mutakt: cannot inspect JUnit 4 class $name; use testExecution.set(\"gradle\")", e)
+    } catch (e: LinkageError) {
+        throw IllegalStateException("mutakt: cannot inspect JUnit 4 class $name; use testExecution.set(\"gradle\")", e)
+    }
+}
+
+private val junit3CaseClasses = setOf("junit.framework.TestCase", "groovy.util.GroovyTestCase", "groovy.test.GroovyTestCase")
 
 /** 태그·엔진 옵션을 JUnit Platform 필터로 바꿈. 값은 쉼표로 이어져 있음(태그와 엔진 ID에는 쉼표를 쓸 수 없음). */
 private fun filters(options: Map<String, String>): Array<Filter<*>> {

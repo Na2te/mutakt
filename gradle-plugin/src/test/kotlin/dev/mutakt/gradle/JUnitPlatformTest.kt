@@ -207,6 +207,7 @@ class JUnitPlatformTest {
             }
             dependencies { testImplementation("$framework") }
             tasks.test { $useFramework }
+            mutakt { testExecution.set("junit") }
             """.trimIndent(),
         )
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
@@ -241,6 +242,7 @@ class JUnitPlatformTest {
             }
             dependencies { testImplementation("junit:junit:4.13.2") }
             tasks.test { useJUnit() }
+            mutakt { testExecution.set("junit") }
             """.trimIndent() + "\n" + script.trimIndent() + "\n",
         )
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")

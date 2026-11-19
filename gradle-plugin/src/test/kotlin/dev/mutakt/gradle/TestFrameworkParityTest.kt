@@ -1,0 +1,176 @@
+package dev.mutakt.gradle
+
+import org.gradle.testkit.runner.TaskOutcome
+import org.gradle.testfixtures.ProjectBuilder
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
+import org.junit.jupiter.params.provider.ValueSource
+import java.io.File
+import java.util.jar.JarOutputStream
+
+class TestFrameworkParityTest {
+    @Test
+    fun `replacing an adapter at the same path reselects the mode with configuration cache`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        File(dir, "build.gradle.kts").appendText("""
+            val vintage = configurations.create("vintage") { isTransitive = false }
+            dependencies {
+                add(vintage.name, "org.junit.vintage:junit-vintage-engine:6.1.3")
+                testImplementation("junit:junit:4.13.2")
+                testRuntimeOnly(files("local-engine.jar"))
+            }
+            tasks.register<Copy>("copyVintage") { from(vintage); into(layout.buildDirectory.dir("vintage")) }
+            tasks.test { useJUnit() }
+        """)
+        sample.source("src/main/kotlin/Value.kt", "fun value(): Int = 1")
+        sample.source("src/test/kotlin/LegacyTest.kt", "class LegacyTest { @org.junit.Test fun smoke() = check(true) }")
+        val adapter = File(dir, "local-engine.jar")
+        JarOutputStream(adapter.outputStream()).use { }
+        sample.gradle("copyVintage").build()
+        val metadata = File(dir, "build/mutakt/run-metadata.tsv")
+        fun checkMode(expected: String) {
+            sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+            assertTrue("execution_mode\t$expected" in metadata.readLines(), metadata.readText())
+        }
+        checkMode("gradle")
+        File(dir, "build/vintage/junit-vintage-engine-6.1.3.jar").copyTo(adapter, overwrite = true)
+        checkMode("junit")
+    }
+
+    @ParameterizedTest
+    @CsvSource("xml,TestNG suite XML", "dsl,TestNG suite XML", "listener,TestNG listeners", "order,TestNG ordering")
+    fun `native TestNG selection requires the Gradle test task`(option: String, reason: String, @TempDir dir: File) {
+        val project = ProjectBuilder.builder().withProjectDir(dir).build()
+        val test = project.tasks.create("test", org.gradle.api.tasks.testing.Test::class.java)
+        test.useTestNG { options ->
+            when (option) {
+                "xml" -> options.suites("suite.xml")
+                "dsl" -> options.suiteXmlBuilder()
+                "listener" -> options.listeners.add("example.Listener")
+                "order" -> options.isPreserveOrder = true
+            }
+        }
+        assertEquals(reason, directFrameworkProblem(test))
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["junit4", "testng"])
+    fun `only the selected native framework can kill the mutant`(framework: String, @TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        val junit = framework == "junit4"
+        val library = if (junit) "junit:junit:4.13.2" else "org.testng:testng:7.10.2"
+        val adapter = if (junit) "org.junit.vintage:junit-vintage-engine" else "org.junit.support:testng-engine:1.0.6"
+        val annotation = if (junit) "org.junit.Test" else "org.testng.annotations.Test"
+        val choice = sample.source("framework.txt", if (junit) "default" else "testng")
+        val build = File(dir, "build.gradle.kts")
+        build.writeText(build.readText().removeSuffix("tasks.test { useJUnitPlatform() }") + """
+            dependencies {
+                testImplementation("$library")
+                testRuntimeOnly("$adapter")
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            val frameworkChoice = providers.fileContents(layout.projectDirectory.file("framework.txt")).asText.get().trim()
+            tasks.test {
+                when (frameworkChoice) {
+                    "junit4" -> useJUnit()
+                    "testng" -> useTestNG()
+                    "platform" -> useJUnitPlatform { includeEngines("junit-jupiter") }
+                }
+                systemProperty("judgeNative", providers.gradleProperty("judgeNative").getOrElse("false"))
+            }
+            mutakt {
+                testExecution.set(providers.gradleProperty("mode").orElse("auto"))
+                failureRepeats.set(1)
+            }
+        """)
+        sample.source("src/main/kotlin/Value.kt", "fun value(): Int = 1")
+        sample.source("src/test/kotlin/NativeTest.kt", """
+            class NativeTest {
+                @$annotation fun nativeTest() {
+                    check(!java.lang.Boolean.getBoolean("judgeNative") || value() == 1)
+                }
+            }
+        """)
+        sample.source("src/test/kotlin/JupiterTest.kt", """
+            class JupiterTest {
+                @org.junit.jupiter.api.Test fun jupiter() {
+                    java.io.File("jupiter-called").appendText("called\n")
+                    check(value() == 1)
+                }
+            }
+        """)
+        if (junit) {
+            // Vintage can invoke a standalone suite(). Gradle's JUnit 4 detector does not select this class.
+            sample.source("src/test/java/SuiteOnlyTest.java", """
+                public class SuiteOnlyTest {
+                    public static junit.framework.Test suite() {
+                        throw new AssertionError("Gradle did not select SuiteOnlyTest");
+                    }
+                }
+            """)
+        }
+
+        sample.gradle("test").build()
+        assertEquals(listOf("TEST-NativeTest.xml"), File(dir, "build/test-results/test").listFiles()!!
+            .filter { it.extension == "xml" }.map { it.name })
+        fun mutate(mode: String, judge: Boolean) = sample.gradle(
+            "mutate", "-Pmutakt=true", "-Pmode=$mode", "-PjudgeNative=$judge", "--configuration-cache",
+        ).build()
+        val marker = File(dir, "jupiter-called")
+        val report = File(dir, "build/mutakt/report.tsv")
+        val metadata = File(dir, "build/mutakt/run-metadata.tsv")
+        for (mode in listOf("auto", "gradle", "junit")) {
+            if (junit && mode == "junit") choice.writeText("junit4")
+            for (judge in listOf(false, true)) {
+                mutate(mode, judge)
+                assertEquals(if (judge) "KILLED" else "SURVIVED", report.readLines().single().split('\t')[4])
+                assertFalse(marker.exists(), "Jupiter ran with $framework in $mode")
+                val expectedMode = if (mode == "gradle") "gradle" else "junit"
+                assertTrue("execution_mode\t$expectedMode" in metadata.readLines(), metadata.readText())
+            }
+        }
+        // Switch only the framework on the same classpath with the same command and registered inputs.
+        mutate("auto", false)
+        choice.writeText("platform")
+        assertEquals(TaskOutcome.SUCCESS, mutate("auto", false).task(":mutate")?.outcome)
+        assertTrue(marker.isFile)
+        assertEquals("KILLED", report.readLines().single().split('\t')[4])
+    }
+
+    @ParameterizedTest
+    @CsvSource("junit4,4.13.2,false", "junit4,4.11,true", "testng,7.10.2,false", "testng,6.14.2,true")
+    fun `auto falls back when the native framework has no compatible adapter`(
+        framework: String, version: String, hasAdapter: Boolean, @TempDir dir: File,
+    ) {
+        val sample = SampleProject(dir, published = true)
+        val build = File(dir, "build.gradle.kts")
+        val junit = framework == "junit4"
+        val library = if (junit) "junit:junit" else "org.testng:testng"
+        val adapter = if (junit) "org.junit.vintage:junit-vintage-engine" else "org.junit.support:testng-engine:1.0.6"
+        val adapterDependency = if (hasAdapter) "testRuntimeOnly(\"$adapter\")" else ""
+        val useFramework = if (junit) "useJUnit()" else "useTestNG()"
+        val annotation = if (junit) "org.junit.Test" else "org.testng.annotations.Test"
+        build.appendText("""
+            dependencies {
+                testImplementation("$library:$version") { version { strictly("$version") } }
+                $adapterDependency
+            }
+            tasks.test { $useFramework }
+            mutakt { testExecution.set(providers.gradleProperty("mode").orElse("auto")); failureRepeats.set(1) }
+        """)
+        sample.source("src/main/kotlin/Value.kt", "fun value(): Int = 1")
+        sample.source("src/test/kotlin/LegacyTest.kt", "class LegacyTest { @$annotation fun checkValue() = check(value() == 1) }")
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        assertTrue("execution_mode\tgradle" in File(dir, "build/mutakt/run-metadata.tsv").readLines())
+        assertEquals("KILLED", File(dir, "build/mutakt/report.tsv").readLines().single().split('\t')[4])
+        val output = sample.gradle("mutate", "-Pmutakt=true", "-Pmode=junit").buildAndFail().output
+        assertTrue("testExecution.set(\"gradle\")" in output, output)
+        val minimum = if (junit) "4.12" else "6.14.3"
+        assertTrue((if (hasAdapter) "requires $minimum" else "without a verified") in output, output)
+    }
+}
