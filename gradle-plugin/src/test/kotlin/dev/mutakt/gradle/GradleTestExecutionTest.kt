@@ -290,20 +290,17 @@ class GradleTestExecutionTest {
 
     @Test
     fun `a test task timeout under Gradle execution only bounds the run without mutants`(@TempDir dir: File) {
-        // 20초 제한을 지우지 않으면 40초를 자는 :#1이 태스크 제한에 걸려 판정되지 못함. mutakt의 제한은 최소 600초라 결정적임.
+        // 제한을 지우지 않으면 후속 실행의 timeouts.txt 줄이 null이 아님. 바쁜 PC가 제한에 걸리지 않게 넉넉히 10분으로 둠.
         val sample = gradleExecutionProject(dir, """
             tasks.test {
-                timeout.set(Duration.ofSeconds(20))
+                timeout.set(Duration.ofMinutes(10))
                 doFirst { file("timeouts.txt").appendText(systemProperties["mutakt.mutant"].toString() + "=" + timeout.orNull + "\n") }
             }
         """, """
             import org.junit.jupiter.api.Assertions.assertTrue
             import org.junit.jupiter.api.Test
             class AgeTest {
-                @Test fun adult() {
-                    if (System.getProperty("mutakt.mutant") == ":#1") Thread.sleep(40_000)
-                    assertTrue(isAdult(30))
-                }
+                @Test fun adult() = assertTrue(isAdult(30))
             }
         """)
 
@@ -311,26 +308,41 @@ class GradleTestExecutionTest {
 
         assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"),
             File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
+        // 줄은 `<켜진 변이체>=<timeout>`임. 변이체 없는 첫 실행(기준)만 설정값을 지키고, 이후 모든 줄은 변이체 줄이든
+        // 변이체 없는 대조 줄이든 null임. 줄 수나 위치가 아니라 기록된 변이체 값으로 주인을 가림.
         val timeouts = File(dir, "timeouts.txt").readLines()
-        assertEquals(1, timeouts.count { it.endsWith("=PT20S") }, timeouts.toString())
-        assertTrue(timeouts.size > 1 && timeouts.all { it.endsWith("=PT20S") || it.endsWith("=null") }, timeouts.toString())
+        val baselines = timeouts.filter { it.startsWith("=") }
+        val mutantRuns = timeouts.filterNot { it.startsWith("=") }
+        assertEquals("=PT10M", timeouts.first(), timeouts.toString())
+        assertTrue(baselines.drop(1).all { it == "=null" }, timeouts.toString())
+        assertTrue(mutantRuns.size >= 4 && mutantRuns.all { it.endsWith("=null") }, timeouts.toString())
     }
 
     @Test
     fun `under Gradle execution, a run without mutants stopped by the test task timeout says so`(@TempDir dir: File) {
         val sample = gradleExecutionProject(dir, """
-            tasks.test { timeout.set(Duration.ofSeconds(5)) }
+            tasks.test {
+                timeout.set(Duration.ofSeconds(5))
+                doFirst { systemProperty("marker.path", file("entered.txt").absolutePath) }
+            }
         """, """
             import org.junit.jupiter.api.Test
             class AgeTest {
-                @Test fun hangs() { java.util.concurrent.CountDownLatch(1).await() }
+                @Test fun hangs() {
+                    java.io.File(System.getProperty("marker.path")).writeText("entered")
+                    java.util.concurrent.CountDownLatch(1).await()
+                }
             }
         """)
 
         val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
 
+        // 5초가 워커 기동 중에 지나 테스트 본문에 들어가지 못했다면 이 시험의 전제가 깨진 것임.
+        assertTrue(File(dir, "entered.txt").exists(), "the test body was never entered: " + output)
         assertTrue("did not finish within 5s" in output, output)
         assertTrue("timeout of the test task" in output, output)
+        // 직접 실행의 안내에는 없고 Gradle 실행의 안내에만 있는 문구임.
+        assertTrue("or the machine was busy" in output, output)
         assertTrue("System.exit" !in output, output)
     }
 
@@ -342,9 +354,18 @@ class GradleTestExecutionTest {
             if (configurationFile != null) {
                 val nested = Properties().apply { File(configurationFile).inputStream().use(::load) }
                 if (nested.getProperty("mutant") == ":#1" && File(rootDir, "lock-once").createNewFile()) {
+                    File(rootDir, "stopped-1.txt").writeText("stopped")
                     val type = gradle.javaClass.classLoader.loadClass("org.gradle.cache.LockTimeoutException")
                     throw type.getConstructor(String::class.java, File::class.java)
                         .newInstance("Timeout waiting to lock the test cache", File(rootDir, "x.lock")) as Throwable
+                }
+            }
+            tasks.test {
+                doFirst {
+                    if (systemProperties["mutakt.mutant"] == ":#1") {
+                        val after = if (file("stopped-1.txt").exists()) "after-stop" else "before-stop"
+                        file("test-runs-1.txt").appendText(after + "\n")
+                    }
                 }
             }
         """, """
@@ -356,6 +377,9 @@ class GradleTestExecutionTest {
         sample.gradle("mutate", "-Pmutakt=true").build()
 
         assertTrue(File(dir, "lock-once").exists(), "the lock wait was never simulated")
+        assertTrue(File(dir, "stopped-1.txt").exists(), "the first :#1 run was not stopped")
+        val testRuns = File(dir, "test-runs-1.txt").readLines()
+        assertTrue(testRuns.isNotEmpty() && testRuns.all { it == "after-stop" }, "the next :#1 run did not complete: " + testRuns)
         assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"),
             File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] })
     }
