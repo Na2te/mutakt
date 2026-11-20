@@ -29,18 +29,21 @@ internal class MutationOutputs(
     private val destinations = linkedMapOf("report" to report, "not-judged" to reason, "run metadata" to metadata)
 
     fun withdraw(catalogs: Collection<File>) {
-        checkDestinations(catalogs)
+        val outputs = checkDestinations(catalogs)
         // Consumers stop seeing a completed run before a report or reason can disappear.
-        for (file in listOf(metadata, report, reason, workingReport, workingReason, workingMetadata)) {
+        for (file in outputs + listOf(workingReport, workingReason, workingMetadata)) {
             Files.deleteIfExists(file.toPath())
         }
     }
 
-    fun checkDestinations(catalogs: Collection<File>) {
+    fun checkDestinations(catalogs: Collection<File>): List<File> {
+        val previous = Properties()
+        if (receipt.isFile) receipt.inputStream().use(previous::load)
+        val outputs = destinations.toList() + retiredOutputs(previous)
         val compiler = catalogs.distinct().flatMap { listOf("catalog" to it) + scopeFiles(it).map { file -> file.name to file } }
         val protected = compiler + listOf(workingReport, workingReason, workingMetadata, receipt).map { "working file" to it }
         val seen = mutableListOf<Pair<String, File>>()
-        for ((role, file) in destinations.toList() + protected) {
+        for ((role, file) in outputs + protected) {
             val clash = seen.firstOrNull { (other, prior) ->
                 other in destinations && (file.canonicalFile == prior.canonicalFile ||
                     (file.exists() && prior.exists() && Files.isSameFile(file.toPath(), prior.toPath())))
@@ -48,8 +51,6 @@ internal class MutationOutputs(
             if (clash != null) throw GradleException("mutakt: ${clash.first} and $role must use different files: $file")
             seen += role to file
         }
-        val previous = Properties()
-        if (receipt.isFile) receipt.inputStream().use(previous::load)
         val legacy = if (previous.isEmpty() && metadata.isFile && metadata.length() <= 1_048_576) {
             val lines = metadata.readLines()
             if (lines.firstOrNull() == "key\tvalue") lines.drop(1).associate { it.substringBefore('\t') to it.substringAfter('\t') }
@@ -61,16 +62,31 @@ internal class MutationOutputs(
             "run metadata" to File(defaults, "run-metadata.tsv"))
         for ((role, file) in destinations) {
             if (!Files.exists(file.toPath(), NOFOLLOW_LINKS)) continue
-            val attested = previous.getProperty("$role.path") == file.canonicalPath && file.isFile &&
-                previous.getProperty("$role.sha256") == digest(file)
             val legacyPath = projectRelativePath(file, base)
             val legacyOutput = legacyOwner && (file == conventional[role] ||
                 (role == "report" && legacyPath !in setOf(METADATA_EXTERNAL, METADATA_UNKNOWN) && legacy["report"] == legacyPath))
-            if (Files.isSymbolicLink(file.toPath()) || !file.isFile || !(attested || legacyOutput)) {
+            if (Files.isSymbolicLink(file.toPath()) || !file.isFile || !(owns(previous, role, file) || legacyOutput)) {
                 throw GradleException("mutakt: cannot establish ownership of $role at $file; choose a separate output path")
             }
         }
+        return outputs.sortedBy { (role, _) -> role != "run metadata" }.map { it.second }
     }
+
+    /** A relocated output can leave an externally visible completion marker at its old path. */
+    private fun retiredOutputs(previous: Properties): List<Pair<String, File>> {
+        val moved = destinations.mapNotNull { (role, current) ->
+            val old = previous.getProperty("$role.path")?.let(::File) ?: return@mapNotNull null
+            if (old == current.canonicalFile) null else role to old
+        }
+        if (moved.isEmpty()) return emptyList()
+        val oldMarker = previous.getProperty("run metadata.path")?.let(::File)
+        if (oldMarker != null && Files.exists(oldMarker.toPath(), NOFOLLOW_LINKS) && !owns(previous, "run metadata", oldMarker)) return emptyList()
+        return moved.filter { (role, file) -> owns(previous, role, file) }
+    }
+
+    private fun owns(previous: Properties, role: String, file: File): Boolean =
+        file.isFile && !Files.isSymbolicLink(file.toPath()) && previous.getProperty("$role.path") == file.canonicalPath &&
+            previous.getProperty("$role.sha256") == digest(file)
 
     fun publish() {
         val sources = listOf("report" to workingReport, "not-judged" to workingReason, "run metadata" to workingMetadata)

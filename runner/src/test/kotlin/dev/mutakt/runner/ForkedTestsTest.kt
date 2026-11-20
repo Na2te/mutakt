@@ -74,6 +74,7 @@ object FakeTestRun {
                 result.writeText("0 128 128 2059947\npartial")
                 Thread.sleep(Long.MAX_VALUE)
             }
+            "staged-only" -> File(result.path + ".part").writeText("1 0")
             // 작업 번호를 성공 수 자리에, 혼자 쓰는 빈 임시 디렉터리와 번호에 맞는 Gradle 프로퍼티를 받았는지를 실패 수
             // 자리에 적음. 동시에 도는 실행과 임시 디렉터리를 같이 쓰면 그 실행이 남긴 파일도 보임.
             "4" -> {
@@ -675,7 +676,9 @@ class ForkedTestsTest {
 
     @Test
     fun `a deadline cannot turn a truncated failure into a verdict`(@TempDir dir: File) {
-        val outcome = forkedTests(dir).run("partial-failure", 30_000)
+        val tests = forkedTests(dir)
+        assertTrue(tests.run("staged-only", null) is RunResult.InvalidResult)
+        val outcome = tests.run("partial-failure", 30_000)
         assertTrue(outcome is RunResult.InvalidResult, outcome.toString())
     }
 

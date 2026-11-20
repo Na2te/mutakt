@@ -117,4 +117,32 @@ class MutationOutputsTest {
         outputs.withdraw(emptyList())
         assertFalse(report.exists())
     }
+
+    @Test
+    fun `changing destinations withdraws the prior marker and preserves a replaced user file`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val receipt = File(dir, ".gradle/receipt")
+        fun outputs(folder: File) = MutationOutputs(":mutate", dir, File(dir, "defaults"), work,
+            File(folder, "report.tsv"), File(folder, "reason.txt"), File(folder, "metadata.tsv"), receipt)
+        val old = File(dir, "before")
+        val first = outputs(old)
+        first.workingReport.writeText("")
+        first.workingReason.writeText("disabled")
+        first.workingMetadata.writeText("complete")
+        first.publish()
+        File(old, "reason.txt").writeText("user replacement")
+        outputs(File(dir, "after")).withdraw(emptyList())
+        assertFalse(File(old, "metadata.tsv").exists() || File(old, "report.tsv").exists())
+        assertEquals("user replacement", File(old, "reason.txt").readText())
+
+        val shared = File(dir, "shared")
+        val other = outputs(shared)
+        other.workingReport.writeText("")
+        other.workingMetadata.writeText("completed by this task")
+        other.publish()
+        File(shared, "metadata.tsv").writeText("now owned by another task")
+        outputs(File(dir, "elsewhere")).withdraw(emptyList())
+        assertTrue(File(shared, "report.tsv").isFile)
+        assertEquals("now owned by another task", File(shared, "metadata.tsv").readText())
+    }
 }
