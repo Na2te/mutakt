@@ -3,6 +3,7 @@ package dev.mutakt.compiler
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotSame
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
@@ -14,6 +15,27 @@ import java.lang.reflect.InvocationTargetException
 
 class FoldedExpressionTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
+
+    @Test
+    fun `only reachable source points consume the method budget`(@TempDir dir: File) {
+        val source = buildString {
+            appendLine("var sink = \"\"")
+            appendLine("fun sample(x: Int): String {")
+            repeat(501) { appendLine("    sink = \"v\${if (false) 1 + 2 else 0}\"") }
+            repeat(250) { appendLine("    sink = \"v\${1 <= 1}\"") }
+            appendLine("    return (x + 1).toString()")
+            appendLine("}")
+        }
+        val catalog = File(dir, "budget.tsv")
+        val loader = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(mapOf("NegateComparison" to 250, "ConditionalBoundary" to 250, "ReplaceArithmetic" to 1),
+            mutants.groupingBy { it.operator }.eachCount())
+        assertFalse(File(dir, SCOPE_FILE_NAME).readLines().any { it.startsWith("size_limit\t") })
+        assertEquals("4", loader.call("sample", 3))
+        activeMutant = mutants.single { it.operator == "ReplaceArithmetic" }.id
+        assertEquals("2", loader.call("sample", 3))
+    }
 
     @Test
     fun `lifting constant alternatives does not publish dead arms or short circuited operands`(@TempDir dir: File) {

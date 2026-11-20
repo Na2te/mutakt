@@ -432,7 +432,7 @@ class MutationTransformer(
             private fun countFolded(expression: IrExpression): Boolean {
                 val plan = constantPlan(expression) ?: return false
                 nodes += copies
-                if (!plan.exceedsCopyBudget) for (site in plan.sites) {
+                if (!plan.exceedsCopyBudget) for (site in plan.reachablePoints) {
                     val source = site.source
                     val key = SiteKey(source.startOffset, source.endOffset, if (site.operator == null) 'l' else 'c', site.symbol)
                     sites += Site(source, key, copies, source.startOffset)
@@ -751,8 +751,9 @@ class MutationTransformer(
         if (plan.sites.isEmpty()) return expression
         if (plan.exceedsCopyBudget) {
             val line = lineOf(expression.startOffset)
+            val firstSkippedLine = lineOf(plan.reachablePoints.first().source.startOffset)
             scope.add("size_limit", file.fileEntry.name, line, "constant expression",
-                "mutated=0;points=${plan.sites.size};first_skipped_line=$line")
+                "mutated=0;points=${plan.reachablePoints.size};first_skipped_line=$firstSkippedLine")
             messages.report(CompilerMessageSeverity.FIXED_WARNING, "mutakt: constant expression at ${file.fileEntry.name}:$line not mutated: too large to specialize")
             return expression
         }

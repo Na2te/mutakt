@@ -604,8 +604,9 @@ by zero, as expected for this mutation.
 
 For expressions Kotlin folds at compile time, each mutation changes one source operation before Kotlin folds the
 whole alternative. This preserves string content and reference identity (`===`) in both the original and the edited
-expression. The compiler records a `size_limit` entry when the number of IR nodes times the number of alternatives
-exceeds 65,536.
+expression. Each reachable source operation counts once toward the enclosing method's mutation limit, even when
+two operators apply to it. The compiler records a `size_limit` entry when the number of IR nodes times the number of
+emitted alternatives exceeds 65,536.
 
 Logical mutations evaluate `a` once and first, then evaluate `b` only when the operator in effect needs it: the
 original one while the mutant is off, the swapped one while it is on. Side effects and exceptions of `b` therefore
