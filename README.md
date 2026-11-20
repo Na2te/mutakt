@@ -250,8 +250,11 @@ output. Aggregation does not upload data or capture full test stdout. It covers 
 claiming all source or supported mutation points are covered, and does not merge included builds. Skipped-source
 ranges, full settings snapshots and expanded failure-log retention remain future work tracked in #181.
 
-- A run deletes the report before judging and writes it after the last verdict. A run that fails or is
-  cancelled leaves none; the verdicts it reached are in `build/tmp/mutate/report.tsv`.
+- After acquiring its run lock, `mutate` withdraws its previous completion marker and results before checking the
+  catalog and judgment options. It publishes the report and any skip reason first, then atomically publishes
+  `run-metadata.tsv` last. File consumers should require this marker before reading a run as complete. Partial
+  verdicts are available in `build/tmp/mutate/report.tsv`. A conflicting or unrecognized output destination
+  stops the run so that an unrelated file is preserved.
 - When nothing changed, `mutate` is `UP-TO-DATE` and `mutateSummary` prints the last summary again, or why the
   mutants were not judged. If `mutate` is skipped (`enabled = false`, `onlyIf`), `mutateSummary` prints nothing.
   `./gradlew mutate --rerun -Pmutakt=true` judges everything again.
