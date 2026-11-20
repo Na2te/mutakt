@@ -43,7 +43,7 @@ class NestedInvocationTest {
 
     @ParameterizedTest @ValueSource(strings = ["current", "8.3"])
     fun `exclusions preserve the default project and exempt only the backing test`(version: String, @TempDir dir: File) {
-        val sample = SampleProject(dir)
+        val sample = SampleProject(dir, published = true)
         if (version == "8.3") {
             val jdk = System.getProperty("mutakt.jdk17")
             assumeTrue(jdk != null, "Gradle 8.3 needs JDK 17")

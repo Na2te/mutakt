@@ -11,7 +11,7 @@ import java.io.File
 class CompilerWiringTest {
     @Test
     fun `mutation honors task libraries their order replacements and producers`(@TempDir dir: File) {
-        val sample = SampleProject(dir)
+        val sample = SampleProject(dir, published = true)
         fun compileLimit(where: String, extraMethod: String): File {
             val source = sample.source("$where/Limit.java", "public class Limit { $extraMethod }")
             val classes = File(dir, "$where/classes").apply { mkdirs() }
@@ -46,13 +46,9 @@ class CompilerWiringTest {
                 else libraries.from(customLibraries)
             }
             tasks.test { classpath += customLibraries }
-            tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile>().matching { it.name == "compileMutaktKotlin" }.configureEach {
-                val replaced = replace
-                doFirst {
-                    val names = libraries.files.map { it.name }
-                    check(names.indexOf("first.jar") in 0 until names.indexOf("second.jar")) { names }
-                    check(("removed.jar" in names) != replaced) { names }
-                }
+            tasks.register("inspectMutationLibraries") {
+                val names = tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile>("compileMutaktKotlin").get().libraries.files.map { it.name }
+                doLast { println("mutation libraries: " + names.joinToString(",")) }
             }
         """.trimIndent())
         sample.source("src/main/kotlin/Age.kt", "fun adult(n: Int) = n >= Limit.limit()")
@@ -63,9 +59,14 @@ class CompilerWiringTest {
         """)
         val plain = sample.gradle("test", "jar").build()
         assertEquals(TaskOutcome.SUCCESS, plain.task(":firstJar")?.outcome)
-        val args = arrayOf("mutate", "-Pmutakt=true", "--configuration-cache")
-        sample.gradle(*args).build()
-        sample.gradle(*args, "-Preplace").build()
+        val args = arrayOf("mutate", "inspectMutationLibraries", "-Pmutakt=true", "--configuration-cache")
+        for (replace in listOf(false, true)) {
+            val flags = if (replace) arrayOf("-Preplace") else emptyArray()
+            val output = sample.gradle(*args, *flags).build().output
+            val names = output.lineSequence().single { it.startsWith("mutation libraries: ") }.substringAfter(": ").split(',')
+            assertTrue(names.indexOf("first.jar") in 0 until names.indexOf("second.jar"), names.toString())
+            assertEquals(!replace, "removed.jar" in names)
+        }
         assertTrue("\tKILLED\t" in File(dir, "build/mutakt/report.tsv").readText())
         assertEquals(TaskOutcome.UP_TO_DATE, sample.gradle(*args, "-Preplace").build().task(":mutate")?.outcome)
     }
