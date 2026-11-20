@@ -38,16 +38,115 @@ class LiteralWhenTest {
     }
 
     @Test
-    fun `Java enums and repeated integer keys keep their ordinary dispatch`(@TempDir dir: File) {
-        val catalog = File(dir, "skipped.tsv")
-        val compiled = compile("""
+    fun `Java enum keys and repeated integer keys are mutated one key at a time and fall through to the repeat`(@TempDir dir: File) {
+        val source = """
             import java.time.DayOfWeek
             fun day(key: DayOfWeek) = when (key) { DayOfWeek.MONDAY -> "M"; DayOfWeek.FRIDAY -> "F"; else -> "other" }
             fun duplicate(key: Int) = when (key) { 1 -> "first"; 1 -> "second"; 2 -> "two"; else -> "other" }
-        """.trimIndent(), catalog)
-        assertTrue(MutantCatalog.read(catalog).isEmpty())
+            fun guardedDay(key: DayOfWeek, flag: Boolean) = when (key) { DayOfWeek.MONDAY if flag -> "guard"; DayOfWeek.MONDAY -> "M"; DayOfWeek.FRIDAY -> "F"; else -> "other" }
+        """.trimIndent()
+        // 한 키만 `!=`로 바꾼 직접 편집본. 중복 키는 앞 키가 빠지면 뒤의 같은 키 분기가 이어받음.
+        fun flips(name: String, type: String, keys: List<String>, labels: List<String>) = keys.indices.joinToString("\n") { flipped ->
+            val branches = keys.mapIndexed { i, key -> "s ${if (i == flipped) "!=" else "=="} $key -> \"${labels[i]}\"" }
+            "fun ${name}Flip$flipped(key: $type) = run { val s = key; when { ${branches.joinToString("; ")}; else -> \"other\" } }"
+        }
+        val guarded = (0..2).joinToString("\n") { flipped ->
+            val op = List(3) { if (it == flipped) "!=" else "==" }
+            "fun guardFlip$flipped(s: DayOfWeek, flag: Boolean) = when { s ${op[0]} DayOfWeek.MONDAY && flag -> \"guard\"; " +
+                "s ${op[1]} DayOfWeek.MONDAY -> \"M\"; s ${op[2]} DayOfWeek.FRIDAY -> \"F\"; else -> \"other\" }"
+        }
+        val oracle = listOf(source, flips("day", "DayOfWeek", listOf("DayOfWeek.MONDAY", "DayOfWeek.FRIDAY"), listOf("M", "F")),
+            flips("duplicate", "Int", listOf("1", "1", "2"), listOf("first", "second", "two")), guarded).joinToString("\n")
+        val regular = compile(oracle, enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        fun sites(name: String) =
+            mutants.filter { it.line == source.lines().indexOfFirst { l -> l.startsWith("fun $name(") } + 1 }.sortedBy { it.column }
+        assertEquals(List(2) { "NegateEquality" }, sites("day").map { it.operator })
+        assertEquals(List(3) { "NegateEquality" }, sites("duplicate").map { it.operator })
+        assertEquals(List(3) { "NegateEquality" }, sites("guardedDay").map { it.operator })
+
         assertEquals("F", compiled.call("day", java.time.DayOfWeek.FRIDAY))
         assertEquals("first", compiled.call("duplicate", 1))
+        for ((flipped, site) in sites("guardedDay").withIndex()) {
+            activeMutant = site.id
+            for (key in java.time.DayOfWeek.values()) for (flag in listOf(false, true)) {
+                assertEquals(regular.call("guardFlip$flipped", key, flag), compiled.call("guardedDay", key, flag))
+            }
+        }
+        for ((flipped, site) in sites("day").withIndex()) {
+            activeMutant = site.id
+            for (key in java.time.DayOfWeek.values()) {
+                assertEquals(regular.call("dayFlip$flipped", key), compiled.call("day", key), "day $flipped $key")
+            }
+        }
+        for ((flipped, site) in sites("duplicate").withIndex()) {
+            activeMutant = site.id
+            for (key in 0..3) {
+                assertEquals(regular.call("duplicateFlip$flipped", key), compiled.call("duplicate", key), "duplicate $flipped $key")
+            }
+            // 첫 `1`을 뒤집으면 값 1은 뒤의 `1` 분기로 가고, 뒤의 `1`을 뒤집으면 앞의 분기가 그대로 받음.
+            if (flipped == 0) assertEquals("second", compiled.call("duplicate", 1))
+            if (flipped == 1) assertEquals("first", compiled.call("duplicate", 1))
+        }
+    }
+
+    @Test
+    fun `a written or on repeated String keys that lowers to a switch keeps the switch and matches one-operator edits`(@TempDir dir: File) {
+        // 소스에 쓴 `||`로 이은 String 비교도 백엔드가 switch로 내림. 해시는 셋 이상이고 `"Aa"`와 `"BB"`는 충돌함.
+        // 분기: OR 앞의 다른 분기, 한쪽만 맞을 수 있는 OR, 같은 값이 양쪽인 OR, 뒤의 같은 키.
+        val groups = listOf(listOf("\"c\""), listOf("\"Aa\"", "\"BB\""), listOf("\"d\"", "\"d\""), listOf("\"Aa\""))
+        val labels = listOf("early", "or", "same", "late")
+        fun function(name: String, flippedKey: Int? = null, andBranch: Int? = null): String {
+            var flat = 0
+            val branches = groups.mapIndexed { i, keys ->
+                val joiner = if (i == andBranch) " && " else " || "
+                keys.joinToString(joiner) { key -> "s ${if (flat++ == flippedKey) "!=" else "=="} $key" } + " -> \"${labels[i]}\""
+            }
+            return "fun $name(s: String): String = when {\n" + branches.joinToString("\n") { "    $it" } + "\n    else -> \"other\"\n}"
+        }
+        val source = function("choose")
+        val orBranches = groups.indices.filter { groups[it].size > 1 }
+        val oracle = listOf(source) + (0 until 6).map { function("chooseKey$it", flippedKey = it) } +
+            orBranches.mapIndexed { n, branch -> function("chooseAnd$n", andBranch = branch) }
+        val regular = compile(oracle.joinToString("\n"), enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        val comparisons = mutants.filter { it.operator == "NegateEquality" }.sortedWith(compareBy({ it.line }, { it.column }))
+        val logical = mutants.filter { it.operator == "ReplaceLogical" }.sortedBy { it.line }
+        // 키마다 비교 ID 하나, 직접 쓴 `||`마다 ReplaceLogical 하나.
+        assertEquals(6, comparisons.size)
+        assertEquals(2, logical.size)
+
+        for (loader in listOf(regular, compiled)) {
+            val bytecode = ClassNode(Opcodes.ASM9)
+            loader.getResourceAsStream("SourceKt.class")!!.use { ClassReader(it.readBytes()).accept(bytecode, 0) }
+            assertTrue(bytecode.methods.single { it.name == "choose" }.instructions.any {
+                it.opcode == Opcodes.TABLESWITCH || it.opcode == Opcodes.LOOKUPSWITCH
+            })
+        }
+        val inputs = listOf("Aa", "BB", "c", "d", "x")
+        fun values(loader: ClassLoader, name: String) = inputs.map { loader.call(name, it) }
+        for (id in listOf(NO_MUTANT, ":other#1")) {
+            activeMutant = id
+            assertEquals(values(regular, "choose"), values(compiled, "choose"), id)
+        }
+        assertEquals(listOf("or", "or", "early", "same", "other"), values(regular, "choose"))
+        for ((flipped, site) in comparisons.withIndex()) {
+            activeMutant = site.id
+            assertEquals(values(regular, "chooseKey$flipped"), values(compiled, "choose"), "key $flipped")
+        }
+        for ((n, site) in logical.withIndex()) {
+            activeMutant = site.id
+            assertEquals(values(regular, "chooseAnd$n"), values(compiled, "choose"), "or $n")
+        }
+        // `"Aa" || "BB"`를 `&&`로 바꾸면 한쪽만 맞는 값이 뒤의 같은 키 `"Aa"` 분기로 넘어가고, 같은 값이 양쪽인 `"d" || "d"`는 그대로임.
+        activeMutant = logical[0].id
+        assertEquals(listOf("late", "other", "early", "same", "other"), values(compiled, "choose"))
+        activeMutant = logical[1].id
+        assertEquals(listOf("or", "or", "early", "same", "other"), values(compiled, "choose"))
     }
 
     @Test

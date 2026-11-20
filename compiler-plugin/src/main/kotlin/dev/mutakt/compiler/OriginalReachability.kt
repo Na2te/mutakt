@@ -2,8 +2,10 @@ package dev.mutakt.compiler
 
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.declarations.IrFile
+import org.jetbrains.kotlin.ir.declarations.IrValueDeclaration
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlock
+import org.jetbrains.kotlin.ir.expressions.IrBranch
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrExpression
@@ -17,11 +19,15 @@ import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
 
+/** Only a trailing true branch is the default. An earlier `else if DEBUG` may also be IrConst(true). */
+internal fun List<IrBranch>.beforeDefault(): List<IrBranch> =
+    if (lastOrNull()?.let(::isElseBranch) == true) subList(0, lastIndex) else this
+
 /** Equality tests for a subject key or a comma-separated group, in Kotlin evaluation order. */
 internal fun caseComparisons(
     condition: IrExpression,
-    subject: IrVariable,
-    onJoin: ((IrWhen, IntRange) -> Unit)? = null,
+    subject: IrValueDeclaration,
+    onJoin: ((IrWhen, IntRange, Int) -> Unit)? = null,
 ): List<IrCall>? {
     val calls = mutableListOf<IrCall>()
     fun collect(test: IrExpression): Boolean {
@@ -34,12 +40,12 @@ internal fun caseComparisons(
         val last = test.branches.lastOrNull() ?: return false
         if (!isElseBranch(last)) return false
         val first = calls.size
-        for (branch in test.branches) {
-            if (branch === last) {
-                if (!collect(branch.result)) return false
-            } else if (!branch.result.isTrueConst() || !collect(branch.condition)) return false
+        for (branch in test.branches.dropLast(1)) {
+            if (!branch.result.isTrueConst() || !collect(branch.condition)) return false
         }
-        onJoin?.invoke(test, first until calls.size)
+        val rightStart = calls.size
+        if (!collect(last.result)) return false
+        onJoin?.invoke(test, first until calls.size, rightStart)
         return true
     }
     return if (collect(condition)) calls else null
@@ -74,7 +80,7 @@ internal fun unreachableExpressions(file: IrFile, constant: (IrExpression) -> Ir
         if (subject.isVar || !subject.type.isInt()) return
         val value = subject.initializer?.let(constant)?.value as? Int ?: return
         val choice = block.statements[1] as? IrWhen ?: return
-        val comparisons = choice.branches.filterNot(::isElseBranch).flatMap {
+        val comparisons = choice.branches.beforeDefault().flatMap {
             caseComparisons(it.condition, subject) ?: return
         }
         val keys = comparisons.map { it.arguments[1]?.let(constant)?.value as? Int ?: return }
