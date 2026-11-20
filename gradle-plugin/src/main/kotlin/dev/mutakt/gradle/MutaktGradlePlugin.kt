@@ -405,12 +405,17 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         }
         keepOutOfLocks(project, runtimeConfig)
         project.dependencies.add(runtimeConfig.name, "$GROUP:mutakt-runtime:$VERSION")
+        val production = main.compileTaskProvider
+        mutants.compileDependencyFiles = project.files(production.map { (it as KotlinJvmCompile).libraries }, runtimeConfig)
         mutants.compileTaskProvider.configure { task ->
             task as KotlinJvmCompile
+            task.dependsOn(production) // The compiler can restore oversized methods from the production bytecode.
             // The production task's filtered inputs include task-level source/exclude and source producers.
             task.source(main.compileTaskProvider.map { (it as KotlinJvmCompile).sources })
             task.source(main.compileTaskProvider.map { it.javaClass.getMethod("getJavaSources").invoke(it) as FileCollection })
-            task.libraries.from(runtimeConfig)
+            // targetProject can still prepend its mutation classes to this compilation after evaluation.
+            task.libraries.setFrom(project.provider { mutants.compileDependencyFiles })
+            task.friendPaths.from(production.map { (it as KotlinJvmCompile).friendPaths })
             task.outputs.dir(project.catalogDir()).withPropertyName("mutaktCatalog")
             val original = main.compileTaskProvider.get().compilerOptions as KotlinJvmCompilerOptions
             val options = task.compilerOptions as KotlinJvmCompilerOptions

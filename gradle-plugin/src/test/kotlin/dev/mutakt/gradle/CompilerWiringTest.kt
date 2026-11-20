@@ -10,6 +10,67 @@ import java.io.File
 
 class CompilerWiringTest {
     @Test
+    fun `mutation honors task libraries their order replacements and producers`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        fun compileLimit(where: String, extraMethod: String): File {
+            val source = sample.source("$where/Limit.java", "public class Limit { $extraMethod }")
+            val classes = File(dir, "$where/classes").apply { mkdirs() }
+            assertEquals(0, javax.tools.ToolProvider.getSystemJavaCompiler().run(null, null, null,
+                "--release", "8", "-d", classes.path, source.path))
+            return File(classes, "Limit.class")
+        }
+        compileLimit("first", "public static int limit() { return 18; }")
+        val second = compileLimit("second", "public static String limit() { return \"later\"; }")
+        java.util.jar.JarOutputStream(File(dir, "second.jar").outputStream()).use { jar ->
+            jar.putNextEntry(java.util.jar.JarEntry("Limit.class"))
+            jar.write(second.readBytes())
+            jar.closeEntry()
+        }
+        java.util.jar.JarOutputStream(File(dir, "removed.jar").outputStream()).close()
+        val build = File(dir, "build.gradle.kts")
+        build.appendText("\n" + """
+            val first = tasks.register<Jar>("firstJar") {
+                from("first/classes")
+                archiveFileName.set("first.jar")
+                destinationDirectory.set(layout.buildDirectory.dir("custom"))
+            }
+            val customLibraries = files(first, file("second.jar"))
+            val replace = providers.gradleProperty("replace").isPresent
+            dependencies {
+                implementation(files("removed.jar"))
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            val productionClasspath = configurations.compileClasspath.get()
+            tasks.compileKotlin {
+                if (replace) libraries.setFrom(customLibraries, productionClasspath.filter { it.name != "removed.jar" })
+                else libraries.from(customLibraries)
+            }
+            tasks.test { classpath += customLibraries }
+            tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile>().matching { it.name == "compileMutaktKotlin" }.configureEach {
+                val replaced = replace
+                doFirst {
+                    val names = libraries.files.map { it.name }
+                    check(names.indexOf("first.jar") in 0 until names.indexOf("second.jar")) { names }
+                    check(("removed.jar" in names) != replaced) { names }
+                }
+            }
+        """.trimIndent())
+        sample.source("src/main/kotlin/Age.kt", "fun adult(n: Int) = n >= Limit.limit()")
+        sample.source("src/test/kotlin/AgeTest.kt", """
+            import org.junit.jupiter.api.Test
+            import org.junit.jupiter.api.Assertions.assertTrue
+            class AgeTest { @Test fun adultAge() { assertTrue(adult(30)) } }
+        """)
+        val plain = sample.gradle("test", "jar").build()
+        assertEquals(TaskOutcome.SUCCESS, plain.task(":firstJar")?.outcome)
+        val args = arrayOf("mutate", "-Pmutakt=true", "--configuration-cache")
+        sample.gradle(*args).build()
+        sample.gradle(*args, "-Preplace").build()
+        assertTrue("\tKILLED\t" in File(dir, "build/mutakt/report.tsv").readText())
+        assertEquals(TaskOutcome.UP_TO_DATE, sample.gradle(*args, "-Preplace").build().task(":mutate")?.outcome)
+    }
+
+    @Test
     fun `mutation follows the production task's filtered and generated sources`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         File(dir, "build.gradle.kts").appendText("\n" + """
