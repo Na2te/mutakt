@@ -53,35 +53,15 @@ internal class FoldedExpression(
     companion object {
         fun collect(
             root: IrExpression,
-            booleanValue: (IrExpression) -> Boolean?,
-            sitesAt: (IrExpression, Boolean) -> List<FoldedSite>,
+            sitesAt: (IrExpression) -> List<FoldedSite>,
         ): FoldedExpression {
             val sites = mutableListOf<FoldedSite>()
             var nodes = 0L
             root.acceptVoid(object : IrVisitorVoid() {
-                var reachable = true
-
                 override fun visitElement(element: IrElement) {
                     nodes++
                     element.acceptChildrenVoid(this)
-                    if (element is IrExpression) sites += sitesAt(element, reachable)
-                }
-
-                override fun visitWhen(expression: IrWhen) {
-                    nodes++
-                    val atEntry = reachable
-                    var fallThrough = atEntry
-                    for (branch in expression.branches) {
-                        nodes++
-                        reachable = fallThrough
-                        branch.condition.acceptVoid(this)
-                        val matches = if (fallThrough) booleanValue(branch.condition) else null
-                        reachable = fallThrough && matches != false
-                        branch.result.acceptVoid(this)
-                        fallThrough = fallThrough && matches != true
-                    }
-                    reachable = atEntry
-                    sites += sitesAt(expression, atEntry)
+                    if (element is IrExpression) sites += sitesAt(element)
                 }
             })
             return FoldedExpression(sites, nodes)

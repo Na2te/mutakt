@@ -2,6 +2,7 @@ package dev.mutakt.runtime;
 
 import static dev.mutakt.runtime.MutantSwitch.NO_MUTANT;
 import static dev.mutakt.runtime.MutantSwitch.getActiveMutant;
+import static dev.mutakt.runtime.MutantSwitch.hasActiveMutant;
 import static dev.mutakt.runtime.MutantSwitch.initialMutant;
 import static dev.mutakt.runtime.MutantSwitch.isMutantActive;
 import static dev.mutakt.runtime.MutantSwitch.setActiveMutant;
@@ -21,6 +22,7 @@ class MutantSwitchTest {
     @Test
     void noMutantIsActiveByDefault() {
         assertFalse(isMutantActive(":app", 0));
+        assertFalse(hasActiveMutant(":app"));
     }
 
     @Test
@@ -29,6 +31,8 @@ class MutantSwitchTest {
         assertTrue(isMutantActive(":app", 3));
         assertFalse(isMutantActive(":app", 2));
         assertFalse(isMutantActive(":lib", 3));
+        assertTrue(hasActiveMutant(":app"));
+        assertFalse(hasActiveMutant(":lib"));
     }
 
     @Test

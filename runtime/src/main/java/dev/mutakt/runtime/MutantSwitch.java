@@ -56,6 +56,15 @@ public final class MutantSwitch {
         return isGeneratedMutantActive(module, index);
     }
 
+    /** Checks whether to evaluate the instrumented conditions of an enum switch.
+     * @param module module that owns the instrumented code
+     * @return whether a mutation in this module is active
+     */
+    public static boolean hasActiveMutant(String module) {
+        ActiveMutant current = active;
+        return current != null && current.module.equals(module);
+    }
+
     /**
      * Compiler emission marker. Its two literal operands also identify the mutation in the final class files.
      * @param module module that owns the mutation

@@ -7,12 +7,12 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 
-/** `when (x)`의 `x == 값` 중 JVM 백엔드가 switch 등으로 바꿔 쓰는 것만 빼고, 나머지 비교는 변이하는지 봄. */
+/** 소스의 분기 키와 guard 조건마다 해당 위치에 변이가 생기는지 확인함. */
 class WhenMutationTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
-    fun `only branch checks the backend rewrites lose their mutants`(@TempDir dir: File) {
+    fun `source keys and guard conditions have individual mutants across JVM dispatch forms`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         compile(
             """
@@ -47,12 +47,16 @@ class WhenMutationTest {
         assertEquals(listOf(5, 7, 8, 14, 17, 18, 21), mutants.filter { it.operator == "ZeroReturn" }.map { it.line })
         assertEquals(listOf("ZeroReturn"), mutants.map { it.operator }.filter { it.endsWith("Return") }.distinct())
         val mutantsPerLine = mutants.filterNot { it.operator == "ZeroReturn" }.groupingBy { it.line }.eachCount()
-        // 3~8행은 목록·계산된 키·다른 타입·nullable enum이라 기존 제외 규칙에 해당함. 12행은 두 리터럴 case와 본문 비교를 변이함.
-        // 10행의 Double 대상은 널 동작을 지키려고 빼둠. 17행은 항목 비교만 빠져 guard와 `f`와의 비교가 남음. 18행은
+        // 3행은 쉼표로 묶은 키 `1`·`2`·`3`, 4행은 계산된 키 둘, 5행은 Char 키 둘, 6행은 UInt 키 둘, 7행은 String 키 셋과 `null`,
+        // 8행은 nullable enum의 `E.A`와 `null` 키로 키마다 하나씩 변이함. 10행은 non-null Double의 키 하나도 변이함.
+        // 12행은 두 리터럴 case와 본문 비교를 변이함. 17행은 원래 키 `E.A`·`E.B`·`f`와 guard 안의 `f == E.A`로 넷임. 18행은
         // 호출과 비교하는 분기가 있어 백엔드가 바꾸지 않음. 20·21행은 값이 하나뿐이거나 String 해시가 둘뿐(`"Aa"`·`"BB"`는
         // 해시가 같음)이라 백엔드가 if 사슬로 만듦.
         assertEquals(
-            mapOf(9 to 2, 11 to 3, 12 to 3, 13 to 3, 14 to 2, 15 to 1, 17 to 2, 18 to 2, 20 to 1, 21 to 3),
+            mapOf(
+                3 to 3, 4 to 2, 5 to 2, 6 to 2, 7 to 4, 8 to 2, 9 to 2, 10 to 1, 11 to 3, 12 to 3, 13 to 3, 14 to 2, 15 to 1,
+                17 to 4, 18 to 2, 20 to 1, 21 to 3,
+            ),
             mutantsPerLine,
         )
     }
@@ -83,11 +87,28 @@ class WhenMutationTest {
             assertEquals(regular.call("choose", x, 5), instrumented.call("choose", x, 5))
         }
         val all = MutantCatalog.read(catalog)
-        // 산술 넷 뒤에 `choose`가 돌려주는 Int의 반환값 변이체. `nullSubject`는 Any를 돌려줌.
-        assertEquals(List(4) { "ReplaceArithmetic" } + "ZeroReturn", all.map { it.operator })
-        val (mutants, returns) = all.partition { it.operator == "ReplaceArithmetic" }
+        // 산술 넷, 계산된 키 둘의 `==`(4·5행), `nullSubject`의 String 키 둘의 `==`, `choose`가 돌려주는 Int의 반환값 변이체.
+        // `nullSubject`는 Any를 돌려줌. 키 안의 `BASE + 1`은 접힌 상수라 산술 변이체가 없음.
+        val stringLines = listOf("\"a\" + ", "\"b\" + ").map { key -> source.lines().indexOfFirst { it.trim().startsWith(key) } + 1 }
+        assertEquals(mapOf("ReplaceArithmetic" to 4, "NegateEquality" to 4, "ZeroReturn" to 1), all.groupingBy { it.operator }.eachCount())
+        val (mutants, returns) = all.filter { it.operator != "NegateEquality" }.partition { it.operator == "ReplaceArithmetic" }
         assertEquals(listOf(3, 4, 5, 6), mutants.map { it.line }.sorted())
         assertEquals(listOf(3), returns.map { it.line })
+        val equalities = all.filter { it.operator == "NegateEquality" }
+        val keys = equalities.filter { it.line in 4..5 }
+        assertEquals(listOf(4, 5), keys.map { it.line })
+        assertEquals(stringLines, equalities.filterNot { it.line in 4..5 }.map { it.line })
+        // 대상은 `x + 1`. 첫 키(11)를 뒤집으면 11도 `else`로 가고 다른 값이 첫 분기로 감. 둘째 키(12)를 뒤집으면 12가 `else`로 감.
+        val flips = listOf(Triple(keys[0], 10, 9), Triple(keys[0], 20, 7), Triple(keys[1], 11, 9), Triple(keys[1], 20, 8))
+        for ((key, x, expected) in flips) {
+            activeMutant = key.id
+            assertEquals(expected, instrumented.call("choose", x, 5), "$key x=$x")
+        }
+        // 널이 든 non-null String은 switch가 `hashCode()`에서 바로 NPE를 내므로, 키를 켜도 일반 빌드처럼 NPE임.
+        for (key in equalities.filterNot { it.line in 4..5 }) {
+            activeMutant = key.id
+            assertEquals("NPE", instrumented.call("nullSubject"), "$key")
+        }
         activeMutant = returns.single().id
         assertEquals(0, instrumented.call("choose", 10, 5))
         assertEquals("NPE", instrumented.call("nullSubject"))

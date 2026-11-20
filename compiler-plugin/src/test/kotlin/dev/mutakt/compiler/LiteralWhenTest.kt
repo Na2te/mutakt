@@ -16,16 +16,137 @@ class LiteralWhenTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
-    fun `Java enums and repeated integer keys keep their ordinary dispatch`(@TempDir dir: File) {
-        val catalog = File(dir, "skipped.tsv")
-        val compiled = compile("""
+    fun `a single large comma group keeps its shared body and honors the method budget`(@TempDir dir: File) {
+        val catalog = File(dir, "large.tsv")
+        val source = """
+            fun pick(x: Int) = when (x) {
+                ${(0 until 600).joinToString(", ")} -> "group"
+                700 -> "next"
+                else -> "other"
+            }
+        """.trimIndent()
+        val loader = compile(source, catalog)
+        val ids = MutantCatalog.read(catalog)
+        assertEquals(List(500) { "NegateEquality" }, ids.map { it.operator })
+        val inputs = listOf(0, 499, 599, 700, -1)
+        fun values() = inputs.map { loader.call("pick", it) }
+        assertEquals(listOf("group", "group", "group", "next", "other"), values())
+        activeMutant = ids.first().id
+        assertEquals(listOf("other", "group", "group", "group", "group"), values())
+        activeMutant = ids.last().id
+        assertEquals(listOf("group", "other", "group", "group", "group"), values())
+    }
+
+    @Test
+    fun `Java enum keys and repeated integer keys are mutated one key at a time and fall through to the repeat`(@TempDir dir: File) {
+        val source = """
             import java.time.DayOfWeek
             fun day(key: DayOfWeek) = when (key) { DayOfWeek.MONDAY -> "M"; DayOfWeek.FRIDAY -> "F"; else -> "other" }
             fun duplicate(key: Int) = when (key) { 1 -> "first"; 1 -> "second"; 2 -> "two"; else -> "other" }
-        """.trimIndent(), catalog)
-        assertTrue(MutantCatalog.read(catalog).isEmpty())
+            fun guardedDay(key: DayOfWeek, flag: Boolean) = when (key) { DayOfWeek.MONDAY if flag -> "guard"; DayOfWeek.MONDAY -> "M"; DayOfWeek.FRIDAY -> "F"; else -> "other" }
+        """.trimIndent()
+        // 한 키만 `!=`로 바꾼 직접 편집본. 중복 키는 앞 키가 빠지면 뒤의 같은 키 분기가 이어받음.
+        fun flips(name: String, type: String, keys: List<String>, labels: List<String>) = keys.indices.joinToString("\n") { flipped ->
+            val branches = keys.mapIndexed { i, key -> "s ${if (i == flipped) "!=" else "=="} $key -> \"${labels[i]}\"" }
+            "fun ${name}Flip$flipped(key: $type) = run { val s = key; when { ${branches.joinToString("; ")}; else -> \"other\" } }"
+        }
+        val guarded = (0..2).joinToString("\n") { flipped ->
+            val op = List(3) { if (it == flipped) "!=" else "==" }
+            "fun guardFlip$flipped(s: DayOfWeek, flag: Boolean) = when { s ${op[0]} DayOfWeek.MONDAY && flag -> \"guard\"; " +
+                "s ${op[1]} DayOfWeek.MONDAY -> \"M\"; s ${op[2]} DayOfWeek.FRIDAY -> \"F\"; else -> \"other\" }"
+        }
+        val oracle = listOf(source, flips("day", "DayOfWeek", listOf("DayOfWeek.MONDAY", "DayOfWeek.FRIDAY"), listOf("M", "F")),
+            flips("duplicate", "Int", listOf("1", "1", "2"), listOf("first", "second", "two")), guarded).joinToString("\n")
+        val regular = compile(oracle, enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        fun sites(name: String) =
+            mutants.filter { it.line == source.lines().indexOfFirst { l -> l.startsWith("fun $name(") } + 1 }.sortedBy { it.column }
+        assertEquals(List(2) { "NegateEquality" }, sites("day").map { it.operator })
+        assertEquals(List(3) { "NegateEquality" }, sites("duplicate").map { it.operator })
+        assertEquals(List(3) { "NegateEquality" }, sites("guardedDay").map { it.operator })
+
         assertEquals("F", compiled.call("day", java.time.DayOfWeek.FRIDAY))
         assertEquals("first", compiled.call("duplicate", 1))
+        for ((flipped, site) in sites("guardedDay").withIndex()) {
+            activeMutant = site.id
+            for (key in java.time.DayOfWeek.values()) for (flag in listOf(false, true)) {
+                assertEquals(regular.call("guardFlip$flipped", key, flag), compiled.call("guardedDay", key, flag))
+            }
+        }
+        for ((flipped, site) in sites("day").withIndex()) {
+            activeMutant = site.id
+            for (key in java.time.DayOfWeek.values()) {
+                assertEquals(regular.call("dayFlip$flipped", key), compiled.call("day", key), "day $flipped $key")
+            }
+        }
+        for ((flipped, site) in sites("duplicate").withIndex()) {
+            activeMutant = site.id
+            for (key in 0..3) {
+                assertEquals(regular.call("duplicateFlip$flipped", key), compiled.call("duplicate", key), "duplicate $flipped $key")
+            }
+            // 첫 `1`을 뒤집으면 값 1은 뒤의 `1` 분기로 가고, 뒤의 `1`을 뒤집으면 앞의 분기가 그대로 받음.
+            if (flipped == 0) assertEquals("second", compiled.call("duplicate", 1))
+            if (flipped == 1) assertEquals("first", compiled.call("duplicate", 1))
+        }
+    }
+
+    @Test
+    fun `a written or on repeated String keys that lowers to a switch keeps the switch and matches one-operator edits`(@TempDir dir: File) {
+        // 소스에 쓴 `||`로 이은 String 비교도 백엔드가 switch로 내림. 해시는 셋 이상이고 `"Aa"`와 `"BB"`는 충돌함.
+        // 분기: OR 앞의 다른 분기, 한쪽만 맞을 수 있는 OR, 같은 값이 양쪽인 OR, 뒤의 같은 키.
+        val groups = listOf(listOf("\"c\""), listOf("\"Aa\"", "\"BB\""), listOf("\"d\"", "\"d\""), listOf("\"Aa\""))
+        val labels = listOf("early", "or", "same", "late")
+        fun function(name: String, flippedKey: Int? = null, andBranch: Int? = null): String {
+            var flat = 0
+            val branches = groups.mapIndexed { i, keys ->
+                val joiner = if (i == andBranch) " && " else " || "
+                keys.joinToString(joiner) { key -> "s ${if (flat++ == flippedKey) "!=" else "=="} $key" } + " -> \"${labels[i]}\""
+            }
+            return "fun $name(s: String): String = when {\n" + branches.joinToString("\n") { "    $it" } + "\n    else -> \"other\"\n}"
+        }
+        val source = function("choose")
+        val orBranches = groups.indices.filter { groups[it].size > 1 }
+        val oracle = listOf(source) + (0 until 6).map { function("chooseKey$it", flippedKey = it) } +
+            orBranches.mapIndexed { n, branch -> function("chooseAnd$n", andBranch = branch) }
+        val regular = compile(oracle.joinToString("\n"), enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        val comparisons = mutants.filter { it.operator == "NegateEquality" }.sortedWith(compareBy({ it.line }, { it.column }))
+        val logical = mutants.filter { it.operator == "ReplaceLogical" }.sortedBy { it.line }
+        // 키마다 비교 ID 하나, 직접 쓴 `||`마다 ReplaceLogical 하나.
+        assertEquals(6, comparisons.size)
+        assertEquals(2, logical.size)
+
+        for (loader in listOf(regular, compiled)) {
+            val bytecode = ClassNode(Opcodes.ASM9)
+            loader.getResourceAsStream("SourceKt.class")!!.use { ClassReader(it.readBytes()).accept(bytecode, 0) }
+            assertTrue(bytecode.methods.single { it.name == "choose" }.instructions.any {
+                it.opcode == Opcodes.TABLESWITCH || it.opcode == Opcodes.LOOKUPSWITCH
+            })
+        }
+        val inputs = listOf("Aa", "BB", "c", "d", "x")
+        fun values(loader: ClassLoader, name: String) = inputs.map { loader.call(name, it) }
+        for (id in listOf(NO_MUTANT, ":other#1")) {
+            activeMutant = id
+            assertEquals(values(regular, "choose"), values(compiled, "choose"), id)
+        }
+        assertEquals(listOf("or", "or", "early", "same", "other"), values(regular, "choose"))
+        for ((flipped, site) in comparisons.withIndex()) {
+            activeMutant = site.id
+            assertEquals(values(regular, "chooseKey$flipped"), values(compiled, "choose"), "key $flipped")
+        }
+        for ((n, site) in logical.withIndex()) {
+            activeMutant = site.id
+            assertEquals(values(regular, "chooseAnd$n"), values(compiled, "choose"), "or $n")
+        }
+        // `"Aa" || "BB"`를 `&&`로 바꾸면 한쪽만 맞는 값이 뒤의 같은 키 `"Aa"` 분기로 넘어가고, 같은 값이 양쪽인 `"d" || "d"`는 그대로임.
+        activeMutant = logical[0].id
+        assertEquals(listOf("late", "other", "early", "same", "other"), values(compiled, "choose"))
+        activeMutant = logical[1].id
+        assertEquals(listOf("or", "or", "early", "same", "other"), values(compiled, "choose"))
     }
 
     @Test
@@ -88,6 +209,198 @@ class LiteralWhenTest {
                 }
             }
         }
+    }
+
+    /** `when ($subject)`의 분기 하나: 쉼표로 묶은 [keys]와 본문이 남기는 [label]. */
+    private class Shape(
+        val name: String,
+        val param: String,
+        val subject: String,
+        val groups: List<Pair<List<String>, String>>,
+        /** 소스의 else 분기. null이면 else가 없는 완전한 `when`이라 합성된 NoWhenBranchMatchedException으로 감. */
+        val fallback: String? = "hit(\"D\")",
+    ) {
+        val keyCount get() = groups.sumOf { it.first.size }
+
+        fun source() = "fun $name($param): String = when ($subject) { " +
+            groups.joinToString("; ") { (keys, label) -> "${keys.joinToString(", ")} -> hit(\"$label\")" } +
+            (fallback?.let { "; else -> $it" } ?: "") + " }"
+
+        /** [flipped]번째 키(소스 순서) 하나만 `!=`로 바꾼 직접 편집본. 대상은 한 번만 평가함. */
+        fun oracle(flipped: Int): String {
+            var flat = 0
+            val branches = groups.joinToString("; ") { (keys, label) ->
+                keys.joinToString(" || ") { if (flat++ == flipped) "s != $it" else "s == $it" } + " -> hit(\"$label\")"
+            }
+            return "fun ${name}Flip$flipped($param): String { val s = $subject; " +
+                "return when { $branches; else -> ${fallback ?: "throw NoWhenBranchMatchedException()"} } }"
+        }
+    }
+
+    private val common = """
+        enum class Shade { RED, BLUE, GREEN, GOLD }
+        enum class E { A, B }
+        enum class Two { X, Y }
+        const val BASE = 10
+        val trace = StringBuilder()
+        @Suppress("mutakt") fun resetTrace() { trace.clear() }
+        @Suppress("mutakt") fun getTraceText() = trace.toString()
+        @Suppress("mutakt") fun key(n: Int): Int { trace.append("S"); return n }
+        @Suppress("mutakt") fun shade(n: Int): Shade { trace.append("S"); return Shade.entries[n] }
+        @Suppress("mutakt") fun hit(label: String): String { trace.append(label); return label }
+    """.trimIndent()
+
+    private fun observe(loader: ClassLoader, name: String, vararg args: Any?): Pair<Any?, Any?> {
+        loader.call("resetTrace")
+        val result = try { loader.call(name, *args) } catch (ex: InvocationTargetException) { ex.targetException.javaClass.name }
+        return result to loader.call("getTraceText")
+    }
+
+    @Test
+    fun `grouped, computed and nullable keys each match a one-key Kotlin edit and share one body`(@TempDir dir: File) {
+        val shapes = listOf(
+            Shape("group", "n: Int", "key(n)", listOf(listOf("1", "2") to "G", listOf("3") to "T")),
+            Shape("tint", "n: Int", "shade(n)", listOf(listOf("Shade.RED", "Shade.BLUE") to "G", listOf("Shade.GREEN") to "T")),
+            Shape("computed", "x: Int", "x", listOf(listOf("BASE + 1") to "a", listOf("BASE + 2", "BASE + 3") to "b")),
+            Shape("chars", "c: Char", "c", listOf(listOf("'a'", "'b'") to "ab", listOf("'z'") to "z")),
+            Shape("nullable", "e: E?", "e", listOf(listOf("E.A") to "A", listOf("null") to "N")),
+            Shape("nullableGroup", "e: E?", "e", listOf(listOf("E.A", "null") to "AN")),
+            Shape("total", "t: Two", "t", listOf(listOf("Two.X", "Two.Y") to "any"), fallback = null),
+        )
+        fun inputs(shape: Shape, loader: ClassLoader): List<Any?> = when (shape.name) {
+            "group", "tint" -> listOf(0, 1, 2, 3)
+            "computed" -> listOf(0, 11, 12, 13, 14)
+            "chars" -> listOf('a', 'b', 'c', 'z')
+            "nullable", "nullableGroup" -> listOf<Any?>(null) + loader.loadClass("E").enumConstants
+            else -> loader.loadClass("Two").enumConstants.toList()
+        }
+        val source = common + "\n" + shapes.joinToString("\n") { it.source() }
+        val oracle = source + "\n" + shapes.flatMap { shape -> (0 until shape.keyCount).map { shape.oracle(it) } }.joinToString("\n")
+        val regular = compile(oracle, enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val instrumented = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        val lines = source.lines()
+
+        val bytecode = ClassNode(Opcodes.ASM9)
+        instrumented.getResourceAsStream("SourceKt.class")!!.use { ClassReader(it.readBytes()).accept(bytecode, 0) }
+        for (shape in shapes) {
+            val line = lines.indexOfFirst { it.startsWith("fun ${shape.name}(") } + 1
+            // 쉼표로 묶인 키도 키마다 하나씩 받고, 합성된 `||`는 받지 않음. 열은 소스에서 키가 있는 자리임.
+            val sites = mutants.filter { it.line == line }
+            assertEquals(List(shape.keyCount) { "NegateEquality" }, sites.map { it.operator }, shape.name)
+            val keyText = shape.groups.flatMap { it.first }
+            var from = lines[line - 1].indexOf("when (")
+            assertEquals(keyText.map { key -> lines[line - 1].indexOf(key, from).also { from = it + key.length } + 1 }, sites.map { it.column }, shape.name)
+            if (shape.name == "group") {
+                val method = bytecode.methods.single { it.name == shape.name }
+                assertTrue(method.instructions.any { it.opcode == Opcodes.TABLESWITCH || it.opcode == Opcodes.LOOKUPSWITCH }, shape.name)
+            }
+
+            for (id in listOf(NO_MUTANT, ":other#1")) {
+                activeMutant = id
+                for ((plain, mutated) in inputs(shape, regular) zip inputs(shape, instrumented)) {
+                    assertEquals(observe(regular, shape.name, plain), observe(instrumented, shape.name, mutated), "${shape.name} $id $mutated")
+                }
+            }
+            for ((flipped, site) in sites.withIndex()) {
+                activeMutant = site.id
+                for ((plain, mutated) in inputs(shape, regular) zip inputs(shape, instrumented)) {
+                    assertEquals(
+                        observe(regular, "${shape.name}Flip$flipped", plain), observe(instrumented, shape.name, mutated),
+                        "${shape.name} key $flipped input $mutated",
+                    )
+                }
+            }
+        }
+
+        // The plan's truth table for `1, 2 -> G; 3 -> T; else -> D`. The subject runs once and the shared body once.
+        val group = mutants.filter { it.line == lines.indexOfFirst { it.startsWith("fun group(") } + 1 }
+        fun table() = (0..3).map { instrumented.call("group", it) }
+        activeMutant = NO_MUTANT
+        assertEquals(listOf("D", "G", "G", "T"), table())
+        assertEquals("SG", observe(instrumented, "group", 2).second)
+        activeMutant = group[0].id
+        assertEquals(listOf("G", "D", "G", "G"), table())
+        activeMutant = group[1].id
+        assertEquals(listOf("G", "G", "D", "G"), table())
+        activeMutant = group[2].id
+        assertEquals(listOf("T", "G", "G", "D"), table())
+    }
+
+    @Test
+    fun `grouped keys keep break, continue and return and a missing default behaves like Kotlin`(@TempDir dir: File) {
+        fun loop(name: String, one: String, two: String, three: String) = """
+            fun $name(xs: IntArray): String {
+                val out = StringBuilder()
+                outer@ for (n in xs) {
+                    when {
+                        $one -> continue@outer
+                        $two -> break@outer
+                        $three -> return out.append("ret").toString()
+                        else -> out.append(n)
+                    }
+                    out.append("|")
+                }
+                return out.toString()
+            }
+        """.trimIndent()
+        // Keys 1, 2 -> continue; 3 -> break; 4 -> return. The oracle flips the nth key of the same `when`.
+        val grouped = """
+            fun loop(xs: IntArray): String {
+                val out = StringBuilder()
+                outer@ for (n in xs) {
+                    when (n) {
+                        1, 2 -> continue@outer
+                        3 -> break@outer
+                        4 -> return out.append("ret").toString()
+                        else -> out.append(n)
+                    }
+                    out.append("|")
+                }
+                return out.toString()
+            }
+            fun statement(x: Int): String {
+                var out = "none"
+                when (x) { 1, 2 -> out = "g"; 3 -> out = "t" }
+                return out
+            }
+        """.trimIndent()
+        val conditions = listOf("n == 1", "n == 2", "n == 3", "n == 4")
+        val oracles = (0..3).joinToString("\n") { flipped ->
+            val c = conditions.mapIndexed { i, text -> if (i == flipped) text.replace("==", "!=") else text }
+            loop("loopFlip$flipped", "${c[0]} || ${c[1]}", c[2], c[3])
+        }
+        val regular = compile(grouped + "\n" + oracles, enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val instrumented = compile(grouped, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        val loop = mutants.filter { it.line in 1..14 }
+        val statement = mutants.filter { it.line > 14 }
+        assertEquals(List(4) { "NegateEquality" }, loop.map { it.operator })
+        assertEquals(List(3) { "NegateEquality" }, statement.map { it.operator })
+
+        val inputs = listOf(intArrayOf(0, 1, 2, 5, 3, 9), intArrayOf(0, 4, 1), intArrayOf(2, 1), intArrayOf())
+        for (id in listOf(NO_MUTANT, ":other#1")) {
+            activeMutant = id
+            for (xs in inputs) assertEquals(regular.call("loop", xs), instrumented.call("loop", xs), "$id ${xs.toList()}")
+        }
+        assertEquals("0|5|", instrumented.call("loop", inputs[0]))
+        assertEquals("0|ret", instrumented.call("loop", inputs[1]))
+        for ((flipped, site) in loop.withIndex()) {
+            activeMutant = site.id
+            for (xs in inputs) {
+                assertEquals(regular.call("loopFlip$flipped", xs), instrumented.call("loop", xs), "key $flipped ${xs.toList()}")
+            }
+        }
+
+        // A statement `when` without `else` just moves on when no key matches, also after a flipped key.
+        activeMutant = NO_MUTANT
+        assertEquals(listOf("none", "g", "g", "t", "none"), (0..4).map { instrumented.call("statement", it) })
+        activeMutant = statement[0].id
+        assertEquals(listOf("g", "none", "g", "g", "g"), (0..4).map { instrumented.call("statement", it) })
+        activeMutant = statement[2].id
+        assertEquals(listOf("t", "g", "g", "none", "t"), (0..4).map { instrumented.call("statement", it) })
     }
 
     @Test
