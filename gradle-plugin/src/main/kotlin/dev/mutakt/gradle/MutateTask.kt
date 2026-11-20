@@ -3,6 +3,7 @@ package dev.mutakt.gradle
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.EmptyFileVisitor
 import org.gradle.api.file.FileVisitDetails
 import org.gradle.api.file.RegularFileProperty
@@ -14,6 +15,7 @@ import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.provider.SetProperty
 import org.gradle.api.tasks.Classpath
+import org.gradle.api.tasks.IgnoreEmptyDirectories
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
@@ -28,8 +30,6 @@ import org.gradle.process.ExecOperations
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
 import java.io.IOException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.HexFormat
@@ -143,6 +143,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:OutputFile
     abstract val runMetadata: RegularFileProperty
 
+    @get:Internal abstract val defaultOutputDirectory: DirectoryProperty
+    @get:Internal abstract val reservedCatalogs: ConfigurableFileCollection
+    @get:Internal internal abstract val currentReports: Property<CurrentReports>
+
     /** 메타데이터의 경로를 이 디렉터리 기준 상대 경로로 적어 사용자 홈 경로를 남기지 않음. */
     @get:Internal
     abstract val projectDir: Property<File>
@@ -206,6 +210,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     abstract val gradleTestSettings: MapProperty<String, String>
 
     @get:InputFiles
+    @get:IgnoreEmptyDirectories
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val gradleBuildFiles: ConfigurableFileCollection
 
@@ -351,7 +356,11 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @TaskAction
     fun mutate() {
         // composite의 모든 빌드는 한 데몬 JVM에서 돎. 한 호출 안에서 빌드끼리 mutate가 겹치지 않게 차례를 기다림.
-        buildTreeLock().use { mutateExclusive() }
+        val current = currentReports.get()
+        val target = report.get().asFile
+        current.remove(target)
+        buildTreeLock().use { withMutationLock(::mutateLocked) }
+        current.add(target)
     }
 
     /** 이 JVM의 모든 빌드가 나눠 쓰는 잠금을 기다려 잡음. 다른 호출(다른 프로세스)과는 경쟁하지 않음. */
@@ -369,7 +378,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         }
     }
 
-    private fun mutateExclusive() {
+    private fun withMutationLock(action: (File) -> Unit) {
         val locks = MutateLockFiles(rootDir.get(), temporaryDir)
         val taskLock = MutateFileLock.acquire(locks.task) ?: throw GradleException(
             "mutakt: another mutate of this project is running (lock ${locks.task}); wait for it to finish. " +
@@ -385,11 +394,30 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                         "(lock $runnerLock); wait for it to end. Its working files in $temporaryDir were not touched.",
                 )
             }
-            mutateLocked(locks.runner)
+            action(locks.runner)
         }
     }
 
+    private fun publication() = MutationOutputs(path, projectDir.orNull, defaultOutputDirectory.get().asFile, temporaryDir,
+        report.get().asFile, notJudged.get().asFile, runMetadata.get().asFile, MutateLockFiles(rootDir.get(), temporaryDir).outputReceipt)
+
+    private fun protectedCatalogs() = reservedCatalogs.files + listOfNotNull(catalog.orNull?.asFile)
+
+    /** Gradle may delete a newly declared output before the first task action. */
+    internal fun verifyOutputOwnership(): Boolean {
+        try {
+            withMutationLock { publication().checkDestinations(protectedCatalogs()) }
+        } catch (failure: Exception) {
+            // Gradle's normal console wraps exceptions from onlyIf without showing their cause.
+            logger.error("mutakt: cannot prepare outputs for $path: ${failure.message}")
+            throw failure
+        }
+        return true
+    }
+
     private fun mutateLocked(runnerLock: File) {
+        val publication = publication()
+        publication.withdraw(protectedCatalogs())
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
         val requestedParallel = maxParallelForks.get()
         if (requestedParallel < 1) throw GradleException("mutakt: maxParallelForks must be at least 1, but was $requestedParallel")
@@ -407,21 +435,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 목록 첫 줄은 머리글임(컴파일러 플러그인의 MutantCatalog 형식).
         val catalogFile = catalog.get().asFile
         val mutantCount = if (catalogFile.exists()) catalogFile.readLines().drop(1).count { it.isNotBlank() } else 0
-        // 지우기 전에 확인함. 메타데이터가 결과·목록·사유 파일과 같으면 지우거나 덮어써 그 파일을 잃음.
-        val outputs = listOf(
-            "report" to report.get().asFile,
-            "not-judged" to notJudged.get().asFile,
-            "run metadata" to runMetadata.get().asFile,
-        )
-        val compilerFiles = listOf("catalog" to catalogFile) + scopeFiles(catalogFile).map { it.name to it }
-        val owners = (outputs + compilerFiles).groupBy { it.second.canonicalFile }
-        owners.values.firstOrNull { it.size > 1 }?.let { clash ->
-            throw GradleException("mutakt: ${clash.joinToString(" and ") { it.first }} must use different files: ${clash.first().second}")
-        }
-        // 이전 실행의 결과를 먼저 지움. 이번 실행이 도중에 실패하면 결과 파일이 없어야 옛 판정을 이번 판정으로 읽지 않음.
-        val reportFile = report.get().asFile.apply { delete() }
-        val notJudgedFile = notJudged.get().asFile.apply { delete() }
-        val metadataFile = runMetadata.get().asFile.apply { delete() }
+        val reportFile = publication.workingReport
+        val notJudgedFile = publication.workingReason
+        val metadataFile = publication.workingMetadata
         val classNames = testClassNames()
         if (mutantCount == 0 || classNames.isEmpty() || !testTaskEnabled.get() || testDryRun.get()) {
             // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
@@ -440,6 +456,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 notJudgedFile.writeText("no test classes found, so $mutantsAre not judged")
             }
             writeMetadata(metadataFile, catalogFile, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, "not_judged")
+            publication.publish()
             return
         }
         val frameworkProblem = directFrameworkProblem.orNull
@@ -526,7 +543,6 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         } else null
         // 러너는 판정마다 작업 파일에 한 줄씩 덧붙임. 실패하거나 취소된 실행이 일부 판정만 담은 결과 파일을 남기지 않게
         // 다 판정한 뒤에만 결과 파일 자리로 옮김.
-        val workingReport = File(temporaryDir, "report.tsv").apply { delete() }
         val java = javaLauncher.get().executablePath.asFile
         // 러너가 판정마다 표준 출력에 쓰는 진행 줄을 요약처럼 LIFECYCLE로 남김. 기본값 QUIET이면 `-q`에서도 보임.
         logging.captureStandardOutput(LogLevel.LIFECYCLE)
@@ -540,7 +556,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             it.mainClass.set("dev.mutakt.runner.MainKt")
             it.args(
                 "--catalog", catalogFile.path,
-                "--report", workingReport.path,
+                "--report", reportFile.path,
                 "--not-judged", notJudgedFile.path,
                 "--test-class-names-file", classNamesFile.path,
                 "--classpath-file", classpathFile.path,
@@ -569,14 +585,14 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         }
         if (result.exitValue != 0) throw GradleException("mutakt runner failed with exit code ${result.exitValue}")
         // 러너가 정상 종료 코드로 끝났는데 판정이 모자라면 러너 JVM이 도중에 끝난 것임.
-        val judged = if (workingReport.exists()) workingReport.readLines().count { it.isNotBlank() } else 0
+        val judged = if (reportFile.exists()) reportFile.readLines().count { it.isNotBlank() } else 0
         if (judged != mutantCount && !(judged == 0 && notJudgedFile.isFile)) {
             throw GradleException("mutakt: the runner judged $judged of ${mutants(mutantCount)} and stopped")
         }
-        Files.move(workingReport.toPath(), reportFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
         // 러너가 판정할 수 없다고 알린 경우(테스트 클래스 없음, `test`의 `onlyIf`가 거짓)도 판정한 것이 없음.
         val status = if (judged == 0 && notJudgedFile.isFile) "not_judged" else "completed"
         writeMetadata(metadataFile, catalogFile, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, status)
+        publication.publish()
     }
 
     /**
@@ -627,7 +643,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 if (classNames.size > METADATA_CLASS_NAME_LIMIT) ",..." else "",
             "source_files_with_mutants" to sourceFiles,
             "catalog" to if (catalogFile.isFile) shown(catalogFile) else "none",
-            "report" to shown(reportFile),
+            "report" to shown(report.get().asFile),
             "not_judged_reason" to reason.orEmpty(),
         ) + reportRelationship(catalogRows.map { it.first() }, rows, reason) + scopeEntries(
             catalogRows.mapNotNull { it.getOrNull(1) }, excludedSourceRoots.get().map(::File), sourceProjectDir.orNull ?: base,

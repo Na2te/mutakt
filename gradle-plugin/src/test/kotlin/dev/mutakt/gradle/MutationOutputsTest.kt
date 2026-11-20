@@ -1,0 +1,148 @@
+package dev.mutakt.gradle
+
+import org.gradle.api.GradleException
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
+import java.io.IOException
+
+class MutationOutputsTest {
+    @Test
+    fun `invalid options and a missing catalog withdraw the last completion and permit a retry`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/A.kt", "fun number(n: Int): Int = n")
+        sample.source("src/test/kotlin/ATest.kt", """
+            import org.junit.jupiter.api.Test
+            import org.junit.jupiter.api.Assertions.assertEquals
+            class ATest { @Test fun zero() { assertEquals(0, number(0)) } }
+        """)
+        File(dir, "build.gradle.kts").appendText("\n" + """
+            mutakt {
+                when (providers.gradleProperty("invalid").orNull) {
+                    "forks" -> maxParallelForks.set(0)
+                    "repeats" -> failureRepeats.set(0)
+                    "budget" -> maxConcurrentTestProcesses.set(0)
+                }
+            }
+            if (providers.gradleProperty("alias").isPresent) tasks.named<dev.mutakt.gradle.MutateTask>("mutate") {
+                report.set(layout.buildDirectory.file("mutakt/catalog/scope.tsv"))
+            }
+        """.trimIndent())
+        val report = File(dir, "build/mutakt/report.tsv")
+        val marker = File(dir, "build/mutakt/run-metadata.tsv")
+        val reason = File(dir, "build/mutakt/not-judged.txt")
+        val scope = File(dir, "build/mutakt/catalog/scope.tsv")
+        val args = arrayOf("mutateAggregate", "--configuration-cache")
+        for (invalid in listOf("forks", "repeats", "budget", "catalog")) {
+            sample.gradle(*args, "-Pmutakt=true").build()
+            assertTrue("status\tcompleted" in marker.readText())
+            assertTrue(report.isFile)
+            val flags = if (invalid == "catalog") emptyArray() else arrayOf("-Pmutakt=true", "-Pinvalid=$invalid")
+            val failure = sample.gradle(*args, *flags, "--continue").buildAndFail()
+            assertFalse("aggregate 1 unique mutants" in failure.output, failure.output)
+            assertFalse(report.exists() || marker.exists() || reason.exists(), invalid)
+        }
+        sample.gradle(*args, "-Pmutakt=true").build()
+        val before = scope.readBytes()
+        val alias = sample.gradle(*args, "-Palias").buildAndFail()
+        assertTrue("must use different files" in alias.output, alias.output)
+        assertArrayEquals(before, scope.readBytes())
+    }
+
+    @Test
+    fun `a fresh Gradle task preserves an existing custom report`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\n" + """
+            tasks.named<dev.mutakt.gradle.MutateTask>("mutate") {
+                if (providers.gradleProperty("outsideBuild").isPresent) report.set(layout.projectDirectory.file("custom/report.tsv"))
+                else report.set(layout.buildDirectory.file("custom/foreign.tsv"))
+            }
+        """.trimIndent())
+        val foreign = sample.source("build/custom/foreign.tsv", "existing user file")
+        val failure = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").buildAndFail()
+        assertTrue("cannot establish ownership" in failure.output, failure.output)
+        assertEquals("existing user file", foreign.readText())
+        sample.gradle("mutate", "-Pmutakt=true", "-PoutsideBuild").build()
+        val external = File(dir, "custom/report.tsv")
+        sample.gradle("clean").build()
+        assertTrue(external.isFile)
+        sample.gradle("mutate", "-Pmutakt=true", "-PoutsideBuild").build()
+        assertTrue("status\tnot_judged" in File(dir, "build/mutakt/run-metadata.tsv").readText())
+    }
+
+    @Test
+    fun `custom destinations require ownership and a failed publication exposes no completion`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val report = File(dir, "custom.tsv")
+        val reason = File(dir, "reason.txt")
+        val marker = File(dir, "elsewhere/metadata.tsv")
+        val outputs = MutationOutputs(":mutate", dir, File(dir, "defaults"), work, report, reason, marker, File(dir, ".gradle/receipt"))
+        report.writeText("user data")
+        assertThrows(GradleException::class.java) { outputs.withdraw(emptyList()) }
+        assertEquals("user data", report.readText())
+        report.delete()
+        outputs.withdraw(emptyList())
+        outputs.workingReport.writeText("")
+        outputs.workingReason.writeText("disabled")
+        outputs.workingMetadata.writeText("status\tnot_judged")
+        marker.parentFile.writeText("prevents metadata publication")
+        assertThrows(IOException::class.java) { outputs.publish() }
+        assertFalse(report.exists() || reason.exists() || marker.exists())
+        marker.parentFile.delete()
+        outputs.publish()
+        assertEquals("disabled", reason.readText())
+        report.writeText("user replacement")
+        assertThrows(GradleException::class.java) { outputs.withdraw(emptyList()) }
+        assertEquals("user replacement", report.readText())
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
+    fun `a locked report fails withdrawal after the completion marker is removed`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val report = File(dir, "report.tsv")
+        val marker = File(dir, "run-metadata.tsv")
+        val outputs = MutationOutputs(":mutate", dir, dir, work, report, File(dir, "reason"), marker, File(dir, ".gradle/receipt"))
+        outputs.workingReport.writeText("prior")
+        outputs.workingMetadata.writeText("complete")
+        outputs.publish()
+        FileChannel.open(report.toPath(), StandardOpenOption.READ, com.sun.nio.file.ExtendedOpenOption.NOSHARE_DELETE).use {
+            assertThrows(IOException::class.java) { outputs.withdraw(emptyList()) }
+            assertFalse(marker.exists())
+        }
+        outputs.withdraw(emptyList())
+        assertFalse(report.exists())
+    }
+
+    @Test
+    fun `changing destinations withdraws the prior marker and preserves a replaced user file`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val receipt = File(dir, ".gradle/receipt")
+        fun outputs(folder: File) = MutationOutputs(":mutate", dir, File(dir, "defaults"), work,
+            File(folder, "report.tsv"), File(folder, "reason.txt"), File(folder, "metadata.tsv"), receipt)
+        val old = File(dir, "before")
+        val first = outputs(old)
+        first.workingReport.writeText("")
+        first.workingReason.writeText("disabled")
+        first.workingMetadata.writeText("complete")
+        first.publish()
+        File(old, "reason.txt").writeText("user replacement")
+        outputs(File(dir, "after")).withdraw(emptyList())
+        assertFalse(File(old, "metadata.tsv").exists() || File(old, "report.tsv").exists())
+        assertEquals("user replacement", File(old, "reason.txt").readText())
+
+        val shared = File(dir, "shared")
+        val other = outputs(shared)
+        other.workingReport.writeText("")
+        other.workingMetadata.writeText("completed by this task")
+        other.publish()
+        File(shared, "metadata.tsv").writeText("now owned by another task")
+        outputs(File(dir, "elsewhere")).withdraw(emptyList())
+        assertTrue(File(shared, "report.tsv").isFile)
+        assertEquals("now owned by another task", File(shared, "metadata.tsv").readText())
+    }
+}

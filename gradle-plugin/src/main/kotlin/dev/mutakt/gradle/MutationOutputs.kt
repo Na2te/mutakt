@@ -1,0 +1,135 @@
+package dev.mutakt.gradle
+
+import org.gradle.api.GradleException
+import java.io.File
+import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.security.MessageDigest
+import java.security.DigestInputStream
+import java.util.HexFormat
+import java.util.Properties
+
+/** The metadata is the commit marker. The private receipt also proves ownership after an interrupted publication. */
+internal class MutationOutputs(
+    private val taskPath: String,
+    private val base: File?,
+    private val defaults: File,
+    private val work: File,
+    private val report: File,
+    private val reason: File,
+    private val metadata: File,
+    private val receipt: File,
+) {
+    val workingReport = File(work, "report.tsv")
+    val workingReason = File(work, "not-judged.txt")
+    val workingMetadata = File(work, "pending-metadata.tsv")
+    private val destinations = linkedMapOf("report" to report, "not-judged" to reason, "run metadata" to metadata)
+
+    fun withdraw(catalogs: Collection<File>) {
+        val outputs = checkDestinations(catalogs)
+        // Consumers stop seeing a completed run before a report or reason can disappear.
+        for (file in outputs + listOf(workingReport, workingReason, workingMetadata)) {
+            Files.deleteIfExists(file.toPath())
+        }
+    }
+
+    fun checkDestinations(catalogs: Collection<File>): List<File> {
+        val previous = Properties()
+        if (receipt.isFile) receipt.inputStream().use(previous::load)
+        val outputs = destinations.toList() + retiredOutputs(previous)
+        val compiler = catalogs.distinct().flatMap { listOf("catalog" to it) + scopeFiles(it).map { file -> file.name to file } }
+        val protected = compiler + listOf(workingReport, workingReason, workingMetadata, receipt).map { "working file" to it }
+        val seen = mutableListOf<Pair<String, File>>()
+        for ((role, file) in outputs + protected) {
+            val clash = seen.firstOrNull { (other, prior) ->
+                other in destinations && (file.canonicalFile == prior.canonicalFile ||
+                    (file.exists() && prior.exists() && Files.isSameFile(file.toPath(), prior.toPath())))
+            }
+            if (clash != null) throw GradleException("mutakt: ${clash.first} and $role must use different files: $file")
+            seen += role to file
+        }
+        val legacy = if (previous.isEmpty() && metadata.isFile && metadata.length() <= 1_048_576) {
+            val lines = metadata.readLines()
+            if (lines.firstOrNull() == "key\tvalue") lines.drop(1).associate { it.substringBefore('\t') to it.substringAfter('\t') }
+            else emptyMap()
+        } else emptyMap()
+        val legacyOwner = legacy["schema"] == "1" && legacy["task"] == taskPath &&
+            legacy["status"] in setOf("completed", "not_judged")
+        val conventional = mapOf("report" to File(defaults, "report.tsv"), "not-judged" to File(defaults, "not-judged.txt"),
+            "run metadata" to File(defaults, "run-metadata.tsv"))
+        for ((role, file) in destinations) {
+            if (!Files.exists(file.toPath(), NOFOLLOW_LINKS)) continue
+            val legacyPath = projectRelativePath(file, base)
+            val legacyOutput = legacyOwner && (file == conventional[role] ||
+                (role == "report" && legacyPath !in setOf(METADATA_EXTERNAL, METADATA_UNKNOWN) && legacy["report"] == legacyPath))
+            if (Files.isSymbolicLink(file.toPath()) || !file.isFile || !(owns(previous, role, file) || legacyOutput)) {
+                throw GradleException("mutakt: cannot establish ownership of $role at $file; choose a separate output path")
+            }
+        }
+        return outputs.sortedBy { (role, _) -> role != "run metadata" }.map { it.second }
+    }
+
+    /** A relocated output can leave an externally visible completion marker at its old path. */
+    private fun retiredOutputs(previous: Properties): List<Pair<String, File>> {
+        val moved = destinations.mapNotNull { (role, current) ->
+            val old = previous.getProperty("$role.path")?.let(::File) ?: return@mapNotNull null
+            if (old == current.canonicalFile) null else role to old
+        }
+        if (moved.isEmpty()) return emptyList()
+        val oldMarker = previous.getProperty("run metadata.path")?.let(::File)
+        if (oldMarker != null && Files.exists(oldMarker.toPath(), NOFOLLOW_LINKS) && !owns(previous, "run metadata", oldMarker)) return emptyList()
+        return moved.filter { (role, file) -> owns(previous, role, file) }
+    }
+
+    private fun owns(previous: Properties, role: String, file: File): Boolean =
+        file.isFile && !Files.isSymbolicLink(file.toPath()) && previous.getProperty("$role.path") == file.canonicalPath &&
+            previous.getProperty("$role.sha256") == digest(file)
+
+    fun publish() {
+        val sources = listOf("report" to workingReport, "not-judged" to workingReason, "run metadata" to workingMetadata)
+        val staged = linkedMapOf<File, File>()
+        val published = mutableListOf<File>()
+        try {
+            val ownership = Properties()
+            for ((role, source) in sources) {
+                val target = destinations.getValue(role)
+                if (Files.exists(target.toPath(), NOFOLLOW_LINKS)) throw GradleException("mutakt: output appeared during mutation testing: $target")
+                if (role == "not-judged" && !source.exists()) continue
+                Files.createDirectories(target.parentFile.toPath())
+                val partial = Files.createTempFile(target.parentFile.toPath(), ".mutakt-", ".part").toFile()
+                staged[target] = partial
+                Files.copy(source.toPath(), partial.toPath(), REPLACE_EXISTING)
+                ownership["$role.path"] = target.canonicalPath
+                ownership["$role.sha256"] = digest(partial)
+            }
+            Files.createDirectories(receipt.parentFile.toPath())
+            val nextReceipt = Files.createTempFile(receipt.parentFile.toPath(), ".ownership-", ".part")
+            try {
+                Files.newOutputStream(nextReceipt).use { ownership.store(it, null) }
+                Files.move(nextReceipt, receipt.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(nextReceipt)
+            }
+            for ((target, partial) in staged) {
+                Files.move(partial.toPath(), target.toPath(), ATOMIC_MOVE)
+                published += target
+            }
+        } catch (failure: Throwable) {
+            for (file in published.asReversed()) {
+                try { Files.deleteIfExists(file.toPath()) } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
+            }
+            throw failure
+        } finally {
+            staged.values.forEach { Files.deleteIfExists(it.toPath()) }
+        }
+    }
+
+    private fun digest(file: File): String {
+        val hash = MessageDigest.getInstance("SHA-256")
+        DigestInputStream(file.inputStream(), hash).use { it.transferTo(OutputStream.nullOutputStream()) }
+        return HexFormat.of().formatHex(hash.digest())
+    }
+}

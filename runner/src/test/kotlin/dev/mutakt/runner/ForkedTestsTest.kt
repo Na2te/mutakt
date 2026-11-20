@@ -69,7 +69,12 @@ object FakeTestRun {
                 File(result.parentFile, GRADLE_STOP).writeText("lock-timeout")
                 exitProcess(1)
             }
-            "3" -> result.writeText("1 1")
+            "3" -> writeTestResult(result, 1, 1, listOf("failed"))
+            "partial-failure" -> {
+                result.writeText("0 128 128 2059947\npartial")
+                Thread.sleep(Long.MAX_VALUE)
+            }
+            "staged-only" -> File(result.path + ".part").writeText("1 0")
             // 작업 번호를 성공 수 자리에, 혼자 쓰는 빈 임시 디렉터리와 번호에 맞는 Gradle 프로퍼티를 받았는지를 실패 수
             // 자리에 적음. 동시에 도는 실행과 임시 디렉터리를 같이 쓰면 그 실행이 남긴 파일도 보임.
             "4" -> {
@@ -259,7 +264,7 @@ class ForkedTestsTest {
         val tests = forkedTests(dir)
 
         assertEquals(RunResult.Finished(succeeded = 2, failed = 0), tests.run(NO_MUTANT, null))
-        assertEquals(RunResult.Finished(succeeded = 1, failed = 1), tests.run("3", 30_000))
+        assertEquals(RunResult.Finished(1, 1, listOf("failed")), tests.run("3", 30_000))
         assertEquals(RunResult.TimedOut, tests.run("1", 1_000))
         assertEquals(RunResult.Crashed(exitCode = 0), tests.run("2", 30_000))
         // 기준 실행의 출력만 남김.
@@ -670,6 +675,14 @@ class ForkedTestsTest {
     }
 
     @Test
+    fun `a deadline cannot turn a truncated failure into a verdict`(@TempDir dir: File) {
+        val tests = forkedTests(dir)
+        assertTrue(tests.run("staged-only", null) is RunResult.InvalidResult)
+        val outcome = tests.run("partial-failure", 30_000)
+        assertTrue(outcome is RunResult.InvalidResult, outcome.toString())
+    }
+
+    @Test
     fun `a Gradle run that times out after its tests started is a timeout`(@TempDir dir: File) {
         val tests = ForkedTests(
             java = File(ProcessHandle.current().info().command().get()),
@@ -715,7 +728,7 @@ class ForkedTestsTest {
         runner.waitFor()
 
         // JVM이 JAVA_TOOL_OPTIONS 같은 환경 변수를 받으면 그 안내를 먼저 찍어 끝만 비교함.
-        assertTrue(output.endsWith(RunResult.Finished(succeeded = 1, failed = 1).toString()), output)
+        assertTrue(output.endsWith(RunResult.Finished(1, 1, listOf("failed")).toString()), output)
     }
 
     @Test

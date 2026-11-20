@@ -55,6 +55,27 @@ class MutationRunnerTest {
     private val failing = RunResult.Finished(succeeded = 1, failed = 1)
 
     @Test
+    fun `invalid results leave individual mutants unresolved and stop invalid baselines or controls`(@TempDir dir: File) {
+        val invalid = RunResult.InvalidResult("truncated identifier")
+        val report = File(dir, "mutants.tsv")
+        MutationRunner(runTests = { id, _ -> if (id == "#1") invalid else passing }).run(mutants, report)
+        val results = MutationReport.read(report)
+        assertEquals(listOf(Status.SURVIVED, Status.UNSTABLE, Status.SURVIVED, Status.SURVIVED), results.map { it.status })
+        assertTrue(results[1].killedBy.single().contains(invalid.reason))
+        val baseline = assertThrows<BaselineFailedException> {
+            MutationRunner(runTests = { _, _ -> invalid }).run(mutants, File(dir, "baseline.tsv"))
+        }
+        assertTrue(baseline.message.orEmpty().contains(invalid.reason))
+        var started = false
+        val control = assertThrows<IllegalStateException> {
+            MutationRunner(runTests = { id, _ ->
+                if (id != NO_MUTANT) { started = true; failing } else if (started) invalid else passing
+            }).run(mutants.take(1), File(dir, "control.tsv"))
+        }
+        assertTrue(control.message.orEmpty().contains("invalid control result"))
+    }
+
+    @Test
     fun `tests that fail under a mutant kill it`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
 

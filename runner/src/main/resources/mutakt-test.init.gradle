@@ -34,9 +34,15 @@ gradle.buildFinished { build ->
     if (build.failure == null && completed.get()) {
         // Write then rename, so a runner reading it at a timeout never sees a half-written result.
         def partial = new File(resultFile.path + '.part')
-        partial.text = ran.get() ?
-            ([successes.get().toString() + ' ' + failures.get().toString()] + failedTests.unique()).join('\n') :
+        def ids = ran.get() && failures.get() > 0 ? failedTests.unique(false) : []
+        byte[] body = ids.join('\n').getBytes(java.nio.charset.StandardCharsets.UTF_8)
+        def header = ran.get() ? successes.get().toString() + ' ' + failures.get() :
             (skipped.get() ? 'test-task-skipped' : 'no-test-classes')
+        if (ran.get() && failures.get() > 0) header += ' ' + ids.size() + ' ' + body.length + '\n'
+        partial.withOutputStream { out ->
+            out.write(header.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+            out.write(body)
+        }
         java.nio.file.Files.move(partial.toPath(), resultFile.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
     } else if (!resultFile.exists()) {
         // Gradle stopped the build by itself. The runner reads this as 'not a verdict'; anything else stays a crash.

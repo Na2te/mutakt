@@ -203,6 +203,10 @@ internal abstract class CurrentReports : BuildService<BuildServiceParameters.Non
         reports += report
     }
 
+    fun remove(report: File) {
+        reports -= report
+    }
+
     operator fun contains(report: File) = report in reports
 }
 
@@ -401,12 +405,17 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         }
         keepOutOfLocks(project, runtimeConfig)
         project.dependencies.add(runtimeConfig.name, "$GROUP:mutakt-runtime:$VERSION")
+        val production = main.compileTaskProvider
+        mutants.compileDependencyFiles = project.files(production.map { (it as KotlinJvmCompile).libraries }, runtimeConfig)
         mutants.compileTaskProvider.configure { task ->
             task as KotlinJvmCompile
+            task.dependsOn(production) // The compiler can restore oversized methods from the production bytecode.
             // The production task's filtered inputs include task-level source/exclude and source producers.
             task.source(main.compileTaskProvider.map { (it as KotlinJvmCompile).sources })
             task.source(main.compileTaskProvider.map { it.javaClass.getMethod("getJavaSources").invoke(it) as FileCollection })
-            task.libraries.from(runtimeConfig)
+            // targetProject can still prepend its mutation classes to this compilation after evaluation.
+            task.libraries.setFrom(project.provider { mutants.compileDependencyFiles })
+            task.friendPaths.from(production.map { (it as KotlinJvmCompile).friendPaths })
             task.outputs.dir(project.catalogDir()).withPropertyName("mutaktCatalog")
             val original = main.compileTaskProvider.get().compilerOptions as KotlinJvmCompilerOptions
             val options = task.compilerOptions as KotlinJvmCompilerOptions
@@ -628,19 +637,26 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.report.set(reportFile)
             task.notJudged.set(project.layout.buildDirectory.file("$outputDir/not-judged.txt"))
             task.runMetadata.set(project.layout.buildDirectory.file("$outputDir/run-metadata.tsv"))
+            task.defaultOutputDirectory.set(project.layout.buildDirectory.dir(outputDir))
+            task.reservedCatalogs.from(project.layout.buildDirectory.file("$outputDir/catalog/mutants.tsv"))
+            task.reservedCatalogs.from(extension.targetProject.map { target ->
+                project.rootProject.findProject(target)?.catalogFile()?.get()?.asFile?.let(::listOf).orEmpty()
+            }.orElse(emptyList()))
+            task.currentReports.set(currentReports)
             task.excludedSourceRoots.add(project.layout.buildDirectory.map { it.asFile.path })
             androidVariant?.let { task.variant.set(it) }
             task.targetProjectPath.set(extension.targetProject)
             task.projectDir.set(project.projectDir)
             task.rootDir.set(project.rootDir)
-            // 요약이 찍어도 되는 결과 파일로 적음. Gradle은 `enabled`·`onlyIf`로 건너뛰지 않은 태스크에만 UP-TO-DATE인지
-            // 물음(`upToDateWhen`, 참을 돌려줘 판단은 바꾸지 않음). `--rerun-tasks`처럼 묻지 않고 돌릴 때는 `doFirst`에서
-            // 적음. 그래서 건너뛴 `mutate`의 결과 파일만 빠짐.
+            // Gradle only checks reuse for an enabled task whose conditions passed. An executing task
+            // withdraws this entry and restores it after successfully publishing its completion marker.
             task.usesService(currentReports)
             task.outputs.upToDateWhen { executed -> currentReports.get().add((executed as MutateTask).report.get().asFile); true }
-            task.doFirst { executed -> currentReports.get().add((executed as MutateTask).report.get().asFile) }
         }
         configureGradleTestExecution(project, mutate, testTask, extension, androidVariant != null)
+        project.gradle.projectsEvaluated {
+            mutate.configure { it.onlyIf("mutation output ownership") { task -> (task as MutateTask).verifyOutputOwnership() } }
+        }
         fun configureEnvironment() {
             // 저장 단계의 늦은 읽기가 아니라 구성 중에 읽음. 뒤에 새로 생긴 변수도 캐시 입력으로 추적함.
             val process = project.providers.environmentVariablesPrefixedBy("").get()
@@ -689,7 +705,9 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             @Suppress("UNCHECKED_CAST")
             fun <T> values(name: String) = task.property(name) as org.gradle.api.provider.MapProperty<String, T>
             (task.property("reportFiles") as org.gradle.api.file.ConfigurableFileCollection).from(mutate.flatMap { it.report })
-            (task.property("catalogFiles") as org.gradle.api.file.ConfigurableFileCollection).from(mutate.flatMap { it.catalog })
+            (task.property("catalogFiles") as org.gradle.api.file.ConfigurableFileCollection).from(
+                mutate.flatMap { it.catalog }.map { listOf(it.asFile) }.orElse(emptyList()),
+            )
             (task.property("reasonFiles") as org.gradle.api.file.ConfigurableFileCollection).from(mutate.flatMap { it.notJudged })
             val path = if (project.path == ":") ":$name" else "${project.path}:$name"
             val configuredReport = mutate.flatMap { it.report }

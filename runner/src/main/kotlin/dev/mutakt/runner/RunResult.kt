@@ -10,6 +10,8 @@ sealed interface RunResult {
     /** 끝까지 돌았음. 건너뛰거나 중단된 테스트는 어느 쪽에도 세지 않음. */
     data class Finished(val succeeded: Long, val failed: Long, val failedTests: List<String> = emptyList()) : RunResult
 
+    data class InvalidResult(val reason: String) : RunResult
+
     /** 시간 제한을 넘겨 멈춤. */
     data object TimedOut : RunResult
 

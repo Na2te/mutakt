@@ -71,14 +71,20 @@ class ModuleWithoutTestsTest {
         if (!hasJUnit) File(dir, "build.gradle.kts").writeText(withoutJUnit)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
 
-        val output = sample.gradle("mutate", "-Pmutakt=true").build().output
-        val same = sample.gradle("mutate", "-Pmutakt=true").build()
+        fun mutate() = sample.gradle("mutate", "-Pmutakt=true", "--info").build()
+        val output = mutate().output
+        val scripts = File(dir, "config/optional").apply { mkdirs() }
+        File(dir, ".kotlin/errors").mkdirs()
+        val same = mutate()
 
         assertTrue("no test classes" in output && "4 mutants" in output, output)
         assertEquals(emptyList<String>(), File(dir, "build/mutakt/report.tsv").readLines())
         // 바뀐 것이 없어 UP-TO-DATE여도 판정하지 못한 까닭을 다시 알림.
         assertEquals(TaskOutcome.UP_TO_DATE, same.task(":mutate")?.outcome, same.output)
         assertTrue("no test classes found, so 4 mutants are not judged" in same.output, same.output)
+        File(scripts, "defaults.gradle").writeText("// settings for test tasks")
+        val changed = mutate()
+        assertEquals(TaskOutcome.SUCCESS, changed.task(":mutate")?.outcome, changed.output)
     }
 
     @Test
