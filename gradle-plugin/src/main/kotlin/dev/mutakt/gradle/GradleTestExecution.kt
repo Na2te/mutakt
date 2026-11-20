@@ -2,8 +2,11 @@ package dev.mutakt.gradle
 
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.GradleException
+import org.gradle.api.internal.GradleInternal
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.testing.Test
+import org.gradle.execution.selection.BuildTaskSelector
 import java.io.File
 
 /** 필터/훅/클래스 분할이 있으면 실제 Test 태스크를 돌리고, 단순한 스위트에는 빠른 Launcher 실행을 유지함. */
@@ -55,9 +58,12 @@ internal fun configureGradleTestExecution(
             }
             test.classpath.buildDependencies.getDependencies(test).forEach(::collect)
             test.testClassesDirs.buildDependencies.getDependencies(test).forEach(::collect)
-            entries("excludedTask", prepared.filter { it.project.rootDir == project.rootDir }.map { it.path }.sorted())
+            val exclusions = prepared.filter { it.project.rootDir == project.rootDir }.mapTo(sortedSetOf()) { it.path }
+            exclusions.addAll(nestedInvocation(project, test, task.useGradleTest.get(), settings))
+            entries("excludedTask", exclusions.toList())
             settings
         })
+        task.gradleTestSettings.finalizeValueOnRead()
         task.gradleBuildFiles.from(project.fileTree(project.rootDir) { tree ->
             tree.include("**/*.gradle", "**/*.gradle.kts", "**/gradle.properties", "gradle/*.toml")
             tree.exclude("**/build/**", "**/.gradle/**", "**/.git/**")
@@ -70,6 +76,41 @@ internal fun configureGradleTestExecution(
             !(current as MutateTask).canReuseTestResult()
         }
     }
+}
+
+/** Use the outer Gradle's own project and task selection, including abbreviation and composite-build rules. */
+private fun nestedInvocation(project: Project, test: Test, native: Boolean, settings: MutableMap<String, String>): Set<String> {
+    val local = project.gradle as GradleInternal
+    val outer = local.root
+    val start = outer.startParameter
+    if (native && start.isOffline) settings["offline"] = "true"
+    val excluded = linkedSetOf<String>()
+    var warn = false
+    for (name in start.excludedTaskNames) {
+        try {
+            val selector = outer.services.get(BuildTaskSelector::class.java)
+            val filter = selector.resolveExcludedTaskName(outer.owner, name)
+            val selectsTest = filter.build == local.owner && !filter.filter.isSatisfiedBy(test)
+            warn = warn || selectsTest
+            if (!native) continue
+            if (local == outer && !selectsTest) {
+                // Let the nested Gradle interpret the original selector from the same default project.
+                excluded.add(name)
+                if (!name.startsWith(':')) settings["projectDir"] = start.currentDir.path
+            } else if (filter.build == local.owner) {
+                // An included build is reopened as a standalone root. Strip only its own build prefix.
+                // A selector such as "-x test" can match siblings as well as this run's backing task.
+                selector.resolveTaskName(null, null, outer.owner, name).tasks
+                    .filter { it != test && it.project.rootDir == project.rootDir }
+                    .mapTo(excluded) { it.path }
+            }
+        } catch (failure: RuntimeException) {
+            throw GradleException("mutakt: cannot resolve excluded task '$name' for ${test.path}; " +
+                "use an absolute task path including its build and project names", failure)
+        }
+    }
+    if (warn) project.logger.warn("mutakt: the outer build excludes ${test.path}; explicitly requested mutation testing still uses that test task")
+    return excluded
 }
 
 private fun MutateTask.canReuseTestResult(): Boolean =

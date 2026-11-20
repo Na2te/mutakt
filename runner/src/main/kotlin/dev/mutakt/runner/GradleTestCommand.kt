@@ -75,7 +75,8 @@ internal class GradleTestCommand(configuration: File) {
             "--gradle-user-home", settings.getProperty("gradleUserHome"),
             "--project-cache-dir", File(run, "project-cache").path,
             "--init-script", init.path,
-        ) + entries("initScript").flatMap { listOf("--init-script", it) } +
+        ) + (if (settings.getProperty("offline").toBoolean()) listOf("--offline") else emptyList()) +
+            entries("initScript").flatMap { listOf("--init-script", it) } +
             entries("projectProperty").map { "-P$it" } + entries("systemProperty").map { "-D$it" } +
             entries("excludedTask").flatMap { listOf("--exclude-task", it) } +
             listOf(settings.getProperty("testTask"))

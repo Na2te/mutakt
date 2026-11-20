@@ -295,6 +295,10 @@ JUnit 4 categories, TestNG groups and `onlyIf`. `"junit"` uses the direct Launch
 settings it cannot reproduce or an incompatible adapter. `"auto"` is the default and uses Gradle for those cases.
 The nested build reuses prepared classes, the original Gradle installation and project properties. Its task
 history and test reports are isolated; JaCoCo report finalizers are skipped to preserve ordinary coverage.
+It also honors `--offline` and user task exclusions (`-x`) in the calling project's scope. For example,
+`build mutate -x test` skips the ordinary test invocation and still uses the backing test task for mutation
+testing. Other tasks matched by the same exclusion stay excluded. The outer build's `--dependency-verification`,
+command-line `--include-build` and `--refresh-dependencies` options do not carry over to the nested build.
 
 Both execution modes use these settings of your `test` task:
 
