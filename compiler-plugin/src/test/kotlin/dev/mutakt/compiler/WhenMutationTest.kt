@@ -47,12 +47,12 @@ class WhenMutationTest {
         assertEquals(listOf(5, 7, 8, 14, 17, 18, 21), mutants.filter { it.operator == "ZeroReturn" }.map { it.line })
         assertEquals(listOf("ZeroReturn"), mutants.map { it.operator }.filter { it.endsWith("Return") }.distinct())
         val mutantsPerLine = mutants.filterNot { it.operator == "ZeroReturn" }.groupingBy { it.line }.eachCount()
-        // 3~8행은 백엔드가 switch나 `ordinal()` 비교로 바꿔 변이체가 없음. 9·11~14행은 평소 빌드도 if 사슬이라 모두 변이함.
+        // 3~8행은 목록·계산된 키·다른 타입·nullable enum이라 기존 제외 규칙에 해당함. 12행은 두 리터럴 case와 본문 비교를 변이함.
         // 10행의 Double 대상은 널 동작을 지키려고 빼둠. 17행은 항목 비교만 빠져 guard와 `f`와의 비교가 남음. 18행은
         // 호출과 비교하는 분기가 있어 백엔드가 바꾸지 않음. 20·21행은 값이 하나뿐이거나 String 해시가 둘뿐(`"Aa"`·`"BB"`는
         // 해시가 같음)이라 백엔드가 if 사슬로 만듦.
         assertEquals(
-            mapOf(9 to 2, 11 to 3, 12 to 1, 13 to 3, 14 to 2, 15 to 1, 17 to 2, 18 to 2, 20 to 1, 21 to 3),
+            mapOf(9 to 2, 11 to 3, 12 to 3, 13 to 3, 14 to 2, 15 to 1, 17 to 2, 18 to 2, 20 to 1, 21 to 3),
             mutantsPerLine,
         )
     }

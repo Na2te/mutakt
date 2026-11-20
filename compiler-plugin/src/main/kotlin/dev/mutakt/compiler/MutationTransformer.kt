@@ -11,13 +11,16 @@ import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
 import org.jetbrains.kotlin.ir.builders.IrBuilderWithScope
 import org.jetbrains.kotlin.ir.builders.IrStatementsBuilder
 import org.jetbrains.kotlin.ir.builders.irBlock
+import org.jetbrains.kotlin.ir.builders.irBranch
 import org.jetbrains.kotlin.ir.builders.irCall
+import org.jetbrains.kotlin.ir.builders.irElseBranch
 import org.jetbrains.kotlin.ir.builders.irEquals
 import org.jetbrains.kotlin.ir.builders.irGet
 import org.jetbrains.kotlin.ir.builders.irIfThenElse
 import org.jetbrains.kotlin.ir.builders.irInt
 import org.jetbrains.kotlin.ir.builders.irString
 import org.jetbrains.kotlin.ir.builders.irTemporary
+import org.jetbrains.kotlin.ir.builders.irWhen
 import org.jetbrains.kotlin.ir.declarations.IrAnnotationContainer
 import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer
 import org.jetbrains.kotlin.ir.declarations.IrClass
@@ -40,6 +43,7 @@ import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
 import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
+import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrReturn
@@ -48,6 +52,10 @@ import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.IrVararg
 import org.jetbrains.kotlin.ir.expressions.IrWhen
+import org.jetbrains.kotlin.ir.interpreter.IrInterpreter
+import org.jetbrains.kotlin.ir.interpreter.checker.EvaluationMode
+import org.jetbrains.kotlin.ir.interpreter.checker.IrInterpreterCheckerData
+import org.jetbrains.kotlin.ir.interpreter.checker.IrInterpreterCommonChecker
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
@@ -87,7 +95,8 @@ import java.io.File
 
 /** 런타임 모듈의 Java 클래스 `dev.mutakt.runtime.MutantSwitch`. 변이 지점마다 이 클래스의 [IS_MUTANT_ACTIVE]를 부르는 코드를 넣음. */
 private val MUTANT_SWITCH = ClassId(FqName("dev.mutakt.runtime"), Name.identifier("MutantSwitch"))
-private val IS_MUTANT_ACTIVE = Name.identifier("isMutantActive")
+internal const val GENERATED_GATE_NAME = "isGeneratedMutantActive"
+private val IS_MUTANT_ACTIVE = Name.identifier(GENERATED_GATE_NAME)
 
 /** 컴파일러가 상수로 계산해도 된다고 표시한 표준 라이브러리 연산(`Int.plus` 등)에 붙는 애너테이션. */
 private val INTRINSIC_CONST_EVALUATION = FqName("kotlin.internal.IntrinsicConstEvaluation")
@@ -157,6 +166,10 @@ class MutationTransformer(
     // power-assert 등이 같은 소스 비교를 여러 갈래에 복사해도 하나의 변이체로 함께 바꿈.
     private val sourceMutants = mutableMapOf<SourceMutation, Int>()
     private lateinit var file: IrFile
+    private val constantChecker = IrInterpreterCommonChecker()
+    private val constantInterpreter by lazy { IrInterpreter(context.irBuiltIns) }
+    private lateinit var constantData: IrInterpreterCheckerData
+    private val constantPlans = mutableMapOf<IrExpression, FoldedExpression?>()
     private lateinit var isMutantActive: IrSimpleFunctionSymbol
     /** 지금까지 넣은 변이체. 변환이 끝나면 목록 파일로 씀. */
     val mutants = mutableListOf<Mutant>()
@@ -176,6 +189,8 @@ class MutationTransformer(
 
     // 이미 표시한 `when` 블록. 크기를 셀 때와 변환할 때 두 번 만나도 한 번만 표시함.
     private val markedBlocks = mutableSetOf<IrBlock>()
+    private val literalWhens = mutableMapOf<IrBlock, LiteralWhen>()
+    private val literalCases = mutableSetOf<IrCall>()
 
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     override fun visitFile(declaration: IrFile): IrFile {
@@ -192,11 +207,13 @@ class MutationTransformer(
         }
         scope.add("source", declaration.fileEntry.name, detail = "included")
         file = declaration
+        constantData = IrInterpreterCheckerData(declaration, EvaluationMode.OnlyIntrinsicConst(), context.irBuiltIns)
+        constantPlans.clear()
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
         isMutantActive = context.finderForSource(declaration).findClass(MUTANT_SWITCH)?.functions
             ?.singleOrNull { it.owner.name == IS_MUTANT_ACTIVE }
-            ?: error("mutakt: mutakt-runtime must be on the compile classpath")
+            ?: error("mutakt: mutakt-runtime must be on the compile classpath and match the compiler plugin version (missing $GENERATED_GATE_NAME)")
         skipOversizedInitializers(declaration, declaration.name)
         return super.visitFile(declaration)
     }
@@ -392,11 +409,35 @@ class MutationTransformer(
             }
 
             override fun visitCall(expression: IrCall) {
+                if (expression in literalCases && expression.startOffset != UNDEFINED_OFFSET) {
+                    val key = SiteKey(expression.startOffset, expression.endOffset, 'c', expression.symbol)
+                    sites += Site(expression, key, copies, expression.startOffset)
+                }
+                if (countFolded(expression)) return
                 if (isMutationPoint(expression)) {
                     val key = SiteKey(expression.startOffset, expression.endOffset, 'c', expression.symbol)
                     sites += Site(expression, key, copies, expression.startOffset)
                 }
                 super.visitCall(expression)
+            }
+
+            override fun visitStringConcatenation(expression: IrStringConcatenation) {
+                if (!countFolded(expression)) super.visitStringConcatenation(expression)
+            }
+
+            override fun visitGetField(expression: IrGetField) {
+                if (!countFolded(expression)) super.visitGetField(expression)
+            }
+
+            private fun countFolded(expression: IrExpression): Boolean {
+                val plan = constantPlan(expression) ?: return false
+                nodes += copies
+                if (!plan.exceedsCopyBudget) for (site in plan.sites) {
+                    val source = site.source
+                    val key = SiteKey(source.startOffset, source.endOffset, if (site.operator == null) 'l' else 'c', site.symbol)
+                    sites += Site(source, key, copies, source.startOffset)
+                }
+                return true
             }
 
             override fun visitWhen(expression: IrWhen) {
@@ -450,7 +491,23 @@ class MutationTransformer(
 
     override fun visitBlock(expression: IrBlock): IrExpression {
         markGeneratedComparisons(expression)
-        return super.visitBlock(expression)
+        val literal = literalWhens[expression] ?: return super.visitBlock(expression)
+        val owner = owners.lastOrNull() ?: return super.visitBlock(expression)
+        val choice = expression.statements.last() as IrWhen
+        (expression.statements.first() as IrVariable).transformChildrenVoid()
+        val ids = mutableListOf<Int?>()
+        for ((index, branch) in choice.branches.withIndex()) {
+            if (index < literal.cases.size) {
+                val case = literal.cases[index]
+                val id = if (case in skippedSites || case.startOffset == UNDEFINED_OFFSET) null
+                    else mutantIndex(case, NegateEquality.toString(), case.symbol)
+                ids += id
+            }
+            branch.result = branch.result.transform(this, null)
+        }
+        if (ids.all { it == null }) return expression
+        val builder = DeclarationIrBuilder(context, owner, expression.startOffset, expression.endOffset)
+        return literal.emit(builder, ids) { builder.isActive(it) }
     }
 
     /** [expression]이 `?.`·`?:`·`when (x)`를 풀어 쓴 블록이면 변이하지 않을 비교를 [generatedComparisons]에 넣음. */
@@ -461,10 +518,18 @@ class MutationTransformer(
             (expression.statements.last() as? IrWhen)?.branches?.first()?.let { generatedComparisons += it.condition }
         }
         val subject = expression.statements.firstOrNull() as? IrVariable
-        val branches = (expression.statements.lastOrNull() as? IrWhen)?.branches
-        if (expression.origin == IrStatementOrigin.WHEN && subject != null && branches != null) {
+        val choice = expression.statements.lastOrNull() as? IrWhen
+        if (expression.origin == IrStatementOrigin.WHEN && subject != null && choice != null) {
+            val branches = choice.branches
             // 모양은 `{ val subject = x; when { subject == 1 -> ...; else -> ... } }`임. 분기가 없으면 `when`이 빠짐.
-            generatedComparisons += rewrittenComparisons(branches, subject)
+            val rewritten = rewrittenComparisons(branches, subject)
+            generatedComparisons += rewritten
+            if (expression.statements.size == 2 && NegateEquality in operators) {
+                LiteralWhen.from(subject, choice, rewritten.toSet())?.let { literal ->
+                    literalWhens[expression] = literal
+                    literalCases += literal.cases
+                }
+            }
             branches.filterNot(::isElseBranch).forEach { markGeneratedLogic(it.condition, subject) }
         }
     }
@@ -657,8 +722,64 @@ class MutationTransformer(
         return expression
     }
 
+    /** ConstEvaluationLowering checks calls, concatenations and field reads before their children. */
+    private fun constantPlan(expression: IrExpression): FoldedExpression? {
+        if (!constantPlans.containsKey(expression)) {
+            constantPlans[expression] = if (expression.accept(constantChecker, constantData)) {
+                FoldedExpression.collect(expression, ::foldedBoolean) { part, reachable ->
+                    when {
+                        part is IrCall && isMutationPoint(part) ->
+                            operators.filter { it.targets(part, context.irBuiltIns) }.map { FoldedSite(part, it, reachable) }
+                        part is IrWhen && logicalOperands(part) != null -> listOf(FoldedSite(part, null, reachable))
+                        else -> emptyList()
+                    }
+                }
+            } else null
+        }
+        return constantPlans[expression]
+    }
+
+    private fun foldedBoolean(condition: IrExpression): Boolean? {
+        if (condition is IrConst) return condition.value as? Boolean
+        if (!condition.accept(constantChecker, constantData)) return null
+        return (constantInterpreter.interpret(condition, file) as? IrConst)?.value as? Boolean
+    }
+
+    private fun foldedMutation(expression: IrExpression): IrExpression? {
+        val owner = owners.lastOrNull() ?: return null
+        val plan = constantPlan(expression) ?: return null
+        if (plan.sites.isEmpty()) return expression
+        if (plan.exceedsCopyBudget) {
+            val line = lineOf(expression.startOffset)
+            scope.add("size_limit", file.fileEntry.name, line, "constant expression",
+                "mutated=0;points=${plan.sites.size};first_skipped_line=$line")
+            messages.report(CompilerMessageSeverity.FIXED_WARNING, "mutakt: constant expression at ${file.fileEntry.name}:$line not mutated: too large to specialize")
+            return expression
+        }
+        val builder = DeclarationIrBuilder(context, owner, expression.startOffset, expression.endOffset)
+        val choices = linkedMapOf<Int, FoldedSite>()
+        for (site in plan.sites) {
+            if (site.source in skippedSites) continue
+            val id = mutantIndex(site.source, site.name, site.symbol)
+            // Keep the source numbering, but do not move a never-executed arm's switch ahead of the condition.
+            if (site.reachable) choices[id] = site
+        }
+        if (choices.isEmpty()) return expression
+        return with(builder) {
+            irWhen(expression.type, choices.map { (id, site) -> irBranch(isActive(id), site.variant(expression, this)) } +
+                irElseBranch(expression))
+        }
+    }
+
+    override fun visitStringConcatenation(expression: IrStringConcatenation): IrExpression =
+        foldedMutation(expression) ?: super.visitStringConcatenation(expression)
+
+    override fun visitGetField(expression: IrGetField): IrExpression =
+        foldedMutation(expression) ?: super.visitGetField(expression)
+
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     override fun visitCall(expression: IrCall): IrExpression {
+        foldedMutation(expression)?.let { return it }
         // 안쪽 호출부터 바꿈. `f(a < b)`라면 `a < b`가 먼저 바뀌고, 그 결과가 `f` 호출의 인자가 됨.
         expression.transformChildrenVoid()
         // 함수·프로퍼티 초기값·`init` 블록 밖(enum 항목의 인자 등)이나 걸러진 함수 안이면 건드리지 않음.
@@ -782,7 +903,7 @@ class MutationTransformer(
         }
     }
 
-    /** `isMutantActive(module, index)` 호출. [OversizedMethodFallback]이 바로 앞의 두 상수로 번호를 읽음. */
+    /** [GENERATED_GATE_NAME] 호출. [OversizedMethodFallback]이 바로 앞의 두 상수로 번호를 읽음. */
     private fun IrBuilderWithScope.isActive(index: Int) = irCall(isMutantActive).apply {
         arguments[0] = irString(module)
         arguments[1] = irInt(index)

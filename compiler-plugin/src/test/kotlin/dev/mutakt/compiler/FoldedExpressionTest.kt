@@ -1,0 +1,94 @@
+package dev.mutakt.compiler
+
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotSame
+import org.junit.jupiter.api.Assertions.assertSame
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+import java.lang.reflect.InvocationTargetException
+
+class FoldedExpressionTest {
+    @AfterEach fun reset() { activeMutant = NO_MUTANT }
+
+    @Test
+    fun `lifting constant alternatives does not publish dead arms or short circuited operands`(@TempDir dir: File) {
+        val dollar = '$'
+        val source = """
+            fun deadIf() = "v${dollar}{if (false) 10 + 1 else 2}"
+            fun shortCircuit() = "v${dollar}{true || 1 > 2}"
+            fun foldedCondition() = "v${dollar}{if (1 > 2) 3 + 1 else 2}"
+        """.trimIndent()
+        val catalog = File(dir, "dead.tsv")
+        val loader = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(listOf("ReplaceLogical", "NegateComparison", "ConditionalBoundary"), mutants.map { it.operator })
+        activeMutant = mutants.first().id
+        assertSame("vfalse", loader.call("shortCircuit"))
+        activeMutant = mutants[1].id
+        assertSame("v4", loader.call("foldedCondition"))
+    }
+
+    @Test
+    fun `each folded source edit returns the same string reference as ordinary Kotlin`(@TempDir dir: File) {
+        val dollar = '$'
+        val shapes = listOf(
+            "\"v${dollar}{1 + 1}\"" to listOf("\"v${dollar}{1 - 1}\""),
+            "\"v\" + (1 + 1)" to listOf("\"v\" + (1 - 1)"),
+            "\"v${dollar}{1 < 2}\"" to listOf("\"v${dollar}{1 >= 2}\"", "\"v${dollar}{1 <= 2}\""),
+            "\"v${dollar}{1 == 2}\"" to listOf("\"v${dollar}{1 != 2}\""),
+            "\"v${dollar}{!true}\"" to listOf("\"v${dollar}{true}\""),
+            "\"v${dollar}{true && false}\"" to listOf("\"v${dollar}{true || false}\""),
+            "\"v${dollar}{if (true) 1 + 1 else 3}\"" to listOf("\"v${dollar}{if (true) 1 - 1 else 3}\""),
+            "\"v${dollar}{3 * 0}\"" to listOf("\"v${dollar}{3 / 0}\""),
+            "\"${dollar}{Kind.A.name}:${dollar}{(BASE + 2) * 3}\"" to listOf(
+                "\"${dollar}{Kind.A.name}:${dollar}{(BASE - 2) * 3}\"", "\"${dollar}{Kind.A.name}:${dollar}{(BASE + 2) / 3}\""),
+            "\"${dollar}{1 + 2}\"" to listOf("\"${dollar}{1 - 2}\""),
+        )
+        val prefix = "const val BASE = 1\nenum class Kind { A }\n"
+        val source = prefix + shapes.mapIndexed { i, (expr, _) -> "fun case$i() = $expr" }.joinToString("\n") +
+            "\nfun dynamic(x: Int) = \"v\" + (x + 1)"
+        val oracle = source + "\n" + shapes.flatMapIndexed { i, (_, edits) ->
+            edits.mapIndexed { j, edit -> "fun edited${i}_$j() = $edit" }
+        }.joinToString("\n")
+        val regular = compile(oracle, enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val mutated = compile(source, catalog, arguments = listOf("-Werror"))
+        val mutants = MutantCatalog.read(catalog)
+        for ((i, shape) in shapes.withIndex()) {
+            val name = "case$i"
+            val sameLine = mutants.filter { it.line == i + 3 }
+            assertEquals(shape.second.size, sameLine.size, name)
+            for (unrelated in listOf(NO_MUTANT, ":unrelated#0", mutants.last().id)) {
+                activeMutant = unrelated
+                assertSame(regular.call(name), mutated.call(name), name)
+            }
+            for ((j, mutant) in sameLine.withIndex()) {
+                activeMutant = mutant.id
+                val expected = runCatching { regular.call("edited${i}_$j") }
+                if (expected.isSuccess) assertSame(expected.getOrThrow(), mutated.call(name), mutant.toString())
+                else {
+                    val actual = assertThrows(InvocationTargetException::class.java) { mutated.call(name) }
+                    assertEquals(expected.exceptionOrNull()?.cause?.javaClass, actual.cause?.javaClass)
+                }
+            }
+        }
+        activeMutant = NO_MUTANT
+        assertNotSame("v2", mutated.call("dynamic", 1))
+    }
+
+    @Test
+    fun `large folded expressions keep the original and record the omitted sites`(@TempDir dir: File) {
+        val dollar = '$'
+        val body = List(160) { "${dollar}{1 + 1}" }.joinToString("")
+        val catalog = File(dir, "large.tsv")
+        val compiled = compile("fun text() = \"$body\"", catalog, arguments = listOf("-Werror"))
+        assertSame("2".repeat(160).intern(), compiled.call("text"))
+        assertTrue(MutantCatalog.read(catalog).isEmpty())
+        assertTrue(File(dir, SCOPE_FILE_NAME).readText().contains("constant expression\tmutated=0;points=160"))
+    }
+}

@@ -31,11 +31,11 @@
    // 컴파일된 코드 (개념상)
    fun isAdult(age: Int): Boolean {
        val result =
-           if (isMutantActive(":app", 1)) age > 18        // ConditionalBoundary
-           else if (isMutantActive(":app", 0)) age < 18   // NegateComparison
+           if (isGeneratedMutantActive(":app", 1)) age > 18        // ConditionalBoundary
+           else if (isGeneratedMutantActive(":app", 0)) age < 18   // NegateComparison
            else age >= 18                         // 원래 식
-       return if (isMutantActive(":app", 3)) false    // FalseReturn
-           else if (isMutantActive(":app", 2)) true   // TrueReturn
+       return if (isGeneratedMutantActive(":app", 3)) false    // FalseReturn
+           else if (isGeneratedMutantActive(":app", 2)) true   // TrueReturn
            else result
    }
    ```
@@ -76,9 +76,10 @@ Gradle 데몬 → 러너 JVM(Main.kt) → 테스트 JVM(TestRunMain.kt, 실행�
 
 | 선택 | 이유 |
 |---|---|
-| 바이트코드가 아니라 IR에서 변이 | 기존 도구(PIT)는 바이트코드를 바꿔서, Kotlin 컴파일러가 만든 널 검사·data class 멤버·코루틴 코드까지 변이함. 그런 변이체는 테스트로 잡을 수 없어 결과를 흐림. IR 단계에는 아직 소스 파일에 적힌 코드만 있음. 이미 들어 있는 컴파일러의 비교(`?.`·`?:`의 널 검사, 백엔드가 바꿔 쓰는 `when (x)`의 분기 비교)는 골라서 빼고, 생성기가 빌드 디렉터리에 쓴 소스도 뺌 |
+| Kotlin IR에서 변이 | 소스 연산에 대응하는 IR에서 변이 위치를 고름. 컴파일러가 넣은 `?.`·`?:`의 널 검사, data class가 생성한 멤버, 빌드 디렉터리에 생성된 소스는 제외함. `when`의 분기는 아래의 리터럴 판정 규칙을 따름 |
 | 모든 변이체를 한 번에 컴파일 (mutant schemata) | 변이체마다 다시 컴파일하면 너무 느림. 한 번 컴파일하고, 테스트 JVM을 띄울 때 켤 변이체 번호만 넘김. Android를 지원하게 되면 같은 APK로 기기 테스트도 돌릴 계획임 |
-| 백엔드가 바꿔 쓰는 `when (x)`의 분기 비교는 변이하지 않음 | 상수만 비교하는 `when`은 값이 둘 이상(String은 셋 이상)이면 switch가 되고, enum 항목 비교는 `ordinal()` 비교가 됨. 변이하면 백엔드가 바꾸지 못해 변이체를 켜지 않아도 느려지고, 널이 든 대상이 NPE 대신 `else`로 가는 등 동작도 달라짐. 평소에도 if 사슬인 비교(Long 대상, 변수와의 비교)는 변이함. enum `when`의 프로퍼티와의 비교·`in` 같은 조건은 항목 비교와 함께 둠. 백엔드가 판단 전에 프로퍼티 읽기를 필드 읽기로, `in 1..5`를 비교로 바꿈 |
+| 리터럴 `when`의 분기 판정 | 널이 아닌 `Int`·Kotlin enum을 서로 다른 리터럴 하나씩과 비교하면 원래 `when`으로 먼저 일치한 분기의 번호를 구함. 원래 switch·enum의 널 예외를 보존하고, 변이가 켜지면 해당 비교만 반대로 적용해 본문 하나를 실행함. 값 목록·guard·다른 타입의 switch에는 기존 제외 규칙을 적용함 |
+| 상수 접힘과 카탈로그 | 컴파일러가 접을 수 있는 식은 원본과 각 소스 변형을 따로 접어 문자열의 참조 동일성을 유지함. 컴파일 완료 후 모든 클래스에서 생성기가 넣은 스위치의 모듈과 번호를 읽어 카탈로그를 확정함. 사라진 ID는 `scope.tsv`의 `eliminated` 행에 기록함 |
 | 다른 IR 플러그인보다 먼저 돎 | serialization은 `init` 블록·기본값을, power-assert는 `\|\|`의 오른쪽을 복사함. 이들이 먼저 돌면 복사본에 변이가 빠지거나 두 벌 생김. `-Xcompiler-plugin-order`로 정함. 대신 변이 빌드의 power-assert 그림은 피연산자 값이 빠지거나 틀림. 사용자가 순서를 거꾸로 주면 컴파일러가 순환으로 보고 멈춤 |
 | JVM 메서드 하나에 넘칠 코드는 변이하지 않음 | JVM 메서드는 64KB까지임. 넘으면 `Method too large`로 깨짐. 변이 지점 하나가 많게는 70바이트쯤 늘리고, 원래 코드는 IR 노드당 2바이트로 어림함. 상수로 접히는 식은 노드 하나, 소스가 있는 inline 함수에 넘긴 람다는 펼쳐지는 횟수만큼 셈. 둘을 더해 64KB 안이고 지점이 500개 이하일 때만 변이함. 인라인되지 않는 람다·지역 함수·지역 클래스는 따로 메서드·클래스가 되어 따로 셈. `-Werror`에도 깨지지 않게 FIXED_WARNING으로 알림 |
 | `@Suppress("mutakt")`로 함수·클래스·파일을 뺌 | 표준 라이브러리 애너테이션이라 의존성이 필요 없음. SOURCE 보존이지만 mutakt가 도는 IR 단계까지 남음. 컴파일러는 모르는 이름에 경고하지 않아 `-Werror` 빌드도 깨지지 않음. 호출이 많은 코드는 크기를 작게 어림해 `Method too large`가 날 수 있어 그때의 탈출구도 됨 |
@@ -138,7 +139,7 @@ Android 변형 포함)를 실행하고 결과를 합침. 구성 캐시를 지원
 
 | 모듈 | Java | 하는 일 | 먼저 읽을 파일 |
 |---|---|---|---|
-| `runtime` | 8 | 변이체 스위치(`MutantSwitch.isMutantActive`). 의존성이 없고 `-Pmutakt=true`일 때 사용자 앱에 함께 들어감 | `MutantSwitch.java` |
+| `runtime` | 8 | 생성된 코드의 스위치(`MutantSwitch.isGeneratedMutantActive`)와 공개 조회 함수(`isMutantActive`). `-Pmutakt=true`일 때 사용자 테스트 클래스패스에 들어감 | `MutantSwitch.java` |
 | `compiler-plugin` | 17 | IR을 돌며 변이체를 넣고 목록 파일을 씀 | `MutationTransformer.kt` → `ComparisonOperator.kt` |
 | `runner` | 11 | 변이체마다 테스트 JVM을 띄워 판정. 사용자 테스트 JVM과 같은 JDK에서 돎 | `MutationRunner.kt` → `ForkedTests.kt` → `TestRunMain.kt` |
 | `gradle-plugin` | 17 | 위 셋을 사용자 빌드에 연결하고 `mutate`·`mutateSummary` 태스크를 제공 | `MutaktGradlePlugin.kt` → `MutateTask.kt` |

@@ -33,22 +33,22 @@ class MethodSizeLimitTest {
         val mutants = MutantCatalog.read(catalog)
         val inCount = mutants.filter { it.line in 2..1005 }
         assertEquals((4..503).flatMap { listOf(it to "NegateComparison", it to "ConditionalBoundary") }, inCount.map { it.line to it.operator })
-        // switch가 되는 `when (x)`의 분기 비교는 변이하지 않으니 세지도 않아야 함. 세면 `pick`이 거짓 경고와 함께 변이체를 잃음.
-        // `isAdult`의 비교 둘과 Boolean 반환 둘, `pick`의 `x < 0` 둘과 Int 반환 하나.
+        // pick reserves one point for its return, one for x < 0, and the remaining 498 for literal cases.
         assertEquals(
             listOf("NegateComparison", "ConditionalBoundary", "TrueReturn", "FalseReturn"),
             mutants.filter { it.line == 1 }.map { it.operator },
         )
-        assertEquals(
-            listOf("NegateComparison", "ConditionalBoundary", "ZeroReturn"),
-            mutants.filter { it.line > 1005 }.map { it.operator },
-        )
+        val pick = mutants.filter { it.line > 1005 }
+        assertEquals(listOf("NegateComparison", "ConditionalBoundary") + List(498) { "NegateEquality" } + "ZeroReturn",
+            pick.map { it.operator })
+        assertEquals((1007..1504).toList(), pick.filter { it.operator == "NegateEquality" }.map { it.line })
+        assertEquals(599, loader.call("pick", 599))
         assertTrue(
             "Source.kt:2:1: warning: mutakt: function count partly mutated: 500 of 1001 mutation points fit safely in its " +
                 "JVM method; points from line 504 on are not mutated" in output,
             "$output",
         )
-        assertFalse("function pick" in output, "$output")
+        assertTrue("function pick partly mutated: 500 of 602 mutation points" in output, "$output")
     }
 
     @Test
@@ -213,12 +213,12 @@ class MethodSizeLimitTest {
             output = output,
         )
 
-        // 에뮬레이터 핵심부 같은 분기 함수. 비교는 450개로 500개 아래지만 원래 코드가 커서, 모두 변이하면 메서드가 64KB를 넘어
-        // 컴파일이 실패함. 컴파일이 끝났다는 것이 검사임. 앞에서부터 상한 안만 변이하므로 경고의 개수와 목록이 같아야 함.
-        val used = Regex("function step partly mutated: (\\d+) of 450 mutation points").find(output)?.groupValues?.get(1)?.toInt()
-        assertTrue(used != null && used in 1 until 450, "$output")
+        // Each case has one literal comparison and one user comparison. Large bodies reduce the 500-point limit.
+        val used = Regex("function step partly mutated: (\\d+) of 900 mutation points").find(output)?.groupValues?.get(1)?.toInt()
+        assertTrue(used != null && used in 1 until 500, "$output")
         val step = MutantCatalog.read(catalog).filter { it.line > 1 }
-        assertEquals(used!! * 2, step.size)
+        val sites = List(450) { listOf(listOf("NegateEquality"), listOf("NegateComparison", "ConditionalBoundary")) }.flatten()
+        assertEquals(sites.take(used!!).flatten(), step.map { it.operator })
         assertTrue("Source.kt:2:1: warning: mutakt: function step partly mutated" in output, "$output")
     }
 
