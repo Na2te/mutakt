@@ -29,6 +29,7 @@ internal class MutateLockFiles(rootDir: File, workDir: File) {
     private val dir = File(rootDir, ".gradle/mutakt/locks")
     val task = File(dir, "$key.mutate.lock")
     val runner = File(dir, "$key.runner.lock")
+    val outputReceipt = File(rootDir, ".gradle/mutakt/outputs/$key.properties")
 
     /** 러너가 늘 잡는 작업 디렉터리 안의 잠금(러너의 `WorkDirLock.FILE_NAME`). 직접 띄운 러너도 이것은 쥠. */
     val localRunner = File(workDir, ".runner.lock")

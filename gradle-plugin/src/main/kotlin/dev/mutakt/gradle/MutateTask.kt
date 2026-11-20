@@ -397,13 +397,19 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     }
 
     private fun publication() = MutationOutputs(path, projectDir.orNull, defaultOutputDirectory.get().asFile, temporaryDir,
-        report.get().asFile, notJudged.get().asFile, runMetadata.get().asFile)
+        report.get().asFile, notJudged.get().asFile, runMetadata.get().asFile, MutateLockFiles(rootDir.get(), temporaryDir).outputReceipt)
 
     private fun protectedCatalogs() = reservedCatalogs.files + listOfNotNull(catalog.orNull?.asFile)
 
     /** Gradle may delete a newly declared output before the first task action. */
     internal fun verifyOutputOwnership(): Boolean {
-        withMutationLock { publication().checkDestinations(protectedCatalogs()) }
+        try {
+            withMutationLock { publication().checkDestinations(protectedCatalogs()) }
+        } catch (failure: Exception) {
+            // Gradle's normal console wraps exceptions from onlyIf without showing their cause.
+            logger.error("mutakt: cannot prepare outputs for $path: ${failure.message}")
+            throw failure
+        }
         return true
     }
 

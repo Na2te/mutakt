@@ -21,12 +21,12 @@ internal class MutationOutputs(
     private val report: File,
     private val reason: File,
     private val metadata: File,
+    private val receipt: File,
 ) {
     val workingReport = File(work, "report.tsv")
     val workingReason = File(work, "not-judged.txt")
     val workingMetadata = File(work, "run-metadata.tsv")
     private val destinations = linkedMapOf("report" to report, "not-judged" to reason, "run metadata" to metadata)
-    private val receipt = File(work, "published-outputs.properties")
 
     fun withdraw(catalogs: Collection<File>) {
         checkDestinations(catalogs)
@@ -89,7 +89,8 @@ internal class MutationOutputs(
                 ownership["$role.path"] = target.canonicalPath
                 ownership["$role.sha256"] = digest(partial)
             }
-            val nextReceipt = Files.createTempFile(work.toPath(), ".ownership-", ".part")
+            Files.createDirectories(receipt.parentFile.toPath())
+            val nextReceipt = Files.createTempFile(receipt.parentFile.toPath(), ".ownership-", ".part")
             try {
                 Files.newOutputStream(nextReceipt).use { ownership.store(it, null) }
                 Files.move(nextReceipt, receipt.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)

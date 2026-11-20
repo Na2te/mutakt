@@ -10,7 +10,7 @@ class TestResultFileTest {
     @Test
     fun `finished results preserve all distinct identifiers and an empty success`(@TempDir dir: File) {
         val result = File(dir, "result.txt")
-        writeTestResult(result, 5, 0, emptyList())
+        writeTestResult(result, 5, 0, listOf("discarded failure from a test retry"))
         assertEquals(RunResult.Finished(5, 0), readTestResult(result))
         val ids = (1..128).map { "실패 $it\n표시" }
         writeTestResult(result, 0, 130, ids.map(::escapeField))

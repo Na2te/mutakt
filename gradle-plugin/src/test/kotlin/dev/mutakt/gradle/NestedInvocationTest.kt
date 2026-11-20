@@ -77,9 +77,18 @@ class NestedInvocationTest {
         assertTrue("working=left" in sub && ":right:test" !in sub, sub)
         val absolute = observe("-p", "left", "-x", ":right:probePrepare", "--offline")
         assertTrue("working=${dir.name}" in absolute && ":right:probePrepare" in absolute && "offline=true" in absolute, absolute)
+        assertTrue("offline=true" in observe("--offline"))
+        assertTrue("right:pP" in observe("-x", "right:pP"))
         assertTrue("working=${dir.name}" in observe("-p", "left"))
         val direct = observe("-Pmode=junit", "--offline", "-x", ":right:probePrepare")
         assertTrue("offline=null" in direct && ":right:probePrepare" !in direct, direct)
+        if (version == "current") {
+            fun verdict(vararg args: String) = sample.gradle(":left:mutate", "-Pmutakt=true", *args).build().task(":left:mutate")?.outcome
+            assertEquals(TaskOutcome.SUCCESS, verdict())
+            assertEquals(TaskOutcome.UP_TO_DATE, verdict("-p", "left"))
+            assertEquals(TaskOutcome.SUCCESS, verdict("-x", "pP"))
+            assertEquals(TaskOutcome.SUCCESS, verdict("-p", "left", "-x", "pP"))
+        }
     }
 
     @Test

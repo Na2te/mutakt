@@ -34,7 +34,7 @@ gradle.buildFinished { build ->
     if (build.failure == null && completed.get()) {
         // Write then rename, so a runner reading it at a timeout never sees a half-written result.
         def partial = new File(resultFile.path + '.part')
-        def ids = failedTests.unique(false)
+        def ids = ran.get() && failures.get() > 0 ? failedTests.unique(false) : []
         byte[] body = ids.join('\n').getBytes(java.nio.charset.StandardCharsets.UTF_8)
         def header = ran.get() ? successes.get().toString() + ' ' + failures.get() :
             (skipped.get() ? 'test-task-skipped' : 'no-test-classes')

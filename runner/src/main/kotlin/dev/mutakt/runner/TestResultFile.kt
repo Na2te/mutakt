@@ -7,9 +7,9 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
 internal fun writeTestResult(file: File, succeeded: Long, failed: Long, escapedIds: List<String>) {
+    if (failed == 0L) return writeResult(file, "$succeeded 0")
     val body = escapedIds.joinToString("\n").toByteArray(Charsets.UTF_8)
-    val header = if (failed == 0L) "$succeeded 0" else "$succeeded $failed ${escapedIds.size} ${body.size}\n"
-    writeResult(file, header, body)
+    writeResult(file, "$succeeded $failed ${escapedIds.size} ${body.size}\n", body)
 }
 
 internal fun writeResult(file: File, header: String, body: ByteArray = byteArrayOf()) {

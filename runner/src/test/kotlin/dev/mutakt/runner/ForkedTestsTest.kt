@@ -263,7 +263,7 @@ class ForkedTestsTest {
         val tests = forkedTests(dir)
 
         assertEquals(RunResult.Finished(succeeded = 2, failed = 0), tests.run(NO_MUTANT, null))
-        assertEquals(RunResult.Finished(succeeded = 1, failed = 1), tests.run("3", 30_000))
+        assertEquals(RunResult.Finished(1, 1, listOf("failed")), tests.run("3", 30_000))
         assertEquals(RunResult.TimedOut, tests.run("1", 1_000))
         assertEquals(RunResult.Crashed(exitCode = 0), tests.run("2", 30_000))
         // 기준 실행의 출력만 남김.

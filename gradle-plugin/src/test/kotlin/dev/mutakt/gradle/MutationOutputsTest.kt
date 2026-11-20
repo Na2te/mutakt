@@ -59,13 +59,20 @@ class MutationOutputsTest {
         val sample = SampleProject(dir)
         File(dir, "build.gradle.kts").appendText("\n" + """
             tasks.named<dev.mutakt.gradle.MutateTask>("mutate") {
-                report.set(layout.buildDirectory.file("custom/foreign.tsv"))
+                if (providers.gradleProperty("outsideBuild").isPresent) report.set(layout.projectDirectory.file("custom/report.tsv"))
+                else report.set(layout.buildDirectory.file("custom/foreign.tsv"))
             }
         """.trimIndent())
         val foreign = sample.source("build/custom/foreign.tsv", "existing user file")
         val failure = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").buildAndFail()
         assertTrue("cannot establish ownership" in failure.output, failure.output)
         assertEquals("existing user file", foreign.readText())
+        sample.gradle("mutate", "-Pmutakt=true", "-PoutsideBuild").build()
+        val external = File(dir, "custom/report.tsv")
+        sample.gradle("clean").build()
+        assertTrue(external.isFile)
+        sample.gradle("mutate", "-Pmutakt=true", "-PoutsideBuild").build()
+        assertTrue("status\tnot_judged" in File(dir, "build/mutakt/run-metadata.tsv").readText())
     }
 
     @Test
@@ -74,7 +81,7 @@ class MutationOutputsTest {
         val report = File(dir, "custom.tsv")
         val reason = File(dir, "reason.txt")
         val marker = File(dir, "elsewhere/metadata.tsv")
-        val outputs = MutationOutputs(":mutate", dir, File(dir, "defaults"), work, report, reason, marker)
+        val outputs = MutationOutputs(":mutate", dir, File(dir, "defaults"), work, report, reason, marker, File(dir, ".gradle/receipt"))
         report.writeText("user data")
         assertThrows(GradleException::class.java) { outputs.withdraw(emptyList()) }
         assertEquals("user data", report.readText())
@@ -99,7 +106,7 @@ class MutationOutputsTest {
         val work = File(dir, "work").apply { mkdirs() }
         val report = File(dir, "report.tsv")
         val marker = File(dir, "run-metadata.tsv")
-        val outputs = MutationOutputs(":mutate", dir, dir, work, report, File(dir, "reason"), marker)
+        val outputs = MutationOutputs(":mutate", dir, dir, work, report, File(dir, "reason"), marker, File(dir, ".gradle/receipt"))
         outputs.workingReport.writeText("prior")
         outputs.workingMetadata.writeText("complete")
         outputs.publish()
