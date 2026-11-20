@@ -69,7 +69,11 @@ object FakeTestRun {
                 File(result.parentFile, GRADLE_STOP).writeText("lock-timeout")
                 exitProcess(1)
             }
-            "3" -> result.writeText("1 1")
+            "3" -> writeTestResult(result, 1, 1, listOf("failed"))
+            "partial-failure" -> {
+                result.writeText("0 128 128 2059947\npartial")
+                Thread.sleep(Long.MAX_VALUE)
+            }
             // 작업 번호를 성공 수 자리에, 혼자 쓰는 빈 임시 디렉터리와 번호에 맞는 Gradle 프로퍼티를 받았는지를 실패 수
             // 자리에 적음. 동시에 도는 실행과 임시 디렉터리를 같이 쓰면 그 실행이 남긴 파일도 보임.
             "4" -> {
@@ -670,6 +674,12 @@ class ForkedTestsTest {
     }
 
     @Test
+    fun `a deadline cannot turn a truncated failure into a verdict`(@TempDir dir: File) {
+        val outcome = forkedTests(dir).run("partial-failure", 30_000)
+        assertTrue(outcome is RunResult.InvalidResult, outcome.toString())
+    }
+
+    @Test
     fun `a Gradle run that times out after its tests started is a timeout`(@TempDir dir: File) {
         val tests = ForkedTests(
             java = File(ProcessHandle.current().info().command().get()),
@@ -715,7 +725,7 @@ class ForkedTestsTest {
         runner.waitFor()
 
         // JVM이 JAVA_TOOL_OPTIONS 같은 환경 변수를 받으면 그 안내를 먼저 찍어 끝만 비교함.
-        assertTrue(output.endsWith(RunResult.Finished(succeeded = 1, failed = 1).toString()), output)
+        assertTrue(output.endsWith(RunResult.Finished(1, 1, listOf("failed")).toString()), output)
     }
 
     @Test

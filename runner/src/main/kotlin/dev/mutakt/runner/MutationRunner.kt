@@ -106,6 +106,7 @@ class MutationRunner(
         }
         if (baseline == RunResult.NoTestClasses) throw NoTestClassesException()
         if (baseline == RunResult.TestTaskSkipped) throw TestTaskSkippedException()
+        if (baseline is RunResult.InvalidResult) throw BaselineFailedException("mutakt: invalid baseline result: ${baseline.reason}")
         // JUnit은 `OutOfMemoryError`를 테스트 실패로 세지 않고 다시 던져 메모리가 모자란 JVM도 결과 없이 끝남.
         checkBaseline(baseline !is RunResult.Crashed) {
             "mutakt: the test JVM ended without reporting results even without any mutant; " +
@@ -289,6 +290,7 @@ class MutationRunner(
     /** 끝까지 돈 [run]의 판정과 그 근거. 시간 초과는 [confirmTimeout]이 판정함. */
     private fun verdictOf(mutant: Mutant, run: RunResult): Pair<Status, List<String>> =
         judge(run) to ((run as? RunResult.Finished)?.failedTests ?: buildList {
+            if (run is RunResult.InvalidResult) add("invalid test result: ${run.reason}")
             if (run is RunResult.Crashed) add("JVM exited without results: exit code ${run.exitCode}; cause unconfirmed")
             addAll(testsRunningWhenInterrupted(mutant.id))
         })
@@ -359,6 +361,7 @@ class MutationRunner(
         fun attempt(limit: Long): RunResult {
             val start = nanoTime()
             val result = runWatched(NO_MUTANT, limit)
+            if (result is RunResult.InvalidResult) error("mutakt: invalid control result for mutant ${mutant.id}: ${result.reason}")
             millis = maxOf(millis, TimeUnit.NANOSECONDS.toMillis(nanoTime() - start))
             return result
         }
@@ -435,6 +438,7 @@ class MutationRunner(
         RunResult.TimedOutBeforeTests -> Status.UNSTABLE
         // Gradle이 스스로 멈춘 실행은 변이 코드의 동작이 아니라 판정 근거가 아님.
         is RunResult.StoppedByGradle -> Status.UNSTABLE
+        is RunResult.InvalidResult -> Status.UNSTABLE
         // 종료 코드만으로 변이 결함과 JVM 기동/메모리/외부 환경 실패를 구분할 수 없음.
         is RunResult.Crashed -> Status.CRASHED
     }

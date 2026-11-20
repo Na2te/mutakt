@@ -80,7 +80,7 @@ class ForkedTests(
         // 시간 초과인데 기록이 없으면 테스트가 시작하기 전(별도 빌드의 설정 단계 등)에 끝난 것이라 어떤 클래스도 읽지 않음.
         // 판정이 아니므로 받아서 원래대로 제한 시간을 늘려 다시 돌게 함.
         check(!requireClasspathCheck || record != null || result == RunResult.NoTestClasses || result == RunResult.TestTaskSkipped || result == RunResult.TimedOut ||
-            result == RunResult.TimedOutBeforeTests || result is RunResult.StoppedByGradle) {
+            result == RunResult.TimedOutBeforeTests || result is RunResult.StoppedByGradle || result is RunResult.InvalidResult) {
             "mutakt: the test task ended ($result) without reporting that its tests ran on the classpath copy mutakt gave " +
                 "it, so the result is not a verdict on that copy. Check the run's output for an error before the tests started."
         }
@@ -188,17 +188,6 @@ class ForkedTests(
         }
     }
 
-    private fun readResult(runDir: Path, result: File): RunResult {
-        val reported = result.readText()
-        if (reported == NO_TEST_CLASSES_RESULT) return checkedClasspath(runDir, RunResult.NoTestClasses)
-        if (reported == TEST_TASK_SKIPPED_RESULT) return checkedClasspath(runDir, RunResult.TestTaskSkipped)
-        val lines = reported.lines()
-        val (succeeded, failed) = lines.first().split(' ').map(String::toLong)
-        return checkedClasspath(
-            runDir, RunResult.Finished(succeeded, failed, lines.drop(1).filter { it.isNotBlank() }.map(::unescapeField)),
-        )
-    }
-
     /** init script가 남긴 [GRADLE_STOP] 기록. 없거나 알 수 없는 값이면 null이라 호출한 쪽이 `Crashed`로 둠. */
     private fun readGradleStop(runDir: Path): RunResult.StoppedByGradle? {
         val record = runDir.resolve(GRADLE_STOP).toFile().takeIf { it.isFile }?.readText()?.trim() ?: return null
@@ -245,25 +234,20 @@ class ForkedTests(
                 null -> process.waitFor().let { true }
                 else -> process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)
             }
+            // A publisher may finish its atomic rename while this process is checking the deadline.
+            val publishing = File(result.path + ".part").exists()
+            if (result.exists()) return checkedClasspath(runDir, readTestResult(result))
+            if (publishing) return RunResult.InvalidResult("test result publication did not finish")
+            readGradleStop(runDir)?.let { return checkedClasspath(runDir, it) }
             if (!finished) {
-                // 결과를 이미 썼으면 JVM이 끝나는 데만 늦은 것임. 바쁜 PC에서 shutdown hook·빌드 종료가 늦어도 판정은 결과 파일에 있음.
-                if (result.exists()) return readResult(runDir, result)
-                // 별도 빌드가 스스로 멈췄다고 기록한 뒤 JVM 종료만 늦어 제한에 걸렸을 수도 있음. 그 기록이 있으면 시간 초과로
-                // 읽지 않음(시간 초과로 읽으면 확인 반복에서 점수에 들어갈 수 있음).
-                readGradleStop(runDir)?.let { return checkedClasspath(runDir, it) }
                 // Gradle 실행은 Test 태스크가 시작될 때 기록을 남김. 기록이 없으면 변이 코드가 돌지 않았음.
                 val started = !requireClasspathCheck || runDir.resolve(CLASSPATH_CHECK).toFile().exists()
                 return checkedClasspath(runDir, if (started) RunResult.TimedOut else RunResult.TimedOutBeforeTests)
             }
-            if (!result.exists()) {
-                // 별도 빌드가 스스로 멈췄다고 기록했으면 비정상 종료가 아님. 테스트 시작 전의 잠금 대기일 수도 있어 클래스패스 기록은 없어도 받음.
-                readGradleStop(runDir)?.let { return checkedClasspath(runDir, it) }
-                crashed = true
-                return checkedClasspath(runDir, RunResult.Crashed(
-                    runDir.resolve("exit-code.txt").toFile().takeIf { it.exists() }?.readText()?.toInt() ?: process.exitValue(),
-                ))
-            }
-            return readResult(runDir, result)
+            crashed = true
+            return checkedClasspath(runDir, RunResult.Crashed(
+                runDir.resolve("exit-code.txt").toFile().takeIf { it.exists() }?.readText()?.toInt() ?: process.exitValue(),
+            ))
         } finally {
             // 시간 초과이거나 기다리던 스레드가 중단돼 나온 경우에도 테스트 JVM과 그 하위 프로세스를 남기지 않음.
             // 테스트 JVM이 이미 끝나도 OS 그룹에는 그 자식들이 남아 있어 함께 끝낼 수 있음.
