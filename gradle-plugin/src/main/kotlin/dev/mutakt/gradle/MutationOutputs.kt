@@ -25,7 +25,7 @@ internal class MutationOutputs(
 ) {
     val workingReport = File(work, "report.tsv")
     val workingReason = File(work, "not-judged.txt")
-    val workingMetadata = File(work, "run-metadata.tsv")
+    val workingMetadata = File(work, "pending-metadata.tsv")
     private val destinations = linkedMapOf("report" to report, "not-judged" to reason, "run metadata" to metadata)
 
     fun withdraw(catalogs: Collection<File>) {
