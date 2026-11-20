@@ -608,12 +608,17 @@ expression. Each reachable source operation counts once toward the enclosing met
 two operators apply to it. The compiler records a `size_limit` entry when the number of IR nodes times the number of
 emitted alternatives exceeds 65,536.
 
-Logical mutations evaluate `a` once and first, then evaluate `b` only when the operator in effect needs it: the
-original one while the mutant is off, the swapped one while it is on. Side effects and exceptions of `b` therefore
-happen exactly as the chosen operator dictates. A mutant can make `b` run where a smart cast from `a` does not hold
-(`x is String && x.length > 0` → `||`); the cast then fails with an exception and the mutant is killed. In
-`when (val y = x)`, a branch such as `else if y == 1 && ready ->` tests the subject on its left, looks like a
-compiler-generated guard and is not mutated.
+Logical mutations evaluate `a` once and first, then evaluate `b` only when the active operator needs it.
+Switching `x is String && x.length > 0` to `||` can evaluate the right operand with a non-string value and throw
+a cast exception. In `when (val y = x)`, a source-written operator such as the `&&` in
+`else if y == 1 && ready ->` gets its own mutant. Kotlin's implicit joins in `1, 2 ->` and `1 if ready ->`
+keep their original evaluation order.
+
+For `false && x > 2`, only swapping the outer operator can evaluate the comparison. Mutakt records the two
+right-hand comparison mutants as `eliminated` and excludes them from the score and the method's mutation budget.
+The outer mutant still runs the original right operand, including its side effects and exceptions. The same rule
+applies to `true || rhs`, branches skipped by a known Boolean condition, and unselected bodies of a constant
+`Int` subject with distinct constant keys. Tests that simply miss a reachable mutation can still leave it `SURVIVED`.
 
 Return-value mutations still evaluate the returned expression once, with its side effects and exceptions, and replace
 only the value that leaves the function; in a suspend function the replacement happens after a suspended call resumes.
@@ -635,8 +640,8 @@ Where they apply:
 | Mutated | Not mutated |
 |---|---|
 | Functions, lambdas, getters, constructors, default arguments; the return values of `fun` functions and custom getters | `const val`; the results of lambdas |
-| Property initializers, `init` blocks, arguments of enum entries with a non-empty body: `A(x > 0) { ... }` | Arguments of other enum entries: `A(x > 0)`, `A(x > 0) {}` |
-| `when` without a subject, guard conditions, distinct single `Int` literals or Kotlin enum entries on a non-null subject of the matching type, and ordinary comparisons such as `limit ->` or a `Long` subject | Compiler-generated comparisons and joins, other cases lowered to a switch (including grouped or computed keys), floating-point subject checks, and enum cases mixed with properties or other conditions that the backend rewrites |
+| Property initializers, `init` blocks, and source arguments of plain, empty-body and overriding enum entries | Compiler-generated enum names, ordinals and entry arrays |
+| Subjectless `when`, guard expressions, supported case keys below, and ordinary comparisons such as a variable key or a `Long` subject | Compiler-generated joins, non-null floating-point subject checks, other JVM switch keys (including string and unsigned switches), and enum dispatch involving runtime properties |
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |
 | | Functions, classes and files marked `@Suppress("mutakt")`, with all they contain |
 | | Mutation points of a function, lambda or initializer group beyond what fits in its JVM method (about 500, fewer if very long) |
@@ -646,9 +651,18 @@ with fewer, is mutated only up to what fits: its first points in source order ge
 written. The same applies to the property initializers and `init` blocks of one class, object or file, as they share
 one method. When not even the first point fits, the function is not mutated at all.
 
-For a supported literal `when`, `NegateEquality` flips one case comparison in source order. The compiler evaluates
-the subject once and keeps Kotlin's original dispatch, including the exception if a non-null enum subject contains
-null at runtime. Negating the matching case of an exhaustive enum can reach `NoWhenBranchMatchedException`.
+Each distinct `Int` or `Char` constant and each distinct Kotlin enum entry in a supported `when` gets one
+`NegateEquality`, including individual keys in a comma-separated group. This includes foldable keys such as
+`BASE + 1` and an explicit `null` key on a nullable Kotlin enum. The subject runs once. In
+`1, 2 -> group`, flipping the second key still selects `group` for input `1` because the first key wins.
+For guarded Kotlin enum literals, a failed guard continues to the next branch, including a repeated entry.
+Original dispatch also determines when a non-null enum containing a runtime null throws. Negating the matching
+key of an exhaustive enum can reach `NoWhenBranchMatchedException`.
+
+Enum entry arguments share the budget of the JVM initializer that executes them. Plain entries contribute to
+the enum's static initializer. An argument evaluated by an entry subclass contributes to that subclass's
+constructor. New keys and entry arguments can shift the numeric IDs of later mutations on recompilation.
+Remaining `when` forms are tracked in [issue #175](https://github.com/Na2te/mutakt/issues/175).
 
 Lambdas that are not inlined, local functions and local classes count on their own, since they compile to separate methods. Inlined lambdas count each copy made by an inline
 function whose body is available; constant expressions that fold to one value count as one node. The compiler then warns
@@ -667,8 +681,8 @@ inside and without a warning. It needs no dependency and does nothing on propert
 way to exclude code intentionally. The Gradle integration also checks generated JVM instructions after external
 inline bodies have been expanded. If a method can exceed 64 KB, it restores that method's original compiled body,
 and prints a warning. After all classes have been generated, only IDs that disappeared in every copy are removed
-from the catalog, including mutations in discarded inline arguments and constant-false branches. The check measures
-the presence of a switch in bytecode. A switch reachable only when a different mutation is active can still survive.
+from the catalog, including mutations in discarded inline arguments and constant-false branches. Outside the
+constant cases above, a gate reachable only through another mutant can still remain in the catalog.
 If a restored method's switch survives elsewhere, its source location and restored method are recorded, and the
 summary shows `partial` beside its verdict. The early source estimate can still conservatively
 skip a method that would fit. Sources that already exceed the JVM limit without mutations must be reduced first.

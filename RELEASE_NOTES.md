@@ -1,6 +1,9 @@
 Initial release of mutakt, a Kotlin mutation testing tool.
 
 - Opt-in mutation compilation for Kotlin/JVM, with ordinary JARs and distributions kept free of mutation code.
+- Constant short circuits and unselected constant branches leave independently unreachable mutants out of the score and JVM method budget.
+- Kotlin `when` supports grouped and computed `Int` and `Char` constants, Kotlin enum groups, nullable enum keys and guarded enum literals. Partially instrumented enum branches preserve the original key and null evaluation order.
+- Enum entry constructor arguments and explicit Boolean operators in `when` guards can introduce new mutants and shift later numeric IDs.
 - Isolated test processes, baseline verification, killed/surviving/timed-out verdicts and a TSV report with failing tests.
 - Gradle task execution for hooks, split test workers and native framework filters; direct JUnit Platform execution for simple suites.
 - Configuration cache support, JaCoCo runtime compatibility and power-assert diagnostics.

@@ -3,9 +3,12 @@ package dev.mutakt.compiler
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.net.URLClassLoader
 
 class InitializerMutationTest {
     @AfterEach
@@ -56,7 +59,7 @@ class InitializerMutationTest {
     }
 
     @Test
-    fun `constants and enum entry arguments are left alone`(@TempDir dir: File) {
+    fun `constants stay alone and a bodyless enum entry argument is mutated`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         val loader = compile(
             """
@@ -67,10 +70,115 @@ class InitializerMutationTest {
             catalog,
         )
 
-        // `const val`과 enum 항목의 인자는 그대로임. `readConstant`는 상수 `true`가 펼쳐진 반환이라 FalseReturn만 받음.
-        assertEquals(listOf("FalseReturn" to 4), MutantCatalog.read(catalog).map { it.operator to it.line })
+        // `const val`은 그대로이고 `readConstant`는 상수 `true`가 펼쳐진 반환이라 FalseReturn만 받음. 항목 인자의 비교는 변이함.
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(listOf("NegateEquality" to 3, "FalseReturn" to 4), mutants.map { it.operator to it.line }.sortedBy { it.second })
         assertEquals(true, loader.call("readConstant"))
-        activeMutant = MutantCatalog.read(catalog).single().id
+        activeMutant = mutants.single { it.operator == "FalseReturn" }.id
         assertEquals(false, loader.call("readConstant"))
+        // `Flag`는 ID를 켠 뒤 처음 읽음.
+        activeMutant = mutants.single { it.operator == "NegateEquality" }.id
+        val flag = loader.loadClass("Flag")
+        assertEquals(false, flag.getMethod("getOn").invoke(flag.enumConstants.single()))
+    }
+
+    @Test
+    fun `enum entry arguments of plain, empty-body and overriding entries match one-operator edits`(@TempDir dir: File) {
+        // `probe`는 level을 돌려줌. 0이면 경계, 1이면 양수, -1이면 던짐. 클래스 초기화는 로더마다 한 번이라 값마다 새 로더를 씀.
+        // 보조 함수는 모두 @Suppress("mutakt")라 변이체는 항목 인자의 비교 여섯 개뿐임.
+        val header = """
+            private var level = 0
+            val events = StringBuilder()
+            @Suppress("mutakt") fun useLevel(n: Int) { level = n }
+            @Suppress("mutakt") fun traceText() = events.toString()
+            @Suppress("mutakt") fun log(s: String): String { events.append(s).append(';'); return s }
+            @Suppress("mutakt") fun probe(n: Int): Int { log("probe" + n); check(level >= 0) { "boom" }; return level }
+        """.trimIndent()
+        fun enumSource(name: String, ops: Map<Int, String> = emptyMap()) = """
+            enum class $name(val label: String, val on: Boolean) {
+                PLAIN("p", probe(1) ${ops[0] ?: ">"} 0),
+                EMPTY("e", probe(2) ${ops[1] ?: ">"} 0) {},
+                BODY("b", probe(3) ${ops[2] ?: ">"} 0) { override fun tag() = "body" };
+                open fun tag() = "base"
+                init { log("ctor:" + this.name) }
+                companion object { val seen = log("companion") }
+            }
+            @Suppress("mutakt") fun access$name(entry: String): String = try {
+                val k = $name.valueOf(entry)
+                k.name + "/" + k.ordinal + "/" + k.label + "/" + k.on + "/" + k.tag() + "/" + $name.values().size + "/" + $name.seen
+            } catch (e: Throwable) { e.javaClass.name + "<" + e.cause?.javaClass?.name }
+        """.trimIndent()
+        val source = header + "\n" + enumSource("Kind")
+        val edits = listOf("Neg" to "<=", "Bnd" to ">=")
+        val variants = (0..2).flatMap { entry -> edits.map { (tag, op) -> Triple("Kind$tag$entry", entry, op) } }
+        val oracle = source + "\n" + variants.joinToString("\n") { (name, entry, op) -> enumSource(name, mapOf(entry to op)) }
+        val plain = compile(oracle, enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val instrumented = compile(source, catalog, arguments = listOf("-Xverify-ir=error"))
+        val mutants = MutantCatalog.read(catalog)
+
+        val entryLines = listOf("PLAIN(", "EMPTY(", "BODY(").map { key -> source.lines().indexOfFirst { it.trim().startsWith(key) } + 1 }
+        // 항목마다 같은 비교의 두 연산자가 한 번씩임. 이름·ordinal·생성 배열·companion에는 변이체가 없어 모두 여섯 개임.
+        assertEquals(
+            entryLines.map { listOf("NegateComparison", "ConditionalBoundary") },
+            entryLines.map { line -> mutants.filter { it.line == line }.map { it.operator } },
+        )
+        assertEquals(6, mutants.size)
+
+        // 첫 접근, 같은 항목의 두 번째 접근, 다른 항목, 초기화 흔적(`probe`·생성자·companion의 순서와 횟수)을 한데 봄.
+        fun observe(base: ClassLoader, access: String, level: Int): List<Any?> =
+            URLClassLoader((base as URLClassLoader).getURLs(), base.parent).use { loader ->
+                loader.call("useLevel", level)
+                listOf("PLAIN", "PLAIN", "EMPTY", "BODY").map { loader.call(access, it) } + loader.call("traceText")
+            }
+        for (level in listOf(0, 1, -1)) {
+            val original = observe(plain, "accessKind", level)
+            for (id in listOf(NO_MUTANT, ":other#1")) {
+                activeMutant = id
+                assertEquals(original, observe(instrumented, "accessKind", level), "$id level $level")
+            }
+            for (site in mutants) {
+                activeMutant = site.id
+                val tag = if (site.operator == "NegateComparison") "Neg" else "Bnd"
+                val observed = observe(instrumented, "accessKind", level)
+                assertEquals(observe(plain, "accessKind$tag${entryLines.indexOf(site.line)}", level), observed, "$site level $level")
+                // 결과가 달라지는 경계에서는 변이가 실제로 보여야 함.
+                if ((tag == "Neg" && level == 1) || (tag == "Bnd" && level == 0)) assertNotEquals(original, observed, "$site")
+            }
+        }
+        // probe(1)이 던지면 첫 접근은 초기화 실패이고 이후 접근은 클래스를 쓸 수 없음.
+        activeMutant = NO_MUTANT
+        val failed = observe(instrumented, "accessKind", -1)
+        assertEquals("java.lang.ExceptionInInitializerError<java.lang.IllegalStateException", failed[0])
+        assertTrue((failed[1] as String).startsWith("java.lang.NoClassDefFoundError<"), "${failed[1]}")
+        assertEquals("probe1;", failed.last())
+    }
+
+    @Test
+    fun `entries share their static initializer budget but an entry body constructor counts apart`(@TempDir dir: File) {
+        // 본문 없는 항목과 빈 `{}` 항목 501개의 인자는 `Pool`의 하나뿐인 `<clinit>`에서 계산되어 500번째까지만 변이함.
+        // 메서드를 재정의한 BODY의 인자와 본문 초기값은 `Pool$BODY` 생성자에 들어가 따로 한도를 받음.
+        val source = buildString {
+            appendLine("@Suppress(\"mutakt\") fun probe(n: Int) = n")
+            appendLine("enum class Pool(val on: Boolean) {")
+            for (i in 0..500) appendLine("    E$i(probe($i) > 0)${if (i % 2 == 1) " {}" else ""},")
+            appendLine("    BODY(probe(1) > 0) { val inBody = probe(2) > 0 };")
+            appendLine("}")
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val output = StringBuilder()
+        compile(source, catalog, output = output)
+
+        val lines = source.lines()
+        val mutants = MutantCatalog.read(catalog)
+        val perLine = mutants.groupBy { it.line }
+        // E0~E499가 3~502행이고 E500은 503행임.
+        assertEquals(List(500) { 2 }, (3..502).map { perLine[it]?.size })
+        assertEquals(null, perLine[503])
+        val body = perLine.getValue(504)
+        assertEquals(1004, mutants.size)
+        assertEquals(listOf(2, 2), body.groupBy { it.column }.toSortedMap().values.map { it.size })
+        assertTrue(body.groupBy { it.column }.keys.min() < lines[503].indexOf("{") && body.maxOf { it.column } > lines[503].indexOf("{"), "$body")
+        assertTrue("500 of 501 mutation points" in output, "$output")
     }
 }
