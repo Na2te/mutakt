@@ -275,20 +275,24 @@ ranges, full settings snapshots and expanded failure-log retention remain future
 
 Every test run, including baseline, mutant and verification runs, starts fresh JVMs, so state in memory never leaks
 from one run into the next, but files and databases on disk do. By default, mutakt uses the JUnit Platform
-Launcher directly for simple suites. When `test` has include/exclude method filters, JUnit 4 categories,
-TestNG groups, `forkEvery`,
+Launcher directly for simple suites. With `useJUnit()` (including Gradle's JUnit 4 default) it selects only
+Vintage. With `useTestNG()` it selects only the TestNG engine. `useJUnitPlatform()` keeps the task's engine
+and tag filters. When `test` has include/exclude method filters, JUnit 4 categories, TestNG groups, suite XML,
+listeners or ordering options, `forkEvery`,
 `maxParallelForks > 1`, extra task actions such as `doFirst`/`doLast`, `finalizedBy` (except JaCoCo reports) or
 `onlyIf`, it runs the actual Gradle `test` task in a separate build for each run and logs which setting made it
 choose that. This preserves class splitting, per-worker heaps, hooks, task dependencies and finalizers, at the cost
-of Gradle startup time. If an `onlyIf` of `test` is false, the mutants are not judged and the reason says so.
+of Gradle startup time. A test task with `dryRun` enabled, including `./gradlew test --test-dry-run mutate -Pmutakt=true`,
+produces an empty mutation report and records the dry-run reason in every execution mode. Its test bodies run
+zero times. If an `onlyIf` of `test` is false, the mutants are not judged and the reason says so.
 With `auto` or `gradle`, a user-supplied `onlyIf` (or an unreadable condition list) makes each invocation run the
 real test task again, including after a previous successful run. With forced `junit`, mutakt warns and runs directly.
 Changes to registered scalar test inputs also invalidate the previous verdict. Mutakt fingerprints supported values
 with SHA-256 and reruns when a value cannot be tracked. A suite with stable inputs and no custom condition can stay up to date.
 
 Set `mutakt { testExecution.set("gradle") }` to always use the actual task, including Gradle method filters,
-JUnit 4 categories, TestNG groups and `onlyIf`. `"junit"` uses the direct Launcher and rejects configured
-JUnit 4 category or TestNG group selectors with an actionable error; `"auto"` is the default.
+JUnit 4 categories, TestNG groups and `onlyIf`. `"junit"` uses the direct Launcher and reports native framework
+settings it cannot reproduce or an incompatible adapter. `"auto"` is the default and uses Gradle for those cases.
 The nested build reuses prepared classes, the original Gradle installation and project properties. Its task
 history and test reports are isolated; JaCoCo report finalizers are skipped to preserve ordinary coverage.
 
@@ -317,7 +321,7 @@ Limitations of direct JUnit execution (use `testExecution.set("gradle")` when th
 | `doFirst`, `doLast` | Never run for `mutate`, so settings made inside `doFirst { }` do not reach the tests. Forced `"junit"` warns about them. Set them at configuration time |
 | `finalizedBy` | `"auto"` selects Gradle execution (except for JaCoCo reports); forced `"junit"` warns that it is not applied |
 | `onlyIf { }` | `"auto"` selects Gradle execution; forced `"junit"` warns that it is not applied and runs the tests anyway |
-| JUnit 4 categories, TestNG groups | Direct execution rejects these selectors. Use `"auto"` or `"gradle"` |
+| JUnit 4 categories, TestNG groups, suite XML, listeners and ordering | `"auto"` applies the native settings with Gradle. Forced `"junit"` reports which setting requires Gradle |
 
 With either mode, JaCoCo runtime APIs remain available with `output=none`. Mutation runs do not write ordinary
 coverage files or open coverage sockets. Other `-javaagent`s still apply. If you explicitly force `"junit"` while
@@ -562,9 +566,10 @@ The comparison cannot show state that leaks the same way in both modes.
 | JUnit | 5 and 6 through your project's JUnit Platform version; Kotest through its engine. JUnit 4 and TestNG through native Gradle execution or their Platform engines |
 | Gradle | Kotlin/JVM: 8.3 or newer, tested with 8.3 and 9.8.2. Android uses the [separate AGP matrix](ANDROID.md). On older versions mutakt does nothing but warn; `-Pmutakt=true` builds, `mutate` and build scripts with a `mutakt { }` block stop |
 
-For direct execution of JUnit 4 or TestNG, keep `useJUnit()` or `useTestNG()` and add the engine. Alternatively,
-set `mutakt { testExecution.set("gradle") }` to use Gradle's original framework. `mutate` prints these lines when it
-finds no engine, with 5.14.4 instead of 6.1.3 when the tests use a Java older than 17:
+For direct execution of JUnit 4 or TestNG, keep `useJUnit()` or `useTestNG()` and add the matching engine.
+Vintage 5/6 needs JUnit 4.12 or newer. The supported TestNG adapter, 1.0.6, needs TestNG 6.14.3 or newer.
+When mutakt cannot verify the adapter on the test runtime classpath, `"auto"` runs the original Gradle test
+task. Forced `"junit"` reports the required adapter. Use Vintage 5.14.4 for test JVMs older than Java 17.
 
 ```kotlin
 testRuntimeOnly("org.junit.vintage:junit-vintage-engine:6.1.3")  // JUnit 4, or kotlin("test") without useJUnitPlatform()

@@ -91,10 +91,10 @@ class ModuleWithoutTestsTest {
     }
 
     @Test
-    fun `tests without a JUnit Platform stop only that task, with a clear message`(@TempDir dir: File) {
+    fun `forcing direct JUnit without Vintage stops the task with an engine hint`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         File(dir, "build.gradle.kts").writeText(
-            withoutJUnit + "dependencies { testImplementation(\"junit:junit:4.13.2\") }\ntasks.test { useJUnit() }\n",
+            withoutJUnit + "dependencies { testImplementation(\"junit:junit:4.13.2\") }\nmutakt { testExecution.set(\"junit\") }\n",
         )
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
@@ -112,7 +112,7 @@ class ModuleWithoutTestsTest {
         val result = sample.gradle("mutate", "-Pmutakt=true").buildAndFail()
 
         assertEquals(TaskOutcome.FAILED, result.task(":mutate")?.outcome)
-        assertTrue("no JUnit Platform" in result.output, result.output)
+        assertTrue("verified 'junit-vintage' JUnit Platform engine" in result.output, result.output)
         // JUnit 4 테스트는 vintage 엔진만 더하면 돌아 그 방법을 알려 줌.
         assertTrue("junit-vintage-engine" in result.output, result.output)
     }

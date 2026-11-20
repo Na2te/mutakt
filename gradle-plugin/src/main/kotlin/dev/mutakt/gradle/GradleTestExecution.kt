@@ -1,12 +1,9 @@
 package dev.mutakt.gradle
 
 import org.gradle.api.Project
-import org.gradle.api.GradleException
 import org.gradle.api.Task
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.testing.Test
-import org.gradle.api.tasks.testing.junit.JUnitOptions
-import org.gradle.api.tasks.testing.testng.TestNGOptions
 import java.io.File
 
 /** 필터/훅/클래스 분할이 있으면 실제 Test 태스크를 돌리고, 단순한 스위트에는 빠른 Launcher 실행을 유지함. */
@@ -18,23 +15,22 @@ internal fun configureGradleTestExecution(
     preferGradle: Boolean = false,
 ) {
     mutate.configure { task ->
-        task.useGradleTest.set(project.provider {
+        task.directFrameworkProblem.set(project.provider {
             val test = testTask.get()
-            val selectors = selectorSettings(test)
+            val mode = extension.testExecution.get()
+            val checkAdapter = mode == "junit" || (mode == "auto" && !preferGradle)
+            if (test.dryRun.get()) null else directFrameworkProblem(test, checkAdapter)
+        })
+        task.directFrameworkProblem.finalizeValueOnRead()
+        task.testExecutionSettings.set(project.provider { nativeOnlySettings(project, testTask.get(), task.directFrameworkProblem.orNull) })
+        task.useGradleTest.set(project.provider {
             when (val mode = extension.testExecution.get()) {
                 "gradle" -> true
-                "junit" -> {
-                    if (selectors != null) throw GradleException(
-                        "mutakt: direct JUnit execution cannot apply $selectors configured on ${test.path}; " +
-                            "use testExecution.set(\"auto\") or testExecution.set(\"gradle\")",
-                    )
-                    false
-                }
-                "auto" -> preferGradle || nativeOnlySettings(project, test).isNotEmpty()
+                "junit" -> false
+                "auto" -> preferGradle || task.testExecutionSettings.get().isNotEmpty()
                 else -> error("mutakt: testExecution must be auto, gradle or junit, but was $mode")
             }
         })
-        task.testExecutionSettings.set(project.provider { nativeOnlySettings(project, testTask.get()) })
         task.gradleTestSettings.set(project.provider {
             val test = testTask.get()
             val settings = linkedMapOf(
@@ -79,24 +75,16 @@ internal fun configureGradleTestExecution(
 private fun MutateTask.canReuseTestResult(): Boolean =
     !(useGradleTest.get() && "onlyIf" in testExecutionSettings.get()) && UNTRACKED_VALUE !in testValueHashes.values
 
-private fun selectorSettings(test: Test): String? = when (val options = test.options) {
-    is JUnitOptions -> if (options.includeCategories.isNotEmpty() || options.excludeCategories.isNotEmpty())
-        "JUnit 4 categories" else null
-    is TestNGOptions -> if (options.includeGroups.isNotEmpty() || options.excludeGroups.isNotEmpty())
-        "TestNG groups" else null
-    else -> null
-}
-
 /**
  * 직접 JUnit 실행이 따르지 못하고 `test` 태스크를 돌려야 지켜지는 설정의 이름. 비어 있으면 직접 실행으로 충분함.
  * 순서는 고정이라 로그와 경고가 같은 글이 됨.
  */
-internal fun nativeOnlySettings(project: Project, test: Test): List<String> {
+private fun nativeOnlySettings(project: Project, test: Test, frameworkProblem: String?): List<String> {
     // mutakt와 JaCoCo 플러그인이 더하는 doFirst 동작은 직접 실행이 이미 대신함.
     val knownActions = 1 + (if (project.providers.gradleProperty("mutakt").orNull == "true") 1 else 0) +
         (if (project.plugins.hasPlugin("jacoco")) 1 else 0)
     return buildList {
-        selectorSettings(test)?.let(::add)
+        frameworkProblem?.let(::add)
         if (test.forkEvery > 0) add("forkEvery")
         if (test.maxParallelForks > 1) add("maxParallelForks")
         if (test.actions.size > knownActions) add("doFirst/doLast actions")

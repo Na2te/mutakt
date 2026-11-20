@@ -18,6 +18,7 @@ import org.gradle.api.services.BuildServiceParameters
 import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.junit.JUnitOptions
 import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
 import org.gradle.api.tasks.testing.testng.TestNGOptions
 import org.gradle.util.GradleVersion
@@ -97,10 +98,10 @@ internal fun Project.catalogFile() = catalogDir().map { it.file("mutants.tsv") }
 private val JUNIT_LAUNCHER_JAR = Regex("""junit-platform-launcher-(.+)\.jar""", RegexOption.IGNORE_CASE)
 private val JUNIT_ENGINE_JAR = Regex("""junit-platform-engine-(.+)\.jar""", RegexOption.IGNORE_CASE)
 
-/** JUnit Platform 태그·엔진 필터를 러너 옵션으로 옮김. `useTestNG()`이면 그 사실만 넘김. */
+/** 원래 Test가 선택한 프레임워크와 엔진·태그를 직접 러너와 태스크 입력에 함께 전달함. */
 private fun Test.platformFilterArgs(): List<String> {
-    // Gradle은 TestNG로 돌릴 때만 안쪽 클래스도 따로 골라 돌림. 테스트 JVM이 이 값을 보고 `test`처럼 고름.
-    if (options is TestNGOptions) return listOf("--test-framework", "testng")
+    if (options is JUnitOptions) return listOf("--test-framework", "junit4", "--include-engines", "junit-vintage")
+    if (options is TestNGOptions) return listOf("--test-framework", "testng", "--include-engines", "testng")
     val platform = options as? JUnitPlatformOptions ?: return emptyList()
     return listOf(
         "--include-tags" to platform.includeTags,
@@ -605,6 +606,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             )
             task.testForkEvery.set(testTask.flatMap { test -> project.provider { test.forkEvery } })
             task.testTaskEnabled.set(testTask.flatMap { test -> project.provider { test.enabled } })
+            task.testDryRun.set(testTask.flatMap { it.dryRun })
             // `test`에 선언한 입력 파일(테스트 데이터 등)이 바뀌면 판정도 바뀔 수 있어 `mutate`의 입력에도 넣음.
             task.inputs.files(testTask.flatMap { test -> project.provider { test.inputs.files } }).withPropertyName("testTaskInputFiles")
             task.maxParallelForks.convention(extension.maxParallelForks)

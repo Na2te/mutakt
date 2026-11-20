@@ -132,6 +132,22 @@ class AndroidMutationTest {
         }
     }
 
+    @Test
+    fun `variant dry run publishes an empty report without executing tests`(@TempDir dir: File) {
+        prepareExample(dir)
+        val test = File(dir, "src/test/kotlin/example/mutakt/AgeTest.kt")
+        test.writeText(test.readText().replace("assertTrue(isAdult(30))", """
+            java.io.File("android-test-ran").createNewFile()
+            assertTrue(isAdult(30))
+        """))
+        androidGradle(dir, "9.4.1", "testDebugUnitTest", "--test-dry-run", "mutateDebug", "-Pmutakt=true")
+        val output = File(dir, "build/mutakt/debug")
+        assertEquals("", File(output, "report.tsv").readText())
+        assertTrue("dryRun" in File(output, "not-judged.txt").readText())
+        assertTrue("status\tnot_judged" in File(output, "run-metadata.tsv").readLines())
+        assertFalse(File(dir, "android-test-ran").exists())
+    }
+
     private fun prepareExample(dir: File) {
         val sdk = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
         assumeTrue(sdk != null && File(sdk, "platforms/android-36/android.jar").isFile, "requires Android SDK platform 36")

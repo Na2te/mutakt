@@ -44,7 +44,7 @@ private val ANONYMOUS_CLASS = Regex(""".*\$\d+""")
 private fun mutants(count: Int) = if (count == 1) "1 mutant" else "$count mutants"
 
 /** JUnit Platform Launcher가 테스트 엔진을 찾는 ServiceLoader 등록 파일. */
-private const val TEST_ENGINE_SERVICE = "META-INF/services/org.junit.platform.engine.TestEngine"
+internal const val TEST_ENGINE_SERVICE = "META-INF/services/org.junit.platform.engine.TestEngine"
 
 /**
  * 클래스패스 항목 [entry]에 JUnit Platform 테스트 엔진이 등록되어 있는지. [entry]는 디렉터리나 jar임.
@@ -194,6 +194,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     abstract val useGradleTest: Property<Boolean>
 
+    @get:Input
+    @get:Optional
+    abstract val directFrameworkProblem: Property<String>
+
     /** 직접 JUnit 실행이 따르지 못하고 `test` 태스크를 돌려야 지켜지는 설정의 이름(예: `finalizedBy (:report)`). 경고와 안내용이라 입력이 아님. */
     @get:Internal
     abstract val testExecutionSettings: ListProperty<String>
@@ -296,6 +300,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     /** `test` 태스크가 켜져 있는지. 꺼져 있으면 `test`처럼 테스트를 돌리지 않음. 켜고 끌 때 다시 돌도록 입력으로 둠. */
     @get:Input
     abstract val testTaskEnabled: Property<Boolean>
+
+    @get:Input
+    abstract val testDryRun: Property<Boolean>
 
     /** 빌드의 루트 디렉터리. 러너는 테스트 클래스패스 중 이 안의 jar도 실행 중에 바뀌는지 지켜봄. */
     @get:Internal
@@ -416,12 +423,14 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val notJudgedFile = notJudged.get().asFile.apply { delete() }
         val metadataFile = runMetadata.get().asFile.apply { delete() }
         val classNames = testClassNames()
-        if (mutantCount == 0 || classNames.isEmpty() || !testTaskEnabled.get()) {
+        if (mutantCount == 0 || classNames.isEmpty() || !testTaskEnabled.get() || testDryRun.get()) {
             // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
             reportFile.parentFile.mkdirs()
             reportFile.writeText("")
             val mutantsAre = if (mutantCount == 1) "1 mutant is" else "$mutantCount mutants are"
-            if (mutantCount == 0) {
+            if (testDryRun.get()) {
+                notJudgedFile.writeText("the test task has dryRun enabled, so its tests are not run and $mutantsAre not judged")
+            } else if (mutantCount == 0) {
                 logger.lifecycle("mutakt: no mutation points found, nothing to test")
             } else if (!testTaskEnabled.get()) {
                 // 꺼 둔 테스트는 평소 빌드에서도 돌지 않음. 기기가 있어야 도는 테스트처럼 여기서만 실패하거나 멈출 수 있음.
@@ -433,16 +442,21 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             writeMetadata(metadataFile, catalogFile, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, "not_judged")
             return
         }
-        if (!useGradleTest.get() && testClasspath.none(::hasTestEngine)) {
+        val frameworkProblem = directFrameworkProblem.orNull
+        if (!useGradleTest.get() && (frameworkProblem != null || testClasspath.none(::hasTestEngine))) {
             // 러너는 JUnit Platform으로 테스트를 돌림. JUnit 4와 TestNG 테스트도 그 엔진만 더하면 돎.
             // 붙여 넣으면 바로 받도록 버전까지 적음. 이런 모듈에는 버전을 정해 줄 JUnit BOM이 없고, testng-engine은 BOM에도 없음.
             // JUnit 6은 Java 17 이상에서만 돎. Gradle도 테스트 의존성을 17보다 낮은 Java용으로 고르면 JUnit 6을 받지 않음.
             // 그래서 테스트 JVM이나 그 Java가 17보다 낮으면 JUnit 5 버전을 적음.
             val testJava = javaLauncher.get().metadata.languageVersion.asInt()
             val junit = if (minOf(testJava, testTargetJava.getOrElse(testJava)) < 17) "5.14.4" else "6.1.3"
-            throw GradleException(
+            val problem = frameworkProblem?.let {
+                "direct JUnit execution cannot apply $it configured on ${gradleTestSettings.get().getValue("testTask")}; " +
+                    "use testExecution.set(\"auto\") or testExecution.set(\"gradle\")"
+            } ?: "no JUnit Platform test engine on the test runtime classpath"
+            throw GradleException("mutakt: $problem\n" +
                 """
-                mutakt: no JUnit Platform test engine on the test runtime classpath. Add the engine for your tests:
+                For direct execution, the engine for your tests must be on the test runtime classpath:
                   JUnit 5 or 6: testImplementation("org.junit.jupiter:junit-jupiter:$junit")
                   JUnit 4, or kotlin("test") without useJUnitPlatform(): testRuntimeOnly("org.junit.vintage:junit-vintage-engine:$junit")
                   TestNG: testRuntimeOnly("org.junit.support:testng-engine:1.0.6")
@@ -597,6 +611,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             "status" to status,
             "execution_mode" to if (useGradleTest.get()) "gradle" else "junit",
             "test_task_enabled" to testTaskEnabled.get().toString(),
+            "test_dry_run" to testDryRun.get().toString(),
             "test_java_version" to javaVersion,
             "requested_parallel_runs" to requestedParallel.toString(),
             "effective_parallel_runs" to parallel.toString(),
