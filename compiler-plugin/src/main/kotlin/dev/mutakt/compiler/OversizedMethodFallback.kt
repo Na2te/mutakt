@@ -90,15 +90,17 @@ internal class OversizedMethodFallback(
 
 /** 호출 바로 앞의 모듈 문자열과 정수 번호. 라벨/줄 번호를 건너뛰지만 다른 연산을 넘어 추측하지 않음. */
 internal fun mutantIds(method: MethodNode): Set<String> = method.instructions.asSequence().mapNotNull { node ->
-    if (node !is MethodInsnNode || node.owner != "dev/mutakt/runtime/MutantSwitch" || node.name != "isMutantActive" ||
-        node.desc != "(Ljava/lang/String;I)Z") return@mapNotNull null
-    val index = node.previousInstruction() ?: return@mapNotNull null
-    val module = (index.previousInstruction() as? LdcInsnNode)?.cst as? String ?: return@mapNotNull null
+    if (node !is MethodInsnNode || node.owner != "dev/mutakt/runtime/MutantSwitch" || node.name != GENERATED_GATE_NAME)
+        return@mapNotNull null
+    fun malformed(): Nothing = error("mutakt: cannot read generated mutation gate in ${method.name}${method.desc}")
+    if (node.opcode != Opcodes.INVOKESTATIC || node.desc != "(Ljava/lang/String;I)Z") malformed()
+    val index = node.previousInstruction() ?: malformed()
+    val module = (index.previousInstruction() as? LdcInsnNode)?.cst as? String ?: malformed()
     val number = when (index) {
         is LdcInsnNode -> index.cst as? Int
-        is IntInsnNode -> index.operand
+        is IntInsnNode -> if (index.opcode == Opcodes.BIPUSH || index.opcode == Opcodes.SIPUSH) index.operand else null
         else -> if (index.opcode in Opcodes.ICONST_M1..Opcodes.ICONST_5) index.opcode - Opcodes.ICONST_0 else null
-    } ?: return@mapNotNull null
+    } ?: malformed()
     "$module#$number"
 }.toSet()
 

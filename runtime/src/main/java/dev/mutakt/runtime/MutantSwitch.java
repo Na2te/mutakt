@@ -1,7 +1,7 @@
 package dev.mutakt.runtime;
 
 /**
- * 변이체 스위치. 변이를 넣은 코드가 변이 지점마다 {@link #isMutantActive}로 켜진 변이체인지 물음.
+ * 변이체 스위치. 변이를 넣은 코드가 변이 지점마다 {@link #isGeneratedMutantActive}로 켜진 변이체인지 물음.
  *
  * <p>{@code -Pmutakt=true}일 때 사용자 모듈의 클래스패스에 들어가서 의존성 없이 Java로 씀. Kotlin으로 쓰면
  * kotlin-stdlib 의존성이 따라 들어가 사용자가 고정한 stdlib 버전을 변이 빌드에서만 올림.
@@ -48,14 +48,21 @@ public final class MutantSwitch {
     /**
      * 모듈 {@code module}의 {@code index}번 변이체가 켜져 있는지 알려 줌.
      *
-     * <p>컴파일러 플러그인이 변이 지점을 {@code if (isMutantActive(module, index)) 변이된 식 else 원래 식}으로 바꾸며
-     * 이 메서드를 부르게 함. 패키지·클래스·메서드 이름을 바꾸면 컴파일러 플러그인이 찾지 못해 컴파일이 실패함. 변이 지점은
-     * 반복문 안에서 아주 자주 불릴 수 있어, 순번을 먼저 비교해 문자열 비교를 줄임.
      * @param module 변이체가 속한 모듈의 식별자
      * @param index 모듈 안에서 매긴 변이체 순번
      * @return 해당 모듈과 순번의 변이체가 현재 켜져 있으면 참
      */
     public static boolean isMutantActive(String module, int index) {
+        return isGeneratedMutantActive(module, index);
+    }
+
+    /**
+     * Compiler emission marker. Its two literal operands also identify the mutation in the final class files.
+     * @param module module that owns the mutation
+     * @param index index in the module
+     * @return whether this mutation is active
+     */
+    public static boolean isGeneratedMutantActive(String module, int index) {
         ActiveMutant current = active;
         return current != null && current.index == index && current.module.equals(module);
     }

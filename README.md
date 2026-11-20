@@ -14,7 +14,7 @@ the IR before lowering and skips the comparisons the compiler adds there.
 All mutants are compiled into one build ("mutant schemata"):
 
 ```kotlin
-if (isMutantActive(":app", 17)) a >= b else a < b
+if (isGeneratedMutantActive(":app", 17)) a >= b else a < b
 ```
 
 A runner switches the active mutant between test runs, so there is no
@@ -591,7 +591,7 @@ testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
 | `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
 | `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`) |
 | `RemoveBooleanNegation` | Explicit built-in Boolean `!a` or `a.not()` → `a`; excludes custom operators and generated negations (`!=`, `!in`, `!is`, null guards). Equivalent mutants can occur. |
-| `RemoveUnitCall` | Remove ordinary calls returning exactly `Unit` (including Java `void`), while evaluating the receiver and supplied arguments once in order. Excludes nullable/value returns, inline, suspend, generic, accessor, function-value, omitted-default, inherited fake override, nonordinary-origin and `kotlin.*` runtime/helper calls. |
+| `RemoveUnitCall` | Remove ordinary calls returning exactly `Unit` (including Java `void` and ordinary functions named `invoke`), while evaluating the receiver and supplied arguments once in order. Excludes nullable/value returns, inline, suspend, generic, accessor, function-value, `operator fun invoke`, omitted-default, inherited fake override, nonordinary-origin and `kotlin.*` runtime/helper calls. |
 | `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types |
 | `ReplaceLogical` | `a && b` ↔ `a \|\| b`, keeping short-circuit evaluation. Excludes the `,` and guard joins of `when (x)` branches and expressions inside calls rewritten by power-assert. |
 | `TrueReturn`, `FalseReturn` | Return `true` / `false` from a function declared to return `Boolean` |
@@ -601,6 +601,12 @@ testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
 Arithmetic mutations preserve left-to-right, once-only operand evaluation. User-defined operators, unsigned numbers,
 `Char` arithmetic, string concatenation and unary operators are not mutated. Integer `*` → `/` can introduce division
 by zero, as expected for this mutation.
+
+For expressions Kotlin folds at compile time, each mutation changes one source operation before Kotlin folds the
+whole alternative. This preserves string content and reference identity (`===`) in both the original and the edited
+expression. Each reachable source operation counts once toward the enclosing method's mutation limit, even when
+two operators apply to it. The compiler records a `size_limit` entry when the number of IR nodes times the number of
+emitted alternatives exceeds 65,536.
 
 Logical mutations evaluate `a` once and first, then evaluate `b` only when the operator in effect needs it: the
 original one while the mutant is off, the swapped one while it is on. Side effects and exceptions of `b` therefore
@@ -630,7 +636,7 @@ Where they apply:
 |---|---|
 | Functions, lambdas, getters, constructors, default arguments; the return values of `fun` functions and custom getters | `const val`; the results of lambdas |
 | Property initializers, `init` blocks, arguments of enum entries with a non-empty body: `A(x > 0) { ... }` | Arguments of other enum entries: `A(x > 0)`, `A(x > 0) {}` |
-| `when` without a subject (`when { x == 1 -> ... }`), guard conditions, other `when (x)` branch checks (`limit ->`, a `Long` subject) | Code the compiler generates (data class members, the null checks of `?.` and `?:`, the `,` and guard joins of `when (x)` branches), `when (x)` branch checks it turns into a switch (only constants: two or more `Int`, `Char` or `UInt` values, three or more `String`s), `when (x)` branch checks on a `Double` or `Float` subject, and most enum `when (x)` checks against entries or properties |
+| `when` without a subject, guard conditions, distinct single `Int` literals or Kotlin enum entries on a non-null subject of the matching type, and ordinary comparisons such as `limit ->` or a `Long` subject | Compiler-generated comparisons and joins, other cases lowered to a switch (including grouped or computed keys), floating-point subject checks, and enum cases mixed with properties or other conditions that the backend rewrites |
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |
 | | Functions, classes and files marked `@Suppress("mutakt")`, with all they contain |
 | | Mutation points of a function, lambda or initializer group beyond what fits in its JVM method (about 500, fewer if very long) |
@@ -640,13 +646,18 @@ with fewer, is mutated only up to what fits: its first points in source order ge
 written. The same applies to the property initializers and `init` blocks of one class, object or file, as they share
 one method. When not even the first point fits, the function is not mutated at all.
 
+For a supported literal `when`, `NegateEquality` flips one case comparison in source order. The compiler evaluates
+the subject once and keeps Kotlin's original dispatch, including the exception if a non-null enum subject contains
+null at runtime. Negating the matching case of an exhaustive enum can reach `NoWhenBranchMatchedException`.
+
 Lambdas that are not inlined, local functions and local classes count on their own, since they compile to separate methods. Inlined lambdas count each copy made by an inline
 function whose body is available; constant expressions that fold to one value count as one node. The compiler then warns
 (`mutakt: function f partly mutated: 480 of 1000 mutation points fit safely in its JVM method; points from line 42
 on are not mutated`, `lambda` instead of `function f` for lambdas, or `not mutated` when none fit). `-Werror` does
 not turn this into an error. The compiler also writes `scope.tsv` next to the mutant catalog, a tab-separated
 `kind  file  line  name  detail` table with rows of kind `operator` (enabled operators), `kotlin`, `source`,
-`suppressed`, `size_limit` (code cut by this limit), `bytecode_fallback` (restored methods) and `partial` (surviving
+`suppressed`, `size_limit` (code cut by a size limit), `eliminated` (an ID absent from all emitted classes),
+`bytecode_fallback` (restored methods) and `partial` (surviving
 copies of an inline mutation). The scope includes its format version, module and catalog digest. The compiler writes
 `scope.sha256` last to bind the catalog and scope together. Gradle caches these files together for each compilation. The
 warning shows only when `compileMutaktKotlin` runs, not when it is up to date or from the build cache.
@@ -656,7 +667,9 @@ inside and without a warning. It needs no dependency and does nothing on propert
 way to exclude code intentionally. The Gradle integration also checks generated JVM instructions after external
 inline bodies have been expanded. If a method can exceed 64 KB, it restores that method's original compiled body,
 and prints a warning. After all classes have been generated, only IDs that disappeared in every copy are removed
-from the catalog. If a switch survives elsewhere, its source location and restored method are recorded, and the
+from the catalog, including mutations in discarded inline arguments and constant-false branches. The check measures
+the presence of a switch in bytecode. A switch reachable only when a different mutation is active can still survive.
+If a restored method's switch survives elsewhere, its source location and restored method are recorded, and the
 summary shows `partial` beside its verdict. The early source estimate can still conservatively
 skip a method that would fit. Sources that already exceed the JVM limit without mutations must be reduced first.
 
@@ -729,7 +742,7 @@ runs follow the policy under [time limits](#time-limits). Each repeat has the ti
 
 ### Architecture rules (ArchUnit)
 
-In mutated builds every mutation point calls `dev.mutakt.runtime.MutantSwitch.isMutantActive`. Rules that allow
+In mutated builds every mutation point calls `dev.mutakt.runtime.MutantSwitch.isGeneratedMutantActive`. Rules that allow
 only listed packages (`onlyDependOnClassesThat().resideInAnyPackage(...)`,
 `noClasses()...resideOutsideOfPackages(...)`) then fail the run without mutants. Layer rules limited to your
 layers or packages, and cycle rules, still pass. The rule only sees the mutation calls when it reads the mutated

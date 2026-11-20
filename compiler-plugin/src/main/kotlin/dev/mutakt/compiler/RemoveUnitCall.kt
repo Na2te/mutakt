@@ -17,7 +17,8 @@ data object RemoveUnitCall : MutationOperator {
         if (call.type != builtIns.unitType || function.returnType != builtIns.unitType || call.origin != null) return false
         if (function.isInline || function.isSuspend || function.isFakeOverride || function.correspondingPropertySymbol != null) return false
         if (function.typeParameters.isNotEmpty() || (function.parent as? IrClass)?.typeParameters?.isNotEmpty() == true) return false
-        if (function.name.isSpecial || function.name.asString() == "invoke" || call.arguments.any { it == null }) return false
+        if (function.name.isSpecial || call.arguments.any { it == null }) return false
+        if (function.isOperator && function.name.asString() == "invoke") return false
         // Kotlin runtime intrinsics/control-flow helpers are deliberately outside this initial scope.
         if (function.fqNameWhenAvailable?.asString()?.startsWith("kotlin.") == true) return false
         return true

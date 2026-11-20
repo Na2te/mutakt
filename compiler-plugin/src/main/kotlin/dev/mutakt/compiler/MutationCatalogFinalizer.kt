@@ -41,10 +41,19 @@ internal class MutationCatalogFinalizer(
 
     override fun finalizeClassFactory(factory: ClassFileFactory) {
         if (!::mutants.isInitialized) return
-        val kept = if (restored.isEmpty()) mutants else {
-            val removed = reconcileRestoredMethods(factory)
-            mutants.filter { it.id !in removed }
+        val byId = mutants.associateBy { it.id }
+        val live = mutableSetOf<String>()
+        for (output in factory.currentOutput) {
+            if (!output.relativePath.endsWith(".class")) continue
+            val node = ClassNode(Opcodes.ASM9)
+            ClassReader(output.asByteArray()).accept(node, ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
+            for (method in node.methods) mutantIds(method).filterTo(live) { it in byId }
         }
+        val (kept, removed) = mutants.partition { it.id in live }
+        for (mutant in removed) {
+            scope.add("eliminated", mutant.file, mutant.line, mutant.id, "${mutant.operator};column=${mutant.column}")
+        }
+        reportRestoredMethods(byId, live)
         val catalogBytes = MutantCatalog.render(kept).toByteArray()
         val catalogHash = sha256(catalogBytes)
         scope.add("format", name = "1")
@@ -57,29 +66,18 @@ internal class MutationCatalogFinalizer(
         replaceFile(catalog.resolveSibling("scope.sha256"), "catalog\t$catalogHash\nscope\t${sha256(scopeBytes)}\n".toByteArray())
     }
 
-    private fun reconcileRestoredMethods(factory: ClassFileFactory): Set<String> {
-        val candidates = restored.flatMapTo(mutableSetOf()) { it.ids }
-        val affected = mutants.filter { it.id in candidates }.associateBy { it.id }
-        val live = mutableSetOf<String>()
-        for (output in factory.currentOutput) {
-            if (!output.relativePath.endsWith(".class")) continue
-            val node = ClassNode(Opcodes.ASM9)
-            ClassReader(output.asByteArray()).accept(node, ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
-            for (method in node.methods) mutantIds(method).filterTo(live) { it in affected }
-        }
-        val removed = affected.keys - live
+    private fun reportRestoredMethods(byId: Map<String, Mutant>, live: Set<String>) {
         for (method in restored.sortedBy { it.name }) {
             method.warn(messages)
             scope.add("bytecode_fallback", method.file, method.line, method.name,
-                "bytes=${method.bytes};removed=${method.ids.count { it in removed }}")
+                "bytes=${method.bytes};removed=${method.ids.count { it in byId && it !in live }}")
             for (id in method.ids.intersect(live).sorted()) {
-                val mutant = affected.getValue(id)
+                val mutant = byId.getValue(id)
                 scope.add("partial", mutant.file, mutant.line, id, "${method.name};column=${mutant.column}")
                 messages.report(CompilerMessageSeverity.FIXED_WARNING,
                     "mutakt: partial $id at ${mutant.file}:${mutant.line}:${mutant.column} (${mutant.operator}): restored ${method.name}")
             }
         }
-        return removed
     }
 }
 

@@ -41,6 +41,42 @@ class UnitCallMutationTest {
     }
 
     @Test
+    fun `ordinary functions named invoke can be removed while operator and function values keep their calls`() {
+        val source = """
+            val trace = StringBuilder()
+            fun arg(): String { trace.append("A"); return "x" }
+            class Sink { fun invoke(value: String) { trace.append("M") } }
+            class Functor { operator fun invoke(value: String) { trace.append("O") } }
+            fun invoke(value: String) { trace.append("T") }
+            fun String.invoke(value: String) { trace.append("E") }
+            fun recv(): Sink { trace.append("R"); return Sink() }
+            fun observe(): String {
+                trace.clear()
+                invoke(arg())
+                recv().invoke(arg())
+                "r".invoke(arg())
+                val f = Functor()
+                f("implicit")
+                f.invoke("explicit")
+                val block: (String) -> Unit = { trace.append("F"); Unit }
+                block("implicit")
+                block.invoke("explicit")
+                return trace.toString()
+            }
+        """.trimIndent()
+        val catalog = File(temp, "invoke.tsv")
+        val loader = compile(source, catalog)
+        val calls = MutantCatalog.read(catalog)
+        assertEquals(listOf(10, 11, 12), calls.map { it.line })
+        assertEquals(setOf("RemoveUnitCall"), calls.map { it.operator }.toSet())
+        assertEquals("ATRAMAEOOFF", loader.call("observe"))
+        for ((mutant, omitted) in calls.zip("TME".toList())) {
+            activeMutant = mutant.id
+            assertEquals("ATRAMAEOOFF".replace(omitted.toString(), ""), loader.call("observe"))
+        }
+    }
+
+    @Test
     fun `external Java void calls can be removed and argument exceptions still happen`() {
         val catalog = File(temp, "mutants.tsv")
         val loader = compile("""

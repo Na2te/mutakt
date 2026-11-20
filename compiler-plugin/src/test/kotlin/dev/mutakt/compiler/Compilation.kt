@@ -38,6 +38,7 @@ fun compile(
     output: StringBuilder? = null,
     arguments: List<String> = emptyList(),
     enabled: Boolean = true,
+    additionalClasspath: List<File> = emptyList(),
 ): ClassLoader {
     val root = Files.createDirectories(compileRoot)
     val work = Files.createTempDirectory(root, "source").toFile()
@@ -53,7 +54,7 @@ fun compile(
         "-d", out.path,
         // 표준 라이브러리는 테스트 클래스패스에 이미 있어서 컴파일러가 따로 찾지 않게 함.
         "-no-stdlib", "-no-reflect",
-        "-classpath", classpath.joinToString(File.pathSeparator),
+        "-classpath", (classpath + additionalClasspath.map { it.path }).joinToString(File.pathSeparator),
         "-Xplugin=${pluginDirs.joinToString(",")}",
         "-P", "plugin:$PLUGIN_ID:enabled=$enabled",
         *catalog?.let { pluginOption("catalog", it.path) }.orEmpty(),
