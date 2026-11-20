@@ -7,6 +7,7 @@ import org.gradle.api.internal.GradleInternal
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.testing.Test
 import org.gradle.execution.selection.BuildTaskSelector
+import org.gradle.util.internal.NameMatcher
 import java.io.File
 
 /** 필터/훅/클래스 분할이 있으면 실제 Test 태스크를 돌리고, 단순한 스위트에는 빠른 Launcher 실행을 유지함. */
@@ -90,15 +91,28 @@ private fun nestedInvocation(project: Project, test: Test, native: Boolean, sett
         try {
             val selector = outer.services.get(BuildTaskSelector::class.java)
             val filter = selector.resolveExcludedTaskName(outer.owner, name)
+            if (local != outer) {
+                if (filter.build != local.owner) continue
+                // Resolving tasks through the build tree here re-enters the included build's lifecycle.
+                // Gradle already resolved the build prefix. Match its remaining qualified path locally.
+                val path = name.trimStart(':').split(':').drop(local.identityPath.segmentCount())
+                require(path.isNotEmpty()) { "missing task name in $name" }
+                val owner = path.dropLast(1).fold(project.rootProject) { parent, part ->
+                    NameMatcher().find(part, parent.childProjects) ?: error("ambiguous or unknown project '$part'")
+                }
+                val taskName = NameMatcher().find(path.last(), owner.tasks.names) ?: error("ambiguous or unknown task '$name'")
+                val qualified = owner.absoluteProjectPath(taskName)
+                if (qualified == test.path) warn = true else if (native) excluded.add(qualified)
+                continue
+            }
             val selectsTest = filter.build == local.owner && !filter.filter.isSatisfiedBy(test)
             warn = warn || selectsTest
             if (!native) continue
-            if (local == outer && !selectsTest) {
+            if (!selectsTest) {
                 // Let the nested Gradle interpret the original selector from the same default project.
                 excluded.add(name)
                 if (!name.startsWith(':')) settings["projectDir"] = start.currentDir.path
-            } else if (filter.build == local.owner) {
-                // An included build is reopened as a standalone root. Strip only its own build prefix.
+            } else {
                 // A selector such as "-x test" can match siblings as well as this run's backing task.
                 selector.resolveTaskName(null, null, outer.owner, name).tasks
                     .filter { it != test && it.project.rootDir == project.rootDir }

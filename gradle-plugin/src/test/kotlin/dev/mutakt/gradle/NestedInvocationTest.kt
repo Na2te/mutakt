@@ -3,8 +3,11 @@ package dev.mutakt.gradle
 import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 
 class NestedInvocationTest {
@@ -38,9 +41,14 @@ class NestedInvocationTest {
         assertEquals(TaskOutcome.UP_TO_DATE, sample.gradle(*args).build().task(":mutate")?.outcome)
     }
 
-    @Test
-    fun `exclusions preserve the default project and exempt only the backing test`(@TempDir dir: File) {
+    @ParameterizedTest @ValueSource(strings = ["current", "8.3"])
+    fun `exclusions preserve the default project and exempt only the backing test`(version: String, @TempDir dir: File) {
         val sample = SampleProject(dir)
+        if (version == "8.3") {
+            val jdk = System.getProperty("mutakt.jdk17")
+            assumeTrue(jdk != null, "Gradle 8.3 needs JDK 17")
+            sample.source("gradle.properties", "org.gradle.java.home=${jdk.replace('\\', '/')}")
+        }
         sample.module("left")
         sample.module("right")
         File(dir, "build.gradle.kts").appendText("\n" + """
@@ -60,7 +68,8 @@ class NestedInvocationTest {
                 }
             }
         """.trimIndent())
-        fun observe(vararg args: String) = sample.gradle(":left:invocation", *args).build().output
+        fun observe(vararg args: String) = sample.gradle(":left:invocation", *args)
+            .apply { if (version != "current") withGradleVersion(version) }.build().output
         val root = observe("-x", "test", "-x", "pP")
         assertTrue(":right:test" in root && ":left:test," !in root, root)
         assertTrue("working=${dir.name}" in root && "pP" in root, root)
