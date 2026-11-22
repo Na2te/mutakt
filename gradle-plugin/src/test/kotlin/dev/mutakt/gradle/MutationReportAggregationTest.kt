@@ -93,5 +93,7 @@ class MutationReportAggregationTest {
         val lines = listOf(row(":z#1"), "", "  ", row(":a#2"), row(":a#1"))
         assertEquals(listOf(":a#1", ":a#2", ":z#1"), aggregateMutationRows(lines).map { it[0] })
         assertEquals(emptyList<List<String>>(), aggregateMutationRows(listOf("", "\t")))
+        val padded = row().replace("\t3\t", "\t+3\t").replace("\t7", "\t07")
+        assertEquals(listOf(row().split('\t')), aggregateMutationRows(listOf(padded, row())))
     }
 }

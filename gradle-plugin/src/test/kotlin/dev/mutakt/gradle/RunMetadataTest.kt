@@ -15,12 +15,12 @@ class RunMetadataTest {
     private fun catalogFile(rows: List<String>) = listOf(CATALOG_HEADER) + rows
 
     private fun relation(catalog: List<String>, rows: List<List<String>>, reason: String? = null) =
-        reportRelationship(TaskCatalog.parse(catalogFile(catalog.map(::catalogRow))), rows, reason).toMap()
+        reportRelationship(TaskCatalog.parse(catalogFile(catalog.map(::catalogRow))), rows, reason).entries.toMap()
 
     @Test
     fun `report rows must have real positions and name the catalog's source point`() {
         fun reason(catalog: List<String>?, rows: List<List<String>>) =
-            reportRelationship(catalog?.let(TaskCatalog::parse), rows, null).toMap().getValue("score_unavailable_reason")
+            reportRelationship(catalog?.let(TaskCatalog::parse), rows, null).entries.toMap().getValue("score_unavailable_reason")
         val catalog = catalogFile(listOf(catalogRow(":#0")))
         assertEquals("", reason(catalog, listOf(row(":#0", "KILLED"))))
         assertEquals("", reason(catalogFile(listOf(":#0\tOp\t/src/A.kt\t+1\t01")), listOf(row(":#0", "KILLED"))))
@@ -41,7 +41,7 @@ class RunMetadataTest {
     @Test
     fun `an invalid catalog never gets a percentage even for well shaped rows`() {
         fun reason(catalog: List<String>, rows: List<List<String>> = listOf(row(":#0", "KILLED"))) =
-            reportRelationship(TaskCatalog.parse(catalog), rows, null).toMap().getValue("score_unavailable_reason")
+            reportRelationship(TaskCatalog.parse(catalog), rows, null).entries.toMap().getValue("score_unavailable_reason")
         val good = catalogRow(":#0")
         assertTrue("invalid mutant id" in reason(catalogFile(listOf(catalogRow(":#00"))), listOf(row(":#00", "KILLED"))))
         assertTrue("invalid header" in reason(listOf("id\toperator\tfile\tcolumn\tline", good)))
@@ -192,6 +192,26 @@ class RunMetadataTest {
 
     private fun values(file: File) = file.readLines().drop(1).filter { it.isNotEmpty() }
         .associate { it.substringBefore('\t') to it.substringAfter('\t') }
+
+    @Test
+    fun `a summary cannot point users to a surviving mutant from another file`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "catalog.tsv").writeText("$CATALOG_HEADER\n:#0\tOp\tA.kt\t1\t1\n")
+        File(dir, "report.tsv").writeText(":#0\tOp\tB.kt\t1\tSURVIVED\t1\n")
+        File(dir, "build.gradle.kts").appendText("""
+
+            tasks.register<dev.mutakt.gradle.MutateSummaryTask>("checkSummary") {
+                catalog.set(layout.projectDirectory.file("catalog.tsv"))
+                report.set(layout.projectDirectory.file("report.tsv"))
+                notJudged.set(layout.projectDirectory.file("reason.txt"))
+                runMetadata.set(layout.projectDirectory.file("metadata.tsv"))
+                projectDir.set(layout.projectDirectory.asFile)
+            }
+        """)
+        val output = sample.gradle("checkSummary").build().output
+        assertTrue("score unavailable" in output && "different source point" in output, output)
+        assertFalse("1 survived" in output || "B.kt:1:1" in output, output)
+    }
 
     @Test
     fun `an unreachable body is excluded from the module and aggregate denominators`(@TempDir dir: File) {

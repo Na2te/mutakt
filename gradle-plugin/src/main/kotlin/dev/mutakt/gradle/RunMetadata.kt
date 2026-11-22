@@ -48,6 +48,8 @@ internal fun projectRelativePath(file: File, base: File?): String {
     return root.relativize(target).joinToString("/")
 }
 
+internal class ReportAssessment(val entries: List<Pair<String, String>>, val identityProblem: String?)
+
 /**
  * The relationship between the task's [catalog] and its tab-split report [rows].
  *
@@ -57,7 +59,7 @@ internal fun projectRelativePath(file: File, base: File?): String {
  * catalog does not list or places it does not name, or catalog IDs without a row.
  * [notJudgedReason] is the reason file's text when the run did not judge anything.
  */
-internal fun reportRelationship(catalog: TaskCatalog?, rows: List<List<String>>, notJudgedReason: String?): List<Pair<String, String>> {
+internal fun reportRelationship(catalog: TaskCatalog?, rows: List<List<String>>, notJudgedReason: String?): ReportAssessment {
     val points = catalog?.points.orEmpty()
     fun verdict(row: List<String>) = if (reportRowProblem(row) == null) row[4] else METADATA_UNKNOWN
     val verdicts = rows.groupingBy(::verdict).eachCount()
@@ -73,30 +75,34 @@ internal fun reportRelationship(catalog: TaskCatalog?, rows: List<List<String>>,
         val expected = points[row.firstOrNull()] ?: return@count false
         reportRowProblem(row) == null && row.sourcePoint(5) != expected
     }
-    val (score, reason) = when {
-        catalog?.problem != null -> "unavailable" to "invalid catalog: ${catalog.problem}"
-        rows.isEmpty() && notJudgedReason != null -> "unavailable" to "not judged: $notJudgedReason"
-        catalog == null -> "unavailable" to "catalog is missing"
-        rows.isEmpty() && points.isEmpty() -> "unavailable" to "no mutation points in catalog; this is not 100% coverage"
-        rows.isEmpty() -> "unavailable" to "no mutants judged"
-        unknown > 0 -> "unavailable" to "$unknown report rows are malformed or have an unknown verdict"
-        duplicates > 0 -> "unavailable" to "$duplicates duplicate report rows"
-        extra > 0 -> "unavailable" to "$extra report rows are not in the catalog"
-        conflicting > 0 -> "unavailable" to "$conflicting report rows name a different source point than the catalog"
-        unresolved > 0 -> "unavailable" to "$unresolved unresolved results"
-        unjudged > 0 -> "unavailable" to "$unjudged catalog mutants have no report row"
-        else -> "available" to ""
+    val identityProblem = when {
+        catalog?.problem != null -> "invalid catalog: ${catalog.problem}"
+        catalog == null && rows.isNotEmpty() -> "catalog is missing"
+        unknown > 0 -> "$unknown report rows are malformed or have an unknown verdict"
+        duplicates > 0 -> "$duplicates duplicate report rows"
+        extra > 0 -> "$extra report rows are not in the catalog"
+        conflicting > 0 -> "$conflicting report rows name a different source point than the catalog"
+        else -> null
     }
-    return listOf(
+    val reason = identityProblem ?: when {
+        rows.isEmpty() && notJudgedReason != null -> "not judged: $notJudgedReason"
+        catalog == null -> "catalog is missing"
+        rows.isEmpty() && points.isEmpty() -> "no mutation points in catalog; this is not 100% coverage"
+        rows.isEmpty() -> "no mutants judged"
+        unresolved > 0 -> "$unresolved unresolved results"
+        unjudged > 0 -> "$unjudged catalog mutants have no report row"
+        else -> ""
+    }
+    return ReportAssessment(listOf(
         "catalog_mutants" to points.size.toString(),
         "report_rows" to rows.size.toString(),
         "unjudged_mutants" to unjudged.toString(),
         "unlisted_report_rows" to extra.toString(),
         "verdicts" to verdicts.toSortedMap().entries.joinToString(",") { "${it.key}=${it.value}" },
         "unresolved" to unresolved.toString(),
-        "score" to if (score == "available") "${caught.toLong() * 100 / rows.size}%" else "unavailable",
+        "score" to if (reason.isEmpty()) "${caught.toLong() * 100 / rows.size}%" else "unavailable",
         "score_unavailable_reason" to reason,
-    )
+    ), identityProblem)
 }
 
 internal fun File?.readTaskCatalog(): TaskCatalog? = this?.takeIf { it.isFile }?.let { TaskCatalog.parse(it.readLines()) }

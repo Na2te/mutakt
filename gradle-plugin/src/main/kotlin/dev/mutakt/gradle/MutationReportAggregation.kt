@@ -101,6 +101,6 @@ internal fun aggregateMutationRows(lines: List<String>): List<List<String>> {
         }
         val verdict = duplicates.maxBy { precedence.indexOf(it[4]) }[4]
         val diagnostics = duplicates.flatMap { it.drop(6) }.distinct().sorted()
-        first.take(6).toMutableList().apply { this[4] = verdict }.toList() + diagnostics
+        listOf(id, point.operator, point.file, point.line.toString(), verdict, point.column.toString()) + diagnostics
     }
 }

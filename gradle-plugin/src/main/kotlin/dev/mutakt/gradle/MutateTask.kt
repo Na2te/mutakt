@@ -648,7 +648,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             "catalog" to if (catalogFile.isFile) shown(catalogFile) else "none",
             "report" to shown(report.get().asFile),
             "not_judged_reason" to reason.orEmpty(),
-        ) + reportRelationship(taskCatalog, rows, reason) + scopeEntries(
+        ) + reportRelationship(taskCatalog, rows, reason).entries + scopeEntries(
             taskCatalog?.points?.values.orEmpty().map { it.operator }, excludedSourceRoots.get().map(::File), sourceProjectDir.orNull ?: base,
             variant.orNull, targetProjectPath.orNull, System.getProperty("os.name"), System.getProperty("native.encoding"), logCharset.get(),
             CompilerScope.read(catalogFile, scopeModule.orNull), rows.filter { it.size >= 6 }.associate { it[0] to it[4] },
@@ -732,30 +732,37 @@ abstract class MutateSummaryTask : DefaultTask() {
             return
         }
         // 점수는 메타데이터와 같은 검증(reportRelationship)으로 정함. 카탈로그와 맞지 않는 결과 파일은 점수를 내지 않음.
-        val relation = reportRelationship(catalog.orNull?.asFile.readTaskCatalog(), rows, null).toMap()
-        val wellFormed = rows.filter { reportRowProblem(it) == null }
+        val assessment = reportRelationship(catalog.orNull?.asFile.readTaskCatalog(), rows, null)
+        if (assessment.identityProblem != null) {
+            logger.warn("mutakt: ${rows.size} report rows, score unavailable (${assessment.identityProblem})")
+        } else {
+            showVerdicts(rows, assessment.entries.toMap(), metadata)
+        }
+        logger.lifecycle("mutakt: report at ${reportFile.toURI()}")
+        if (metadata.isNotEmpty()) scopeSummaryLines(metadata).forEach { logger.lifecycle(it) }
+    }
+
+    private fun showVerdicts(rows: List<List<String>>, relation: Map<String, String>, metadata: Map<String, String>) {
         // 시간 초과도 잡은 것으로 셈.
-        val survivors = wellFormed.filter { it[4] == "SURVIVED" }
-        val unresolved = wellFormed.filter { it[4] !in setOf("KILLED", "SURVIVED", "TIMED_OUT") }
+        val survivors = rows.filter { it[4] == "SURVIVED" }
+        val unresolved = rows.filter { it[4] == "CRASHED" || it[4] == "UNSTABLE" }
         val unresolvedNote = if (unresolved.isEmpty()) "" else "${unresolved.size} unresolved, "
         val reason = relation.getValue("score_unavailable_reason")
         val scoreNote = if (reason.isEmpty()) "score ${relation.getValue("score")}"
             else if (unresolved.isNotEmpty() && reason == "${unresolved.size} unresolved results") "${unresolvedNote}score unavailable"
             else "${unresolvedNote}score unavailable ($reason)"
         // 시간 초과는 바쁜 PC에서 CPU를 받지 못한 실행일 수도 있어 살아남은 변이체처럼 따로 보여 줌.
-        val timedOut = wellFormed.filter { it[4] == "TIMED_OUT" }
+        val timedOut = rows.filter { it[4] == "TIMED_OUT" }
         val timedOutNote = if (timedOut.isEmpty()) "" else ", ${timedOut.size} timed out (counted as killed)"
         logger.lifecycle("mutakt: ${mutants(rows.size)}, ${survivors.size} survived$timedOutNote, $scoreNote")
         val partial = if ((metadata["partial_mutants"]?.toIntOrNull() ?: 0) > 0)
             catalog.orNull?.asFile?.let { CompilerScope.read(it, scopeModule.orNull).partialIds }.orEmpty() else emptySet()
-        for (row in wellFormed) {
+        for (row in rows) {
             if (row[0] in partial) logger.lifecycle("  partial ${row[4]}  ${location(row)}  ${row[1]}  ${row[0]}")
         }
         survivors.filter { it[0] !in partial }.forEach { logger.lifecycle("  survived  ${location(it)}  ${it[1]}") }
         timedOut.filter { it[0] !in partial }.forEach { logger.lifecycle("  timed out  ${location(it)}  ${it[1]}") }
         unresolved.filter { it[0] !in partial }.forEach { logger.lifecycle("  ${it[4].lowercase()}  ${location(it)}  ${it[1]}") }
-        logger.lifecycle("mutakt: report at ${reportFile.toURI()}")
-        if (metadata.isNotEmpty()) scopeSummaryLines(metadata).forEach { logger.lifecycle(it) }
     }
 
     /**
