@@ -24,11 +24,14 @@ subprojects {
         extensions.configure<JavaPluginExtension> { withJavadocJar() }
         tasks.named<Jar>("javadocJar") {
             from(rootProject.files("README.md", "ANDROID.md", "RELEASING.md", "RELEASE_NOTES.md", "LICENSE"))
-            from(rootProject.file("docs")) { into("docs") }
-            from(rootProject.file("keys/mutakt-release.asc")) { into("keys") }
-            from(rootProject.fileTree("examples") {
-                exclude("**/build/**", "**/.gradle/**", "**/.kotlin/**", "**/local.properties")
-            }) { into("examples") }
+            // 배포하는 docs·examples·keys 파일은 release-files.txt에 적힌 것뿐. 로컬에 놓인 임의의 파일은 들어가지 않음.
+            val releaseFiles = rootProject.file("release-files.txt").readLines().map(String::trim)
+                .filter { it.isNotEmpty() && !it.startsWith("#") }
+            for (relative in releaseFiles) {
+                val source = rootProject.file(relative)
+                require(source.isFile) { "Missing release file: $relative" }
+                from(source) { into(relative.substringBeforeLast('/')) }
+            }
         }
         tasks.withType<Javadoc>().configureEach { (options as StandardJavadocDocletOptions).encoding = "UTF-8" }
     }

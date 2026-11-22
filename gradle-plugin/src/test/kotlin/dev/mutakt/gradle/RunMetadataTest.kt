@@ -10,8 +10,49 @@ import java.io.File
 class RunMetadataTest {
     private fun row(id: String, verdict: String) = listOf(id, "Op", "/src/A.kt", "1", verdict, "1")
 
+    private fun catalogRow(id: String) = listOf(id, "Op", "/src/A.kt", "1", "1").joinToString("\t")
+
+    private fun catalogFile(rows: List<String>) = listOf(CATALOG_HEADER) + rows
+
     private fun relation(catalog: List<String>, rows: List<List<String>>, reason: String? = null) =
-        reportRelationship(catalog, rows, reason).toMap()
+        reportRelationship(TaskCatalog.parse(catalogFile(catalog.map(::catalogRow))), rows, reason).toMap()
+
+    @Test
+    fun `report rows must have real positions and name the catalog's source point`() {
+        fun reason(catalog: List<String>?, rows: List<List<String>>) =
+            reportRelationship(catalog?.let(TaskCatalog::parse), rows, null).toMap().getValue("score_unavailable_reason")
+        val catalog = catalogFile(listOf(catalogRow(":#0")))
+        assertEquals("", reason(catalog, listOf(row(":#0", "KILLED"))))
+        assertEquals("", reason(catalogFile(listOf(":#0\tOp\t/src/A.kt\t+1\t01")), listOf(row(":#0", "KILLED"))))
+        assertEquals("catalog is missing", reason(null, listOf(row(":#0", "KILLED"))))
+        // Blank or non-numeric positions, operator or file are malformed even when the row has six fields.
+        assertTrue("malformed" in reason(catalog, listOf(listOf(":#0", "Op", "/src/A.kt", "x", "KILLED", "1"))))
+        assertTrue("malformed" in reason(catalog, listOf(listOf(":#0", "Op", "/src/A.kt", "1", "KILLED", ""))))
+        assertTrue("malformed" in reason(catalog, listOf(listOf(":#0", "Op", "/src/A.kt", "0", "KILLED", "1"))))
+        assertTrue("malformed" in reason(catalog, listOf(listOf(":#0", "", "/src/A.kt", "1", "KILLED", "1"))))
+        assertTrue("malformed" in reason(catalog, listOf(listOf(":#0", "Op", " ", "1", "KILLED", "1"))))
+        // The same ID from a different source point or operator is not this catalog's mutant.
+        assertEquals("1 report rows name a different source point than the catalog", reason(catalog, listOf(listOf(":#0", "Op", "/src/B.kt", "1", "KILLED", "1"))))
+        assertTrue("different source point" in reason(catalog, listOf(listOf(":#0", "Other", "/src/A.kt", "1", "KILLED", "1"))))
+        assertTrue("different source point" in reason(catalog, listOf(listOf(":#0", "Op", "/src/A.kt", "2", "KILLED", "1"))))
+        assertTrue("different source point" in reason(catalog, listOf(listOf(":#0", "Op", "/src/A.kt", "1", "KILLED", "2"))))
+    }
+
+    @Test
+    fun `an invalid catalog never gets a percentage even for well shaped rows`() {
+        fun reason(catalog: List<String>, rows: List<List<String>> = listOf(row(":#0", "KILLED"))) =
+            reportRelationship(TaskCatalog.parse(catalog), rows, null).toMap().getValue("score_unavailable_reason")
+        val good = catalogRow(":#0")
+        assertTrue("invalid mutant id" in reason(catalogFile(listOf(catalogRow(":#00"))), listOf(row(":#00", "KILLED"))))
+        assertTrue("invalid header" in reason(listOf("id\toperator\tfile\tcolumn\tline", good)))
+        assertTrue("invalid header" in reason(listOf(good)))
+        assertTrue("exactly 5 fields" in reason(catalogFile(listOf("$good\textra"))))
+        assertTrue("line must be" in reason(catalogFile(listOf(":#0\tOp\t/src/A.kt\t0\t1"))))
+        assertTrue("file is blank" in reason(catalogFile(listOf(":#0\tOp\t\t1\t1"))))
+        // Duplicate IDs are caught even when nothing was judged.
+        assertTrue("duplicate mutant id :#0" in reason(catalogFile(listOf(good, good)), emptyList()))
+        assertTrue("duplicate mutant id :#0" in reason(catalogFile(listOf(good, good))))
+    }
 
     @Test
     fun `no mutants is not full coverage and has no score`() {
@@ -22,7 +63,7 @@ class RunMetadataTest {
 
     @Test
     fun `not judged reason explains the missing score`() {
-        val relation = relation(listOf("a", "b", "c"), emptyList(), "no test classes found")
+        val relation = relation(listOf(":#0", ":#1", ":#2"), emptyList(), "no test classes found")
         assertEquals("unavailable", relation["score"])
         assertEquals("not judged: no test classes found", relation["score_unavailable_reason"])
         assertEquals("3", relation["unjudged_mutants"])
@@ -30,36 +71,36 @@ class RunMetadataTest {
 
     @Test
     fun `unresolved results and unjudged catalog mutants withhold the score`() {
-        val unresolved = relation(listOf("a", "b"), listOf(row("a", "KILLED"), row("b", "CRASHED")))
+        val unresolved = relation(listOf(":#0", ":#1"), listOf(row(":#0", "KILLED"), row(":#1", "CRASHED")))
         assertEquals("unavailable", unresolved["score"])
         assertEquals("1 unresolved results", unresolved["score_unavailable_reason"])
         assertEquals("CRASHED=1,KILLED=1", unresolved["verdicts"])
-        val missing = relation(listOf("a", "b", "c"), listOf(row("a", "KILLED"), row("b", "SURVIVED")))
+        val missing = relation(listOf(":#0", ":#1", ":#2"), listOf(row(":#0", "KILLED"), row(":#1", "SURVIVED")))
         assertEquals("unavailable", missing["score"])
         assertEquals("1 catalog mutants have no report row", missing["score_unavailable_reason"])
     }
 
     @Test
     fun `a report that does not match the catalog identities never gets a percentage`() {
-        val unknownVerdict = relation(listOf("a"), listOf(row("a", "MAYBE")))
+        val unknownVerdict = relation(listOf(":#0"), listOf(row(":#0", "MAYBE")))
         assertEquals("unavailable", unknownVerdict["score"])
         assertTrue("unknown verdict" in unknownVerdict.getValue("score_unavailable_reason"))
-        val malformed = relation(listOf("a"), listOf(listOf("a", "Op")))
+        val malformed = relation(listOf(":#0"), listOf(listOf(":#0", "Op")))
         assertEquals("unavailable", malformed["score"])
         // Same row count as the catalog, but the IDs differ: a count comparison would call this complete.
-        val otherId = relation(listOf("a", "b"), listOf(row("a", "KILLED"), row("x", "KILLED")))
+        val otherId = relation(listOf(":#0", ":#1"), listOf(row(":#0", "KILLED"), row(":#3", "KILLED")))
         assertEquals("unavailable", otherId["score"])
         assertEquals("1", otherId["unlisted_report_rows"])
-        val duplicate = relation(listOf("a", "b"), listOf(row("a", "KILLED"), row("a", "KILLED")))
+        val duplicate = relation(listOf(":#0", ":#1"), listOf(row(":#0", "KILLED"), row(":#0", "KILLED")))
         assertEquals("unavailable", duplicate["score"])
         assertEquals("1 duplicate report rows", duplicate["score_unavailable_reason"])
-        val extra = relation(listOf("a"), listOf(row("a", "KILLED"), row("b", "KILLED")))
+        val extra = relation(listOf(":#0"), listOf(row(":#0", "KILLED"), row(":#1", "KILLED")))
         assertEquals("unavailable", extra["score"])
     }
 
     @Test
     fun `a complete report scores caught mutants rounded down`() {
-        val relation = relation(listOf("a", "b", "c"), listOf(row("a", "KILLED"), row("b", "TIMED_OUT"), row("c", "SURVIVED")))
+        val relation = relation(listOf(":#0", ":#1", ":#2"), listOf(row(":#0", "KILLED"), row(":#1", "TIMED_OUT"), row(":#2", "SURVIVED")))
         assertEquals("66%", relation["score"])
         assertEquals("", relation["score_unavailable_reason"])
     }
@@ -151,6 +192,55 @@ class RunMetadataTest {
 
     private fun values(file: File) = file.readLines().drop(1).filter { it.isNotEmpty() }
         .associate { it.substringBefore('\t') to it.substringAfter('\t') }
+
+    @Test
+    fun `an unreachable body is excluded from the module and aggregate denominators`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        sample.source("src/main/kotlin/Reach.kt", """
+            fun check(x: Int): String {
+                if (x > 0 && x <= 0) return if (x == 7) "seven" else "other"
+                return "off"
+            }
+        """)
+        sample.source("src/test/kotlin/ReachTest.kt", """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+            class ReachTest {
+                @Test fun boundary() {
+                    for (x in listOf(Int.MIN_VALUE, -1, 0, 1, 7, Int.MAX_VALUE)) assertEquals("off", check(x))
+                }
+            }
+        """)
+        val output = sample.gradle("mutateAggregate", "-Pmutakt=true").build().output
+        val results = File(dir, "build/mutakt")
+        val metadata = values(File(results, "run-metadata.tsv"))
+        assertEquals("5", metadata["catalog_mutants"])
+        assertEquals("KILLED=4,SURVIVED=1", metadata["verdicts"])
+        assertEquals("80%", metadata["score"])
+        val rows = File(results, "report.tsv").readLines()
+        assertEquals(rows, File(results, "aggregate/report.tsv").readLines())
+        assertTrue(File(results, "catalog/scope.tsv").readLines().any {
+            it.startsWith("eliminated\t") && "\t:#5\tNegateEquality;" in it
+        })
+        assertTrue("5 mutants, 1 survived, score 80%" in output, output)
+        assertTrue("5 unique mutants, 0 unjudged, 0 unresolved, 0 skipped tasks, score 80%" in output, output)
+    }
+
+    @Test
+    fun `a single headerless row cannot take the no-mutations path`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        sample.source("src/main/kotlin/One.kt", "fun one(n: Int) = n >= 1")
+        File(dir, "chosen.tsv").writeText(":#0\tOp\tOne.kt\t1\t1\n")
+        File(dir, "build.gradle.kts").appendText("""
+
+            tasks.named<dev.mutakt.gradle.MutateTask>("mutate") {
+                catalog.set(layout.projectDirectory.file("chosen.tsv"))
+            }
+        """)
+        val failed = sample.gradle("mutate", "-Pmutakt=true").buildAndFail()
+        assertTrue("invalid catalog" in failed.output && "invalid header" in failed.output, failed.output)
+        assertFalse(File(dir, "build/mutakt/report.tsv").exists())
+    }
 
     @Test
     fun `mutate writes exact bounded run metadata without environment or command line`(@TempDir dir: File) {

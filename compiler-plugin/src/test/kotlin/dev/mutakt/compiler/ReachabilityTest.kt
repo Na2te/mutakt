@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.lang.reflect.InvocationTargetException
 
 /** 단독 실행으로 열 수 없는 변이를 카탈로그에서 빼고 `eliminated`로 남기는지 봄. 살아 있는 변이는 그대로 남아야 함. */
 class ReachabilityTest {
@@ -136,6 +137,168 @@ class ReachabilityTest {
         assertEquals("last", loader.call("many", 0))
         activeMutant = mutants.single { it.line == start + many }.id
         assertEquals("branch ${many - 1}", loader.call("many", many))
+    }
+
+    @Test
+    fun `contradictory comparisons of an unchanged value drop only the dead body`(@TempDir dir: File) {
+        val conditions = ops("NegateComparison", "NegateComparison", "ConditionalBoundary", "ConditionalBoundary", "ReplaceLogical")
+        val body = "return if (x == 7) \"seven\" else \"other\""
+        val functions = listOf(
+            // 한 값이 `x > 0`이면서 `x <= 0`일 수는 없음: 조건의 변이는 모두 남고 본문의 `x == 7`만 `eliminated`임.
+            Fn("fun contradiction(x: Int): String { if (x > 0 && x <= 0) { $body }; return \"none\" }", conditions, ops("NegateEquality")),
+            Fn("fun contradictionVal(n: Int): String { val x = n; if (x > 0 && x <= 0) { $body }; return \"none\" }", conditions, ops("NegateEquality")),
+            // `||`로 이으면 항상 참이라 else의 본문이 죽음.
+            Fn("fun tautology(x: Int): String { if (x > 0 || x <= 0) { return \"all\" } else { $body } }", conditions, ops("NegateEquality")),
+            // 양성 대조군: 둘 다 참일 수 있는 구간, 뒤집힌 비교, 중첩, Int의 양 끝과 그 이웃 구간.
+            Fn("fun neighbor(x: Int): String { if (x > 0 && x < 10) { $body }; return \"none\" }", conditions + "NegateEquality", ops()),
+            Fn("fun reversed(x: Int): String { if (10 > x && 0 < x) { return \"in\" }; return \"out\" }", conditions, ops()),
+            Fn("fun nested(x: Int): String { if (x > 0) { if (x < 10) { return \"in\" } }; return \"out\" }", conditions - "ReplaceLogical", ops()),
+            Fn("fun maxBoundary(x: Int): String { if (x >= Int.MAX_VALUE && x <= Int.MAX_VALUE) { return \"in\" }; return \"out\" }", conditions, ops()),
+            Fn("fun minBoundary(x: Int): String { if (x <= Int.MIN_VALUE && x >= Int.MIN_VALUE) { return \"in\" }; return \"out\" }", conditions, ops()),
+            Fn("fun maxNeighbor(x: Int): String { if (x >= 2147483646 && x <= Int.MAX_VALUE) { return \"in\" }; return \"out\" }", conditions, ops()),
+            Fn("fun minNeighbor(x: Int): String { if (x >= Int.MIN_VALUE && x <= -2147483647) { return \"in\" }; return \"out\" }", conditions, ops()),
+            // 서로 다른 변수, 읽을 때마다 값이 바뀌는 getter, 사이에 호출이 바꾸는 `var`는 실행될 수 있음.
+            Fn("fun twoVars(x: Int, y: Int): String { if (x > 0 && y <= 0) { return \"in\" }; return \"out\" }", conditions, ops()),
+            Fn("fun getter(): String { if (alt > 0 && alt <= 0) { return \"in\" }; return \"out\" }", conditions, ops()),
+            Fn("fun reread(): String { v = 1; if (v > 0 && bump() && v <= 0) { return \"in\" }; return \"out\" }", conditions + "ReplaceLogical", ops()),
+            // 왼쪽 호출은 원래대로 평가함. 죽은 것은 본문뿐임.
+            Fn("fun effectFalse(x: Int): String { if (effect() && false) { $body }; return \"none\" }", ops("ReplaceLogical"), ops("NegateEquality")),
+            Fn("fun boomFalse(x: Int): String { if (boom() && false) { $body }; return \"none\" }", ops("ReplaceLogical"), ops("NegateEquality")),
+        )
+        val source = """
+            var v = 0
+            var flip = false
+            val trace = StringBuilder()
+            val alt: Int @Suppress("mutakt") get() { flip = !flip; return if (flip) 1 else 0 }
+            @Suppress("mutakt") fun bump(): Boolean { v = 0; return true }
+            @Suppress("mutakt") fun effect(): Boolean { trace.append("E"); return true }
+            @Suppress("mutakt") fun boom(): Boolean { trace.append("B"); throw IllegalStateException("boom") }
+            @Suppress("mutakt") fun resetTrace() { trace.clear() }
+            @Suppress("mutakt") fun getTraceText() = trace.toString()
+        """.trimIndent() + "\n" + functions.joinToString("\n") { it.source }
+        // 첫 함수가 `#0`부터 받도록 보조 함수는 모두 suppress함.
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        val dropped = eliminated(dir)
+        fun lineOf(name: String) = source.lines().indexOfFirst { it.startsWith("fun $name(") } + 1
+        fun keptAt(name: String) = mutants.filter { it.line == lineOf(name) }
+        fun droppedAt(name: String) = dropped.filter { it[2].toInt() == lineOf(name) }.map { it[4].substringBefore(';') }.sorted()
+
+        for (fn in functions) {
+            assertEquals(fn.kept, keptAt(fn.name).map { it.operator }.sorted(), "${fn.name} kept")
+            assertEquals(fn.dropped, droppedAt(fn.name), "${fn.name} eliminated")
+        }
+        fun number(id: String) = "#" + id.substringAfterLast('#')
+        assertEquals((0..4).map { "#$it" }, keptAt("contradiction").map { number(it.id) }.sorted())
+        assertEquals(listOf("#5"), dropped.filter { it[2].toInt() == lineOf("contradiction") }.map { number(it[3]) })
+        fun logical(name: String) = keptAt(name).first { it.operator == "ReplaceLogical" }
+        assertEquals("#4", number(logical("contradiction").id))
+
+        // `||`로 바꾼 #4만 본문을 열고, 본문은 그대로임. 평소에는 본문에 들어가지 않음.
+        assertEquals(listOf("none", "none"), listOf(7, 3).map { loader.call("contradiction", it) })
+        for (name in listOf("contradiction", "contradictionVal")) {
+            activeMutant = logical(name).id
+            assertEquals(listOf("seven", "other"), listOf(7, 3).map { loader.call(name, it) }, name)
+        }
+        assertEquals("all", loader.call("tautology", 7))
+        activeMutant = logical("tautology").id
+        assertEquals(listOf("seven", "other"), listOf(7, 3).map { loader.call("tautology", it) })
+        activeMutant = NO_MUTANT
+
+        // 실행될 수 있는 조건은 평소에도 본문에 들어감.
+        val live = mapOf(
+            "neighbor" to listOf(7 to "seven", 10 to "none"), "reversed" to listOf(5 to "in", 10 to "out"),
+            "nested" to listOf(5 to "in", 10 to "out"), "maxBoundary" to listOf(Int.MAX_VALUE to "in", Int.MAX_VALUE - 1 to "out"),
+            "minBoundary" to listOf(Int.MIN_VALUE to "in", Int.MIN_VALUE + 1 to "out"),
+            "maxNeighbor" to listOf(Int.MAX_VALUE - 1 to "in", Int.MAX_VALUE - 2 to "out"),
+            "minNeighbor" to listOf(Int.MIN_VALUE + 1 to "in", Int.MIN_VALUE + 2 to "out"),
+        )
+        for ((name, rows) in live) for ((x, expected) in rows) assertEquals(expected, loader.call(name, x), "$name $x")
+        assertEquals("in", loader.call("twoVars", 1, 0))
+        assertEquals(listOf("in", "in"), List(2) { loader.call("getter") })
+        assertEquals("in", loader.call("reread"))
+
+        // `effect() && false`: 호출은 한 번 평가되고, 바깥 `||`만 본문을 엶. 던지는 호출은 어느 경우에도 던짐.
+        fun observe(name: String, x: Int): Pair<Any?, Any?> {
+            loader.call("resetTrace")
+            val result = try { loader.call(name, x) } catch (e: InvocationTargetException) { e.targetException.javaClass.name }
+            return result to loader.call("getTraceText")
+        }
+        assertEquals("none" to "E", observe("effectFalse", 7))
+        assertEquals("java.lang.IllegalStateException" to "B", observe("boomFalse", 7))
+        for (name in listOf("effectFalse", "boomFalse")) {
+            activeMutant = logical(name).id
+            val expected = if (name == "effectFalse") "seven" to "E" else "java.lang.IllegalStateException" to "B"
+            assertEquals(expected, observe(name, 7), name)
+        }
+    }
+
+    @Test
+    fun `long bounds and IEEE comparisons keep exactly the reachable branch bodies`(@TempDir dir: File) {
+        val source = """
+            fun atMax(n: Long, flag: Int): String {
+                if (n >= Long.MAX_VALUE && n != Long.MAX_VALUE) {
+                    return if (flag == 7) "yes" else "no" // dead maximum
+                }
+                return "base"
+            }
+            fun atMin(n: Long, flag: Int): String {
+                if (n < Long.MIN_VALUE || n > Long.MIN_VALUE) return "base"
+                return if (flag == 7) "yes" else "no" // live minimum
+            }
+            fun contradictory(n: Float, flag: Int): String {
+                if (n > -0.0f && n <= 0.0f) {
+                    return if (flag == 7) "yes" else "no" // dead float
+                }
+                return "base"
+            }
+            fun unordered(n: Double, flag: Int): String {
+                if (n <= -0.0 || 0.0 < n) return "ordered" else {
+                    return if (flag == 7) "yes" else "no" // live NaN
+                }
+            }
+            fun nested(n: Int, flag: Int): String {
+                if (n != 3 && n == 3) {
+                    return if (flag == 7) "yes" else "no" // dead equality
+                }
+                while (n > 0 && n <= 0) {
+                    return if (flag == 7) "yes" else "no" // dead while
+                }
+                do {
+                    if (flag == 7) return "yes" // live do
+                } while (n > 0 && n <= 0)
+                return "base"
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog, arguments = listOf("-Xverify-ir=error"))
+        val kept = MutantCatalog.read(catalog).filter { it.operator == "NegateEquality" }.associateBy { it.line }
+        val removed = eliminated(dir).filter { it[4].startsWith("NegateEquality;") }.map { it[2].toInt() }.toSet()
+        source.lines().forEachIndexed { index, line ->
+            if ("// dead" in line || "// live" in line) {
+                assertEquals("// live" in line, index + 1 in kept, line)
+                assertEquals("// dead" in line, index + 1 in removed, line)
+            }
+        }
+        assertEquals("base", loader.call("atMax", Long.MAX_VALUE, 7))
+        assertEquals("yes", loader.call("atMin", Long.MIN_VALUE, 7))
+        for (n in listOf(Float.NaN, -0.0f, 0.0f, Float.POSITIVE_INFINITY)) {
+            assertEquals("base", loader.call("contradictory", n, 7))
+        }
+        assertEquals("yes", loader.call("unordered", Double.NaN, 7))
+        for (n in listOf(Double.NEGATIVE_INFINITY, -0.0, 0.0, Double.POSITIVE_INFINITY)) {
+            assertEquals("ordered", loader.call("unordered", n, 7))
+        }
+        assertEquals("yes", loader.call("nested", 3, 7))
+        activeMutant = kept.getValue(source.lines().indexOfFirst { "// live NaN" in it } + 1).id
+        assertEquals("no", loader.call("unordered", Double.NaN, 7))
+    }
+
+    private class Fn(val source: String, kept: List<String>, dropped: List<String>) {
+        val name = source.substringAfter("fun ").substringBefore("(")
+        val kept = kept.sorted()
+        val dropped = dropped.sorted()
     }
 
     private data class Case(val name: String, val body: String, val kept: List<String>, val dropped: List<String>)

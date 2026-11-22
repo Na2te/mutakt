@@ -220,8 +220,12 @@ system properties, JVM arguments, command lines and test output are never record
 relative; a path outside it (another drive, a custom report location above the project) is written as `external`.
 The metadata file does not follow a custom `report` path: set `runMetadata` on the task to move it. It must differ
 from the report, compiler catalog, scope files, not-judged file and aggregate outputs.
-The score is also withheld when report rows are malformed, duplicated, have an unknown verdict, or name mutant IDs
-the catalog does not list. The file stays in the build directory, is never uploaded, and `clean` removes it.
+The summary and metadata use the same score. Each report ID must appear once and match the operator, file, line and
+column in that task's catalog. A malformed row, an unknown verdict or a missing match makes the score unavailable.
+The catalog reader checks the header, unique IDs and positive source coordinates before judging, including runs with
+no tests. An ID ends in `#` followed by the decimal index the compiler emitted. For example, `:app#3` activates index 3,
+and selectors `:app#+3` and `:app#03` leave it inactive.
+The metadata stays in the build directory until `clean` removes it. Mutakt keeps it local.
 
 ### Aggregate reports
 
@@ -234,8 +238,9 @@ The root build directory receives:
   `metadata` columns, identifying participating tasks, selected files, reasons for skipped or unjudged work and
   each task's [run metadata](#run-metadata) file.
 
-Aggregation deduplicates module-aware mutant IDs. Duplicate IDs must agree on operator, file, line and column;
-conflicting identities abort aggregation. A `KILLED` result from one suite and `SURVIVED` from another merges
+Aggregation checks each report against its own catalog before merging suites. A duplicate ID within one task or
+a conflicting source point aborts aggregation. Across suites, reports for the same ID and source point merge.
+A `KILLED` result from one suite and `SURVIVED` from another merges
 to `KILLED`. Any `UNSTABLE` or `CRASHED` result keeps that mutant unresolved, even if another suite killed it.
 Diagnostics are combined without duplicates. The percentage is withheld if any selected catalog ID has no
 report row, any mutation task was skipped, or any merged result is unresolved.
@@ -618,7 +623,10 @@ For `false && x > 2`, only swapping the outer operator can evaluate the comparis
 right-hand comparison mutants as `eliminated` and excludes them from the score and the method's mutation budget.
 The outer mutant still runs the original right operand, including its side effects and exceptions. The same rule
 applies to `true || rhs`, branches skipped by a known Boolean condition, and unselected bodies of a constant
-`Int` subject with distinct constant keys. Tests that simply miss a reachable mutation can still leave it `SURVIVED`.
+`Int` subject with distinct constant keys. Comparisons of the same immutable primitive value can also rule out a
+branch. For example, a mutation in the body of `if (x > 0 && x <= 0)` cannot reach itself. The comparisons and
+the logical operator keep their own mutations. The analysis preserves side effects, treats mutable reads and
+getters conservatively, and includes `NaN` among the possible floating-point inputs.
 
 Return-value mutations still evaluate the returned expression once, with its side effects and exceptions, and replace
 only the value that leaves the function; in a suspend function the replacement happens after a suspended call resumes.
@@ -693,7 +701,8 @@ way to exclude code intentionally. The Gradle integration also checks generated 
 inline bodies have been expanded. If a method can exceed 64 KB, it restores that method's original compiled body,
 and prints a warning. After all classes have been generated, only IDs that disappeared in every copy are removed
 from the catalog, including mutations in discarded inline arguments and constant-false branches. Outside the
-constant cases above, a gate reachable only through another mutant can still remain in the catalog.
+constant and immutable-value cases above, static analysis can still leave a gate reachable only through another
+mutant in the catalog. A test that misses a reachable mutation can also leave it `SURVIVED`.
 If a restored method's switch survives elsewhere, its source location and restored method are recorded, and the
 summary shows `partial` beside its verdict. The early source estimate can still conservatively
 skip a method that would fit. Sources that already exceed the JVM limit without mutations must be reduced first.

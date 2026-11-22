@@ -12,6 +12,8 @@ const coordinates = [
   ...['runtime', 'compiler-plugin', 'runner', 'gradle-plugin'].map(name => ['io.github.na2te', `mutakt-${name}`]),
   ['io.github.na2te.mutakt', 'io.github.na2te.mutakt.gradle.plugin'],
 ];
+const listed = new Set(fs.readFileSync(new URL('../release-files.txt', import.meta.url), 'utf8')
+  .split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#')));
 for (const [group, artifact] of coordinates) {
   const dir = path.join(repository, ...group.split('.'), artifact, version);
   const stem = `${artifact}-${version}`;
@@ -37,10 +39,12 @@ for (const [group, artifact] of coordinates) {
       const result = spawnSync(jar, ['tf', path.join(dir, file)], { encoding: 'utf8' });
       assert.equal(result.status, 0, result.error?.message ?? result.stderr);
       const entries = new Set(result.stdout.trim().split(/\r?\n/));
-      for (const name of ['README.md', 'ANDROID.md', 'LICENSE', 'docs/ARCHITECTURE.ko.md', 'keys/mutakt-release.asc',
-        'examples/jvm/build.gradle.kts', 'examples/android/build.gradle.kts']) {
+      for (const name of ['README.md', 'ANDROID.md', 'RELEASING.md', 'RELEASE_NOTES.md', 'LICENSE', 'docs/ARCHITECTURE.ko.md',
+        'keys/mutakt-release.asc', 'examples/jvm/build.gradle.kts', 'examples/android/build.gradle.kts', ...listed]) {
         assert(entries.has(name), `${file}: missing public documentation/example ${name}`);
       }
+      const unlisted = [...entries].filter(name => /^(docs|examples|keys)\//.test(name) && !name.endsWith('/') && !listed.has(name));
+      assert.deepEqual(unlisted, [], `${file}: files not listed in release-files.txt must not be published`);
       assert(![...entries].some(name => /(^|\/)(build|\.gradle|\.kotlin)\//.test(name) || name.endsWith('/local.properties')),
         `${file}: generated local files must not be published`);
     }

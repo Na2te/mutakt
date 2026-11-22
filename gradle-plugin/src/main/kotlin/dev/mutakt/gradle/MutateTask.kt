@@ -432,9 +432,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         if (parallel != requestedParallel) logger.lifecycle(
             "mutakt: limiting mutation runs to $parallel ($forksPerRun configured test JVMs per run, process budget $budget)",
         )
-        // 목록 첫 줄은 머리글임(컴파일러 플러그인의 MutantCatalog 형식).
         val catalogFile = catalog.get().asFile
-        val mutantCount = if (catalogFile.exists()) catalogFile.readLines().drop(1).count { it.isNotBlank() } else 0
+        val taskCatalog = catalogFile.readTaskCatalog()
+        taskCatalog?.problem?.let { throw GradleException("mutakt: invalid catalog $catalogFile: $it") }
+        val mutantCount = taskCatalog?.points?.size ?: 0
         val reportFile = publication.workingReport
         val notJudgedFile = publication.workingReason
         val metadataFile = publication.workingMetadata
@@ -455,7 +456,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 // 실패나 0%로 남기지 않음. 다른 모듈의 테스트로 검증하는 코드일 수 있고, 멀티모듈 전체의 실행을 막게 됨.
                 notJudgedFile.writeText("no test classes found, so $mutantsAre not judged")
             }
-            writeMetadata(metadataFile, catalogFile, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, "not_judged")
+            writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, "not_judged")
             publication.publish()
             return
         }
@@ -585,13 +586,15 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         }
         if (result.exitValue != 0) throw GradleException("mutakt runner failed with exit code ${result.exitValue}")
         // 러너가 정상 종료 코드로 끝났는데 판정이 모자라면 러너 JVM이 도중에 끝난 것임.
-        val judged = if (reportFile.exists()) reportFile.readLines().count { it.isNotBlank() } else 0
+        val reportLines = reportFile.takeIf { it.isFile }?.readLines().orEmpty()
+        checkTaskReport(path, taskCatalog, reportLines)
+        val judged = reportLines.count { it.isNotBlank() }
         if (judged != mutantCount && !(judged == 0 && notJudgedFile.isFile)) {
             throw GradleException("mutakt: the runner judged $judged of ${mutants(mutantCount)} and stopped")
         }
         // 러너가 판정할 수 없다고 알린 경우(테스트 클래스 없음, `test`의 `onlyIf`가 거짓)도 판정한 것이 없음.
         val status = if (judged == 0 && notJudgedFile.isFile) "not_judged" else "completed"
-        writeMetadata(metadataFile, catalogFile, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, status)
+        writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, status)
         publication.publish()
     }
 
@@ -602,6 +605,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     private fun writeMetadata(
         metadataFile: File,
         catalogFile: File,
+        taskCatalog: TaskCatalog?,
         reportFile: File,
         notJudgedFile: File,
         classNames: List<String>,
@@ -613,10 +617,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     ) {
         val base = projectDir.orNull
         fun shown(file: File) = projectRelativePath(file, base)
-        val catalogRows = if (catalogFile.isFile) catalogFile.readLines().drop(1).filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
         val rows = if (reportFile.isFile) reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
         val reason = notJudgedFile.takeIf { it.isFile }?.readText()
-        val sourceFiles = if (catalogFile.isFile) catalogRows.mapNotNull { it.getOrNull(2) }.distinct().size.toString() else METADATA_UNKNOWN
+        val sourceFiles = taskCatalog?.points?.values?.map { it.file }?.distinct()?.size?.toString() ?: METADATA_UNKNOWN
         val javaVersion = try { javaLauncher.get().metadata.languageVersion.asInt().toString() } catch (_: Exception) { METADATA_UNKNOWN }
         val timeout = if (useGradleTest.get()) METADATA_UNKNOWN else testTimeout.orNull?.let { limit ->
             try { limit.toMillis().toString() } catch (_: ArithmeticException) { Long.MAX_VALUE.toString() }
@@ -645,8 +648,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             "catalog" to if (catalogFile.isFile) shown(catalogFile) else "none",
             "report" to shown(report.get().asFile),
             "not_judged_reason" to reason.orEmpty(),
-        ) + reportRelationship(catalogRows.map { it.first() }, rows, reason) + scopeEntries(
-            catalogRows.mapNotNull { it.getOrNull(1) }, excludedSourceRoots.get().map(::File), sourceProjectDir.orNull ?: base,
+        ) + reportRelationship(taskCatalog, rows, reason) + scopeEntries(
+            taskCatalog?.points?.values.orEmpty().map { it.operator }, excludedSourceRoots.get().map(::File), sourceProjectDir.orNull ?: base,
             variant.orNull, targetProjectPath.orNull, System.getProperty("os.name"), System.getProperty("native.encoding"), logCharset.get(),
             CompilerScope.read(catalogFile, scopeModule.orNull), rows.filter { it.size >= 6 }.associate { it[0] to it[4] },
         )
@@ -728,19 +731,24 @@ abstract class MutateSummaryTask : DefaultTask() {
             if (metadata.isNotEmpty()) scopeSummaryLines(metadata).forEach { logger.lifecycle(it) }
             return
         }
+        // 점수는 메타데이터와 같은 검증(reportRelationship)으로 정함. 카탈로그와 맞지 않는 결과 파일은 점수를 내지 않음.
+        val relation = reportRelationship(catalog.orNull?.asFile.readTaskCatalog(), rows, null).toMap()
+        val wellFormed = rows.filter { reportRowProblem(it) == null }
         // 시간 초과도 잡은 것으로 셈.
-        val survivors = rows.filter { it[4] == "SURVIVED" }
-        val confirmed = rows.count { it[4] == "KILLED" || it[4] == "TIMED_OUT" }
-        val unresolved = rows.filter { it[4] !in setOf("KILLED", "SURVIVED", "TIMED_OUT") }
-        val scoreNote = if (unresolved.isEmpty()) "score ${confirmed * 100 / rows.size}%"
-            else "${unresolved.size} unresolved, score unavailable"
+        val survivors = wellFormed.filter { it[4] == "SURVIVED" }
+        val unresolved = wellFormed.filter { it[4] !in setOf("KILLED", "SURVIVED", "TIMED_OUT") }
+        val unresolvedNote = if (unresolved.isEmpty()) "" else "${unresolved.size} unresolved, "
+        val reason = relation.getValue("score_unavailable_reason")
+        val scoreNote = if (reason.isEmpty()) "score ${relation.getValue("score")}"
+            else if (unresolved.isNotEmpty() && reason == "${unresolved.size} unresolved results") "${unresolvedNote}score unavailable"
+            else "${unresolvedNote}score unavailable ($reason)"
         // 시간 초과는 바쁜 PC에서 CPU를 받지 못한 실행일 수도 있어 살아남은 변이체처럼 따로 보여 줌.
-        val timedOut = rows.filter { it[4] == "TIMED_OUT" }
+        val timedOut = wellFormed.filter { it[4] == "TIMED_OUT" }
         val timedOutNote = if (timedOut.isEmpty()) "" else ", ${timedOut.size} timed out (counted as killed)"
         logger.lifecycle("mutakt: ${mutants(rows.size)}, ${survivors.size} survived$timedOutNote, $scoreNote")
         val partial = if ((metadata["partial_mutants"]?.toIntOrNull() ?: 0) > 0)
             catalog.orNull?.asFile?.let { CompilerScope.read(it, scopeModule.orNull).partialIds }.orEmpty() else emptySet()
-        for (row in rows) {
+        for (row in wellFormed) {
             if (row[0] in partial) logger.lifecycle("  partial ${row[4]}  ${location(row)}  ${row[1]}  ${row[0]}")
         }
         survivors.filter { it[0] !in partial }.forEach { logger.lifecycle("  survived  ${location(it)}  ${it[1]}") }

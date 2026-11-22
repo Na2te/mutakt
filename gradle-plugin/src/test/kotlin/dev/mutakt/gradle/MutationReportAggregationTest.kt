@@ -57,6 +57,37 @@ class MutationReportAggregationTest {
         }
     }
 
+    private fun cat(id: String = ":core#1") = "$id\tNegateComparison\tCore.kt\t3\t7"
+    private val header = CATALOG_HEADER
+
+    private fun failure(task: String = "t", catalog: List<String>?, report: List<String>) =
+        assertThrows(GradleException::class.java) { checkTaskReport(task, catalog?.let(TaskCatalog::parse), report) }.message!!
+
+    @Test
+    fun `a task report is checked against its own catalog before merging`() {
+        // Legitimate: the same ID in two tasks (different suites over one module) each match their own catalog.
+        checkTaskReport("a", TaskCatalog.parse(listOf(header, cat())), listOf(row(status = "KILLED")))
+        checkTaskReport("b", TaskCatalog.parse(listOf(header, cat())), listOf(row(status = "SURVIVED")))
+        checkTaskReport("c", null, emptyList())
+        // Duplicate IDs inside one task's report are not a cross-suite merge.
+        assertTrue("duplicate report row" in failure(catalog = listOf(header, cat()), report = listOf(row(), row(status = "KILLED"))))
+        // A catalog with a duplicate ID or a bad header is rejected even when the report is empty.
+        assertTrue("duplicate mutant id" in failure(catalog = listOf(header, cat(), cat()), report = emptyList()))
+        assertTrue("invalid header" in failure(catalog = listOf("id\toperator", cat()), report = emptyList()))
+        assertTrue("exactly 5 fields" in failure(catalog = listOf(header, cat() + "\tx"), report = emptyList()))
+        // An ID that only another task's catalog lists is not this task's mutant.
+        assertTrue("absent from its own catalog" in failure(catalog = listOf(header, cat(":other#1")), report = listOf(row())))
+        assertTrue("catalog is missing" in failure(catalog = null, report = listOf(row())))
+        // Same ID, different source point.
+        val moved = row().replace("\t3\t", "\t4\t")
+        assertTrue("catalog identity conflict" in failure(catalog = listOf(header, cat()), report = listOf(moved)))
+        assertTrue("(task t)" in failure(catalog = listOf(header, cat()), report = listOf(moved)))
+        // Malformed positions and blank operator/file fail even though the ID exists.
+        assertTrue("column must be" in failure(catalog = listOf(header, cat()), report = listOf(row().replace("\t7", "\t"))))
+        assertTrue("operator is blank" in failure(catalog = listOf(header, cat()), report = listOf(row().replace("NegateComparison", ""))))
+        assertTrue("file is blank" in failure(catalog = listOf(header, cat()), report = listOf(row().replace("Core.kt", " "))))
+    }
+
     @Test
     fun `blank lines are ignored and rows are sorted by mutant id`() {
         val lines = listOf(row(":z#1"), "", "  ", row(":a#2"), row(":a#1"))

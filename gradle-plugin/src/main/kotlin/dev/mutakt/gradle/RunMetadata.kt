@@ -21,7 +21,6 @@ internal const val METADATA_UNKNOWN = "unknown"
 internal const val METADATA_EXTERNAL = "external"
 
 private val UNRESOLVED_VERDICTS = setOf("CRASHED", "UNSTABLE")
-private val KNOWN_VERDICTS = UNRESOLVED_VERDICTS + setOf("KILLED", "SURVIVED", "TIMED_OUT")
 
 /**
  * Per-task run metadata, written beside `report.tsv` as `key<TAB>value` rows under a `key<TAB>value` header.
@@ -50,37 +49,46 @@ internal fun projectRelativePath(file: File, base: File?): String {
 }
 
 /**
- * The relationship between the catalog's mutant IDs [catalogIds] and the report [rows] (tab-split report rows).
+ * The relationship between the task's [catalog] and its tab-split report [rows].
  *
  * The score is never a coverage claim: it only covers the catalog's mutants. It is withheld, with a reason, for
- * anything that could make a percentage misleading: nothing judged, a catalog without mutation points, unresolved or
- * unknown verdicts, malformed or duplicate rows, report IDs the catalog does not list, or catalog IDs without a row.
+ * anything that could make a percentage misleading: nothing judged, a catalog without mutation points or with an
+ * invalid header, row or duplicate ID, unresolved or unknown verdicts, malformed or duplicate report rows, report IDs the
+ * catalog does not list or places it does not name, or catalog IDs without a row.
  * [notJudgedReason] is the reason file's text when the run did not judge anything.
  */
-internal fun reportRelationship(catalogIds: List<String>, rows: List<List<String>>, notJudgedReason: String?): List<Pair<String, String>> {
-    fun verdict(row: List<String>) = if (row.size >= 6) row[4] else METADATA_UNKNOWN
+internal fun reportRelationship(catalog: TaskCatalog?, rows: List<List<String>>, notJudgedReason: String?): List<Pair<String, String>> {
+    val points = catalog?.points.orEmpty()
+    fun verdict(row: List<String>) = if (reportRowProblem(row) == null) row[4] else METADATA_UNKNOWN
     val verdicts = rows.groupingBy(::verdict).eachCount()
-    val unresolved = rows.count { verdict(it) in UNRESOLVED_VERDICTS }
-    val unknown = rows.count { verdict(it) !in KNOWN_VERDICTS }
+    val unresolved = UNRESOLVED_VERDICTS.sumOf { verdicts[it] ?: 0 }
+    val unknown = verdicts[METADATA_UNKNOWN] ?: 0
     val caught = (verdicts["KILLED"] ?: 0) + (verdicts["TIMED_OUT"] ?: 0)
-    val catalog = catalogIds.toSet()
-    val reported = rows.map { it.firstOrNull().orEmpty() }
-    val unjudged = (catalog - reported.toSet()).size
-    val extra = (reported.toSet() - catalog).size
-    val duplicates = reported.size - reported.toSet().size
+    val reported = rows.mapTo(HashSet()) { it.firstOrNull().orEmpty() }
+    val unjudged = (points.keys - reported).size
+    val extra = (reported - points.keys).size
+    val duplicates = rows.size - reported.size
+    // The same ID must name the same source point: a stale report whose IDs happen to exist is not this catalog's.
+    val conflicting = rows.count { row ->
+        val expected = points[row.firstOrNull()] ?: return@count false
+        reportRowProblem(row) == null && row.sourcePoint(5) != expected
+    }
     val (score, reason) = when {
+        catalog?.problem != null -> "unavailable" to "invalid catalog: ${catalog.problem}"
         rows.isEmpty() && notJudgedReason != null -> "unavailable" to "not judged: $notJudgedReason"
-        rows.isEmpty() && catalog.isEmpty() -> "unavailable" to "no mutation points in catalog; this is not 100% coverage"
+        catalog == null -> "unavailable" to "catalog is missing"
+        rows.isEmpty() && points.isEmpty() -> "unavailable" to "no mutation points in catalog; this is not 100% coverage"
         rows.isEmpty() -> "unavailable" to "no mutants judged"
         unknown > 0 -> "unavailable" to "$unknown report rows are malformed or have an unknown verdict"
         duplicates > 0 -> "unavailable" to "$duplicates duplicate report rows"
         extra > 0 -> "unavailable" to "$extra report rows are not in the catalog"
+        conflicting > 0 -> "unavailable" to "$conflicting report rows name a different source point than the catalog"
         unresolved > 0 -> "unavailable" to "$unresolved unresolved results"
         unjudged > 0 -> "unavailable" to "$unjudged catalog mutants have no report row"
         else -> "available" to ""
     }
     return listOf(
-        "catalog_mutants" to catalog.size.toString(),
+        "catalog_mutants" to points.size.toString(),
         "report_rows" to rows.size.toString(),
         "unjudged_mutants" to unjudged.toString(),
         "unlisted_report_rows" to extra.toString(),
@@ -90,6 +98,8 @@ internal fun reportRelationship(catalogIds: List<String>, rows: List<List<String
         "score_unavailable_reason" to reason,
     )
 }
+
+internal fun File?.readTaskCatalog(): TaskCatalog? = this?.takeIf { it.isFile }?.let { TaskCatalog.parse(it.readLines()) }
 
 /**
  * Catalog operators, compiler scope and execution coverage have independent sources of evidence.
