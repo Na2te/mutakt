@@ -23,6 +23,28 @@
 
 수정 후 `scope.tsv`에는 `:#5`, `NegateEquality`, 소스 5행 20열이 `eliminated`로 남았다. 오른쪽 비교의 `:#3`은 실제 평가되며 `<=`를 `<`로 바꿔도 이 조건에서 결과가 같으므로 `SURVIVED`로 남았다. 회귀 테스트는 이 분모와 함께 getter 재호출, 변경 가능한 변수, 정수 양 끝, `NaN`, 부호가 다른 0, 무한대, 호출 횟수와 예외를 확인한다. [컴파일러 회귀 테스트](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/ReachabilityTest.kt) · [Gradle 점수 회귀 테스트](../gradle-plugin/src/test/kotlin/dev/mutakt/gradle/RunMetadataTest.kt)
 
+## 추가 재현 결과 — 두 불변 값의 비교
+
+첫 수정이 병합된 `aaae826`에서도 `if (x < y && x >= y)`의 본문을 변이하면 그 ID가 분모에 남았다. 두 `Int` 매개변수는 바뀌지 않는다. 오른쪽 비교가 실행되는 순간에는 이미 `x < y`이므로 본문에는 진입할 수 없다. 같은 누락이 `if (x < y) return` 다음에 `if (y > x)`를 쓴 코드에서도 재현됐다.
+
+| 재현한 결함 | 수정 | 회귀 검사 |
+|---|---|---|
+| 두 값의 상대 순서를 잊어 모순된 조건의 본문에 변이를 남겼다. | 분기별로 가능한 대소·동등 관계를 추적한다. 피연산자를 바꿔 쓰거나, `val` 별칭 또는 세 번째 값으로 앞뒤 비교를 이어도 관계를 보존한다. | `Int`와 `Double`의 비교 연산자 6개, 논리 연산자 2개, 피연산자 순서를 조합한 조건 288가지에서 두 본문을 일반 Kotlin 실행과 대조한다. `NaN`, 부호가 다른 0, 무한대와 정수 양 끝을 포함한다. |
+| 앞의 분기가 반환하거나 예외를 던져도 다음 문장에 그 경로를 포함했다. | 같은 블록에서 다음 문장까지 도달하는 경로의 조건만 합친다. | `return`, `throw`, `continue`, `break`를 확인한다. 예외를 잡은 뒤, 루프 밖, `return@run` 뒤 순서대로 실행되는 본문의 변이도 확인한다. |
+
+Kotlin 2.4.21의 IR에서 `Byte`·`Short`의 대소 비교는 `toInt()`를 거치고, `Char`는 `compareTo`의 결과를 0과 비교한다. 해당 기본형의 값과 순서를 보존하는 경우를 추적한다. `Int.toByte()`로 값이 달라지는 예, 사용자 정의 `compareTo`, `Double.compareTo`가 두 부호의 0을 구별하는 예에서는 실제로 실행되는 본문과 변이를 유지한다.
+
+각 ID를 따로 켜는 Gradle 회귀 테스트에는 두 값 각각에 위의 입력 6개를 넣어 36쌍을 실행한다. `:#5`는 단독으로 본문을 열 수 없으므로 제외되고, `:#4`가 바깥 논리 연산자를 바꾸면 원래 본문이 실행된다. `:#3`은 평가되는 오른쪽의 `>=`를 `>`로 바꾸므로 두 조건 모두 거짓이 되어 `SURVIVED`로 남는다. 별도 테스트에서는 모순된 본문을 130개 넣어 메서드의 마지막 비교가 변이 예산 안에 드는지도 확인한다. [컴파일러 회귀 테스트](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/ComparisonReachabilityTest.kt) · [모듈·통합 점수 회귀 테스트](../gradle-plugin/src/test/kotlin/dev/mutakt/gradle/RunMetadataTest.kt)
+
+동일한 소스와 테스트를 두 소비 프로젝트에 복사하고 로컬 Maven 저장소에서 각각 설치해 `mutateAggregate`를 실행했다. 각 실행에서 모듈과 통합 보고서의 행이 일치했다.
+
+| 설치한 로컬 버전 | 카탈로그 | `KILLED` | `SURVIVED` | 모듈·통합 점수 |
+|---|---:|---:|---|---:|
+| 이전 `0.0.0-audit.20261123.2` | 6 | 4 | `:#3`, `:#5` | 66% |
+| 수정 후 `0.0.0-audit.20261123.4` | 5 | 4 | `:#3` | 80% |
+
+수정 후 `scope.tsv`는 `Ordering.kt` 5행 20열의 `:#5 NegateEquality`를 `eliminated`로 기록했다. 두 실행의 통합 보고서 모두 미판정·미해결·건너뛴 태스크 수가 0이었다.
+
 ## 손상된 보고서 재현
 
 같은 Gradle 태스크에 입력 파일만 바꿔 넣었다. 정상 대조군은 두 스위트가 같은 지점을 각각 `KILLED`와 `SURVIVED`로 판정한 경우다.

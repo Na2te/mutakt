@@ -2,17 +2,26 @@ package dev.mutakt.compiler
 
 import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.IrStatement
+import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrValueDeclaration
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.declarations.IrVariable
+import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrBranch
+import org.jetbrains.kotlin.ir.expressions.IrBreakContinue
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
+import org.jetbrains.kotlin.ir.expressions.IrContainerExpression
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrInlinedFunctionBlock
+import org.jetbrains.kotlin.ir.expressions.IrReturn
+import org.jetbrains.kotlin.ir.expressions.IrReturnableBlock
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrThrow
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.expressions.IrWhileLoop
 import org.jetbrains.kotlin.ir.symbols.IrValueSymbol
@@ -56,8 +65,12 @@ internal fun caseComparisons(
     return if (collect(condition)) calls else null
 }
 
-/** A missing entry permits the full type range. A null path cannot complete normally. */
-private typealias PathFacts = Map<IrValueSymbol, List<LongRange>>
+/** A missing fact permits every value or ordering. A null path cannot complete normally. */
+private data class PathFacts(
+    val ranges: Map<IrValueSymbol, List<LongRange>> = emptyMap(),
+    val relations: ValueRelations = ValueRelations.EMPTY,
+)
+private val unrestricted = PathFacts()
 private data class Outcomes(val yes: PathFacts?, val no: PathFacts?)
 
 /** Add a sorted interval, coalescing overlap or adjacency without overflowing at Long.MAX_VALUE. */
@@ -74,20 +87,21 @@ private fun List<LongRange>.bounded() = if (size <= 16) this else listOf(first()
 private fun joinPaths(a: PathFacts?, b: PathFacts?): PathFacts? {
     if (a == null || a === b) return b
     if (b == null) return a
-    if (a.isEmpty() || b.isEmpty()) return emptyMap()
-    return buildMap {
-        for ((symbol, left) in a) {
-            val right = b[symbol] ?: continue
+    if (a === unrestricted || b === unrestricted) return unrestricted
+    val ranges = if (a.ranges === b.ranges) a.ranges else buildMap {
+        for ((symbol, left) in a.ranges) {
+            val right = b.ranges[symbol] ?: continue
             put(symbol, if (left == right) left else buildList<LongRange> {
                 (left + right).sortedBy { it.first }.forEach { appendRange(it) }
             }.bounded())
         }
     }
+    return PathFacts(ranges, a.relations.join(b.relations))
 }
 
 /** Operands or bodies that a single mutation inside them cannot reach in the original program. */
 internal fun unreachableExpressions(file: IrFile, builtIns: IrBuiltIns, constant: (IrExpression) -> IrConst?): Set<IrExpression> =
-    OriginalReachability(builtIns, constant).apply { file.acceptChildren(this, emptyMap()) }.unreachable
+    OriginalReachability(builtIns, constant).apply { file.acceptChildren(this, unrestricted) }.unreachable
 
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 private class OriginalReachability(
@@ -116,6 +130,13 @@ private class OriginalReachability(
         builtIns.longType to Long.MIN_VALUE..Long.MAX_VALUE,
     ) + nanRanks.mapValues { (_, nan) -> (1L - nan)..nan }
 
+    private val integerWidenings = mapOf(
+        builtIns.byteClass to setOf("toShort", "toInt", "toLong"),
+        builtIns.shortClass to setOf("toInt", "toLong"),
+        builtIns.intClass to setOf("toLong"),
+    )
+    private val orderedCompareToOwners = integerWidenings.keys + setOf(builtIns.longClass, builtIns.charClass, builtIns.booleanClass)
+
     private sealed interface Operand {
         data class Literal(val value: Long) : Operand
         data class Read(val symbol: IrValueSymbol) : Operand
@@ -133,6 +154,14 @@ private class OriginalReachability(
                 // A val snapshots its initializer. Only follow aliases of other stable values or constants.
                 val init = (owner as? IrVariable)?.initializer
                 init?.takeIf { it.type == expression.type }?.let(::operand) ?: Operand.Read(expression.symbol)
+            }
+        }
+        // Kotlin widens Byte and Short before comparing them. A lossless built-in conversion preserves the exact rank.
+        if (expression is IrCall && expression.arguments.size == 1) {
+            val function = expression.symbol.owner
+            val conversions = integerWidenings[(function.parent as? IrClass)?.symbol]
+            if (conversions != null && function.name.asString() in conversions) {
+                return expression.arguments[0]?.let(::operand)
             }
         }
         val value = when (val literal = constant(expression)?.value) {
@@ -159,7 +188,53 @@ private class OriginalReachability(
 
     override fun visitElement(element: IrElement, data: PathFacts) = element.acceptChildren(this, data)
 
-    override fun visitFunction(declaration: IrFunction, data: PathFacts) = declaration.acceptChildren(this, emptyMap())
+    override fun visitFunction(declaration: IrFunction, data: PathFacts) = declaration.acceptChildren(this, unrestricted)
+
+    override fun visitBlockBody(body: IrBlockBody, data: PathFacts) {
+        sequence(body.statements, data)
+    }
+
+    override fun visitContainerExpression(expression: IrContainerExpression, data: PathFacts) {
+        sequence(expression.statements, data)
+    }
+
+    private fun sequence(statements: List<IrStatement>, entry: PathFacts): PathFacts? {
+        var path: PathFacts? = entry
+        for (statement in statements) {
+            // A declaration's position does not determine when its methods run.
+            if (statement is IrFunction || statement is IrClass) statement.accept(this, unrestricted)
+            else if (path == null) statement.acceptVoid(markDead)
+            else path = afterStatement(statement, path)
+        }
+        return path
+    }
+
+    /** Facts reaching the next statement in the same block. Jumps exit this sequence. */
+    private fun afterStatement(statement: IrStatement, path: PathFacts): PathFacts? = when (statement) {
+        is IrReturn, is IrThrow, is IrBreakContinue -> {
+            statement.acceptChildren(this, path)
+            null
+        }
+        is IrWhen -> {
+            var normal: PathFacts? = null
+            var allContinue = true
+            val fallThrough = visitBranches(statement, path) { body, matched ->
+                val next = afterStatement(body, matched)
+                if (next !== matched) allContinue = false
+                normal = joinPaths(normal, next)
+            }
+            if (allContinue) path else joinPaths(normal, fallThrough)
+        }
+        is IrContainerExpression -> {
+            val next = sequence(statement.statements, path)
+            // A labelled return may resume at the end of the block.
+            if (statement is IrReturnableBlock || statement is IrInlinedFunctionBlock) path else next
+        }
+        else -> {
+            statement.accept(this, path)
+            path
+        }
+    }
 
     private fun visitArm(expression: IrExpression, path: PathFacts?) {
         if (path == null) expression.acceptVoid(markDead) else expression.accept(this, path)
@@ -171,13 +246,11 @@ private class OriginalReachability(
     }
 
     override fun visitWhen(expression: IrWhen, data: PathFacts) {
-        branches(expression, data, collectResult = false)
+        visitBranches(expression, data) { body, matched -> body.accept(this, matched) }
     }
 
-    private fun branches(choice: IrWhen, entry: PathFacts, collectResult: Boolean): Outcomes {
+    private inline fun visitBranches(choice: IrWhen, entry: PathFacts, onMatch: (IrExpression, PathFacts) -> Unit): PathFacts? {
         var fallThrough: PathFacts? = entry
-        var yes: PathFacts? = null
-        var no: PathFacts? = null
         for (branch in choice.branches) {
             val path = fallThrough
             if (path == null) {
@@ -186,18 +259,23 @@ private class OriginalReachability(
             }
             val matches = condition(branch.condition, path)
             fallThrough = matches.no
-            if (collectResult && matches.yes != null) {
-                val result = condition(branch.result, matches.yes)
-                yes = joinPaths(yes, result.yes)
-                no = joinPaths(no, result.no)
-            } else visitArm(branch.result, matches.yes)
+            if (matches.yes == null) branch.result.acceptVoid(markDead) else onMatch(branch.result, matches.yes)
         }
-        return Outcomes(joinPaths(yes, fallThrough), joinPaths(no, fallThrough))
+        return fallThrough
     }
 
     private fun condition(expression: IrExpression, path: PathFacts): Outcomes {
         // In particular, && and || have exactly the evaluation order of their original IR branches.
-        if (expression is IrWhen) return branches(expression, path, collectResult = true)
+        if (expression is IrWhen) {
+            var yes: PathFacts? = null
+            var no: PathFacts? = null
+            val fallThrough = visitBranches(expression, path) { body, matched ->
+                val result = condition(body, matched)
+                yes = joinPaths(yes, result.yes)
+                no = joinPaths(no, result.no)
+            }
+            return Outcomes(joinPaths(yes, fallThrough), joinPaths(no, fallThrough))
+        }
         if (expression is IrCall && expression.symbol == builtIns.booleanNotSymbol) {
             val (yes, no) = condition(expression.arguments[0]!!, path)
             return Outcomes(no, yes)
@@ -206,7 +284,7 @@ private class OriginalReachability(
         if (expression is IrCall) comparison(expression, path)?.let { return it }
         return when (val value = operand(expression)) {
             is Operand.Literal -> if (value.value != 0L) Outcomes(path, null) else Outcomes(null, path)
-            is Operand.Read -> split(path, value, 1L) { it == 0 }
+            is Operand.Read -> split(path, value, 1L, OrderMask.EQUAL)
             null -> Outcomes(path, path)
         }
     }
@@ -217,46 +295,110 @@ private class OriginalReachability(
         val right = call.arguments[1] ?: return null
         if (left.type != right.type || left.type !in domains) return null
         val nan = nanRanks[left.type]
-        val matches: (Int) -> Boolean = when (call.symbol) {
-            builtIns.eqeqSymbol -> if (nan == null) ({ order -> order == 0 }) else return null
-            in builtIns.ieee754equalsFunByOperandType.values -> { order -> order == 0 }
-            in builtIns.lessFunByOperandType.values -> { order -> order < 0 }
-            in builtIns.lessOrEqualFunByOperandType.values -> { order -> order <= 0 }
-            in builtIns.greaterFunByOperandType.values -> { order -> order > 0 }
-            in builtIns.greaterOrEqualFunByOperandType.values -> { order -> order >= 0 }
+        val accepted = when (call.symbol) {
+            builtIns.eqeqSymbol -> if (nan == null) OrderMask.EQUAL else return null
+            in builtIns.ieee754equalsFunByOperandType.values -> OrderMask.EQUAL
+            in builtIns.lessFunByOperandType.values -> OrderMask.LESS
+            in builtIns.lessOrEqualFunByOperandType.values -> OrderMask.LESS or OrderMask.EQUAL
+            in builtIns.greaterFunByOperandType.values -> OrderMask.GREATER
+            in builtIns.greaterOrEqualFunByOperandType.values -> OrderMask.GREATER or OrderMask.EQUAL
             else -> return null
         }
+        // In particular, Kotlin lowers char ordering to x.compareTo(y) compared with zero.
+        primitiveCompareToZero(left, right)?.let { (a, b) -> return compareValues(a, b, accepted, path) }
+        primitiveCompareToZero(right, left)?.let { (a, b) -> return compareValues(a, b, OrderMask.reversed(accepted), path) }
+        return compareValues(left, right, accepted, path)
+    }
+
+    private fun primitiveCompareToZero(expression: IrExpression, zero: IrExpression): Pair<IrExpression, IrExpression>? {
+        if (expression !is IrCall || (zero as? IrConst)?.value != 0 || expression.arguments.size != 2) return null
+        val function = expression.symbol.owner
+        if (function.name.asString() != "compareTo" || (function.parent as? IrClass)?.symbol !in orderedCompareToOwners) return null
+        val receiver = expression.arguments[0] ?: return null
+        val argument = expression.arguments[1] ?: return null
+        return if (receiver.type == argument.type) receiver to argument else null
+    }
+
+    private fun compareValues(left: IrExpression, right: IrExpression, accepted: Int, path: PathFacts): Outcomes? {
+        val nan = nanRanks[left.type]
         val a = operand(left) ?: return null
         val b = operand(right) ?: return null
         if ((a is Operand.Literal && a.value == nan) || (b is Operand.Literal && b.value == nan)) return Outcomes(null, path)
-        if (a is Operand.Read && b is Operand.Literal) return split(path, a, b.value, matches)
-        if (a is Operand.Literal && b is Operand.Read) return split(path, b, a.value) { matches(-it) }
-        if (nan != null && a is Operand.Read && a == b && matches(0)) return split(path, a, nan) { it < 0 }
-        val order = if (a == b) 0 else if (a is Operand.Literal && b is Operand.Literal) a.value.compareTo(b.value) else return null
-        return if (matches(order)) Outcomes(path, null) else Outcomes(null, path)
+        if (a is Operand.Read && b is Operand.Literal) return split(path, a, b.value, accepted)
+        if (a is Operand.Literal && b is Operand.Read) return split(path, b, a.value, OrderMask.reversed(accepted))
+        if (a is Operand.Read && b is Operand.Read && a != b) return splitPair(path, a.symbol, b.symbol, accepted, nan)
+        if (nan != null && a is Operand.Read && accepted and OrderMask.EQUAL != 0) return split(path, a, nan, OrderMask.LESS)
+        val order = if (a is Operand.Literal && b is Operand.Literal) OrderMask.of(a.value.compareTo(b.value)) else OrderMask.EQUAL
+        return if (accepted and order != 0) Outcomes(path, null) else Outcomes(null, path)
+    }
+
+    private fun ranges(path: PathFacts, symbol: IrValueSymbol) =
+        path.ranges[symbol] ?: listOf(domains.getValue(symbol.owner.type))
+
+    /** Ranks include both signed zeros at zero and keep NaN outside every ordered interval. */
+    private fun rangeOrders(left: List<LongRange>, right: List<LongRange>, nan: Long?): Int {
+        var result = if (nan != null && (left.last().last == nan || right.last().last == nan)) OrderMask.UNORDERED else 0
+        val top = nan?.minus(1) ?: Long.MAX_VALUE
+        val leftEnd = left.lastOrNull { it.first <= top } ?: return result
+        val rightEnd = right.lastOrNull { it.first <= top } ?: return result
+        if (left.first().first < minOf(rightEnd.last, top)) result = result or OrderMask.LESS
+        if (right.first().first < minOf(leftEnd.last, top)) result = result or OrderMask.GREATER
+        if (left.any { a -> right.any { b -> maxOf(a.first, b.first) <= minOf(a.last, b.last, top) } })
+            result = result or OrderMask.EQUAL
+        return result
+    }
+
+    private fun boundsAgree(path: PathFacts, symbol: IrValueSymbol, nan: Long?): Boolean {
+        if (path.relations === ValueRelations.EMPTY) return true
+        val universe = if (nan == null) OrderMask.ORDERED else OrderMask.ALL
+        val mine = ranges(path, symbol)
+        return path.relations.from(symbol, universe).all { (other, mask) ->
+            mask and rangeOrders(mine, ranges(path, other), nan) != 0
+        }
+    }
+
+    private fun splitPair(path: PathFacts, left: IrValueSymbol, right: IrValueSymbol, accepted: Int, nan: Long?): Outcomes {
+        val universe = if (nan == null) OrderMask.ORDERED else OrderMask.ALL
+        val relation = path.relations.from(left, universe)[right] ?: universe
+        val possible = relation and rangeOrders(ranges(path, left), ranges(path, right), nan)
+        fun narrowed(mask: Int): PathFacts? {
+            val allowed = possible and mask
+            if (allowed == 0) return null
+            if (allowed == possible) return path
+            val next = path.copy(relations = path.relations.with(left, right, allowed))
+            if (path.ranges.isNotEmpty()) {
+                // The new edge may connect two already bounded values through intermediate operands.
+                val related = next.relations.from(left, universe)
+                for (symbol in path.ranges.keys) {
+                    if ((symbol == left || symbol in related) && !boundsAgree(next, symbol, nan)) return null
+                }
+            }
+            return next
+        }
+        return Outcomes(narrowed(accepted), narrowed(universe xor accepted))
     }
 
     /** Split only the possible inputs. Even a test with a fixed result is still evaluated and can itself be mutated. */
-    private fun split(path: PathFacts, read: Operand.Read, pivot: Long, matches: (Int) -> Boolean): Outcomes {
+    private fun split(path: PathFacts, read: Operand.Read, pivot: Long, accepted: Int): Outcomes {
         val type = read.symbol.owner.type
-        val previous = path[read.symbol] ?: listOf(domains.getValue(type))
+        val previous = ranges(path, read.symbol)
         val nan = nanRanks[type]
         val yes = mutableListOf<LongRange>()
         val no = mutableListOf<LongRange>()
-        fun add(order: Int, range: LongRange) = (if (matches(order)) yes else no).appendRange(range)
+        fun add(order: Int, range: LongRange) = (if (accepted and order != 0) yes else no).appendRange(range)
         for (range in previous) {
             val last = if (nan == range.last) range.last - 1 else range.last
             if (range.first <= last) {
-                if (range.first < pivot) add(-1, range.first..minOf(last, pivot - 1))
-                if (pivot in range.first..last) add(0, pivot..pivot)
-                if (last > pivot) add(1, maxOf(range.first, pivot + 1)..last)
+                if (range.first < pivot) add(OrderMask.LESS, range.first..minOf(last, pivot - 1))
+                if (pivot in range.first..last) add(OrderMask.EQUAL, pivot..pivot)
+                if (last > pivot) add(OrderMask.GREATER, maxOf(range.first, pivot + 1)..last)
             }
             if (nan == range.last) no.appendRange(nan..nan)
         }
         fun narrowed(ranges: List<LongRange>): PathFacts? = when {
             ranges.isEmpty() -> null
             ranges == previous -> path
-            else -> path + (read.symbol to ranges.bounded())
+            else -> path.copy(ranges = path.ranges + (read.symbol to ranges.bounded())).takeIf { boundsAgree(it, read.symbol, nan) }
         }
         return Outcomes(narrowed(yes), narrowed(no))
     }

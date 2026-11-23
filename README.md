@@ -623,10 +623,11 @@ For `false && x > 2`, only swapping the outer operator can evaluate the comparis
 right-hand comparison mutants as `eliminated` and excludes them from the score and the method's mutation budget.
 The outer mutant still runs the original right operand, including its side effects and exceptions. The same rule
 applies to `true || rhs`, branches skipped by a known Boolean condition, and unselected bodies of a constant
-`Int` subject with distinct constant keys. Comparisons of the same immutable primitive value can also rule out a
-branch. For example, a mutation in the body of `if (x > 0 && x <= 0)` cannot reach itself. The comparisons and
-the logical operator keep their own mutations. The analysis preserves side effects, treats mutable reads and
-getters conservatively, and includes `NaN` among the possible floating-point inputs.
+`Int` subject with distinct constant keys. Built-in comparisons of immutable primitive values can also rule out
+a branch. In both `if (x > 0 && x <= 0)` and `if (x < y && x >= y)`, the second comparison is false whenever
+the first is true. The comparisons and the logical operator keep their own mutations. If a guard returns when `x < y`,
+the analysis also rules out a later `if (y > x)` body on the continuing path. It preserves side effects,
+treats mutable reads and getters conservatively, and includes `NaN` among the possible floating-point inputs.
 
 Return-value mutations still evaluate the returned expression once, with its side effects and exceptions, and replace
 only the value that leaves the function; in a suspend function the replacement happens after a suspended call resumes.

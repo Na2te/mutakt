@@ -1,0 +1,271 @@
+package dev.mutakt.compiler
+
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+
+class ComparisonReachabilityTest {
+    @AfterEach fun reset() { activeMutant = NO_MUTANT }
+
+    @Test
+    fun `composed orderings include exactly the outcomes possible for three IEEE operands`() {
+        fun compare(a: Double, b: Double) = when {
+            a < b -> OrderMask.LESS
+            a > b -> OrderMask.GREATER
+            a == b -> OrderMask.EQUAL
+            else -> OrderMask.UNORDERED
+        }
+        // Three ordered ranks cover every strict ordering of a triple; NaN may be at any position.
+        val values = listOf(-1.0, 0.0, 1.0, Double.NaN)
+        for (first in 0..OrderMask.ALL) for (second in 0..OrderMask.ALL) {
+            var observed = 0
+            for (a in values) for (b in values) for (c in values) {
+                if (first and compare(a, b) != 0 && second and compare(b, c) != 0) {
+                    observed = observed or compare(a, c)
+                }
+            }
+            assertEquals(observed, OrderMask.compose(first, second), "first=$first second=$second")
+        }
+    }
+
+    @Test
+    fun `every pair of primitive comparisons keeps exactly the arms plain Kotlin can enter`(@TempDir dir: File) {
+        val operators = listOf("<", "<=", "==", "!=", ">=", ">")
+        val inputs = mapOf(
+            "Int" to listOf<Pair<Any, Any>>(Int.MIN_VALUE to Int.MAX_VALUE, 7 to 7, Int.MAX_VALUE to Int.MIN_VALUE),
+            "Double" to listOf(
+                Double.NEGATIVE_INFINITY to Double.POSITIVE_INFINITY, -0.0 to 0.0, 1.0 to -1.0,
+                Double.NaN to 0.0, 0.0 to Double.NaN, Double.NaN to Double.NaN,
+            ),
+        )
+        val cases = buildList {
+            for (type in inputs.keys) for (first in operators) for (second in operators) {
+                for (join in listOf("&&", "||")) for (right in listOf("x $second y", "y $second x")) {
+                    add(type to "x $first y $join $right")
+                }
+            }
+        }
+        val source = cases.mapIndexed { i, (type, condition) -> """
+            fun f$i(x: $type, y: $type, marker: Int): String = if ($condition) {
+                if (marker == 7) "yes" else "yes flipped"
+            } else {
+                if (marker == 7) "no" else "no flipped"
+            }
+        """.trimIndent() }.joinToString("\n")
+        val catalog = File(dir, "mutants.tsv")
+        val regular = compile(source, enabled = false).loadClass("SourceKt").declaredMethods.associateBy { it.name }
+        val instrumented = compile(source, catalog, arguments = listOf("-Xverify-ir=error"))
+            .loadClass("SourceKt").declaredMethods.associateBy { it.name }
+        val byLine = MutantCatalog.read(catalog).groupBy { it.line }
+        val removed = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "eliminated" }.map { it[2].toInt() }.toSet()
+        for ((i, case) in cases.withIndex()) {
+            val pairs = inputs.getValue(case.first)
+            val original = regular.getValue("f$i")
+            val compiled = instrumented.getValue("f$i")
+            val expected = pairs.map { (x, y) -> original.invoke(null, x, y, 7) }
+            activeMutant = NO_MUTANT
+            assertEquals(expected, pairs.map { (x, y) -> compiled.invoke(null, x, y, 7) }, case.toString())
+            for ((line, arm) in listOf(i * 5 + 2 to "yes", i * 5 + 4 to "no")) {
+                val reachable = arm in expected
+                val sites = byLine[line].orEmpty()
+                assertEquals(if (reachable) listOf("NegateEquality") else emptyList(), sites.map { it.operator }, "$case $arm")
+                assertEquals(!reachable, line in removed, "$case $arm")
+                if (reachable) {
+                    activeMutant = sites.single().id
+                    assertEquals(expected.map { if (it == arm) "$arm flipped" else it },
+                        pairs.map { (x, y) -> compiled.invoke(null, x, y, 7) }, "$case $arm")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `relations follow aliases nested paths and intervening stable values`(@TempDir dir: File) {
+        val source = """
+            fun cycle(x: Long, y: Long, z: Long, marker: Int): String {
+                val start = x
+                if (start < y && y <= z) {
+                    while (z <= x) return if (marker == 7) "yes" else "no" // dead
+                }
+                return "base"
+            }
+            fun equal(x: Int, y: Int, z: Int, marker: Int): String {
+                if (x == y && y != z && z == x) return if (marker == 7) "yes" else "no" // dead
+                return "base"
+            }
+            fun either(x: Int, y: Int, marker: Int): String {
+                if ((x < y || y < x) && x == y) return if (marker == 7) "yes" else "no" // dead
+                return "base"
+            }
+            fun bounds(x: Int, y: Int, marker: Int): String {
+                if (x < y && x >= 0 && y <= 0) return if (marker == 7) "yes" else "no" // dead
+                if (x <= 0 && y >= 0 && x >= y) return if (marker == 7) "yes" else "no" // live
+                return "base"
+            }
+            fun different(x: Int, y: Int, z: Int, marker: Int): String {
+                if (x < y && x >= z) return if (marker == 7) "yes" else "no" // live
+                return "base"
+            }
+            fun unordered(x: Float, y: Float, z: Float, marker: Int): String {
+                if (!(x < y) && !(y <= z) && x < z) return if (marker == 7) "yes" else "no" // live
+                if (x < y && y <= z && !(x < z)) return if (marker == 7) "yes" else "no" // dead
+                return "base"
+            }
+            fun bytes(x: Byte, y: Byte, marker: Int): String {
+                if (x < y && y <= x) return if (marker == 7) "yes" else "no" // dead
+                return "base"
+            }
+            fun shorts(x: Short, y: Short, marker: Int): String {
+                if (x < y && y <= x) return if (marker == 7) "yes" else "no" // dead
+                return "base"
+            }
+            fun chars(x: Char, y: Char, marker: Int): String {
+                if (x < y && y <= x) return if (marker == 7) "yes" else "no" // dead
+                return "base"
+            }
+            fun booleans(x: Boolean, y: Boolean, marker: Int): String {
+                if (x == y && y != x) return if (marker == 7) "yes" else "no" // dead
+                return "base"
+            }
+            fun narrowed(x: Int, y: Int, marker: Int): String {
+                if (x.toByte().toInt() < y && x >= y) return if (marker == 7) "yes" else "no" // live
+                return "base"
+            }
+            fun totalOrder(x: Double, y: Double, marker: Int): String {
+                if (x.compareTo(y) < 0 && x == y) return if (marker == 7) "yes" else "no" // live
+                return "base"
+            }
+            class Low : Comparable<Low> { override fun compareTo(other: Low) = -1 }
+            fun overloaded(marker: Int): String {
+                val x = Low()
+                val y = Low()
+                if (x < y && y <= x) return if (marker == 7) "yes" else "no" // live
+                return "base"
+            }
+            class Changing {
+                private var n = 0
+                val next: Int @Suppress("mutakt") get() = n++
+            }
+            fun changing(x: Int, marker: Int): String {
+                val c = Changing()
+                if (c.next < x && c.next >= x) return if (marker == 7) "yes" else "no" // live
+                var v = 0
+                if (v < x) {
+                    v = x
+                    if (v >= x) return if (marker == 7) "changed" else "other" // live
+                }
+                return "base"
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog, arguments = listOf("-Xverify-ir=error"))
+        val kept = MutantCatalog.read(catalog).filter { it.operator == "NegateEquality" }.map { it.line to it.column }.toSet()
+        val removed = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "eliminated" && it[4].startsWith("NegateEquality;column=") }
+            .map { it[2].toInt() to it[4].substringAfter("column=").toInt() }.toSet()
+        source.lines().forEachIndexed { index, line ->
+            if ("// dead" in line || "// live" in line) {
+                val position = index + 1 to line.indexOf("marker ==") + 1
+                assertEquals("// live" in line, position in kept, line)
+                assertEquals("// dead" in line, position in removed, line)
+            }
+        }
+        assertEquals("base", compiled.call("cycle", Long.MIN_VALUE, 0L, Long.MAX_VALUE, 7))
+        assertEquals("yes", compiled.call("bounds", 0, 0, 7))
+        assertEquals("yes", compiled.call("different", 0, 1, 0, 7))
+        assertEquals("yes", compiled.call("unordered", -1f, Float.NaN, 1f, 7))
+        assertEquals("yes", compiled.call("narrowed", 256, 1, 7))
+        assertEquals("yes", compiled.call("totalOrder", -0.0, 0.0, 7))
+        assertEquals("yes", compiled.call("overloaded", 7))
+        assertEquals("yes", compiled.call("changing", 1, 7))
+        assertEquals("changed", compiled.call("changing", 2, 7))
+        val outer = MutantCatalog.read(catalog).first { it.line == 3 && it.operator == "ReplaceLogical" }
+        activeMutant = outer.id
+        assertEquals("yes", compiled.call("cycle", 7L, 3L, 5L, 7))
+    }
+
+    @Test
+    fun `guard exits preserve facts only on paths that continue`(@TempDir dir: File) {
+        val source = """
+            fun early(x: Int, y: Int, marker: Int): String {
+                if (x < y) return "early"
+                if (y > x) return if (marker == 7) "yes" else "no" // dead
+                return "end"
+            }
+            fun throwing(x: Int, y: Int, marker: Int): String {
+                if (x >= y) { val message = "stop"; throw IllegalArgumentException(message) }
+                if (y <= x) return if (marker == 7) "yes" else "no" // dead
+                return "end"
+            }
+            fun caught(x: Int, y: Int, marker: Int): String {
+                try { if (x >= y) throw IllegalArgumentException() } catch (e: IllegalArgumentException) {}
+                if (y <= x) return if (marker == 7) "yes" else "no" // live
+                return "end"
+            }
+            fun loops(x: Int, y: Int, marker: Int): String {
+                var n = 3
+                while (n-- > 0) {
+                    if (x < y) continue
+                    if (y > x) return if (marker == 7) "yes" else "no" // dead
+                    break
+                }
+                if (y > x) return if (marker == 7) "yes" else "no" // live
+                return "end"
+            }
+            fun labelled(x: Int, y: Int, marker: Int): String {
+                run { if (x < y) return@run }
+                if (y > x) return if (marker == 7) "yes" else "no" // live
+                return "end"
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog, arguments = listOf("-Xverify-ir=error"))
+        val sites = MutantCatalog.read(catalog)
+        val removed = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "eliminated" && it[4].startsWith("NegateEquality;") }
+            .map { it[2].toInt() }.toSet()
+        source.lines().forEachIndexed { i, line ->
+            if ("marker ==" in line) {
+                assertEquals("// live" in line, sites.any { it.line == i + 1 && it.operator == "NegateEquality" }, line)
+                assertEquals("// dead" in line, i + 1 in removed, line)
+            }
+        }
+        assertEquals("end", compiled.call("early", 7, 1, 7))
+        assertEquals("early", compiled.call("early", 1, 7, 7))
+        assertEquals("end", compiled.call("throwing", 1, 7, 7))
+        assertEquals("yes", compiled.call("caught", 7, 1, 7))
+        assertEquals("yes", compiled.call("loops", 1, 7, 7))
+        assertEquals("yes", compiled.call("labelled", 1, 7, 7))
+        activeMutant = sites.single { it.line == 2 && it.operator == "NegateComparison" }.id
+        assertEquals("yes", compiled.call("early", 1, 7, 7))
+    }
+
+    @Test
+    fun `unreachable pair bodies do not displace later live sites from the method budget`(@TempDir dir: File) {
+        val count = 130
+        val source = buildString {
+            appendLine("fun many(x: Int, y: Int, marker: Int): String {")
+            repeat(count) { i ->
+                appendLine("if (x < y && x >= y) return if (marker == $i) \"hit\" else \"miss\"")
+            }
+            appendLine("return if (marker > 0) \"positive\" else \"nonpositive\"")
+            appendLine("}")
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog)
+        val scope = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+        assertEquals(count, scope.count { it[0] == "eliminated" && it[4].startsWith("NegateEquality;") })
+        assertTrue(scope.none { it[0] == "size_limit" })
+        val last = sites.filter { it.line == count + 2 }
+        assertEquals(listOf("NegateComparison", "ConditionalBoundary"), last.map { it.operator })
+        assertEquals("nonpositive", compiled.call("many", 1, 7, 0))
+        activeMutant = last.single { it.operator == "ConditionalBoundary" }.id
+        assertEquals("positive", compiled.call("many", 1, 7, 0))
+    }
+}
