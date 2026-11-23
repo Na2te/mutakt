@@ -154,6 +154,8 @@ Opus도 같은 `f4bf9409` JAR의 해시를 확인하고 승인했다. 시드 11�
 
 구현 커밋 `bcf4e8e`를 `git archive`로 꺼내 빌드 캐시 없이 네 모듈을 다시 컴파일했다. 생성된 컴파일러·Gradle 플러그인·런타임·러너 JAR의 SHA-256은 로컬 배포와 각각 같았다. `0.0.0-audit.20261123.7`의 배포 좌표 5개가 검증을 통과했고, 별도 프로젝트에 설치한 예제에서 `KILLED` 2개, `SURVIVED` 2개가 나왔다. 일반 JAR에는 변이 호출이 없었다. [설치 검증](../scripts/release-smoke.mjs)
 
+Windows Gradle에서 컴파일러 테스트 142개가 모두 통과했다. 소스 예제를 컴파일하는 테스트는 기본으로 `-Xverify-ir=error`를 사용한다. GitHub Actions의 Windows·Linux·배포·Android 작업은 계정 결제 또는 지출 한도로 시작되지 않았다. 로컬 Gradle과 Android 통합 실행의 결과는 같은 PR에 기록한다. [PR #240](https://github.com/Na2te/mutakt/pull/240)
+
 - `RemoveUnitCall`은 하위 클래스의 fake override를 통해 해결되는 상속 호출을 제외한다. `@Suppress("mutakt")`를 프로퍼티 선언에 붙여도 초기값이나 setter를 억제하지 않는다. 직접 getter에 붙인 억제, 함수·클래스·파일 억제는 동작했다. 기존 공개 범위에 해당한다.
 - 소스에 적힌 `&&`·`||`, 쉼표 키와 guard, 연산자가 들어간 주석·문자열·백틱 이름, CRLF와 보조 평면 문자에서 연산자 개수와 UTF-16 소스 좌표를 대조했다. 일반 빌드와 계측 비활성 빌드의 36줄 출력이 같았다. 같은 여섯 파일을 세 가지 순서로 컴파일했을 때 카탈로그의 ID와 좌표도 같았다.
 - `suspend inline fun forward(block: () -> Int) = block()`에 넘긴 람다는 호출자를 직접 반환할 수 있다. 이 반환식을 별도 코루틴으로 이동했던 중간 구현은 비지역 반환에서 `NoClassDefFoundError`를 일으켰다. 최종 구현은 호출자 문맥이 필요한 반환 위치와 열을 `scope.tsv`의 `suspend_return`으로 기록한다. 중간 구현에서 관측한 지역 함수의 `ClassFormatError`와 익명 클래스 이름 변경도 회귀 테스트에 포함했다.
