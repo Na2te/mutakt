@@ -5,6 +5,8 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 
 class RunMetadataTest {
@@ -213,12 +215,15 @@ class RunMetadataTest {
         assertFalse("1 survived" in output || "B.kt:1:1" in output, output)
     }
 
-    @Test
-    fun `an unreachable body is excluded from the module and aggregate denominators`(@TempDir dir: File) {
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = ["x > 0 && x <= 0", "x < y && x >= y"])
+    fun `an unreachable body is excluded from the module and aggregate denominators`(
+        condition: String, @TempDir dir: File,
+    ) {
         val sample = SampleProject(dir, published = true)
         sample.source("src/main/kotlin/Reach.kt", """
-            fun check(x: Int): String {
-                if (x > 0 && x <= 0) return if (x == 7) "seven" else "other"
+            fun check(x: Int, y: Int): String {
+                if ($condition) return if (x == 7) "seven" else "other"
                 return "off"
             }
         """)
@@ -227,7 +232,8 @@ class RunMetadataTest {
             import org.junit.jupiter.api.Test
             class ReachTest {
                 @Test fun boundary() {
-                    for (x in listOf(Int.MIN_VALUE, -1, 0, 1, 7, Int.MAX_VALUE)) assertEquals("off", check(x))
+                    val values = listOf(Int.MIN_VALUE, -1, 0, 1, 7, Int.MAX_VALUE)
+                    for (x in values) for (y in values) assertEquals("off", check(x, y))
                 }
             }
         """)
@@ -239,6 +245,8 @@ class RunMetadataTest {
         assertEquals("80%", metadata["score"])
         val rows = File(results, "report.tsv").readLines()
         assertEquals(rows, File(results, "aggregate/report.tsv").readLines())
+        assertTrue(rows.any { it.startsWith(":#4\tReplaceLogical\t") && "\tKILLED\t" in it })
+        assertTrue(rows.single { "\tSURVIVED\t" in it }.startsWith(":#3\tConditionalBoundary\t"))
         assertTrue(File(results, "catalog/scope.tsv").readLines().any {
             it.startsWith("eliminated\t") && "\t:#5\tNegateEquality;" in it
         })
