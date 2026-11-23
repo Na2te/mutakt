@@ -51,23 +51,21 @@ abstract class MutateAggregateTask : DefaultTask() {
         val reasons = reasonPaths.get()
         val selected = current.get()
         val lines = mutableListOf<String>()
-        val expected = mutableListOf<String>()
+        val expected = mutableMapOf<String, SourcePoint>()
         val taskRows = mutableListOf("task\tcurrent\treport\tcatalog\treason\tmetadata")
         for ((task, path) in reports) {
             val valid = selected[task] == true
             val source = File(path)
             val catalog = catalogs[task].orEmpty().takeIf { it.isNotEmpty() }?.let(::File)
             if (valid && !source.isFile) throw GradleException("mutakt: current report is missing for $task: $path")
-            if (valid) lines += source.readLines()
-            if (catalog?.isFile == true) {
-                val rows = catalog.readLines()
-                if (rows.firstOrNull() != "id\toperator\tfile\tline\tcolumn") {
-                    throw GradleException("mutakt: invalid catalog for $task: $catalog")
-                }
-                expected += rows.drop(1).filter { it.isNotBlank() }.map { row ->
-                    val fields = row.split('\t')
-                    if (fields.size != 5) throw GradleException("mutakt: invalid catalog row for $task")
-                    (fields.take(4) + "SURVIVED" + fields[4]).joinToString("\t")
+            val taskCatalog = catalog.readTaskCatalog()
+            val taskLines = if (valid) source.readLines() else emptyList()
+            checkTaskReport(task, taskCatalog, taskLines)
+            lines += taskLines
+            for ((id, point) in taskCatalog?.points.orEmpty()) {
+                val previous = expected.putIfAbsent(id, point)
+                if (previous != null && previous != point) {
+                    throw GradleException("mutakt: catalog identity conflict for mutant $id: operator, file, line and column must agree (task $task)")
                 }
             }
             val reason = if (!valid) "skipped in this invocation; previous report excluded" else
@@ -75,13 +73,8 @@ abstract class MutateAggregateTask : DefaultTask() {
             taskRows += listOf(task, valid.toString(), path, catalog?.path.orEmpty(), reason, metadataFiles[task].orEmpty()).joinToString("\t", transform = ::escape)
         }
         val rows = aggregateMutationRows(lines)
-        val catalogRows = aggregateMutationRows(expected)
-        // Also detects a report ID referring to a different source point than the current catalog.
-        aggregateMutationRows(expected + lines)
-        val expectedIds = catalogRows.map { it[0] }.toSet()
-        val judgedIds = rows.map { it[0] }.toSet()
-        if (!expectedIds.containsAll(judgedIds)) throw GradleException("mutakt: report contains mutations absent from selected catalogs")
-        val missing = (expectedIds - judgedIds).size
+        // Each merged row has a distinct ID already verified against its own task's catalog.
+        val missing = expected.size - rows.size
         val skipped = reports.keys.count { selected[it] != true }
         val unresolved = rows.count { it[4] == "CRASHED" || it[4] == "UNSTABLE" }
         val caught = rows.count { it[4] == "KILLED" || it[4] == "TIMED_OUT" }

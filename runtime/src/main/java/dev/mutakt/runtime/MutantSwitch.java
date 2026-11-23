@@ -36,10 +36,10 @@ public final class MutantSwitch {
     }
 
     /**
-     * 켤 변이체를 바꿈. {@link #getActiveMutant()}의 꼴이 아니면 아무것도 켜지 않음.
+     * 켤 변이체를 바꿈. {@link #getActiveMutant()}의 꼴이 아니거나 {@code null}이면 아무것도 켜지 않음.
      *
      * <p>운영 코드는 부르지 않음. JVM 하나에서 변이체를 바꿔 가며 확인하는 테스트 때문에 열어 둠.
-     * @param id 켤 변이체 번호 또는 아무것도 켜지 않을 때 빈 문자열
+     * @param id 켤 변이체 번호 또는 아무것도 켜지 않을 때 빈 문자열({@code null}도 같음)
      */
     public static void setActiveMutant(String id) {
         active = parse(id);
@@ -86,12 +86,21 @@ public final class MutantSwitch {
         return environment == null ? NO_MUTANT : environment;
     }
 
+    /**
+     * 번호를 {@code <모듈 경로>#<순번>}으로 읽음. 모듈 경로는 비어 있거나 {@code #}을 담아도 되고, 순번은 마지막 {@code #}
+     * 뒤의 십진 정수임. 순번은 ASCII 숫자만이고 {@code Int} 범위이며 0 말고는 0으로 시작하지 않음. 부호·공백·앞 0이 있으면
+     * {@link #getActiveMutant()}가 돌려주는 번호와 다른 변이체를 켜게 되므로 아무것도 켜지 않음.
+     */
     private static ActiveMutant parse(String id) {
+        if (id == null) return null;
         int separator = id.lastIndexOf('#');
         if (separator < 0) return null;
+        String suffix = id.substring(separator + 1);
         try {
-            return new ActiveMutant(id.substring(0, separator), Integer.parseInt(id.substring(separator + 1)));
-        } catch (NumberFormatException e) {
+            int index = Integer.parseInt(suffix);
+            if (index < 0 || !Integer.toString(index).equals(suffix)) return null;
+            return new ActiveMutant(id.substring(0, separator), index);
+        } catch (NumberFormatException invalid) {
             return null;
         }
     }

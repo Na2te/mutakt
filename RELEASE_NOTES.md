@@ -1,7 +1,10 @@
 Initial release of mutakt, a Kotlin mutation testing tool.
 
 - Opt-in mutation compilation for Kotlin/JVM, with ordinary JARs and distributions kept free of mutation code.
-- Constant short circuits and unselected constant branches leave independently unreachable mutants out of the score and JVM method budget.
+- Short circuits, constant branches and contradictory comparisons of immutable primitive values exclude independently unreachable mutants from the score and JVM method budget.
+- The runner checks catalog headers, IDs and source positions before judging. The runtime accepts the exact decimal ID emitted by the compiler.
+- Module scores and aggregate reports check each verdict against the source point in its own task's catalog. Repeated IDs across suites still merge.
+- Documentation JARs include the public files listed in `release-files.txt`. The release verifier checks for additional files under `docs/`, `examples/` and `keys/`.
 - Kotlin `when` assigns grouped and repeated keys their own `NegateEquality` mutants. This includes integer, character and string switches, nullable keys, floating-point comparisons, and Kotlin or Java enum entries mixed with guards and runtime properties. Key evaluation preserves Kotlin's handling of hash collisions, `NaN`, signed zero and unexpected nulls.
 - Enum entry constructor arguments, source-written Boolean operators in `when` guards and the keys above can introduce new mutants and shift later numeric IDs.
 - Isolated test processes, baseline verification, killed/surviving/timed-out verdicts and a TSV report with failing tests.

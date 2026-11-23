@@ -140,7 +140,12 @@ private fun runMutants(
         // Gradle 실행 방식은 별도 빌드가 복사본으로 돌았다는 기록을 남겨야 결과를 받음.
         requireClasspathCheck = gradle != null,
     )
-    val mutants = MutantCatalog.read(File(options.getValue("--catalog")))
+    val mutants = try {
+        MutantCatalog.read(File(options.getValue("--catalog")))
+    } catch (e: InvalidCatalogException) {
+        System.err.println(e.message)
+        return 1
+    }
     fun mutantCount(count: Int) = "$count ${if (count == 1) "mutant is" else "mutants are"}"
     // 판정할 수 없을 때 빈 결과와 사유를 남기고 정상으로 끝남. 사유는 `mutate`가 읽어 알림.
     fun notJudged(reason: String) {

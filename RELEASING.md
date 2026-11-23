@@ -57,6 +57,9 @@ record the release against the original commit; do not publish a second bundle f
 
 ## Local candidate verification
 
+`release-files.txt` lists the public files under `docs/`, `examples/` and `keys/` for documentation JARs.
+Update the list when adding or retiring a distributed example or document.
+
 Use Java 17 or newer to build. On PowerShell, quote `-P` arguments containing versions or paths.
 
 ```sh

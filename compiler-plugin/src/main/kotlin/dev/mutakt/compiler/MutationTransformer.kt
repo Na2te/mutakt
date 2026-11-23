@@ -228,7 +228,7 @@ class MutationTransformer(
         writtenLogic = SourceLogicalOperators(declaration)
         constantData = IrInterpreterCheckerData(declaration, EvaluationMode.OnlyIntrinsicConst(), context.irBuiltIns)
         constantPlans.clear()
-        unreachable = unreachableExpressions(declaration, ::constantValue)
+        unreachable = unreachableExpressions(declaration, context.irBuiltIns, ::constantValue)
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
         val runtime = context.finderForSource(declaration).findClass(MUTANT_SWITCH)
