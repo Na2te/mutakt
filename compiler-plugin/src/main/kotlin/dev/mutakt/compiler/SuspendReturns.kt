@@ -43,6 +43,7 @@ import org.jetbrains.kotlin.ir.types.IrTypeProjection
 import org.jetbrains.kotlin.ir.types.classifierOrNull
 import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
+import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
 import org.jetbrains.kotlin.ir.util.isInlineParameter
 import org.jetbrains.kotlin.ir.util.isNullable
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
@@ -145,6 +146,13 @@ internal class SuspendReturn private constructor(
 
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 private class Operand(value: IrExpression, target: IrSimpleFunction) : IrVisitorVoid() {
+    // The suspension intrinsic inlines its literal callback directly into the caller. That wrapper has no
+    // independent JVM identity. Declarations inside the callback still require their original scope.
+    private val intrinsicCallback = (value as? IrCall)?.let { call ->
+        if (call.symbol.owner.fqNameWhenAvailable?.asString() == "kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn") {
+            (call.arguments.singleOrNull() as? IrFunctionExpression)?.function
+        } else null
+    }
     var suspends = false
     var declaresCode = false
     var inlineParameter = false
@@ -158,7 +166,7 @@ private class Operand(value: IrExpression, target: IrSimpleFunction) : IrVisitor
     init { value.acceptVoid(this) }
     override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
     override fun visitFunction(declaration: IrFunction) {
-        declaresCode = true
+        if (declaration !== intrinsicCallback) declaresCode = true
         targets += declaration.symbol
         super.visitFunction(declaration)
     }

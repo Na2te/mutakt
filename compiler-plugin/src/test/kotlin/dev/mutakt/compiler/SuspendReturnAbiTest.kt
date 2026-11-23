@@ -240,7 +240,7 @@ class SuspendReturnAbiTest {
             @Suppress("mutakt") fun watched(f: () -> Int): Int { seen += f.javaClass.name; return f() }
             @Suppress("mutakt") suspend fun <A, B> first(a: A, b: B): A = a
             suspend fun inspect(n: Int): Int = leaf(listOf(watched(@kotlin.jvm.JvmSerializableLambda { n })))
-            suspend fun erased(xs: List<Int>): Int = first(xs[0], watched { 2 })
+            suspend fun erased(xs: List<Int>): Int = first(xs[0], watched(@kotlin.jvm.JvmSerializableLambda { 2 }))
             suspend fun g(n: Int): Int {
                 val a = { 1 }
                 if (n > 5) {

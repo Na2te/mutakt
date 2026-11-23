@@ -18,17 +18,23 @@ import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrContainerExpression
 import org.jetbrains.kotlin.ir.expressions.IrDoWhileLoop
 import org.jetbrains.kotlin.ir.expressions.IrExpression
-import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
+import org.jetbrains.kotlin.ir.expressions.IrFieldAccessExpression
+import org.jetbrains.kotlin.ir.expressions.IrGetClass
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrInlinedFunctionBlock
 import org.jetbrains.kotlin.ir.expressions.IrLoop
 import org.jetbrains.kotlin.ir.expressions.IrMemberAccessExpression
 import org.jetbrains.kotlin.ir.expressions.IrReturn
 import org.jetbrains.kotlin.ir.expressions.IrReturnableBlock
+import org.jetbrains.kotlin.ir.expressions.IrRichCallableReference
+import org.jetbrains.kotlin.ir.expressions.IrSetValue
+import org.jetbrains.kotlin.ir.expressions.IrSpreadElement
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
 import org.jetbrains.kotlin.ir.expressions.IrThrow
 import org.jetbrains.kotlin.ir.expressions.IrTry
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
+import org.jetbrains.kotlin.ir.expressions.IrVararg
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrValueSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
@@ -89,21 +95,6 @@ private fun MutableList<LongRange>.appendRange(range: LongRange) {
 // Switches can exclude thousands of scattered keys. Widening loses precision, never a possible input.
 private fun List<LongRange>.bounded() = if (size <= 16) this else listOf(first().first..last().last)
 
-private fun joinPaths(a: PathFacts?, b: PathFacts?): PathFacts? {
-    if (a == null || a === b) return b
-    if (b == null) return a
-    if (a === unrestricted || b === unrestricted) return unrestricted
-    val ranges = if (a.ranges === b.ranges) a.ranges else buildMap {
-        for ((symbol, left) in a.ranges) {
-            val right = b.ranges[symbol] ?: continue
-            put(symbol, if (left == right) left else buildList<LongRange> {
-                (left + right).sortedBy { it.first }.forEach { appendRange(it) }
-            }.bounded())
-        }
-    }
-    return PathFacts(ranges, a.relations.join(b.relations))
-}
-
 private fun intersect(left: List<LongRange>, right: List<LongRange>): List<LongRange> = buildList {
     for (a in left) for (b in right) {
         val first = maxOf(a.first, b.first)
@@ -156,6 +147,26 @@ private class OriginalReachability(
         builtIns.intType to Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong(),
         builtIns.longType to Long.MIN_VALUE..Long.MAX_VALUE,
     ) + nanRanks.mapValues { (_, nan) -> (1L - nan)..nan }
+
+    /** Merge only normal exits. Forget bounds covering the whole type so successive tests do not accumulate them. */
+    private fun joinPaths(a: PathFacts?, b: PathFacts?): PathFacts? {
+        if (a == null || a === b) return b
+        if (b == null) return a
+        if (a === unrestricted || b === unrestricted) return unrestricted
+        val ranges = if (a.ranges === b.ranges) a.ranges else buildMap {
+            for ((symbol, left) in a.ranges) {
+                val right = b.ranges[symbol] ?: continue
+                val union = if (left == right) left else buildList<LongRange> {
+                    (left + right).sortedBy { it.first }.forEach { appendRange(it) }
+                }.bounded()
+                if (union.singleOrNull() != domains.getValue(symbol.owner.type)) put(symbol, union)
+            }
+        }
+        val relations = a.relations.join(b.relations) { symbol ->
+            if (symbol.owner.type in nanRanks) OrderMask.ALL else OrderMask.ORDERED
+        }
+        return if (ranges.isEmpty() && relations === ValueRelations.EMPTY) unrestricted else PathFacts(ranges, relations)
+    }
 
     private val integerWidenings = mapOf(
         builtIns.byteClass to setOf("toShort", "toInt", "toLong"),
@@ -217,6 +228,8 @@ private class OriginalReachability(
 
     override fun visitElement(element: IrElement, data: PathFacts) = element.acceptChildren(this, data)
 
+    override fun visitExpression(expression: IrExpression, data: PathFacts) { afterStatement(expression, data) }
+
     override fun visitFunction(declaration: IrFunction, data: PathFacts) = declaration.acceptChildren(this, unrestricted)
 
     override fun visitBlockBody(body: IrBlockBody, data: PathFacts) {
@@ -241,7 +254,7 @@ private class OriginalReachability(
     /** Facts reaching the next statement in the same block. Jumps exit this sequence. */
     private fun afterStatement(statement: IrStatement, path: PathFacts): PathFacts? = when (statement) {
         is IrReturn, is IrThrow -> {
-            statement.acceptChildren(this, path)
+            afterOperands(statement, path)
             null
         }
         is IrBreakContinue -> {
@@ -253,44 +266,45 @@ private class OriginalReachability(
         is IrVariable -> statement.initializer.let { if (it == null) path else afterStatement(it, path) }
         is IrWhen -> {
             var normal: PathFacts? = null
-            var allContinue = true
             val fallThrough = visitBranches(statement, path) { body, matched ->
-                val next = afterStatement(body, matched)
-                if (next !== matched) allContinue = false
-                normal = joinPaths(normal, next)
+                normal = joinPaths(normal, afterStatement(body, matched))
             }
-            if (allContinue) path else joinPaths(normal, fallThrough)
+            // Evaluating a condition can itself jump or throw before either branch begins.
+            joinPaths(normal, fallThrough)
         }
         is IrContainerExpression -> {
             val next = sequence(statement.statements, path)
             // A labelled return may resume at the end of the block.
             if (statement is IrReturnableBlock || statement is IrInlinedFunctionBlock) path else next
         }
-        // A cast, or the coercion of a statement's value to Unit, completes when its operand does.
-        is IrTypeOperatorCall -> afterStatement(statement.argument, path)
-        else -> afterOperands(statement, path)
+        is IrMemberAccessExpression<*>, is IrRichCallableReference<*>, is IrTypeOperatorCall, is IrSetValue,
+        is IrFieldAccessExpression, is IrGetClass, is IrStringConcatenation, is IrVararg -> afterOperands(statement, path)
+        else -> {
+            // Declarations and expressions without a known evaluation order do not narrow a later operand.
+            statement.acceptChildren(this, path)
+            if (statement is IrExpression && statement.type.isNothing()) null else path
+        }
     }
 
     /**
-     * Facts after a call evaluates its receivers and arguments in order. It completes only if each of them does, so
-     * `use(fail())` never reaches the code after it. A lambda argument is deferred: it runs, if ever, under unknown facts.
+     * Evaluate immediate operands in IR order. Calls, assignments, string templates and varargs stop at the first
+     * operand that cannot complete. Only bound values of a callable reference run now; its function runs later.
      */
     private fun afterOperands(statement: IrStatement, path: PathFacts): PathFacts? {
-        if (statement !is IrMemberAccessExpression<*>) {
-            statement.accept(this, path)
-            return if (statement is IrExpression && statement.type.isNothing()) null else path
-        }
         var next: PathFacts? = path
-        for (argument in statement.arguments) {
-            val operand = argument ?: continue
-            val reached = next
-            next = when {
-                reached == null -> null.also { operand.acceptVoid(markDead) }
-                operand is IrFunctionExpression -> reached.also { operand.accept(this, unrestricted) }
-                else -> afterStatement(operand, reached)
+        statement.acceptChildrenVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                when (element) {
+                    is IrExpression -> {
+                        val reached = next
+                        if (reached == null) element.acceptVoid(markDead) else next = afterStatement(element, reached)
+                    }
+                    is IrSpreadElement -> visitElement(element.expression)
+                    else -> element.accept(this@OriginalReachability, unrestricted)
+                }
             }
-        }
-        return if (statement.type.isNothing()) null else next
+        })
+        return if (statement is IrExpression && statement.type.isNothing()) null else next
     }
 
     override fun visitBreakContinue(jump: IrBreakContinue, data: PathFacts) {

@@ -633,8 +633,9 @@ applies to `true || rhs`, branches skipped by a known Boolean condition, and uns
 `Int` subject with distinct constant keys. Built-in comparisons of immutable primitive values can also rule out
 a branch. In both `if (x > 0 && x <= 0)` and `if (x < y && x >= y)`, the second comparison is false whenever
 the first is true. The comparisons and the logical operator keep their own mutations. If a guard returns when `x < y`,
-the analysis also rules out a later `if (y > x)` body on the continuing path. This applies after a call returning
-`Nothing`, through `try`/`finally`, and at loop exits. A `catch` that resumes execution or a labelled `break` can
+the analysis also rules out a later `if (y > x)` body on the continuing path. A call returning `Nothing` can end
+that path inside a condition, assignment, string template or vararg. A deferred lambda's body runs when invoked.
+The analysis follows normal completion through `try`/`finally` and loop exits. A `catch` that resumes execution or a labelled `break` can
 keep a later branch reachable. The analysis treats mutable reads and getters conservatively and includes `NaN`
 among the possible floating-point inputs.
 

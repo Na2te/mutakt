@@ -86,7 +86,7 @@ internal class ValueRelations private constructor(private val edges: Map<IrValue
         return ValueRelations(merged)
     }
 
-    fun join(other: ValueRelations): ValueRelations {
+    fun join(other: ValueRelations, universe: (IrValueSymbol) -> Int): ValueRelations {
         if (this === other) return this
         if (this === EMPTY || other === EMPTY) return EMPTY
         val common = buildMap {
@@ -95,7 +95,8 @@ internal class ValueRelations private constructor(private val edges: Map<IrValue
                 val outgoing = buildMap {
                     for ((end, mask) in mine) {
                         val alternative = theirs[end] ?: continue
-                        if (mask or alternative != OrderMask.ALL) put(end, mask or alternative)
+                        val union = mask or alternative
+                        if (union != universe(start)) put(end, union)
                     }
                 }
                 if (outgoing.isNotEmpty()) put(start, outgoing)

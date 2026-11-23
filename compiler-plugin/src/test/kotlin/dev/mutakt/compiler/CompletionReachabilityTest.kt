@@ -26,6 +26,9 @@ class CompletionReachabilityTest {
         @Suppress("mutakt") fun other(x: Int) = 10 - x
         @Suppress("mutakt") fun absorb(n: Int) {}
         @Suppress("mutakt") fun defer(block: () -> Unit) {}
+        @Suppress("mutakt") fun consume(value: Any?) {}
+        @Suppress("mutakt") fun many(vararg n: Int) {}
+        @Suppress("mutakt") class Box(@JvmField var x: Int)
 
         fun nothingDead(x: Int, y: Int): String {
             if (x < y) fail() // #nothingDead
@@ -196,16 +199,111 @@ class CompletionReachabilityTest {
             if (x < y) return if (x == 7) "TAG" else "dead" // @deferredLive
             return "ge"
         }
+
+        // 할당의 값, 문자열 템플릿, vararg와 spread, 바인딩한 참조의 수신자도 평가되어야 문장이 끝남.
+        fun setLocal(x: Int, y: Int): String {
+            var v = 1
+            if (x < y) v = fail() // #setLocal
+            if (x < y) return if (x == 7) "TAG" else "dead" // @setLocal
+            return "ge" + v
+        }
+        fun setField(x: Int, y: Int): String {
+            val b = Box(1)
+            if (x < y) b.x = fail() // #setField
+            if (x < y) return if (x == 7) "TAG" else "dead" // @setField
+            return "ge" + b.x
+        }
+        fun stringArg(x: Int, y: Int): String {
+            if (x < y) consume("value ${'$'}{fail()}") // #stringArg
+            if (x < y) return if (x == 7) "TAG" else "dead" // @stringArg
+            return "ge"
+        }
+        fun varargs(x: Int, y: Int): String {
+            if (x < y) many(1, fail(), x + 7) // #varargs
+            if (x < y) return if (x == 7) "TAG" else "dead" // @varargs
+            return "ge"
+        }
+        fun spreadArg(x: Int, y: Int): String {
+            if (x < y) many(*intArrayOf(1, fail())) // #spreadArg
+            if (x < y) return if (x == 7) "TAG" else "dead" // @spreadArg
+            return "ge"
+        }
+        fun boundReference(x: Int, y: Int): String {
+            if (x < y) consume(fail().toString()::length) // #boundReference
+            if (x < y) return if (x == 7) "TAG" else "dead" // @boundReference
+            return "ge"
+        }
+        // finally가 끝나지 못하면 break도 나가지 못함. 끝날 수 있으면(live) break가 반복문 뒤로 나감.
+        fun finallyArgDead(x: Int, y: Int): String {
+            while (true) {
+                try { if (x < y) break else return "a" } finally { many(fail()) }
+            }
+            return if (x == 7) "TAG" else "dead" // @finallyArgDead
+        }
+        fun finallyArgLive(x: Int, y: Int): String {
+            while (true) {
+                try { if (x < y) break else return "a" } finally { if (x > y) many(fail()) }
+            }
+            return if (x == 7) "TAG" else "dead" // @finallyArgLive
+        }
+        // break로 나가는 값(x < y)만 반복문 뒤에 닿으므로 x >= y 본문은 죽고, 반대쪽은 살아 있음.
+        fun loopExitDead(x: Int, y: Int): String {
+            while (true) { if (x < y) break; consume("v ${'$'}{fail()}") }
+            if (x >= y) return if (x == 7) "TAG" else "dead" // @loopExitDead
+            return "lt"
+        }
+        fun loopExitLive(x: Int, y: Int): String {
+            while (true) { if (x < y) consume("v ${'$'}{fail()}") else break }
+            return if (x == 7) "TAG" else "dead" // @loopExitLive
+        }
+
+        // 호출 시점에 평가되지 않는 람다·지역 함수와, 인자 안의 조건식 속 Nothing은 문장을 끝내지 못하게 하지 않음.
+        fun lazyLive(x: Int, y: Int): String {
+            if (x < y) consume(lazy { fail() })
+            if (x < y) return if (x == 7) "TAG" else "dead" // @lazyLive
+            return "ge"
+        }
+        fun declLive(x: Int, y: Int): String {
+            if (x < y) { fun later(): Nothing = fail() }
+            if (x < y) return if (x == 7) "TAG" else "dead" // @declLive
+            return "ge"
+        }
+        fun conditionalArgLive(x: Int, y: Int): String {
+            if (x < y) many(1, if (x > y) fail() else 2)
+            if (x < y) return if (x == 7) "TAG" else "dead" // @conditionalArgLive
+            return "ge"
+        }
+        fun guardConditionDead(x: Int, y: Int): String {
+            if (x < y) { if (fail()) consume(x) } // #guardConditionDead
+            if (x < y) return if (x == 7) "TAG" else "dead" // @guardConditionDead
+            return "ge"
+        }
+        fun shortConditionDead(x: Int, y: Int): String {
+            if (x < y && fail()) consume(x) // #shortConditionDead
+            if (x < y) return if (x == 7) "TAG" else "dead" // @shortConditionDead
+            return "ge"
+        }
+        fun shortConditionLive(x: Int, y: Int): String {
+            if (x > y && fail()) consume(x)
+            if (x < y) return if (x == 7) "TAG" else "dead" // @shortConditionLive
+            return "ge"
+        }
     """.trimIndent()
 
     private val lines = source.lines()
-    private val unguarded = listOf("doBreakDead", "escapingBreak", "caughtBreakDead", "competingDead", "constantFinallyDead")
-    private val dead = listOf("nothingDead", "finallyDead", "loopDead", "doWhileDead", "eagerArgument", "eagerReceiver") + unguarded
+    private val unguarded = listOf(
+        "doBreakDead", "escapingBreak", "caughtBreakDead", "competingDead", "constantFinallyDead", "finallyArgDead", "loopExitDead",
+    )
+    private val dead = listOf(
+        "nothingDead", "finallyDead", "loopDead", "doWhileDead", "eagerArgument", "eagerReceiver",
+        "setLocal", "setField", "stringArg", "varargs", "spreadArg", "boundReference", "guardConditionDead", "shortConditionDead",
+    ) + unguarded
     private val guarded = dead - unguarded.toSet()
     private val live = listOf(
         "nothingLive", "finallyLive", "loopLive", "doWhileLive", "catchLive", "finallyThrowsLive",
         "breakLive", "continueLive", "mutableLive", "freshLive", "doContinueLive",
         "normalCleanup", "competingLive", "caughtBreakLive", "mutableFinallyLive", "deferredLive",
+        "finallyArgLive", "loopExitLive", "lazyLive", "declLive", "conditionalArgLive", "shortConditionLive",
     )
     private val inputs = listOf(1 to 2, 7 to 9, 9 to 2, 7 to 7, 3 to 30, 7 to 2)
 
