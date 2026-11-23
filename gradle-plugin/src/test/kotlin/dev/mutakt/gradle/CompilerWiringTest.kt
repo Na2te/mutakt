@@ -144,6 +144,22 @@ class CompilerWiringTest {
     }
 
     @Test
+    fun `a shared build cache reports the current checkout's source path`(@TempDir dir: File) {
+        val cache = File(dir, "cache").invariantSeparatorsPath
+        val relative = "src/main/kotlin/Age.kt"
+        for (checkout in listOf("first", "second")) {
+            val root = File(dir, checkout).apply { mkdirs() }
+            val sample = SampleProject(root)
+            File(root, "settings.gradle.kts").appendText("\nrootProject.name = \"cache-paths\"\nbuildCache { local { directory = file(\"$cache\") } }\n")
+            sample.source(relative, "fun isAdult(age: Int) = age >= 18")
+            sample.gradle("compileMutaktKotlin", "-Pmutakt=true", "--build-cache").build()
+            val rows = File(root, "build/mutakt/catalog/mutants.tsv").readLines().drop(1)
+            assertEquals(4, rows.size)
+            assertEquals(setOf(File(root, relative).canonicalFile), rows.map { File(it.split('\t')[2]).canonicalFile }.toSet())
+        }
+    }
+
+    @Test
     fun `changing one file keeps every file's mutants with distinct ids`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/A.kt", "fun a(x: Int) = x > 0")

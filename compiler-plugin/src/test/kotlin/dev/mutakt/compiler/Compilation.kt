@@ -46,6 +46,7 @@ fun compile(
     val out = File(work, "out")
     val classpath = System.getProperty("java.class.path").split(File.pathSeparator)
     val pluginDirs = classpath.filter { "compiler-plugin" in it && "main" in it }
+    val verification = if (arguments.any { it.startsWith("-Xverify-ir=") }) emptyList() else listOf("-Xverify-ir=error")
 
     val log = ByteArrayOutputStream()
     val exit = K2JVMCompiler().exec(
@@ -60,7 +61,7 @@ fun compile(
         *catalog?.let { pluginOption("catalog", it.path) }.orEmpty(),
         *module?.let { pluginOption("module", it) }.orEmpty(),
         *exclude.flatMap { pluginOption("exclude", it.path).asList() }.toTypedArray(),
-        *arguments.toTypedArray(),
+        *(arguments + verification).toTypedArray(),
     )
     check(exit == ExitCode.OK) { "Compilation failed:\n$log" }
     output?.append(log.toString())

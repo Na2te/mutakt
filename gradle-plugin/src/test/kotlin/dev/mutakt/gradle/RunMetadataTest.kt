@@ -255,6 +255,55 @@ class RunMetadataTest {
     }
 
     @Test
+    fun `a body after a guard that always ends in Nothing is excluded from the module and aggregate denominators`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        // 첫 `if (x < y)`가 참이면 `fail()`이 끝나지 않아서, 같은 비교를 다시 하는 둘째 `if`의 본문에는 `x < y`로 닿을 수 없음.
+        sample.source("src/main/kotlin/Guard.kt", """
+            @Suppress("mutakt") fun fail(): Nothing = throw IllegalStateException("less")
+            fun check(x: Int, y: Int): String {
+                if (x < y) fail()
+                if (x < y) return if (x == 7) "seven" else "other"
+                return "off"
+            }
+        """)
+        sample.source("src/test/kotlin/GuardTest.kt", """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Assertions.assertThrows
+            import org.junit.jupiter.api.Test
+            class GuardTest {
+                @Test fun boundary() {
+                    val values = listOf(Int.MIN_VALUE, -1, 0, 1, 7, Int.MAX_VALUE)
+                    for (x in values) for (y in values) {
+                        if (x < y) assertThrows(IllegalStateException::class.java) { check(x, y) } else assertEquals("off", check(x, y))
+                    }
+                }
+            }
+        """)
+        val output = sample.gradle("mutateAggregate", "-Pmutakt=true").build().output
+        val results = File(dir, "build/mutakt")
+
+        // 목록에는 두 비교의 변이체 넷만 남고, 닿을 수 없는 본문의 `x == 7` 변이체는 범위 파일에 `eliminated`로만 남음.
+        val catalog = File(results, "catalog/mutants.tsv").readLines().drop(1).map { it.split('\t') }
+        assertEquals(listOf(":#0", ":#1", ":#2", ":#3"), catalog.map { it[0] })
+        assertTrue(catalog.none { it[1] == "NegateEquality" }, catalog.toString())
+        assertTrue(File(results, "catalog/scope.tsv").readLines().any {
+            it.startsWith("eliminated\t") && "\t:#4\tNegateEquality;" in it
+        })
+
+        // 보고서와 메타데이터, 모듈 요약과 집계가 같은 분모 넷을 씀.
+        val rows = File(results, "report.tsv").readLines()
+        assertEquals(rows, File(results, "aggregate/report.tsv").readLines())
+        assertEquals(listOf(":#0", ":#1", ":#2", ":#3"), rows.map { it.substringBefore('\t') })
+        assertTrue(rows.all { "\tKILLED\t" in it }, rows.toString())
+        val metadata = values(File(results, "run-metadata.tsv"))
+        assertEquals("4", metadata["catalog_mutants"])
+        assertEquals("KILLED=4", metadata["verdicts"])
+        assertEquals("100%", metadata["score"])
+        assertTrue("4 mutants, 0 survived, score 100%" in output, output)
+        assertTrue("4 unique mutants, 0 unjudged, 0 unresolved, 0 skipped tasks, score 100%" in output, output)
+    }
+
+    @Test
     fun `a single headerless row cannot take the no-mutations path`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/One.kt", "fun one(n: Int) = n >= 1")

@@ -11,21 +11,25 @@ import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrBranch
+import org.jetbrains.kotlin.ir.expressions.IrBreak
 import org.jetbrains.kotlin.ir.expressions.IrBreakContinue
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrContainerExpression
+import org.jetbrains.kotlin.ir.expressions.IrDoWhileLoop
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrInlinedFunctionBlock
+import org.jetbrains.kotlin.ir.expressions.IrLoop
 import org.jetbrains.kotlin.ir.expressions.IrReturn
 import org.jetbrains.kotlin.ir.expressions.IrReturnableBlock
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrThrow
+import org.jetbrains.kotlin.ir.expressions.IrTry
 import org.jetbrains.kotlin.ir.expressions.IrWhen
-import org.jetbrains.kotlin.ir.expressions.IrWhileLoop
 import org.jetbrains.kotlin.ir.symbols.IrValueSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+import org.jetbrains.kotlin.ir.types.isNothing
 import org.jetbrains.kotlin.ir.util.isElseBranch
 import org.jetbrains.kotlin.ir.util.isTrueConst
 import org.jetbrains.kotlin.ir.visitors.IrVisitor
@@ -41,7 +45,7 @@ internal fun List<IrBranch>.beforeDefault(): List<IrBranch> =
 internal fun caseComparisons(
     condition: IrExpression,
     subject: IrValueDeclaration,
-    onJoin: ((IrWhen, IntRange, Int) -> Unit)? = null,
+    onJoin: ((IrWhen) -> Unit)? = null,
 ): List<IrCall>? {
     val calls = mutableListOf<IrCall>()
     fun collect(test: IrExpression): Boolean {
@@ -53,13 +57,11 @@ internal fun caseComparisons(
         if (test !is IrWhen || test.origin != IrStatementOrigin.OROR) return false
         val last = test.branches.lastOrNull() ?: return false
         if (!isElseBranch(last)) return false
-        val first = calls.size
         for (branch in test.branches.dropLast(1)) {
             if (!branch.result.isTrueConst() || !collect(branch.condition)) return false
         }
-        val rightStart = calls.size
         if (!collect(last.result)) return false
-        onJoin?.invoke(test, first until calls.size, rightStart)
+        onJoin?.invoke(test)
         return true
     }
     return if (collect(condition)) calls else null
@@ -143,6 +145,8 @@ private class OriginalReachability(
     }
 
     private val stableReads = mutableMapOf<IrValueSymbol, Operand>()
+    private class LoopJumps(var breaks: PathFacts? = null, var continues: PathFacts? = null)
+    private val jumps = mutableMapOf<IrLoop, LoopJumps>()
 
     private fun operand(expression: IrExpression): Operand? {
         if (expression.type !in domains) return null
@@ -211,10 +215,17 @@ private class OriginalReachability(
 
     /** Facts reaching the next statement in the same block. Jumps exit this sequence. */
     private fun afterStatement(statement: IrStatement, path: PathFacts): PathFacts? = when (statement) {
-        is IrReturn, is IrThrow, is IrBreakContinue -> {
+        is IrReturn, is IrThrow -> {
             statement.acceptChildren(this, path)
             null
         }
+        is IrBreakContinue -> {
+            visitBreakContinue(statement, path)
+            null
+        }
+        is IrTry -> afterTry(statement, path)
+        is IrLoop -> afterLoop(statement, path)
+        is IrVariable -> statement.initializer.let { if (it == null) path else afterStatement(it, path) }
         is IrWhen -> {
             var normal: PathFacts? = null
             var allContinue = true
@@ -232,17 +243,57 @@ private class OriginalReachability(
         }
         else -> {
             statement.accept(this, path)
-            path
+            if (statement is IrExpression && statement.type.isNothing()) null else path
         }
     }
 
-    private fun visitArm(expression: IrExpression, path: PathFacts?) {
-        if (path == null) expression.acceptVoid(markDead) else expression.accept(this, path)
+    override fun visitBreakContinue(jump: IrBreakContinue, data: PathFacts) {
+        val target = jumps[jump.loop] ?: return
+        if (jump is IrBreak) target.breaks = joinPaths(target.breaks, data)
+        else target.continues = joinPaths(target.continues, data)
     }
 
-    override fun visitWhileLoop(loop: IrWhileLoop, data: PathFacts) {
-        val enter = condition(loop.condition, data).yes
-        loop.body?.let { visitArm(it, enter) }
+    override fun visitLoop(loop: IrLoop, data: PathFacts) {
+        afterLoop(loop, data)
+    }
+
+    private fun afterLoop(loop: IrLoop, entry: PathFacts): PathFacts? {
+        val exits = LoopJumps()
+        jumps[loop] = exits
+        fun body(path: PathFacts?): PathFacts? {
+            val body = loop.body ?: return path
+            if (path != null) return afterStatement(body, path)
+            body.acceptVoid(markDead)
+            return null
+        }
+        val onFalse = if (loop is IrDoWhileLoop) {
+            val atTest = joinPaths(body(entry), exits.continues)
+            if (atTest != null) condition(loop.condition, atTest).no else {
+                loop.condition.acceptVoid(markDead)
+                null
+            }
+        } else {
+            // The condition can run on any iteration. Only stable reads carry facts across it.
+            val test = condition(loop.condition, entry)
+            body(test.yes)
+            test.no
+        }
+        jumps.remove(loop)
+        return joinPaths(onFalse, exits.breaks)
+    }
+
+    override fun visitTry(aTry: IrTry, data: PathFacts) {
+        afterTry(aTry, data)
+    }
+
+    private fun afterTry(aTry: IrTry, entry: PathFacts): PathFacts? {
+        var normal = afterStatement(aTry.tryResult, entry)
+        // Any operation in the try can throw before a guard completes.
+        for (handler in aTry.catches) normal = joinPaths(normal, afterStatement(handler.result, entry))
+        val cleanup = aTry.finallyExpression ?: return normal
+        // Finally also runs on jumps and exceptions. Analyze its mutations on all entry paths.
+        val afterCleanup = afterStatement(cleanup, entry)
+        return if (afterCleanup == null || normal === entry) afterCleanup else normal
     }
 
     override fun visitWhen(expression: IrWhen, data: PathFacts) {
@@ -281,6 +332,7 @@ private class OriginalReachability(
             return Outcomes(no, yes)
         }
         expression.accept(this, path)
+        if (expression.type.isNothing()) return Outcomes(null, null)
         if (expression is IrCall) comparison(expression, path)?.let { return it }
         return when (val value = operand(expression)) {
             is Operand.Literal -> if (value.value != 0L) Outcomes(path, null) else Outcomes(null, path)
