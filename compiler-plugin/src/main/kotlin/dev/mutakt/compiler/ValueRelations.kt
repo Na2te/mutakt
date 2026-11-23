@@ -70,7 +70,23 @@ internal class ValueRelations private constructor(private val edges: Map<IrValue
         return possible
     }
 
-    fun join(other: ValueRelations): ValueRelations {
+    /** The orders both sets allow between each pair. Null when some pair has none left. */
+    fun meet(other: ValueRelations): ValueRelations? {
+        if (this === other || other === EMPTY) return this
+        if (this === EMPTY) return other
+        val merged = edges.mapValues { (_, outgoing) -> outgoing.toMutableMap() }.toMutableMap()
+        for ((start, outgoing) in other.edges) {
+            val into = merged.getOrPut(start) { mutableMapOf() }
+            for ((end, mask) in outgoing) {
+                val both = (into[end] ?: mask) and mask
+                if (both == 0) return null
+                into[end] = both
+            }
+        }
+        return ValueRelations(merged)
+    }
+
+    fun join(other: ValueRelations, universe: (IrValueSymbol) -> Int): ValueRelations {
         if (this === other) return this
         if (this === EMPTY || other === EMPTY) return EMPTY
         val common = buildMap {
@@ -79,7 +95,8 @@ internal class ValueRelations private constructor(private val edges: Map<IrValue
                 val outgoing = buildMap {
                     for ((end, mask) in mine) {
                         val alternative = theirs[end] ?: continue
-                        if (mask or alternative != OrderMask.ALL) put(end, mask or alternative)
+                        val union = mask or alternative
+                        if (union != universe(start)) put(end, union)
                     }
                 }
                 if (outgoing.isNotEmpty()) put(start, outgoing)

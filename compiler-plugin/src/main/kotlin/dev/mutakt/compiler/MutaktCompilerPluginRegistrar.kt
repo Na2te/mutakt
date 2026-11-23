@@ -26,12 +26,15 @@ class MutaktCompilerPluginRegistrar : CompilerPluginRegistrar() {
         val catalog = configuration.get(CATALOG_KEY)?.let(::File)
         val excludedRoots = configuration.getList(EXCLUDED_ROOTS_KEY).map(::File)
         val module = configuration.get(MODULE_KEY) ?: ""
-        val finalizer = catalog?.let { MutationCatalogFinalizer(it, module, configuration.messageCollector) }
+        val originals = configuration.getList(ORIGINAL_CLASSES_KEY).map(::File)
+        // 목록 파일이 없어도 원본에서 되돌린 코드는 최종 출력과 대조해야 해서 마무리 훅을 둠.
+        val finalizer = if (catalog != null || originals.isNotEmpty()) {
+            MutationCatalogFinalizer(catalog, module, configuration.messageCollector)
+        } else null
         if (finalizer != null) ClassFileFactoryFinalizerExtension.registerExtension(finalizer)
         IrGenerationExtension.registerExtension(
             MutaktIrGenerationExtension(finalizer, module, excludedRoots, configuration.messageCollector),
         )
-        val originals = configuration.getList(ORIGINAL_CLASSES_KEY).map(::File)
         if (originals.isNotEmpty()) {
             ClassGeneratorExtension.registerExtension(OversizedMethodFallback(originals, finalizer, configuration.messageCollector))
         }

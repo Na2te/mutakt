@@ -204,7 +204,10 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
 
 - `operators_in_catalog` counts mutants by operator. `operator_contract` lists every active compiler operator.
   The summary shows included, excluded and file-suppressed source counts, separately suppressed declarations,
-  size-limited declarations, restored JVM methods and partial mutants with their verdicts. The compiler counts a
+  size-limited declarations, restored JVM methods and partial mutants with their verdicts. `compiler_skipped_code`
+  lists `size_limit` and `bytecode_fallback`, plus `suspend_return` and `dispatch_skipped` when the compiler recorded
+  at least one row of that kind; each of those also has its own entry with the count. Without such rows the value is
+  unchanged, and an unverified scope reports all of them as `unknown`. The compiler counts a
   suppressed file once. `source_coverage` stays `unknown` because the runner does not measure executed source lines.
 - `compiler_scope` records whether the compiler files match the selected module and variant. Missing, legacy or
   inconsistent scope files produce `unknown` with a reason for the affected facts. The judged report still determines
@@ -225,6 +228,10 @@ column in that task's catalog. A malformed row, an unknown verdict or a missing 
 The catalog reader checks the header, unique IDs and positive source coordinates before judging, including runs with
 no tests. An ID ends in `#` followed by the decimal index the compiler emitted. For example, `:app#3` activates index 3,
 and selectors `:app#+3` and `:app#03` leave it inactive.
+The catalog stores the source path as plain text, with no escaping, so a mutated source file whose path contains a tab,
+carriage return or line feed cannot be recorded. The compiler then reports one error naming those paths and writes no
+catalog or scope file; rename the file or exclude its directory. Other paths, including spaces, backslashes and non-ASCII
+characters, are written and read exactly as before, and the catalog header and format are unchanged.
 The metadata stays in the build directory until `clean` removes it. Mutakt keeps it local.
 
 ### Aggregate reports
@@ -626,23 +633,37 @@ applies to `true || rhs`, branches skipped by a known Boolean condition, and uns
 `Int` subject with distinct constant keys. Built-in comparisons of immutable primitive values can also rule out
 a branch. In both `if (x > 0 && x <= 0)` and `if (x < y && x >= y)`, the second comparison is false whenever
 the first is true. The comparisons and the logical operator keep their own mutations. If a guard returns when `x < y`,
-the analysis also rules out a later `if (y > x)` body on the continuing path. It preserves side effects,
-treats mutable reads and getters conservatively, and includes `NaN` among the possible floating-point inputs.
+the analysis also rules out a later `if (y > x)` body on the continuing path. A call returning `Nothing` can end
+that path inside a condition, assignment, string template or vararg. A deferred lambda's body runs when invoked.
+The analysis follows normal completion through `try`/`finally` and loop exits. A `catch` that resumes execution or a labelled `break` can
+keep a later branch reachable. The analysis treats mutable reads and getters conservatively and includes `NaN`
+among the possible floating-point inputs.
 
-Return-value mutations still evaluate the returned expression once, with its side effects and exceptions, and replace
-only the value that leaves the function; in a suspend function the replacement happens after a suspended call resumes.
-A Java value that is `null` where the declared type is a non-null `Boolean` or number still throws before the
-replacement. They apply to the returns of functions declared with `fun` (top-level, member, local and anonymous
+Return-value mutations evaluate the returned expression once, with its side effects and exceptions. In a suspend
+function the replacement happens after successful completion, including a delayed resume. With the return mutant
+inactive, a tail call forwards the original continuation and boxed result, including a null passed through erased
+generics. Where the original Kotlin code unboxes a Java value, a null still fails at that conversion.
+Return mutants apply to functions declared with `fun` (top-level, member, local and anonymous
 functions, inline and suspend functions, custom getters), including expression bodies and a `return` inside an inline
 lambda that leaves the enclosing function. The result of a lambda, a `return@label` that leaves the lambda,
 constructors, `tailrec` functions (wrapping the value would take the recursive call out of tail position), default
 accessors, compiler-generated members and returns of type `Unit` or `Nothing` are not mutated. Types not listed above (other
 references, `Char`, unsigned numbers, value classes, a type parameter `T` without `?`) keep their return values. A
 return of the same constant (`= true` for `TrueReturn`, `0` for `ZeroReturn`, `null` for `NullReturn`) gets no
-mutant, since no test could detect it; `-0.0` is still mutated to `0.0`. A mutant can still be equivalent when the
+mutant, since no test could detect it; this includes a constant expression the compiler folds to that value (`1 - 1`,
+`1 < 2`), while the mutants inside the expression stay. `-0.0` is still mutated to `0.0`. A mutant can still be equivalent when the
 value happens to equal the constant on every tested path, for example a `hashCode()` that is never compared or a
 nullable result that is always `null` in practice. In the catalog, a return mutant points at the `return` keyword, or
 at the start of the expression for an expression body.
+
+A suspend return that invokes an unrestricted inline callback can exit its caller. For example, in
+`suspend inline fun forward(block: () -> Int) = block()`, moving `block()` to a coroutine helper would change a
+non-local `return` inside the callback. Mutakt records the source location as `suspend_return` in `scope.tsv` when
+the operand needs a reified type, callback or jump target that must stay in the caller and cannot be evaluated
+there before the suspended call. A return operand that defines a lambda, local class or callable reference must also
+keep the JVM identity of that declaration. When the call's arguments can be evaluated once in the caller with the
+same boxing and casts, both paths use those values. For other declaration-bearing operands, the compiler records
+the reason in `suspend_return`. Other returns in that function are considered individually.
 
 Where they apply:
 
@@ -658,7 +679,8 @@ Where they apply:
 A JVM method holds at most 64 KB of bytecode, so a function with more than 500 mutation points, or a very long one
 with fewer, is mutated only up to what fits: its first points in source order get mutants and the rest stay as
 written. The same applies to the property initializers and `init` blocks of one class, object or file, as they share
-one method. When not even the first point fits, the function is not mutated at all.
+one method. When not even the first point fits, the function is not mutated at all. Lambdas, local functions and local or anonymous classes inside it are separate JVM methods and
+classes, so they still get their own budget; only lambdas passed to inline functions are skipped with it.
 
 A supported `when` key gets one `NegateEquality` per source occurrence, including each key of a comma-separated group
 and each repeat of the same key.
@@ -680,6 +702,17 @@ the first of two equal keys can reach the later one. When Java supplies `null` f
 original dispatch determines whether an ordinal read, a string hash or unboxing throws before a key runs.
 Negating the matching key of an exhaustive enum can reach `NoWhenBranchMatchedException`.
 
+An enum `when` with a runtime key is dispatched through two trees, so Kotlin's own choice of ordinal read applies both
+with and without a mutant. Branch results are emitted once. If a lambda, local function, local class, anonymous object or
+callable reference sits in a branch condition, a guard, or a Boolean result that contains a comparison with the subject,
+a second copy would define it twice. Mutakt then leaves that `when`'s dispatch as written: its key comparisons and its
+comparisons with the subject in results get no mutant, and each is written to `scope.tsv` as a `dispatch_skipped` row with
+the file, line, `NegateEquality` and `column=N;reason=declaration in dispatch`. Code inside the branch bodies, including
+inside such a lambda, is still mutated once. A `when` inside a result that holds a comparison with the subject and
+that the compiler would turn into a switch (for example `when { x == 1 -> ...; x == 2 -> ...; x == 3 -> ... }` on an
+`Int`) is left as written, because rewriting it would hide that comparison from Kotlin's own dispatch decision. Its
+keys are recorded as `dispatch_skipped` with `reason=rewritten result`, and the outer dispatch is still mutated.
+
 Enum entry arguments share the budget of the JVM initializer that executes them. Plain entries contribute to
 the enum's static initializer. An argument evaluated by an entry subclass contributes to that subclass's
 constructor. New keys and entry arguments can shift the numeric IDs of later mutations on recompilation.
@@ -690,7 +723,9 @@ function whose body is available; constant expressions that fold to one value co
 on are not mutated`, `lambda` instead of `function f` for lambdas, or `not mutated` when none fit). `-Werror` does
 not turn this into an error. The compiler also writes `scope.tsv` next to the mutant catalog, a tab-separated
 `kind  file  line  name  detail` table with rows of kind `operator` (enabled operators), `kotlin`, `source`,
-`suppressed`, `size_limit` (code cut by a size limit), `eliminated` (an ID absent from all emitted classes),
+`suppressed`, `size_limit` (code cut by a size limit), `suspend_return` (a return that requires its original context),
+`dispatch_skipped` (an enum `when` comparison left as written),
+`eliminated` (an ID absent from all emitted classes),
 `bytecode_fallback` (restored methods) and `partial` (surviving
 copies of an inline mutation). The scope includes its format version, module and catalog digest. The compiler writes
 `scope.sha256` last to bind the catalog and scope together. Gradle caches these files together for each compilation. The
@@ -699,14 +734,28 @@ warning shows only when `compileMutaktKotlin` runs, not when it is up to date or
 `@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything
 inside and without a warning. It needs no dependency and does nothing on properties or expressions. It is also the
 way to exclude code intentionally. The Gradle integration also checks generated JVM instructions after external
-inline bodies have been expanded. If a method can exceed 64 KB, it restores that method's original compiled body,
-and prints a warning. After all classes have been generated, only IDs that disappeared in every copy are removed
+inline bodies have been expanded. This check runs before Kotlin's final JVM optimizations. If the size bound exceeds
+65,535 bytes, Mutakt restores the original method and prints the bound. Kotlin may have been able to optimize that
+method below the limit. The `bytecode_fallback` row records how many IDs the restoration removed.
+After all classes have been generated, only IDs that disappeared in every copy are removed
 from the catalog, including mutations in discarded inline arguments and constant-false branches. Outside the
 constant and immutable-value cases above, static analysis can still leave a gate reachable only through another
 mutant in the catalog. A test that misses a reachable mutation can also leave it `SURVIVED`.
 If a restored method's switch survives elsewhere, its source location and restored method are recorded, and the
 summary shows `partial` beside its verdict. The early source estimate can still conservatively
 skip a method that would fit. Sources that already exceed the JVM limit without mutations must be reduced first.
+
+A restored body can call code the compiler generated with a number, such as a lambda `f$lambda$1`, a lambda class or a
+`$WhenMappings` class. Mutation can change that numbering. Before anything is published, mutakt compares each such
+member the restored body uses with the member of the same name in the mutated class, instruction by instruction:
+opcodes, operands, jump targets, exception handlers and `invokedynamic` bootstrap arguments, ignoring only line numbers,
+stack frames and local variable names. A member that matches is checked in turn for the numbered members and classes it
+calls. A member that carries mutants is first reduced with every mutation gate switched off: unreachable code and the
+jumps over it are removed, and what is left must equal the original bytes, so a lambda whose mutants sit on stable operands
+still matches and keeps them. If the compiler cannot verify a reference, compilation stops before publishing the
+catalog and reports the restored method and the referenced member. This verification also applies when the CLI is
+given only the original class directory. Splitting the function or applying `@Suppress("mutakt")` to it avoids this
+fallback.
 
 With `-Pmutakt=true`, mutakt runs before kotlinx.serialization, Compose, atomicfu and parcelize so their generated
 copies carry the same mutants. Power-assert runs first to preserve the original operand diagrams; copies of one

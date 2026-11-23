@@ -109,3 +109,56 @@ node scripts/verify-release.mjs build/release-repository 0.0.0-audit.20261123.2 
 ```
 
 저장소 CI도 기본 빌드에서 회귀 테스트를 실행하고, 로컬 Maven 저장소로부터 예제를 설치해 보고서와 일반 JAR를 확인한다. [CI 설정](../.github/workflows/ci.yml)
+
+## `55c0f0d`에서 추가로 재현한 Kotlin/JVM 결함
+
+Kotlin 2.4.21에서 같은 소스를 일반 빌드와 계측 빌드로 컴파일했다. 변이를 모두 끈 실행, 무관한 ID를 켠 실행, 목표 ID 하나를 켠 실행을 대조했다. Opus는 별도 작업 디렉터리에서 기준 커밋의 플러그인으로 아래 코루틴, 혼합 enum, 메서드 크기 및 바이트코드 복원 문제를 재현했다.
+
+| 결함 | 수정 전 관측 | 회귀 기준 |
+|---|---|---|
+| 코루틴 반환 | `suspend fun f(xs: List<Int>): Int = leaf(xs)`에서 변이를 꺼도 호출자의 continuation과 박싱된 객체가 바뀌었다. 일반 빌드가 전달하는 null을 계측 빌드는 언박싱하다 NPE로 처리했다. 지연 재개에서도 발생했다. | 비활성 경로는 Kotlin의 원래 반환을 실행한다. 선택된 반환만 피연산자를 평가한 뒤 값을 대체한다. 즉시·지연 완료, 예외·취소 경로, 지역 함수, 익명 클래스 이름, 루프 탈출, 다른 반환 ID를 대조한다. [코루틴 회귀](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/SuspendReturnAbiTest.kt) |
+| 혼합 enum 분기 본문 복제 | 같은 JVM 이름의 지역·익명 클래스가 서로 덮어써서, 원본에서 실행되는 비교 ID 네 개가 `eliminated`에 들어갔다. 직렬화 가능한 람다의 클래스 이름도 달라졌다. | 조건은 Kotlin의 원래 enum·null 평가 순서를 보존하고, 선택된 분기의 본문을 한 번만 생성한다. 클래스 및 indy 람다 모드에서 실제 키와 본문 ID를 각각 켠다. [혼합 enum 회귀](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/MixedEnumResultTest.kt) |
+| 큰 문자열 `when` | 소스에 쓴 `||`와 반복 키가 함께 있으면 키마다 다른 키의 검사까지 복제했다. Opus의 80키 메서드는 341바이트에서 46,741바이트로 커졌고, 120키에서는 JVM 한도를 넘어 함수의 변이가 사라졌다. | 원래 switch에서 얻은 첫 일치 위치로 각 키를 비교해 키 수에 비례하는 코드를 낸다. 120키에서 실제 switch와 키·논리 연산자의 동작을 검사한다. [큰 switch 회귀](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/LiteralWhenTest.kt) |
+| 큰 메서드의 원본 복원 | 원본이 참조한 합성 메서드 `f$lambda$1`가 계측본에서는 다른 람다였다. 두 번째 호출 결과가 `second`에서 `first`로 바뀌었다. 변이를 모두 꺼도 발생했다. | 복원 본문이 사용하는 생성 멤버의 신원을 확인한다. 안전한 복원은 원본처럼 실행되고, 호환되지 않는 복원은 진단과 함께 실패해야 한다. [복원 회귀](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/OversizedFallbackReferencesTest.kt) |
+| 도달할 수 없는 본문의 점수 | `Nothing`을 반환하는 호출, `try/finally` 안의 반환, `while` 또는 `do/while`의 반환으로 경로가 끝나도 뒤의 본문 변이가 남았다. | 정상 종료·예외 처리와 각 루프의 `break`·`continue` 목적지를 구별한다. 참으로 실행되는 대조군을 유지하고, 앞 조건을 뒤집으면 뒤 본문의 원식이 실행돼야 한다. [컴파일러 회귀](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/CompletionReachabilityTest.kt) · [점수 회귀](../gradle-plugin/src/test/kotlin/dev/mutakt/gradle/RunMetadataTest.kt) |
+| 큰 함수 안의 별도 JVM 메서드 | 바깥 함수가 크기 상한으로 전부 생략되면 안의 비인라인 람다, 지역 함수와 클래스까지 카탈로그에서 사라졌다. | 별도 메서드에서 실제로 동작하는 변이를 확인한다. 인라인 확장으로 바깥 메서드에 들어가는 지점에는 그 메서드의 한도가 적용된다. [크기 회귀](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/SkippedMethodNestedCodeTest.kt) |
+| 접힌 상수 반환의 동치 변이 | `1 - 1`에 `ZeroReturn`, `1 < 2`에 `TrueReturn`이 붙어 점수 분모에 남았다. | Kotlin이 접은 값과 대체 상수가 같을 때 해당 반환 변이를 생략한다. 식 내부의 산술 변이, 부작용이 있는 호출과 부호가 다른 0은 각각 검사한다. [상수 반환 회귀](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/FoldedReturnTest.kt) |
+| 카탈로그의 소스 경로 | 탭·CR·LF가 든 경로를 기록하면 읽을 때 행이나 열이 갈라졌다. | 실제 제어 문자가 든 위치에는 컴파일 진단을 내고 깨진 카탈로그를 게시하기 전에 멈춘다. 공백·한글·일반 역슬래시는 그대로 왕복한다. Windows에서는 경로 문자열의 쓰기·읽기 경계를 시험했다. [경로 회귀](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/MutantCatalogPathTest.kt) |
+
+### 추가 회귀 사례의 실행 결과
+
+- `if (x < y) absorb(noResult())`에서는 `Nothing`을 돌려주는 인자 때문에 호출이 끝나지 않는다. 뒤의 같은 조건 안에 있던 `audit#5`가 제거됐다. `finally`의 반환이 앞선 `break`를 취소하는 예제에서는 `audit#10`이 제거됐다. 조건을 바꿔 실제로 루프 밖에 나가는 대조군의 `audit#15`는 남았다. 소비 프로젝트에서도 `Nothing` 가드의 모듈·집계 보고서가 모두 4개 중 4개 검출, 100%였다.
+- 같은 `halt(): Nothing`을 지역 변수 대입, 문자열 템플릿과 가변 인자에서 호출하면 뒤따르는 비교가 단독으로 실행될 수 없다. `scope.tsv`에서 각 비교의 `audit#4`, `#15`, `#22`가 `eliminated`가 됐다. 필드 대입 `#9`도 제거 상태를 유지했다. 별도 예제의 `if (x < y) { if (halt()) … }`와 `if (x < y && halt()) …` 뒤에서는 `#5`와 `#12`가 제거됐고, 앞 조건을 `x > y`로 바꾼 함수에서는 `#19`가 남았다. 각 가드의 비교를 바꾸면 뒤 본문에서 원래 값을 얻는다. `lazy`의 람다와 정상 종료할 수 있는 인자는 양성 대조군으로 확인했다.
+- 대입 사례만 담은 별도 Gradle 프로젝트에서 같은 테스트를 두 버전으로 실행했다. 첫 조건 `if (x < y) result = halt()` 뒤에 `if (x < y) return if (x == 7) "seven" else "other"`를 뒀다. 입력 `(7, 7)`과 `(7, 1)`은 `"ok"`를 반환하고 `(7, 8)`은 예외를 던진다. 버전 `.5`의 모듈·집계 점수는 모두 4/5(80%)였고 `:#4`가 생존했다. `.7`에서는 같은 테스트가 4/4(100%)였으며 `scope.tsv`에 `:#4 NegateEquality`의 제거 위치가 6행 27열로 남았다. 두 집계 모두 미판정·미해결·건너뛴 태스크는 0개였다.
+- 코루틴 반환식을 복제한 중간 구현에서는 같은 함수 뒤에 있는 람다의 JVM 번호가 밀렸다. 번호만 보존해도 활성 변이에서 피연산자가 기록하는 직렬화 가능 람다 이름은 달라졌다. 최종 사례에서 일반 반환값은 9, 선택된 반환값은 0이고 두 실행이 기록한 클래스 이름은 모두 `ProbeKt$inspect$2`였다. 큰 메서드 복원 사례의 일반·비활성·무관 ID 결과는 모두 `Success(4)`였다.
+- enum 조건의 람다·지역 선언은 한 번만 생성해야 한다. 또, `@JvmField` 키와 중첩된 정수 switch가 있는 예제에서 일반 빌드는 예상 밖의 null에 NPE를 냈는데, 중간 구현은 11을 반환했다. 해당 조건을 원래 형태로 유지하고 생략한 비교의 줄·열·이유를 `dispatch_skipped`에 기록한다. 이 기록은 Gradle 메타데이터와 요약에서도 확인할 수 있다.
+- Opus가 재실행한 혼합 enum에서 지역·익명 클래스 안의 두 ID가 각각 `pos`, `neg`를 냈다. 큰 메서드가 복원된 별도 예제에서는 기본값 2가 람다의 두 비교 ID에서 각각 1과 3이 됐다. 복원한 메서드에서 호출하는 람다도 독립적으로 변이할 수 있다. 40·80·120키 문자열 switch의 최종 코드 크기는 각각 3,971·8,092·12,212바이트였다.
+
+### 제거 판정의 실행 대조
+
+일반 Kotlin에서 1,904개 후보 위치에 관찰 호출을 넣었다. 정수 양 끝, 부호가 다른 0, 무한대와 NaN을 포함한 입력으로 1,605곳이 실행됐다. 계측본이 제거한 292곳과 겹친 곳은 0개였다. 도달 가능 대조군 67개는 모두 실행되고 유지됐으며, 도달 불가 대조군 70개는 모두 제거됐다. NaN 분기를 고의로 없앤 실험용 사본에서는 검사가 실제로 오류를 발견했다. [실행 대조 테스트](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/ReachabilityWitnessTest.kt)
+
+이 입력에서 실행되지 않았지만 유지된 곳은 7개였다. Boolean 조건의 결합 1곳, catch 내부 3곳, 인라인 람다 내부 3곳이다. 여기에는 코드가 실제로 도달 불가능하다는 추가 증명이 필요하다. 속성 읽기, 임의의 함수 호출, 외부 상태나 모든 제어 흐름에 대해 동치 여부를 결정한다는 보장은 없다.
+
+### 별도로 확인한 범위
+
+Opus는 컴파일러 후보의 SHA-256 `1dd827b653db4e06ae018e020843410ea1cb0f963a0065aeac7fec66a9c6e257`을 확인한 뒤 별도 디렉터리에서 재검증했다. 모듈 경계를 넘는 코루틴 두 묶음의 26개·14개 ID, 활성 반환에서 관측되는 람다 이름, 복원한 메서드 안의 람다, 혼합 enum과 큰 switch를 실행해 병합을 막는 차이가 없다고 판정했다. JVM 17에서 백엔드 스레드 4개로 세 번 빌드했을 때 카탈로그와 `scope.tsv`가 모두 같았다. 플랫폼 타입의 null·박싱 동일성, 값 클래스, 수신자 평가 순서, vararg 복사, 스마트 캐스트를 포함한 인자 사례 8개도 대조했다.
+
+대입·문자열·가변 인자의 도달성을 추가한 후보 `c17b8b5e`에서 Opus는 구문별 26개 사례와 값 범위를 조합한 함수 21개를 실행했다. 추가로 제외된 변이 9개는 직전 버전에서 각각 활성화해도 입력 14개 모두 원래 값을 냈다. 실제 실행되는 대조군의 변이는 출력을 바꿨다.
+
+이어진 Gradle 테스트에서 `suspendCoroutineUninterceptedOrReturn`에 직접 쓴 콜백의 반환 변이가 누락되는 회귀를 발견했다. Kotlin이 펼치는 콜백 자체와 내부에서 별도로 생성되는 선언을 구별한 후 기존 `pause`의 `ZeroReturn`이 복구됐다. 일반 결과 `pc4`와 해당 ID의 결과 `pc0`에서 중단·재개 부작용 순서 `pc`가 일치했다. [코루틴 반환 회귀](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/ReturnMutationTest.kt)
+
+Sonnet은 수정 JAR `f4bf94095bab67299eca4768faf33d7e9e812f5c8b8e1bb592ebd9baa389cbae`로 JVM 타깃 11·21과 문자열 결합 방식 `inline`, `indy`, `indy-with-constants`를 조합해 6개 빌드를 만들었다. JDK 11·17·21·25에서 호환되는 조합 15개를 `-Xverify:all`로 실행했다. 단일 소스 편집본과 무관 ID 대조 210건이 모두 일치했고, 카탈로그의 15개 ID를 하나씩 켠 총 225회 실행에서 예외나 바이트코드 검증 오류가 없었다.
+
+Opus도 같은 `f4bf9409` JAR의 해시를 확인하고 승인했다. 시드 11·22로 `if`, `when`, 단락 조건, `Nothing`, `return`, `break`, `continue`, `catch`, `finally`를 조합한 함수 240개를 생성했다. 함수마다 입력 쌍 64개와 Boolean 반환값을 바꾸는 시드 6개를 실행했다. 관찰 지점 3,276개 중 1,796개가 실행됐고, 실행된 지점이 잘못 제거된 사례는 0개였다. 이 입력에서 실행되지 않았으나 남은 지점은 첫 후보에서 765개, 마지막 후보에서 586개였다. 코루틴 즉시 반환, 성공·null·실패로 지연 재개되는 반환, 같은 함수의 다른 반환 ID, 모듈 경계를 넘는 인라인 코루틴도 다시 대조했다.
+
+구현 커밋 `bcf4e8e`를 `git archive`로 꺼내 빌드 캐시 없이 네 모듈을 다시 컴파일했다. 생성된 컴파일러·Gradle 플러그인·런타임·러너 JAR의 SHA-256은 로컬 배포와 각각 같았다. `0.0.0-audit.20261123.7`의 배포 좌표 5개가 검증을 통과했고, 별도 프로젝트에 설치한 예제에서 `KILLED` 2개, `SURVIVED` 2개가 나왔다. 일반 JAR에는 변이 호출이 없었다. [설치 검증](../scripts/release-smoke.mjs)
+
+Windows Gradle에서 컴파일러 테스트 142개가 모두 통과했다. 소스 예제를 컴파일하는 테스트는 기본으로 `-Xverify-ir=error`를 사용한다. GitHub Actions의 Windows·Linux·배포·Android 작업은 계정 결제 또는 지출 한도로 시작되지 않았다. 로컬 Gradle과 Android 통합 실행의 결과는 같은 PR에 기록한다. [PR #240](https://github.com/Na2te/mutakt/pull/240)
+
+- `RemoveUnitCall`은 하위 클래스의 fake override를 통해 해결되는 상속 호출을 제외한다. `@Suppress("mutakt")`를 프로퍼티 선언에 붙여도 초기값이나 setter를 억제하지 않는다. 직접 getter에 붙인 억제, 함수·클래스·파일 억제는 동작했다. 기존 공개 범위에 해당한다.
+- 소스에 적힌 `&&`·`||`, 쉼표 키와 guard, 연산자가 들어간 주석·문자열·백틱 이름, CRLF와 보조 평면 문자에서 연산자 개수와 UTF-16 소스 좌표를 대조했다. 일반 빌드와 계측 비활성 빌드의 36줄 출력이 같았다. 같은 여섯 파일을 세 가지 순서로 컴파일했을 때 카탈로그의 ID와 좌표도 같았다.
+- `suspend inline fun forward(block: () -> Int) = block()`에 넘긴 람다는 호출자를 직접 반환할 수 있다. 이 반환식을 별도 코루틴으로 이동했던 중간 구현은 비지역 반환에서 `NoClassDefFoundError`를 일으켰다. 최종 구현은 호출자 문맥이 필요한 반환 위치와 열을 `scope.tsv`의 `suspend_return`으로 기록한다. 중간 구현에서 관측한 지역 함수의 `ClassFormatError`와 익명 클래스 이름 변경도 회귀 테스트에 포함했다.
+- 같은 캐시를 쓰는 같은 이름의 소비 프로젝트를 두 경로에 만들었다. 두 번째 카탈로그의 소스 경로는 두 번째 프로젝트를 가리켰다. 단독 K2 실행에서는 외부 인라인 코드 때문에 커진 주 생성자와 보조 생성자를 복원한 뒤에도 원본과 같은 값을 얻었다. [캐시 위치 회귀](../gradle-plugin/src/test/kotlin/dev/mutakt/gradle/CompilerWiringTest.kt)
+- JVM 메서드 크기 상한은 Kotlin의 마지막 최적화 전에 적용된다. 반복 2,042회 예제에서 크기 상한은 153,352바이트였고, 같은 시점에 ASM으로 인코딩한 크기는 130,851바이트였다. 마지막 최적화까지 허용하면 실제 변이 메서드는 61,406바이트로 들어맞았다. 크기 보호를 적용한 빌드는 원래 61,393바이트 메서드를 복원해 본문 ID 1개를 제외했고, 안쪽 람다 ID 2개는 동작했다. 이 보수적인 제외가 남으며 `scope.tsv`의 `bytecode_fallback`에 근거와 개수가 남는다.
+- 소비 프로젝트에서 Compose와 atomicfu JVM IR 변환을 실제로 켰다. 생성 클래스의 Compose 함수에 `Composer` 인자가 추가됐고 atomicfu 필드는 `java.util.concurrent.atomic.AtomicInteger`가 됐다. 일반 실행·비활성·다른 모듈 ID 출력은 모두 `down/up/other/positive`였다. ID 네 개를 각각 켜면 해당 비교만 달라졌다. Parcelize는 Android 35의 `Parcelable`로 별도 K2 컴파일했다. 생성된 `CREATOR.newArray(3)`을 포함한 출력은 일반·비활성에서 `3/down/up`, 키 비교 두 ID에서 각각 `3/up/down`, `3/up/up`였다. 이 실행은 JVM에서 했으며 실제 기기에서 Parcel을 쓰거나 읽는 경로는 측정 범위 밖이다.

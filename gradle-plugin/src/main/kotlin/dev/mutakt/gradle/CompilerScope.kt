@@ -19,6 +19,9 @@ internal class CompilerScope private constructor(
         val suppressedFiles = sourceFiles("suppressed") + suppressed.filter { it[3] == "file" }.map { it[1] }
         val sizeLimits = rows.count { it[0] == "size_limit" }
         val restored = rows.count { it[0] == "bytecode_fallback" }
+        // Individual rows of code the compiler left as written. A kind appears only when there is at least one row, so
+        // a compilation without them keeps the exact `compiler_skipped_code` value it always had.
+        val skippedKinds = EXPLICIT_SKIP_KINDS.associateWith { kind -> rows.count { it[0] == kind } }.filterValues { it > 0 }
         val operators = rows.filter { it[0] == "operator" }.map { it[3] }.sorted()
         val partialVerdicts = partialIds.groupingBy { verdicts[it] ?: "NOT_JUDGED" }.eachCount().toSortedMap()
         val entries = listOf(
@@ -30,15 +33,21 @@ internal class CompilerScope private constructor(
             "suppressed_declarations" to suppressed.count { it[3] != "file" }.toString(),
             "size_limit" to sizeLimits.toString(),
             "bytecode_fallback" to restored.toString(),
-            "compiler_skipped_code" to "size_limit=$sizeLimits,bytecode_fallback=$restored",
+            "compiler_skipped_code" to "size_limit=$sizeLimits,bytecode_fallback=$restored" +
+                skippedKinds.entries.joinToString("") { ",${it.key}=${it.value}" },
             "partial_mutants" to partialIds.size.toString(),
             "partial_verdicts" to partialVerdicts.entries.joinToString(",") { "${it.key}=${it.value}" }.ifEmpty { "none" },
         )
+        // An unverified scope cannot say that there were none, so every kind is reported as unknown.
+        val kindEntries = if (reason == null) skippedKinds.map { it.key to it.value.toString() } else EXPLICIT_SKIP_KINDS.map { it to "" }
         return listOf("compiler_scope" to (reason?.let { "unknown: $it" } ?: "verified")) +
-            if (reason == null) entries else entries.map { it.first to "unknown: $reason" }
+            if (reason == null) entries + kindEntries else (entries + kindEntries).map { it.first to "unknown: $reason" }
     }
 
     companion object {
+        /** Rows by which the compiler records code it deliberately did not mutate: one row per skipped place. */
+        private val EXPLICIT_SKIP_KINDS = listOf("suspend_return", "dispatch_skipped")
+
         fun unavailable(reason: String) = CompilerScope(reason, emptyList())
 
         fun read(catalog: File, module: String?): CompilerScope {

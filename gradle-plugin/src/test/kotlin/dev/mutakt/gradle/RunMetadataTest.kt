@@ -177,6 +177,38 @@ class RunMetadataTest {
         assertTrue("header" in status())
     }
 
+    @Test
+    fun `explicit compiler skips are counted per kind and unknown when the scope is not verified`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv").apply { writeText("id\toperator\tfile\tline\tcolumn\n") }
+        val (scope, manifest) = scopeFiles(catalog)
+        fun hash(file: File) = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(file.readBytes()))
+        fun entries() = CompilerScope.read(catalog, ":lib").entries(emptyMap()).toMap()
+        fun write(vararg extra: String) {
+            scope.writeText("kind\tfile\tline\tname\tdetail\nformat\t-\t-\t1\t-\nmodule\t-\t-\t:lib\t-\n" +
+                "catalog_sha256\t-\t-\t${hash(catalog)}\t-\noperator\t-\t-\tTrueReturn\t-\n" + extra.joinToString("") { "$it\n" })
+            manifest.writeText("catalog\t${hash(catalog)}\nscope\t${hash(scope)}\n")
+        }
+        write("size_limit\tA.kt\t3\tf\tmutated=0")
+        val none = entries()
+        assertEquals("size_limit=1,bytecode_fallback=0", none["compiler_skipped_code"])
+        assertFalse("suspend_return" in none || "dispatch_skipped" in none, none.toString())
+
+        write(
+            "suspend_return\tA.kt\t5\tcolumn=9\tcallback", "suspend_return\tA.kt\t8\tcolumn=9\tcallback",
+            "dispatch_skipped\tA.kt\t12\tNegateEquality\tcolumn=7;reason=declaration in dispatch",
+        )
+        val some = entries()
+        assertEquals("2", some["suspend_return"])
+        assertEquals("1", some["dispatch_skipped"])
+        assertEquals("size_limit=0,bytecode_fallback=0,suspend_return=2,dispatch_skipped=1", some["compiler_skipped_code"])
+
+        scope.appendText("tampered\n")
+        val unverified = entries()
+        for (key in listOf("suspend_return", "dispatch_skipped", "compiler_skipped_code")) {
+            assertTrue(unverified.getValue(key).startsWith("unknown"), "$key ${unverified[key]}")
+        }
+    }
+
     private fun ageProject(dir: File): SampleProject {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun adult(age: Int) = age >= 18")
@@ -252,6 +284,55 @@ class RunMetadataTest {
         })
         assertTrue("5 mutants, 1 survived, score 80%" in output, output)
         assertTrue("5 unique mutants, 0 unjudged, 0 unresolved, 0 skipped tasks, score 80%" in output, output)
+    }
+
+    @Test
+    fun `a body after a guard that always ends in Nothing is excluded from the module and aggregate denominators`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        // 첫 `if (x < y)`가 참이면 `fail()`이 끝나지 않아서, 같은 비교를 다시 하는 둘째 `if`의 본문에는 `x < y`로 닿을 수 없음.
+        sample.source("src/main/kotlin/Guard.kt", """
+            @Suppress("mutakt") fun fail(): Nothing = throw IllegalStateException("less")
+            fun check(x: Int, y: Int): String {
+                if (x < y) fail()
+                if (x < y) return if (x == 7) "seven" else "other"
+                return "off"
+            }
+        """)
+        sample.source("src/test/kotlin/GuardTest.kt", """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Assertions.assertThrows
+            import org.junit.jupiter.api.Test
+            class GuardTest {
+                @Test fun boundary() {
+                    val values = listOf(Int.MIN_VALUE, -1, 0, 1, 7, Int.MAX_VALUE)
+                    for (x in values) for (y in values) {
+                        if (x < y) assertThrows(IllegalStateException::class.java) { check(x, y) } else assertEquals("off", check(x, y))
+                    }
+                }
+            }
+        """)
+        val output = sample.gradle("mutateAggregate", "-Pmutakt=true").build().output
+        val results = File(dir, "build/mutakt")
+
+        // 목록에는 두 비교의 변이체 넷만 남고, 닿을 수 없는 본문의 `x == 7` 변이체는 범위 파일에 `eliminated`로만 남음.
+        val catalog = File(results, "catalog/mutants.tsv").readLines().drop(1).map { it.split('\t') }
+        assertEquals(listOf(":#0", ":#1", ":#2", ":#3"), catalog.map { it[0] })
+        assertTrue(catalog.none { it[1] == "NegateEquality" }, catalog.toString())
+        assertTrue(File(results, "catalog/scope.tsv").readLines().any {
+            it.startsWith("eliminated\t") && "\t:#4\tNegateEquality;" in it
+        })
+
+        // 보고서와 메타데이터, 모듈 요약과 집계가 같은 분모 넷을 씀.
+        val rows = File(results, "report.tsv").readLines()
+        assertEquals(rows, File(results, "aggregate/report.tsv").readLines())
+        assertEquals(listOf(":#0", ":#1", ":#2", ":#3"), rows.map { it.substringBefore('\t') })
+        assertTrue(rows.all { "\tKILLED\t" in it }, rows.toString())
+        val metadata = values(File(results, "run-metadata.tsv"))
+        assertEquals("4", metadata["catalog_mutants"])
+        assertEquals("KILLED=4", metadata["verdicts"])
+        assertEquals("100%", metadata["score"])
+        assertTrue("4 mutants, 0 survived, score 100%" in output, output)
+        assertTrue("4 unique mutants, 0 unjudged, 0 unresolved, 0 skipped tasks, score 100%" in output, output)
     }
 
     @Test

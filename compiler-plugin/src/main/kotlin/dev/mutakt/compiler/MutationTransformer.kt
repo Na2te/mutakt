@@ -178,6 +178,7 @@ class MutationTransformer(
     private val constantPlans = mutableMapOf<IrExpression, FoldedExpression?>()
     private var unreachable: Set<IrExpression> = emptySet()
     private lateinit var isMutantActive: IrSimpleFunctionSymbol
+    private val suspendReturns = mutableMapOf<IrReturn, SuspendReturn>()
     private var hasActiveMutant: IrSimpleFunctionSymbol? = null
     /** 지금까지 넣은 변이체. 변환이 끝나면 목록 파일로 씀. */
     val mutants = mutableListOf<Mutant>()
@@ -228,6 +229,7 @@ class MutationTransformer(
         writtenLogic = SourceLogicalOperators(declaration)
         constantData = IrInterpreterCheckerData(declaration, EvaluationMode.OnlyIntrinsicConst(), context.irBuiltIns)
         constantPlans.clear()
+        suspendReturns.clear()
         unreachable = unreachableExpressions(declaration, context.irBuiltIns, ::constantValue)
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
@@ -258,7 +260,10 @@ class MutationTransformer(
         val lambda = declaration.origin == IrDeclarationOrigin.LOCAL_FUNCTION_FOR_LAMBDA
         val what = if (lambda) "lambda" else "function ${declaration.name}"
         if (declaration in oversizedInitializers ||
-            (!budgetedEntryConstructors.remove(declaration) && limitMutations(listOf(declaration), what))) return declaration
+            (!budgetedEntryConstructors.remove(declaration) && limitMutations(listOf(declaration), what))) {
+            visitSeparateCode(declaration)
+            return declaration
+        }
         return inside(declaration.symbol) { super.visitFunction(declaration) }
     }
 
@@ -266,12 +271,18 @@ class MutationTransformer(
     override fun visitField(declaration: IrField): IrStatement {
         // `const val`의 값은 컴파일할 때 정해져야 해서 실행 중에 고르는 식으로 바꿀 수 없음.
         if (declaration.correspondingPropertySymbol?.owner?.isConst == true) return declaration
-        if (declaration in oversizedInitializers) return declaration
+        if (declaration in oversizedInitializers) {
+            visitSeparateCode(declaration)
+            return declaration
+        }
         return inside(declaration.symbol) { super.visitField(declaration) }
     }
 
     override fun visitAnonymousInitializer(declaration: IrAnonymousInitializer): IrStatement {
-        if (declaration in oversizedInitializers) return declaration
+        if (declaration in oversizedInitializers) {
+            visitSeparateCode(declaration)
+            return declaration
+        }
         return inside(declaration.symbol) { super.visitAnonymousInitializer(declaration) }
     }
 
@@ -284,10 +295,41 @@ class MutationTransformer(
         if (declaration !in oversizedInitializers) {
             // EnumClassLowering moves this expression and its temporaries into the entry field.
             inside(declaration.symbol) { declaration.initializerExpression?.transformChildrenVoid() }
+        } else {
+            declaration.initializerExpression?.let(::visitSeparateCode)
         }
         // An entry-specific super call already lives in this subclass constructor.
         declaration.correspondingClass?.accept(this, null)
         return declaration
+    }
+
+    /**
+     * 크기 때문에 통째로 건너뛴 [declaration] 안에서도 따로 JVM 메서드가 되는 람다·지역 함수와 따로 클래스가 되는 지역·익명
+     * 클래스는 자기 상한으로 변이함. 인라인 함수에 넘긴 람다는 바깥 메서드에 펼쳐져 함께 건너뜀.
+     */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun visitSeparateCode(declaration: IrElement) {
+        val inlined = mutableSetOf<IrFunction>()
+        val separate = mutableListOf<IrElement>()
+        declaration.acceptChildrenVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+
+            override fun visitClass(declaration: IrClass) {
+                separate += declaration
+            }
+
+            override fun visitFunction(declaration: IrFunction) {
+                if (declaration in inlined) super.visitFunction(declaration) else separate += declaration
+            }
+
+            override fun visitFunctionAccess(expression: IrFunctionAccessExpression) {
+                for ((parameter, argument) in expression.symbol.owner.parameters.zip(expression.arguments)) {
+                    if (argument is IrFunctionExpression && parameter.isInlineParameter()) inlined += argument.function
+                }
+                super.visitFunctionAccess(expression)
+            }
+        })
+        separate.forEach { it.accept(this, null) }
     }
 
     private inline fun <T> inside(owner: IrSymbol, visit: () -> T): T {
@@ -566,7 +608,7 @@ class MutationTransformer(
 
     private fun transformLiteralWhen(choice: IrWhen, literal: LiteralWhen, owner: IrSymbol): IrExpression {
         val ids = mutableListOf<Int?>()
-        val joins = mutableMapOf<Int, LiteralWhen.LogicalJoin>()
+        val joins = mutableMapOf<IrWhen, Int>()
         for ((index, branch) in choice.branches.withIndex()) {
             for (case in literal.casesByBranch.getOrNull(index).orEmpty()) {
                 val id = if (case in skippedSites || case.startOffset == UNDEFINED_OFFSET) null
@@ -574,9 +616,9 @@ class MutationTransformer(
                 ids += id
             }
             for (join in literal.joinsByBranch.getOrNull(index).orEmpty()) {
-                if (join.source !in skippedSites) {
-                    val id = mutantIndex(join.source, ReplaceLogical.toString(), call = null)
-                    if (join.source !in unreachable) joins[id] = join
+                if (join !in skippedSites) {
+                    val id = mutantIndex(join, ReplaceLogical.toString(), call = null)
+                    if (join !in unreachable) joins[join] = id
                 }
             }
             branch.result = branch.result.transform(this, null)
@@ -636,10 +678,23 @@ class MutationTransformer(
             val enumKeys = if (subject.type.getClass()?.isEnumClass == true) branches.beforeDefault().flatMap {
                 caseComparisons(it.condition.withoutGuard(), subject).orEmpty()
             } else emptyList()
-            val mixed = expression.statements.size == 2 && NegateEquality in operators && enumKeys.any {
+            val runtimeKey = expression.statements.size == 2 && NegateEquality in operators && enumKeys.any {
                 val key = it.arguments[1]!!
                 key !is IrGetEnumValue && !key.isNullConst()
             }
+            // Two dispatch trees would define a class or lambda of the dispatch twice. Keep that when's own dispatch.
+            val eqeq = context.irBuiltIns.eqeqSymbol
+            val skipReason = "declaration in dispatch".takeIf { runtimeKey && MixedEnumWhen.copiesDeclaration(choice, subject, eqeq) }
+            if (skipReason != null) skipMixedDispatch(enumKeys + MixedEnumWhen.resultComparisons(choice, subject, eqeq), skipReason)
+            if (runtimeKey) {
+                // A nested when that would become a switch is rewritten, and Kotlin would no longer see its
+                // comparisons with the subject where the regular build has them. Leave that nested when as written.
+                for (nested in MixedEnumWhen.nestedComparisonWhens(choice, subject, eqeq)) {
+                    markSubjectlessSwitch(nested)
+                    subjectlessSwitches.remove(nested)?.let { skipMixedDispatch(it.cases.toList(), "rewritten result") }
+                }
+            }
+            val mixed = runtimeKey && skipReason == null
             val guarded = if (mixed) {
                 mixedEnumWhens += expression
                 sequentialEnumChecks.remove(expression)
@@ -655,6 +710,22 @@ class MutationTransformer(
                 }
             }
             if (guarded.isNotEmpty() && joins.isNotEmpty()) enumGuardJoins[expression] = joins
+        }
+    }
+
+    /**
+     * 분기 조건이나 Boolean 결과 안에 클래스·람다 선언이 있거나 결과 안의 `when`이 switch로 바뀌어 [MixedEnumWhen]의 두 디스패치 트리로 만들 수 없는 `when`의 비교를
+     * 변이하지 않음. 비교는 변이체를 만들지 않고 `dispatch_skipped` 줄로만 남김. 분기 본문과 그 안의 사용자 코드는 그대로 한 번만 변이함.
+     */
+    private fun skipMixedDispatch(comparisons: List<IrCall>, reason: String) {
+        for (call in comparisons.distinct()) {
+            generatedComparisons += call
+            if (call.startOffset == UNDEFINED_OFFSET) continue
+            val column = file.fileEntry.getColumnNumber(call.startOffset) + 1
+            scope.add(
+                "dispatch_skipped", file.fileEntry.name, lineOf(call.startOffset), NegateEquality.toString(),
+                "column=$column;reason=$reason",
+            )
         }
     }
 
@@ -1011,16 +1082,45 @@ class MutationTransformer(
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     override fun visitReturn(expression: IrReturn): IrExpression {
         val targeting = returnMutations(expression)
+        val plan = suspendReturns[expression]
+        if (plan?.exclusion != null) {
+            val position = returnPosition(expression)
+            val column = file.fileEntry.getColumnNumber(position) + 1
+            scope.add("suspend_return", file.fileEntry.name, lineOf(position), "column=$column", plan.exclusion)
+        }
+        val owner = owners.lastOrNull()
+        val emitSuspend = owner != null && plan != null && targeting.isNotEmpty() && expression !in unreachable
+        val arguments = if (emitSuspend && plan.shareArguments) {
+            val call = expression.value as IrCall
+            val builder = DeclarationIrBuilder(context, owner, call.startOffset, call.endOffset)
+            builder.irBlock(resultType = context.irBuiltIns.unitType) {
+                for ((i, argument) in call.arguments.withIndex()) {
+                    if (argument != null) call.arguments[i] = irGet(irTemporary(argument))
+                }
+            }.statements
+        } else emptyList()
+        val original = if (emitSuspend) {
+            expression.value.deepCopyWithSymbols()
+        } else null
+        for (argument in arguments) argument.transformChildrenVoid()
         expression.transformChildrenVoid()
-        val owner = owners.lastOrNull() ?: return expression
-        if (targeting.isEmpty()) return expression
+        if (owner == null || targeting.isEmpty()) return expression
         if (expression in unreachable) {
             targeting.forEach { mutantIndex(expression, it.toString(), call = null, position = returnPosition(expression)) }
             return expression
         }
-        val type = (expression.returnTargetSymbol.owner as IrSimpleFunction).returnType
+        val target = expression.returnTargetSymbol.owner as IrSimpleFunction
+        val type = target.returnType
         val value = expression.value
         val builder = DeclarationIrBuilder(context, owner, value.startOffset, value.endOffset)
+        if (plan != null && original != null) {
+            val ids = targeting.associateWith { mutantIndex(expression, it.toString(), null, returnPosition(expression)) }
+            val result = plan.emit(context, builder, expression, original, target, ids) { isActive(it) }
+            return if (arguments.isEmpty()) result else builder.irBlock(resultType = expression.type) {
+                arguments.forEach { +it }
+                +result
+            }
+        }
         expression.value = builder.irBlock(resultType = type) {
             // Java가 돌려준 `Boolean!`·`@NotNull Integer` 같은 값은 원래 반환처럼 여기서 풀려, 널이면 변이체와 상관없이
             // NPE가 남.
@@ -1050,7 +1150,14 @@ class MutationTransformer(
         // tailrec 함수의 반환값을 임시 변수에 담으면 재귀 호출이 꼬리 위치를 벗어나 루프로 바뀌지 않음. 변이체가 꺼져
         // 있어도 깊은 재귀가 StackOverflowError로 끝남.
         if (target.isTailrec) return emptyList()
-        return RETURN_OPERATORS.filter { it.targets(target.returnType) && !it.alwaysEquals(expression.value) }
+        // `return 1 - 1`처럼 백엔드가 상수 하나로 접는 식은 접힌 값을 기준으로 같은 상수 변이체를 뺌. 접히는 식의 피연산자 변이체는 그대로임.
+        val value = constantValue(expression.value) ?: expression.value
+        val operators = RETURN_OPERATORS.filter { it.targets(target.returnType) && !it.alwaysEquals(value) }
+        if (target.isSuspend && operators.isNotEmpty()) {
+            val plan = suspendReturns.getOrPut(expression) { SuspendReturn.plan(expression.value, target) }
+            if (plan.exclusion != null) return emptyList()
+        }
+        return operators
     }
 
     /**

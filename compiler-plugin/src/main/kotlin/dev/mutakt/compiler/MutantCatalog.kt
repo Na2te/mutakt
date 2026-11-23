@@ -26,8 +26,23 @@ object MutantCatalog {
         target.writeText(render(mutants))
     }
 
-    internal fun render(mutants: List<Mutant>) =
-        mutants.joinToString("\n", prefix = "$HEADER\n") { "${it.id}\t${it.operator}\t${it.file}\t${it.line}\t${it.column}" }
+    /**
+     * 파일 칸에 그대로 적을 수 없는 소스 경로. 칸이나 줄을 가르는 탭·줄바꿈 문자가 든 경로는 이스케이프하지 않고 거절함. 이
+     * 목록은 머리글도 경로의 모양도 그대로여야 해서, 러너와 Gradle이 읽는 형식을 넓히지 않음. 이스케이프하는 `scope.tsv`는
+     * 목록과 달리 그런 경로도 그대로 남김.
+     */
+    internal fun unrepresentablePaths(mutants: List<Mutant>): List<String> =
+        mutants.map { it.file }.filter { path -> path.any { it == '\t' || it == '\n' || it == '\r' } }.distinct()
+
+    internal fun render(mutants: List<Mutant>): String {
+        val unsafe = unrepresentablePaths(mutants)
+        require(unsafe.isEmpty()) { "source paths with a tab or line break cannot be written to a mutant catalog: ${describe(unsafe)}" }
+        return mutants.joinToString("\n", prefix = "$HEADER\n") { "${it.id}\t${it.operator}\t${it.file}\t${it.line}\t${it.column}" }
+    }
+
+    /** [paths]를 한 줄로 보이게 함. 탭·줄바꿈은 `\t`·`\n`·`\r`로 적음. */
+    internal fun describe(paths: List<String>) =
+        paths.joinToString(", ") { it.replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r") }
 
     /**
      * 목록 파일을 읽음. 머리글이 없거나, 한 줄이 다섯 칸이 아니거나, 번호(`<모듈>#<순번>`, 순번은 ASCII 숫자뿐인 정규 `Int`
