@@ -45,6 +45,19 @@ Kotlin 2.4.21의 IR에서 `Byte`·`Short`의 대소 비교는 `toInt()`를 거�
 
 수정 후 `scope.tsv`는 `Ordering.kt` 5행 20열의 `:#5 NegateEquality`를 `eliminated`로 기록했다. 두 실행의 통합 보고서 모두 미판정·미해결·건너뛴 태스크 수가 0이었다.
 
+구현 커밋 `e2f1045`에서 컴파일러 테스트 112개와 런타임 테스트 6개가 통과했다. 러너 테스트는 162개 통과, 11개 건너뜀, 실패 0개였다. Gradle 플러그인에서는 점수·메타데이터 20개, 통합 보고서 2개, 컴파일 연동 6개, 설치 검증 2개, Android 4개로 총 34개가 모두 통과했다. 커밋에 들어 있는 파일만으로 다시 만든 네 모듈의 바이너리 JAR는 소비 프로젝트에 설치한 JAR와 SHA-256이 각각 일치했다.
+
+GitHub Actions는 계정 결제 또는 사용 한도로 실행기를 배정받지 못했다. 위 수치는 Windows에서 실행한 결과다. [PR #239](https://github.com/Na2te/mutakt/pull/239)
+
+컴파일러 회귀 및 점수 재현은 저장소 루트에서 다음 두 명령으로 반복할 수 있다.
+
+```powershell
+.\gradlew.bat :compiler-plugin:test --tests '*ComparisonReachabilityTest'
+.\gradlew.bat :gradle-plugin:test --tests '*RunMetadataTest.an unreachable body*'
+```
+
+분석은 원본 실행에서 증명할 수 있는 조건에 한정된다. 호출할 때마다 값이 달라질 수 있는 getter나 사용자 비교 함수는 직접 실행되는 경로를 보존한다. 임의의 함수가 항상 같은 값을 돌려준다는 사실이나 모든 프로그램에서 동치인 변이를 일반적으로 판별하는 데에는 한계가 있다.
+
 ## 손상된 보고서 재현
 
 같은 Gradle 태스크에 입력 파일만 바꿔 넣었다. 정상 대조군은 두 스위트가 같은 지점을 각각 `KILLED`와 `SURVIVED`로 판정한 경우다.
@@ -70,7 +83,7 @@ Kotlin 2.4.21의 IR에서 `Byte`·`Short`의 대소 비교는 `toInt()`를 거�
 - 이 버전을 새 JVM 예제 프로젝트에 설치해 일반 테스트와 변이 테스트를 실행했다. 보고서에는 `KILLED` 2개와 `SURVIVED` 2개가 있었고, 예제의 일반 JAR에는 변이 게이트가 없었다. [설치 검증 절차](../RELEASING.md) · [설치 결과 검사](../scripts/release-smoke.mjs)
 - 런타임 JAR를 뺀 독립 러너에 머리글이 없는 카탈로그를 건넸다. 러너는 파일 경로와 기대한 머리글을 출력하고 종료 코드 1을 반환했다. Gradle 플러그인의 집계·메타데이터 회귀 테스트 11개를 별도로 실행해 모두 통과했다. 여기에는 소비 프로젝트에서 분모를 확인하는 경우와 손상된 보고서가 가리키는 파일을 콘솔에서 숨기는 경우가 포함된다.
 
-### Windows 전체 빌드
+### 첫 여섯 결함 수정 후의 Windows 전체 빌드
 
 2026년 11월 23일, Android 테스트를 켠 `build`가 5시간 3분 19초 만에 성공했다. Gradle 플러그인 테스트 281개는 이 빌드에서 실행했고, 나머지 세 모듈에서는 재부팅 후 통과한 실행 결과를 Gradle이 재사용했다. 네 모듈의 JUnit XML을 합산한 결과는 다음과 같다.
 
