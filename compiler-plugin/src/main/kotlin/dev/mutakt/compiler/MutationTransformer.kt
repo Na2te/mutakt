@@ -678,10 +678,23 @@ class MutationTransformer(
             val enumKeys = if (subject.type.getClass()?.isEnumClass == true) branches.beforeDefault().flatMap {
                 caseComparisons(it.condition.withoutGuard(), subject).orEmpty()
             } else emptyList()
-            val mixed = expression.statements.size == 2 && NegateEquality in operators && enumKeys.any {
+            val runtimeKey = expression.statements.size == 2 && NegateEquality in operators && enumKeys.any {
                 val key = it.arguments[1]!!
                 key !is IrGetEnumValue && !key.isNullConst()
             }
+            // Two dispatch trees would define a class or lambda of the dispatch twice. Keep that when's own dispatch.
+            val eqeq = context.irBuiltIns.eqeqSymbol
+            val skipReason = "declaration in dispatch".takeIf { runtimeKey && MixedEnumWhen.copiesDeclaration(choice, subject, eqeq) }
+            if (skipReason != null) skipMixedDispatch(enumKeys + MixedEnumWhen.resultComparisons(choice, subject, eqeq), skipReason)
+            if (runtimeKey) {
+                // A nested when that would become a switch is rewritten, and Kotlin would no longer see its
+                // comparisons with the subject where the regular build has them. Leave that nested when as written.
+                for (nested in MixedEnumWhen.nestedComparisonWhens(choice, subject, eqeq)) {
+                    markSubjectlessSwitch(nested)
+                    subjectlessSwitches.remove(nested)?.let { skipMixedDispatch(it.cases.toList(), "rewritten result") }
+                }
+            }
+            val mixed = runtimeKey && skipReason == null
             val guarded = if (mixed) {
                 mixedEnumWhens += expression
                 sequentialEnumChecks.remove(expression)
@@ -697,6 +710,22 @@ class MutationTransformer(
                 }
             }
             if (guarded.isNotEmpty() && joins.isNotEmpty()) enumGuardJoins[expression] = joins
+        }
+    }
+
+    /**
+     * 분기 조건이나 Boolean 결과 안에 클래스·람다 선언이 있거나 결과 안의 `when`이 switch로 바뀌어 [MixedEnumWhen]의 두 디스패치 트리로 만들 수 없는 `when`의 비교를
+     * 변이하지 않음. 비교는 변이체를 만들지 않고 `dispatch_skipped` 줄로만 남김. 분기 본문과 그 안의 사용자 코드는 그대로 한 번만 변이함.
+     */
+    private fun skipMixedDispatch(comparisons: List<IrCall>, reason: String) {
+        for (call in comparisons.distinct()) {
+            generatedComparisons += call
+            if (call.startOffset == UNDEFINED_OFFSET) continue
+            val column = file.fileEntry.getColumnNumber(call.startOffset) + 1
+            scope.add(
+                "dispatch_skipped", file.fileEntry.name, lineOf(call.startOffset), NegateEquality.toString(),
+                "column=$column;reason=$reason",
+            )
         }
     }
 
@@ -1059,12 +1088,23 @@ class MutationTransformer(
             val column = file.fileEntry.getColumnNumber(position) + 1
             scope.add("suspend_return", file.fileEntry.name, lineOf(position), "column=$column", plan.exclusion)
         }
-        val original = if (plan != null && targeting.isNotEmpty() && expression !in unreachable) {
+        val owner = owners.lastOrNull()
+        val emitSuspend = owner != null && plan != null && targeting.isNotEmpty() && expression !in unreachable
+        val arguments = if (emitSuspend && plan.shareArguments) {
+            val call = expression.value as IrCall
+            val builder = DeclarationIrBuilder(context, owner, call.startOffset, call.endOffset)
+            builder.irBlock(resultType = context.irBuiltIns.unitType) {
+                for ((i, argument) in call.arguments.withIndex()) {
+                    if (argument != null) call.arguments[i] = irGet(irTemporary(argument))
+                }
+            }.statements
+        } else emptyList()
+        val original = if (emitSuspend) {
             expression.value.deepCopyWithSymbols()
         } else null
+        for (argument in arguments) argument.transformChildrenVoid()
         expression.transformChildrenVoid()
-        val owner = owners.lastOrNull() ?: return expression
-        if (targeting.isEmpty()) return expression
+        if (owner == null || targeting.isEmpty()) return expression
         if (expression in unreachable) {
             targeting.forEach { mutantIndex(expression, it.toString(), call = null, position = returnPosition(expression)) }
             return expression
@@ -1075,7 +1115,11 @@ class MutationTransformer(
         val builder = DeclarationIrBuilder(context, owner, value.startOffset, value.endOffset)
         if (plan != null && original != null) {
             val ids = targeting.associateWith { mutantIndex(expression, it.toString(), null, returnPosition(expression)) }
-            return plan.emit(context, builder, expression, original, target, ids) { isActive(it) }
+            val result = plan.emit(context, builder, expression, original, target, ids) { isActive(it) }
+            return if (arguments.isEmpty()) result else builder.irBlock(resultType = expression.type) {
+                arguments.forEach { +it }
+                +result
+            }
         }
         expression.value = builder.irBlock(resultType = type) {
             // Java가 돌려준 `Boolean!`·`@NotNull Integer` 같은 값은 원래 반환처럼 여기서 풀려, 널이면 변이체와 상관없이

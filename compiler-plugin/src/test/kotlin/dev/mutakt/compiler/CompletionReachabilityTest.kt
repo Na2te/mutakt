@@ -24,6 +24,8 @@ class CompletionReachabilityTest {
         @Suppress("mutakt") fun fail(): Nothing = throw IllegalStateException("fail")
         @Suppress("mutakt") fun touch() {}
         @Suppress("mutakt") fun other(x: Int) = 10 - x
+        @Suppress("mutakt") fun absorb(n: Int) {}
+        @Suppress("mutakt") fun defer(block: () -> Unit) {}
 
         fun nothingDead(x: Int, y: Int): String {
             if (x < y) fail() // #nothingDead
@@ -121,14 +123,89 @@ class CompletionReachabilityTest {
             } while (n++ < 1 && x == 7) // @doContinueLive
             return "end" + n
         }
+
+        // 호출은 앞에서부터 인자를 모두 평가해야 끝남. 끝나지 않는 인자(수신자 포함) 뒤로는 닿을 수 없음.
+        fun eagerArgument(x: Int, y: Int): String {
+            if (x < y) absorb(fail()) // #eagerArgument
+            if (x < y) return if (x == 7) "TAG" else "dead" // @eagerArgument
+            return "ge"
+        }
+        fun eagerReceiver(x: Int, y: Int): String {
+            if (x < y) fail().toString() // #eagerReceiver
+            if (x < y) return if (x == 7) "TAG" else "dead" // @eagerReceiver
+            return "ge"
+        }
+        // finally가 break를 return으로 덮으면 반복문 뒤로 나갈 수 없음.
+        fun escapingBreak(x: Int, y: Int): String {
+            while (true) {
+                try { if (x < y) break else return "a" } finally { if (x < y) return "b" } // #escapingBreak
+            }
+            return if (x == 7) "TAG" else "dead" // @escapingBreak
+        }
+        fun caughtBreakDead(x: Int, y: Int): String {
+            while (true) {
+                try { fail() } catch (e: IllegalStateException) { if (x < y) break else return "a" } finally { if (x < y) return "b" }
+            }
+            return if (x == 7) "TAG" else "dead" // @caughtBreakDead
+        }
+        // break와 continue가 모두 finally의 return에 덮임.
+        fun competingDead(x: Int, y: Int): String {
+            while (true) {
+                try { if (x < y) continue else break } finally { return "r" }
+            }
+            return if (x == 7) "TAG" else "dead" // @competingDead
+        }
+        fun constantFinallyDead(x: Int, y: Int): String {
+            while (true) {
+                try { if (x < y) break else return "a" } finally { if (true) return "t" }
+            }
+            return if (x == 7) "TAG" else "dead" // @constantFinallyDead
+        }
+
+        // finally가 끝나는 값에서는 break가 반복문 뒤로 나감.
+        fun normalCleanup(x: Int, y: Int): String {
+            while (true) {
+                try { if (x < y) break else return "a" } finally { if (x > y) return "b" }
+            }
+            return if (x == 7) "TAG" else "dead" // @normalCleanup
+        }
+        // continue는 덮여도 break는 x >= y에서 finally를 지나 나감.
+        fun competingLive(x: Int, y: Int): String {
+            while (true) {
+                try { if (x < y) continue else break } finally { if (x < y) return "c" }
+            }
+            return if (x == 7) "TAG" else "dead" // @competingLive
+        }
+        fun caughtBreakLive(x: Int, y: Int): String {
+            while (true) {
+                try { fail() } catch (e: IllegalStateException) { if (x < y) break else return "a" } finally { if (x > y) return "b" }
+            }
+            return if (x == 7) "TAG" else "dead" // @caughtBreakLive
+        }
+        // finally가 읽는 변수는 값이 바뀔 수 있어 그 조건으로 break를 막을 수 없음.
+        fun mutableFinallyLive(x: Int, y: Int): String {
+            var v = 0
+            while (true) {
+                try { v = y + 5; if (x < y) break else return "a" } finally { if (v < y) return "b" }
+            }
+            return if (x == 7) "TAG" else "dead" // @mutableFinallyLive
+        }
+        // 람다는 호출 시점에 평가되지 않아 그 안의 Nothing이 호출을 끝내지 못하게 하지 않음.
+        fun deferredLive(x: Int, y: Int): String {
+            if (x < y) defer { fail() }
+            if (x < y) return if (x == 7) "TAG" else "dead" // @deferredLive
+            return "ge"
+        }
     """.trimIndent()
 
     private val lines = source.lines()
-    private val dead = listOf("nothingDead", "finallyDead", "loopDead", "doWhileDead", "doBreakDead")
-    private val guarded = dead - "doBreakDead"
+    private val unguarded = listOf("doBreakDead", "escapingBreak", "caughtBreakDead", "competingDead", "constantFinallyDead")
+    private val dead = listOf("nothingDead", "finallyDead", "loopDead", "doWhileDead", "eagerArgument", "eagerReceiver") + unguarded
+    private val guarded = dead - unguarded.toSet()
     private val live = listOf(
         "nothingLive", "finallyLive", "loopLive", "doWhileLive", "catchLive", "finallyThrowsLive",
         "breakLive", "continueLive", "mutableLive", "freshLive", "doContinueLive",
+        "normalCleanup", "competingLive", "caughtBreakLive", "mutableFinallyLive", "deferredLive",
     )
     private val inputs = listOf(1 to 2, 7 to 9, 9 to 2, 7 to 7, 3 to 30, 7 to 2)
 
@@ -173,6 +250,19 @@ class CompletionReachabilityTest {
             activeMutant = site.id
             assertNotEquals(original, inputs.map { observe(loader, name, it) }, name)
         }
+    }
+
+    @Test
+    fun `a mutated finally guard lets the break out to the original body that was left out`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val line = lineOf("#escapingBreak")
+        // 한 줄의 비교 둘 중 뒤의 것이 finally의 `x < y`임.
+        val finallyGuard = MutantCatalog.read(catalog).filter { it.operator == "NegateComparison" && it.line == line }.maxByOrNull { it.column }!!
+        assertEquals("b", observe(loader, "escapingBreak", 7 to 9))
+        activeMutant = finallyGuard.id
+        assertEquals("TAG", observe(loader, "escapingBreak", 7 to 9))
+        assertEquals("dead", observe(loader, "escapingBreak", 1 to 2))
     }
 
     @Test

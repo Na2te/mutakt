@@ -232,6 +232,63 @@ class SuspendReturnAbiTest {
     }
 
     @Test
+    fun `a suspend operand helper preserves the enclosing functions original lambda methods`(@TempDir dir: File) {
+        val src = """
+            @Suppress("mutakt") suspend fun <T> leaf(values: List<T>): T = values.first()
+            @Suppress("mutakt") fun call(f: () -> Int): Int = f()
+            @Suppress("mutakt") var seen = ""
+            @Suppress("mutakt") fun watched(f: () -> Int): Int { seen += f.javaClass.name; return f() }
+            @Suppress("mutakt") suspend fun <A, B> first(a: A, b: B): A = a
+            suspend fun inspect(n: Int): Int = leaf(listOf(watched(@kotlin.jvm.JvmSerializableLambda { n })))
+            suspend fun erased(xs: List<Int>): Int = first(xs[0], watched { 2 })
+            suspend fun g(n: Int): Int {
+                val a = { 1 }
+                if (n > 5) {
+                    var local = n
+                    local += 2
+                    return leaf(listOf(call { local })) // scoped return
+                }
+                val c = { 3 }
+                return a() + c()
+            }
+            fun sibling(n: Int): Int = call { n }
+        """.trimIndent()
+        for (mode in listOf("indy", "class")) {
+            val args = listOf("-Xlambdas=$mode")
+            val catalog = File(dir, "$mode.tsv")
+            val regular = compile(src, enabled = false, arguments = args)
+            val instrumented = compile(src, catalog, arguments = args)
+            fun lambdas(loader: ClassLoader) = loader.loadClass("SourceKt").declaredMethods
+                .filter { "\$lambda\$" in it.name && "mutaktReturn" !in it.name }.map { it.toGenericString() }.toSet()
+            assertEquals(lambdas(regular), lambdas(instrumented), mode)
+            if (mode == "indy") assertTrue(lambdas(regular).size >= 4)
+            val site = MutantCatalog.read(catalog).single {
+                it.operator == "ZeroReturn" && "// scoped return" in src.lines()[it.line - 1]
+            }.id
+            val observe = MutantCatalog.read(catalog).single {
+                it.operator == "ZeroReturn" && "fun inspect(" in src.lines()[it.line - 1]
+            }.id
+            for (active in listOf(NO_MUTANT, ":foreign#1", observe)) {
+                activeMutant = active
+                regular.call("setSeen", "")
+                instrumented.call("setSeen", "")
+                val value = regular.call("inspect", 42, Sink())
+                assertEquals(if (active == observe) 0 else value, instrumented.call("inspect", 42, Sink()))
+                assertEquals(regular.call("getSeen"), instrumented.call("getSeen"), "$mode $active operand")
+                assertEquals(regular.call("erased", listOf(null), Sink()), instrumented.call("erased", listOf(null), Sink()))
+                assertEquals(regular.call("getSeen"), instrumented.call("getSeen"), "$mode $active erased argument")
+            }
+            for (active in listOf(NO_MUTANT, ":foreign#1", site)) {
+                activeMutant = active
+                for (n in listOf(1, 7)) {
+                    val expected = if (active == site && n == 7) 0 else regular.call("g", n, Sink())
+                    assertEquals(expected, instrumented.call("g", n, Sink()), "$mode $active $n")
+                }
+            }
+        }
+    }
+
+    @Test
     fun `local suspend functions and anonymous classes keep their native names and independent return sites`(@TempDir dir: File) {
         val src = source + "\n" + """
             @Suppress("mutakt") var observed = ""

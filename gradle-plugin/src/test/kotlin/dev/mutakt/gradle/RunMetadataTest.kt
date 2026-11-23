@@ -177,6 +177,38 @@ class RunMetadataTest {
         assertTrue("header" in status())
     }
 
+    @Test
+    fun `explicit compiler skips are counted per kind and unknown when the scope is not verified`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv").apply { writeText("id\toperator\tfile\tline\tcolumn\n") }
+        val (scope, manifest) = scopeFiles(catalog)
+        fun hash(file: File) = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(file.readBytes()))
+        fun entries() = CompilerScope.read(catalog, ":lib").entries(emptyMap()).toMap()
+        fun write(vararg extra: String) {
+            scope.writeText("kind\tfile\tline\tname\tdetail\nformat\t-\t-\t1\t-\nmodule\t-\t-\t:lib\t-\n" +
+                "catalog_sha256\t-\t-\t${hash(catalog)}\t-\noperator\t-\t-\tTrueReturn\t-\n" + extra.joinToString("") { "$it\n" })
+            manifest.writeText("catalog\t${hash(catalog)}\nscope\t${hash(scope)}\n")
+        }
+        write("size_limit\tA.kt\t3\tf\tmutated=0")
+        val none = entries()
+        assertEquals("size_limit=1,bytecode_fallback=0", none["compiler_skipped_code"])
+        assertFalse("suspend_return" in none || "dispatch_skipped" in none, none.toString())
+
+        write(
+            "suspend_return\tA.kt\t5\tcolumn=9\tcallback", "suspend_return\tA.kt\t8\tcolumn=9\tcallback",
+            "dispatch_skipped\tA.kt\t12\tNegateEquality\tcolumn=7;reason=declaration in dispatch",
+        )
+        val some = entries()
+        assertEquals("2", some["suspend_return"])
+        assertEquals("1", some["dispatch_skipped"])
+        assertEquals("size_limit=0,bytecode_fallback=0,suspend_return=2,dispatch_skipped=1", some["compiler_skipped_code"])
+
+        scope.appendText("tampered\n")
+        val unverified = entries()
+        for (key in listOf("suspend_return", "dispatch_skipped", "compiler_skipped_code")) {
+            assertTrue(unverified.getValue(key).startsWith("unknown"), "$key ${unverified[key]}")
+        }
+    }
+
     private fun ageProject(dir: File): SampleProject {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun adult(age: Int) = age >= 18")

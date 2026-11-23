@@ -70,6 +70,22 @@ internal class ValueRelations private constructor(private val edges: Map<IrValue
         return possible
     }
 
+    /** The orders both sets allow between each pair. Null when some pair has none left. */
+    fun meet(other: ValueRelations): ValueRelations? {
+        if (this === other || other === EMPTY) return this
+        if (this === EMPTY) return other
+        val merged = edges.mapValues { (_, outgoing) -> outgoing.toMutableMap() }.toMutableMap()
+        for ((start, outgoing) in other.edges) {
+            val into = merged.getOrPut(start) { mutableMapOf() }
+            for ((end, mask) in outgoing) {
+                val both = (into[end] ?: mask) and mask
+                if (both == 0) return null
+                into[end] = both
+            }
+        }
+        return ValueRelations(merged)
+    }
+
     fun join(other: ValueRelations): ValueRelations {
         if (this === other) return this
         if (this === EMPTY || other === EMPTY) return EMPTY

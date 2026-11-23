@@ -21,9 +21,14 @@ import org.jetbrains.kotlin.ir.declarations.IrTypeParameter
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.expressions.IrBreakContinue
 import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrCallableReference
 import org.jetbrains.kotlin.ir.expressions.IrClassReference
+import org.jetbrains.kotlin.ir.expressions.IrConst
+import org.jetbrains.kotlin.ir.expressions.IrConstructorCall
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
+import org.jetbrains.kotlin.ir.expressions.IrGetObjectValue
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrLoop
 import org.jetbrains.kotlin.ir.expressions.IrReturn
@@ -36,21 +41,31 @@ import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.IrTypeProjection
 import org.jetbrains.kotlin.ir.types.classifierOrNull
+import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.isInlineParameter
+import org.jetbrains.kotlin.ir.util.isNullable
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.name.Name
+import org.jetbrains.kotlin.load.java.JvmAnnotationNames
 
 /** A successful suspend return may forward a raw boxed value and its caller's continuation unchanged. */
 internal class SuspendReturn private constructor(
     val exclusion: String?, private val direct: Boolean = false, private val liftArguments: Boolean = false,
+    val shareArguments: Boolean = false,
 ) {
     companion object {
         fun plan(value: IrExpression, target: IrSimpleFunction): SuspendReturn {
             val facts = Operand(value, target)
             if (!facts.suspends && !facts.declaresCode) return SuspendReturn(null, direct = true)
+            // A copied closure has a different JVM identity. Evaluate the arguments once in their
+            // original scope, including on the selected path, when their JVM representations allow it.
+            if (facts.declaresCode) {
+                if (value is IrCall && value.canShareArguments()) return SuspendReturn(null, shareArguments = true)
+                return SuspendReturn("return operand contains a declaration that must keep its JVM identity")
+            }
             if (!facts.needsCaller) return SuspendReturn(null)
             // The JVM evaluates call arguments before invoking the callee. A break or reified check in a
             // synchronous argument can therefore stay at its original site while the suspend call moves.
@@ -151,6 +166,10 @@ private class Operand(value: IrExpression, target: IrSimpleFunction) : IrVisitor
         declaresCode = true
         super.visitClass(declaration)
     }
+    override fun visitCallableReference(expression: IrCallableReference<*>) {
+        declaresCode = true
+        super.visitCallableReference(expression)
+    }
     override fun visitFunctionAccess(expression: IrFunctionAccessExpression) {
         if ((expression.symbol.owner as? IrSimpleFunction)?.isSuspend == true) suspends = true
         if (expression.usesReifiedOperation()) reified = true
@@ -178,6 +197,26 @@ private class Operand(value: IrExpression, target: IrSimpleFunction) : IrVisitor
     override fun visitReturn(expression: IrReturn) {
         returns += expression.returnTargetSymbol
         super.visitReturn(expression)
+    }
+}
+
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+private fun IrCall.canShareArguments(): Boolean {
+    if (usesReifiedOperation()) return false
+    return symbol.owner.parameters.zip(arguments).all { (parameter, argument) ->
+        if (argument == null) return@all true
+        if (parameter.isInlineParameter() ||
+            ((argument as? IrGetValue)?.symbol?.owner as? IrValueParameter)?.isInlineParameter() == true) return@all false
+        val type = argument.type
+        if ((type.classifierOrNull?.owner as? IrClass)?.isValue == true || type.hasAnnotation(JvmAnnotationNames.ENHANCED_NULLABILITY_ANNOTATION)) return@all false
+        // Writing a temporary must not add an unbox/checkcast that the original call avoided.
+        fun sameRepresentation(other: IrType) = type.classifierOrNull == other.classifierOrNull && type.isNullable() == other.isNullable()
+        sameRepresentation(parameter.type) || when (argument) {
+            is IrConst, is IrConstructorCall, is IrFunctionExpression, is IrGetObjectValue -> true
+            is IrCall -> !argument.symbol.owner.isSuspend && sameRepresentation(argument.symbol.owner.returnType) &&
+                !argument.symbol.owner.returnType.hasAnnotation(JvmAnnotationNames.ENHANCED_NULLABILITY_ANNOTATION)
+            else -> false
+        }
     }
 }
 

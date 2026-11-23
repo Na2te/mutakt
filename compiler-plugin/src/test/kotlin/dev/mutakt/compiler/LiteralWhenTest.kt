@@ -13,6 +13,28 @@ import java.io.File
 import java.lang.reflect.InvocationTargetException
 
 class LiteralWhenTest {
+    @Test
+    fun `written joins with repeated keys fit into one JVM method`(@TempDir dir: File) {
+        val keys = List(120) { "key$it" }
+        val conditions = keys.map { "s == \"$it\"" }
+        val source = buildString {
+            appendLine("fun choose(s: String): String = when {")
+            appendLine(conditions.joinToString(" || ") + " -> \"group\"")
+            conditions.forEachIndexed { i, condition -> appendLine("$condition -> \"repeat$i\"") }
+            appendLine("else -> \"miss\" }")
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        val joins = mutants.filter { it.operator == "ReplaceLogical" }
+        assertEquals(keys.size - 1, joins.size)
+        assertEquals(keys.size * 2, mutants.count { it.operator == "NegateEquality" })
+        for (i in listOf(0, 55, 119)) assertEquals("group", compiled.call("choose", keys[i]))
+        activeMutant = joins.last().id
+        for (i in listOf(0, 55, 119)) assertEquals("repeat$i", compiled.call("choose", keys[i]))
+        assertEquals("miss", compiled.call("choose", "another key"))
+    }
+
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
