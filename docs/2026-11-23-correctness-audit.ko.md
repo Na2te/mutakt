@@ -40,8 +40,37 @@
 
 도달성 판정은 원본 IR, 불변 값의 기본형 비교와 분기 순서에 근거한다. 값 범위를 알 수 없는 호출과 변경 가능한 값을 만나면 실행될 가능성을 남겨 둔다. 이때 카탈로그에는 입력에 따라 결과를 바꾸지 않는 동치 변이가 남을 수 있다.
 
+러너의 실패 재현과 결과 파일 게시도 확인했다. 반복 실행에서 실패한 테스트가 달라지면 `UNSTABLE`로 남는다. 제한 시간에 완성된 결과 파일이 있으면 그 판정을 읽고, `.part`만 남거나 실패 기록이 잘렸으면 결과를 무효로 처리한다. 이 사례들은 기존 러너 회귀 테스트를 통과했다. [실패 재현 테스트](../runner/src/test/kotlin/dev/mutakt/runner/VerdictVerificationTest.kt) · [결과 파일과 제한 시간 테스트](../runner/src/test/kotlin/dev/mutakt/runner/ForkedTestsTest.kt)
+
 구현 커밋 `37151d2`로 로컬 Maven 저장소에 서명 없는 `0.0.0-audit.20261123.2`를 만들었다.
 
 - 네 모듈과 Gradle 플러그인 마커의 산출물 검증을 통과했다. `docs/`, `examples/`, `keys/`에 미등록 파일을 둔 빌드에서도 문서 JAR는 공개 파일 목록과 일치했다. 별도 사본의 JAR에 미등록 문서를 직접 넣고 체크섬을 갱신하자 검증기가 그 파일을 지목해 실패했다. [공개 파일 목록](../release-files.txt) · [배포 검증기](../scripts/verify-release.mjs)
 - 이 버전을 새 JVM 예제 프로젝트에 설치해 일반 테스트와 변이 테스트를 실행했다. 보고서에는 `KILLED` 2개와 `SURVIVED` 2개가 있었고, 예제의 일반 JAR에는 변이 게이트가 없었다. [설치 검증 절차](../RELEASING.md) · [설치 결과 검사](../scripts/release-smoke.mjs)
 - 런타임 JAR를 뺀 독립 러너에 머리글이 없는 카탈로그를 건넸다. 러너는 파일 경로와 기대한 머리글을 출력하고 종료 코드 1을 반환했다. Gradle 플러그인의 집계·메타데이터 회귀 테스트 11개를 별도로 실행해 모두 통과했다. 여기에는 소비 프로젝트에서 분모를 확인하는 경우와 손상된 보고서가 가리키는 파일을 콘솔에서 숨기는 경우가 포함된다.
+
+### Windows 전체 빌드
+
+2026년 11월 23일, Android 테스트를 켠 `build`가 5시간 3분 19초 만에 성공했다. Gradle 플러그인 테스트 281개는 이 빌드에서 실행했고, 나머지 세 모듈에서는 재부팅 후 통과한 실행 결과를 Gradle이 재사용했다. 네 모듈의 JUnit XML을 합산한 결과는 다음과 같다.
+
+| 모듈 | 발견 | 통과 | 건너뜀 | 실패·오류 |
+|---|---:|---:|---:|---:|
+| 컴파일러 플러그인 | 107 | 107 | 0 | 0 |
+| 런타임 | 6 | 6 | 0 | 0 |
+| 러너 | 173 | 162 | 11 | 0 |
+| Gradle 플러그인 | 281 | 281 | 0 | 0 |
+| **합계** | **567** | **556** | **11** | **0** |
+
+러너에서 건너뛴 11개 중 9개는 자식 JVM에서 지정된 시스템 속성으로 실행하는 테스트용 클래스다. 나머지 2개는 Linux의 분리된 자식 프로세스 정리와 Linux·macOS의 파일 권한을 검사한다. 통과 항목에는 Android 통합 테스트 4개, Gradle 8.3·9.8.2 호환성 검사, 판정을 확정할 수 없는 실행에서 점수를 숨기는 검사도 포함된다. [Android 테스트](../gradle-plugin/src/test/kotlin/dev/mutakt/gradle/AndroidMutationTest.kt) · [점수 표시 회귀 테스트](../gradle-plugin/src/test/kotlin/dev/mutakt/gradle/VerdictReliabilityTest.kt)
+
+### 다시 실행하기
+
+이 Windows 환경에서는 `ANDROID_HOME`에 Android SDK를, `JAVA_HOME_17_X64`와 `JAVA_HOME_11_X64`에 호환성 테스트용 JDK를 지정했다. 저장소 루트에서 다음 명령으로 전체 테스트와 로컬 배포 검증을 반복할 수 있다.
+
+```powershell
+.\gradlew.bat build -PandroidTests=true '-Dorg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_11_X64'
+node --test scripts/example-report.test.mjs
+.\gradlew.bat releaseBundle '-PreleaseVersion=0.0.0-audit.20261123.2' -PunsignedRelease=true
+node scripts/verify-release.mjs build/release-repository 0.0.0-audit.20261123.2 --unsigned
+```
+
+저장소 CI도 기본 빌드에서 회귀 테스트를 실행하고, 로컬 Maven 저장소로부터 예제를 설치해 보고서와 일반 JAR를 확인한다. [CI 설정](../.github/workflows/ci.yml)
