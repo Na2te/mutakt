@@ -30,12 +30,14 @@ import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrConstructor
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationBase
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationContainer
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrEnumEntry
 import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
+import org.jetbrains.kotlin.ir.declarations.IrLocalDelegatedProperty
 import org.jetbrains.kotlin.ir.declarations.IrProperty
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrValueDeclaration
@@ -197,6 +199,9 @@ class MutationTransformer(
     // 크기 상한 때문에 변이하지 않기로 한 지점. 상한 안에서 앞쪽만 고르므로 뒤쪽 호출·`&&`·`||`·`return`이 들어감.
     private val skippedSites = mutableSetOf<IrElement>()
 
+    /** `@Suppress("mutakt")`를 붙인 식·문장 안의 IR 식. [skippedSites]에도 넣어 변이하지 않고, 메서드 상한에도 세지 않음. */
+    private val suppressedCode = mutableSetOf<IrElement>()
+
     // 이미 표시한 `when` 블록. 크기를 셀 때와 변환할 때 두 번 만나도 한 번만 표시함.
     private val markedBlocks = mutableSetOf<IrBlock>()
     private val literalWhens = mutableMapOf<IrBlock, LiteralWhen>()
@@ -237,6 +242,7 @@ class MutationTransformer(
         isMutantActive = runtime?.functions?.singleOrNull { it.owner.name == IS_MUTANT_ACTIVE }
             ?: error("mutakt: mutakt-runtime must be on the compile classpath and match the compiler plugin version (missing $GENERATED_GATE_NAME)")
         hasActiveMutant = runtime.functions.singleOrNull { it.owner.name.asString() == "hasActiveMutant" }
+        suppressExpressions(declaration)
         skipOversizedInitializers(declaration, declaration.name)
         return super.visitFile(declaration)
     }
@@ -265,6 +271,41 @@ class MutationTransformer(
             return declaration
         }
         return inside(declaration.symbol) { super.visitFunction(declaration) }
+    }
+
+    /** 프로퍼티에 붙인 억제는 초기값·위임·getter·setter를 모두 뺌. 애너테이션은 이 선언에만 붙고 접근자에는 옮겨지지 않음. */
+    override fun visitProperty(declaration: IrProperty): IrStatement {
+        if (declaration.isSuppressed()) {
+            recordSuppressed(declaration, "property ${declaration.name}")
+            return declaration
+        }
+        return super.visitProperty(declaration)
+    }
+
+    override fun visitLocalDelegatedProperty(declaration: IrLocalDelegatedProperty): IrStatement {
+        if (declaration.isSuppressed()) {
+            recordSuppressed(declaration, "property ${declaration.name}")
+            return declaration
+        }
+        return super.visitLocalDelegatedProperty(declaration)
+    }
+
+    /** 지역 변수는 초기값만 뺌. 뒤에서 대입하는 식은 따로 쓴 코드라 그대로 변이함. */
+    override fun visitVariable(declaration: IrVariable): IrStatement {
+        if (declaration.isSuppressed()) {
+            recordSuppressed(declaration, "variable ${declaration.name}")
+            return declaration
+        }
+        return super.visitVariable(declaration)
+    }
+
+    /** 매개변수는 기본값만 뺌. */
+    override fun visitValueParameter(declaration: IrValueParameter): IrStatement {
+        if (declaration.isSuppressed()) {
+            recordSuppressed(declaration, "parameter ${declaration.name}")
+            return declaration
+        }
+        return super.visitValueParameter(declaration)
     }
 
     @OptIn(UnsafeDuringIrConstructionAPI::class)
@@ -342,7 +383,8 @@ class MutationTransformer(
     }
 
     /**
-     * `@Suppress("mutakt")`가 붙었는지. 붙은 함수·클래스·파일은 안쪽까지 통째로 변이하지 않고 경고도 하지 않음.
+     * `@Suppress("mutakt")`가 붙었는지. 붙은 함수·클래스·파일·프로퍼티·지역 변수·매개변수는 안쪽까지 통째로 변이하지 않고
+     * 경고도 하지 않음. 식·문장에 붙인 것은 IR에 남지 않아 [suppressExpressions]가 소스에서 찾음.
      *
      * 표준 라이브러리의 애너테이션이라 의존성 없이 씀. 컴파일러는 모르는 이름이어도 경고하지 않아 `-Werror`에도 안전함.
      */
@@ -383,6 +425,29 @@ class MutationTransformer(
         } else if (container !is IrClass || !container.isCompanion || (container.parent as? IrClass)?.isEnumClass != true) {
             limit(initializers(container), "initializers of $name")
         }
+    }
+
+    /**
+     * [file]에서 `@Suppress("mutakt")`를 붙인 식·문장마다 [scope]에 남기고, 그 소스 범위 안의 IR 식을 [suppressedCode]에 넣음.
+     * 범위 안의 람다·지역 클래스도 함께 빠짐. 크기 상한을 세기 전에 해야 이 지점들이 상한을 차지하지 않음.
+     */
+    private fun suppressExpressions(file: IrFile) {
+        val finder = context.finderForSource(file)
+        val ranges = suppressedExpressionRanges(file) { finder.findClass(it) != null }
+        if (ranges.isEmpty()) return
+        ranges.sortedBy { it.first }.forEach { scope.add("suppressed", file.fileEntry.name, lineOf(it.first), "expression") }
+        file.acceptChildrenVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                // 식 본문의 암시적 `return`처럼 길이가 없는 생성 코드는 범위 끝에 놓여도 그 식의 일부가 아님.
+                if (element is IrExpression && element.startOffset >= 0 && element.startOffset < element.endOffset &&
+                    ranges.any { element.startOffset >= it.first && element.endOffset <= it.last + 1 }
+                ) {
+                    suppressedCode += element
+                    skippedSites += element
+                }
+                element.acceptChildrenVoid(this)
+            }
+        })
     }
 
     /** `@Suppress("mutakt")`가 붙어 변이하지 않는 [declaration]을 [scope]에 남김. */
@@ -469,9 +534,12 @@ class MutationTransformer(
         val sites = mutableListOf<Site>()
         var nodes = 0L
         var copies = 1L
+        // 억제한 선언 안의 지점은 변이하지 않아 세지 않음. 원래 코드는 그대로 같은 메서드에 들어가 노드는 셈.
+        val suppressedProperty = (element as? IrField)?.correspondingPropertySymbol?.owner?.isSuppressed() == true
+        var suppressed = if (suppressedProperty || (element as? IrDeclaration)?.isSuppressed() == true) 1 else 0
         val inlinedLambdas = mutableMapOf<IrFunction, Int>()
         fun countSite(source: IrExpression, kind: Char, weight: Long = copies, position: Int = source.startOffset) {
-            if (source in unreachable) return
+            if (suppressed > 0 || source in suppressedCode || source in unreachable) return
             val key = SiteKey(source.startOffset, source.endOffset, kind, (source as? IrCall)?.symbol)
             sites += Site(source, key, weight, position)
         }
@@ -492,6 +560,13 @@ class MutationTransformer(
             }
 
             override fun visitClass(declaration: IrClass) = Unit
+
+            override fun visitDeclaration(declaration: IrDeclarationBase) {
+                val hidden = declaration.isSuppressed()
+                if (hidden) suppressed++
+                super.visitDeclaration(declaration)
+                if (hidden) suppressed--
+            }
 
             override fun visitFunctionAccess(expression: IrFunctionAccessExpression) {
                 // `forEach { }`나 `IntArray(n) { }`의 람다처럼 인라인 매개변수에 바로 넘긴 람다만 펼쳐짐.
@@ -601,7 +676,9 @@ class MutationTransformer(
         }
         val owner = owners.lastOrNull() ?: return super.visitBlock(expression)
         val choice = expression.statements.last() as IrWhen
-        (expression.statements.first() as IrVariable).transformChildrenVoid()
+        // `when (@Suppress("mutakt") val x = …)`의 초기값. 분기 비교는 따로 쓴 코드라 그대로 변이함.
+        val subject = expression.statements.first() as IrVariable
+        if (subject.isSuppressed()) recordSuppressed(subject, "variable ${subject.name}") else subject.transformChildrenVoid()
         expression.statements[expression.statements.lastIndex] = transformLiteralWhen(choice, literal, owner)
         return expression
     }
@@ -1143,7 +1220,8 @@ class MutationTransformer(
      */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun returnMutations(expression: IrReturn): List<ReturnOperator> {
-        if (expression in skippedSites) return emptyList()
+        // 반환값 변이는 그 식의 값을 바꾸므로, 억제한 식을 돌려주는 `return`도 바꾸지 않음(`= @Suppress("mutakt") (x - x)`).
+        if (expression in skippedSites || expression.value in suppressedCode) return emptyList()
         if (expression.startOffset == UNDEFINED_OFFSET || expression.value.type.isNothing()) return emptyList()
         val target = expression.returnTargetSymbol.owner as? IrSimpleFunction ?: return emptyList()
         if (target.origin != IrDeclarationOrigin.DEFINED && target.origin != IrDeclarationOrigin.LOCAL_FUNCTION) return emptyList()

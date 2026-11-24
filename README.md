@@ -203,8 +203,8 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
   `unjudged_mutants`, `verdicts`, `unresolved`, `score` and `score_unavailable_reason`.
 
 - `operators_in_catalog` counts mutants by operator. `operator_contract` lists every active compiler operator.
-  The summary shows included, excluded and file-suppressed source counts, separately suppressed declarations,
-  size-limited declarations, restored JVM methods and partial mutants with their verdicts. `compiler_skipped_code`
+  The summary shows included, excluded and file-suppressed source counts, separately suppressed declarations (counting
+  suppressed expressions), size-limited declarations, restored JVM methods and partial mutants with their verdicts. `compiler_skipped_code`
   lists `size_limit` and `bytecode_fallback`, plus `suspend_return` and `dispatch_skipped` when the compiler recorded
   at least one row of that kind; each of those also has its own entry with the count. Without such rows the value is
   unchanged, and an unverified scope reports all of them as `unknown`. The compiler counts a
@@ -604,7 +604,7 @@ testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
 | `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`) |
 | `RemoveBooleanNegation` | Explicit built-in Boolean `!a` or `a.not()` → `a`; excludes custom operators and generated negations (`!=`, `!in`, `!is`, null guards). Equivalent mutants can occur. |
 | `RemoveUnitCall` | Remove ordinary calls returning exactly `Unit` (including Java `void` and ordinary functions named `invoke`), while evaluating the receiver and supplied arguments once in order. Excludes nullable/value returns, inline, suspend, generic, accessor, function-value, `operator fun invoke`, omitted-default, inherited fake override, nonordinary-origin and `kotlin.*` runtime/helper calls. |
-| `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types |
+| `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types. Skips integer `x + 0`, `x - 0`, `x * 1`, `x / 1`, `x * -1` and `x / -1` with the constant on the right, whose replacement always gives the same value; floating-point ones stay, since `-0.0 + 0.0` is `0.0` |
 | `ReplaceLogical` | `a && b` ↔ `a \|\| b`, keeping short-circuit evaluation. Excludes the `,` and guard joins of `when (x)` branches and expressions inside calls rewritten by power-assert. |
 | `TrueReturn`, `FalseReturn` | Return `true` / `false` from a function declared to return `Boolean` |
 | `ZeroReturn` | Return `0` from a function declared to return non-null `Byte`, `Short`, `Int`, `Long`, `Float` or `Double` |
@@ -673,7 +673,7 @@ Where they apply:
 | Property initializers, `init` blocks, and source arguments of plain, empty-body and overriding enum entries | Compiler-generated enum names, ordinals and entry arrays |
 | Subjectless `when`, guard expressions, the case keys listed below, and ordinary comparisons such as a variable key or a `Long` subject | Compiler-generated joins (the `,` and guard links of a branch) and the arithmetic inside a constant switch key such as `BASE + 1` |
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |
-| | Functions, classes and files marked `@Suppress("mutakt")`, with all they contain |
+| | Files, classes, functions, properties, local variables, parameters, statements and expressions marked `@Suppress("mutakt")`, with all they contain |
 | | Mutation points of a function, lambda or initializer group beyond what fits in its JVM method (about 500, fewer if very long) |
 
 A JVM method holds at most 64 KB of bytecode, so a function with more than 500 mutation points, or a very long one
@@ -732,8 +732,17 @@ copies of an inline mutation). The scope includes its format version, module and
 warning shows only when `compileMutaktKotlin` runs, not when it is up to date or from the build cache.
 
 `@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything
-inside and without a warning. It needs no dependency and does nothing on properties or expressions. It is also the
-way to exclude code intentionally. The Gradle integration also checks generated JVM instructions after external
+inside and without a warning. On a property it leaves out the initializer, delegate, getter and setter; on a local
+variable its initializer; on a parameter its default value. Later assignments are separate code and stay mutated.
+On a line of its own before a statement it leaves out the whole statement. Followed by more code on the same line or
+inside an expression, it applies, as Kotlin reads annotations, only to the operand right after it (Kotlin warns when
+that is the left side of an assignment), so put the part in parentheses: `fun f(x: Int) = @Suppress("mutakt") (x - x)`
+leaves out the subtraction and the return mutant of its value, the way to drop a mutant you have shown to be
+equivalent. On expressions the name is matched as written and resolved like Kotlin does: `kotlin.Suppress`, an import
+alias of it, or `Suppress` unless an import or a class of the same package names another `Suppress`; a type alias
+is not followed. It needs no dependency. Each suppressed declaration or expression is a `suppressed` row of `scope.tsv`
+(named `expression` for an expression). The annotation is also the way to exclude code intentionally. The Gradle
+integration also checks generated JVM instructions after external
 inline bodies have been expanded. This check runs before Kotlin's final JVM optimizations. If the size bound exceeds
 65,535 bytes, Mutakt restores the original method and prints the bound. Kotlin may have been able to optimize that
 method below the limit. The `bytecode_fallback` row records how many IDs the restoration removed.
