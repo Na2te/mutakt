@@ -338,10 +338,11 @@ class WorkDirLockTest {
     @DisabledOnOs(OS.WINDOWS)
     fun `a runner whose task lock is no longer the file mutate locked stops before changing the working files`(@TempDir dir: File) {
         val work = File(dir, "work").apply { mkdirs() }
-        val working = mapOf(
+        mapOf(
             File(work, "java-0.args") to "written by another run",
             File(work, "run-other/command.bin") to "another run's runner",
-        ).onEach { (file, text) -> file.parentFile.mkdirs(); file.writeText(text) }
+        ).forEach { (file, text) -> file.parentFile.mkdirs(); file.writeText(text) }
+        val before = snapshot(work)
         // mutate가 잠근 파일이 지워지고 같은 이름에 다른 실행의 잠금 파일이 생긴 상황. 그 파일에는 다른 값이 있음.
         val taskLockFile = MutateLockPaths(dir, work).task.apply { parentFile.mkdirs(); writeText("another run's value") }
         val runner = java(
@@ -350,7 +351,8 @@ class WorkDirLockTest {
         ).start()
         val output = runner.inputStream.reader(nativeCharset).use { it.readText() }
         assertTrue(runner.waitFor(60, TimeUnit.SECONDS))
-        working.forEach { (file, text) -> assertEquals(text, file.readText(), "$file was changed") }
+        // 클래스패스 복사본(`cp/`)도 만들지 않고 멈춰야 함.
+        assertEquals(before, snapshot(work), "the runner changed the working files: $output")
         assertEquals(EXIT_LOCK_LOST, runner.exitValue(), output)
         assertTrue("was deleted or replaced while this run held it" in output, output)
     }
