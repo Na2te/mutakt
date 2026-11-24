@@ -48,7 +48,7 @@ class FoldedExpressionTest {
         val catalog = File(dir, "dead.tsv")
         val loader = compile(source, catalog)
         val mutants = MutantCatalog.read(catalog)
-        assertEquals(listOf("ReplaceLogical", "NegateComparison", "ConditionalBoundary"), mutants.map { it.operator })
+        assertEquals(listOf("ReplaceLogical", "NegateComparison"), mutants.map { it.operator })
         activeMutant = mutants.first().id
         assertSame("vfalse", loader.call("shortCircuit"))
         activeMutant = mutants[1].id
@@ -61,7 +61,8 @@ class FoldedExpressionTest {
         val shapes = listOf(
             "\"v${dollar}{1 + 1}\"" to listOf("\"v${dollar}{1 - 1}\""),
             "\"v\" + (1 + 1)" to listOf("\"v\" + (1 - 1)"),
-            "\"v${dollar}{1 < 2}\"" to listOf("\"v${dollar}{1 >= 2}\"", "\"v${dollar}{1 <= 2}\""),
+            "\"v${dollar}{1 < 2}\"" to listOf("\"v${dollar}{1 >= 2}\""),
+            "\"v${dollar}{1 < 1}\"" to listOf("\"v${dollar}{1 >= 1}\"", "\"v${dollar}{1 <= 1}\""),
             "\"v${dollar}{1 == 2}\"" to listOf("\"v${dollar}{1 != 2}\""),
             "\"v${dollar}{!true}\"" to listOf("\"v${dollar}{true}\""),
             "\"v${dollar}{true && false}\"" to listOf("\"v${dollar}{true || false}\""),

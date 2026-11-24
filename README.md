@@ -632,7 +632,9 @@ The outer mutant still runs the original right operand, including its side effec
 applies to `true || rhs`, branches skipped by a known Boolean condition, and unselected bodies of a constant
 `Int` subject with distinct constant keys. Built-in comparisons of immutable primitive values can also rule out
 a branch. In both `if (x > 0 && x <= 0)` and `if (x < y && x >= y)`, the second comparison is false whenever
-the first is true. The comparisons and the logical operator keep their own mutations. If a guard returns when `x < y`,
+the first is true. Changing the inclusive second comparison to a strict one cannot affect its result on that path,
+so its `ConditionalBoundary` mutant is eliminated. Negating either comparison or swapping the logical operator can
+still change the result. If a guard returns when `x < y`,
 the analysis also rules out a later `if (y > x)` body on the continuing path. A call returning `Nothing` can end
 that path inside a condition, assignment, string template or vararg. A deferred lambda's body runs when invoked.
 The analysis follows normal completion through `try`/`finally` and loop exits. A `catch` that resumes execution or a labelled `break` can
@@ -651,10 +653,16 @@ accessors, compiler-generated members and returns of type `Unit` or `Nothing` ar
 references, `Char`, unsigned numbers, value classes, a type parameter `T` without `?`) keep their return values. A
 return of the same constant (`= true` for `TrueReturn`, `0` for `ZeroReturn`, `null` for `NullReturn`) gets no
 mutant, since no test could detect it; this includes a constant expression the compiler folds to that value (`1 - 1`,
-`1 < 2`), while the mutants inside the expression stay. `-0.0` is still mutated to `0.0`. A mutant can still be equivalent when the
+`1 < 2`). Returning `x - x` for the same immutable signed integer also omits `ZeroReturn`. The subtraction can
+still be changed to addition. Repeated getter calls, narrowing conversions and floating-point subtraction are
+evaluated separately. `-0.0` is still mutated to `0.0`. A mutant can still be equivalent when the
 value happens to equal the constant on every tested path, for example a `hashCode()` that is never compared or a
 nullable result that is always `null` in practice. In the catalog, a return mutant points at the `return` keyword, or
 at the start of the expression for an expression body.
+
+A synchronous operand of a suspend return runs once in the original function. This also preserves the JVM
+class name of an anonymous object created by an inline function from another module. An erased result can
+pass through the return unchanged, including the original boxed object.
 
 A suspend return that invokes an unrestricted inline callback can exit its caller. For example, in
 `suspend inline fun forward(block: () -> Int) = block()`, moving `block()` to a coroutine helper would change a
@@ -702,16 +710,15 @@ the first of two equal keys can reach the later one. When Java supplies `null` f
 original dispatch determines whether an ordinal read, a string hash or unboxing throws before a key runs.
 Negating the matching key of an exhaustive enum can reach `NoWhenBranchMatchedException`.
 
-An enum `when` with a runtime key is dispatched through two trees, so Kotlin's own choice of ordinal read applies both
-with and without a mutant. Branch results are emitted once. If a lambda, local function, local class, anonymous object or
-callable reference sits in a branch condition, a guard, or a Boolean result that contains a comparison with the subject,
-a second copy would define it twice. Mutakt then leaves that `when`'s dispatch as written: its key comparisons and its
-comparisons with the subject in results get no mutant, and each is written to `scope.tsv` as a `dispatch_skipped` row with
-the file, line, `NegateEquality` and `column=N;reason=declaration in dispatch`. Code inside the branch bodies, including
-inside such a lambda, is still mutated once. A `when` inside a result that holds a comparison with the subject and
-that the compiler would turn into a switch (for example `when { x == 1 -> ...; x == 2 -> ...; x == 3 -> ... }` on an
-`Int`) is left as written, because rewriting it would hide that comparison from Kotlin's own dispatch decision. Its
-keys are recorded as `dispatch_skipped` with `reason=rewritten result`, and the outer dispatch is still mutated.
+An enum `when` with a runtime key evaluates each reached key and branch body at one call site. For example,
+`via { h.key }` keeps its closure identity when its comparison is inverted. Kotlin still determines whether
+the subject's ordinal must be read before any key. A nested integer switch in a branch result can therefore
+keep its own key mutations even when a null enum subject must throw before that branch runs.
+
+Some top-level conditions create a class or expand an inline call where Kotlin still needs the original
+condition to choose its dispatch. Mutakt records the affected comparisons in `scope.tsv` as
+`dispatch_skipped`, with their file, line, column and reason. The other source operations in the branch
+bodies remain eligible for mutation.
 
 Enum entry arguments share the budget of the JVM initializer that executes them. Plain entries contribute to
 the enum's static initializer. An argument evaluated by an entry subclass contributes to that subclass's
@@ -734,9 +741,11 @@ warning shows only when `compileMutaktKotlin` runs, not when it is up to date or
 `@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything
 inside and without a warning. It needs no dependency and does nothing on properties or expressions. It is also the
 way to exclude code intentionally. The Gradle integration also checks generated JVM instructions after external
-inline bodies have been expanded. This check runs before Kotlin's final JVM optimizations. If the size bound exceeds
-65,535 bytes, Mutakt restores the original method and prints the bound. Kotlin may have been able to optimize that
-method below the limit. The `bytecode_fallback` row records how many IDs the restoration removed.
+inline bodies have been expanded. If the initial estimate exceeds 65,535 bytes, Mutakt checks whether Kotlin's
+optimizer can fit the instrumented method within the JVM limit. On a recognized compiler backend it runs the same
+optimizer on a copy and checks the encoded size, allowing for wide constants and switch padding. If that check
+cannot establish that the method fits, Mutakt restores the original method and prints the estimate.
+The `bytecode_fallback` row records how many IDs the restoration removed.
 After all classes have been generated, only IDs that disappeared in every copy are removed
 from the catalog, including mutations in discarded inline arguments and constant-false branches. Outside the
 constant and immutable-value cases above, static analysis can still leave a gate reachable only through another

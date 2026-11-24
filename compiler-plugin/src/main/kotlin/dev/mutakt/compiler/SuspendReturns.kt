@@ -4,6 +4,7 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
 import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
 import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.irAttribute
 import org.jetbrains.kotlin.ir.builders.IrBuilderWithScope
 import org.jetbrains.kotlin.ir.builders.declarations.addValueParameter
 import org.jetbrains.kotlin.ir.builders.declarations.buildFun
@@ -51,20 +52,43 @@ import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.load.java.JvmAnnotationNames
+import org.jetbrains.kotlin.load.kotlin.JvmPackagePartSource
+import org.jetbrains.kotlin.load.kotlin.VirtualFileKotlinClass
+import org.jetbrains.kotlin.metadata.deserialization.TypeTable
+import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmProtoBufUtil
+import org.jetbrains.org.objectweb.asm.ClassReader
+import org.jetbrains.org.objectweb.asm.ClassVisitor
+import org.jetbrains.org.objectweb.asm.MethodVisitor
+import org.jetbrains.org.objectweb.asm.Opcodes
+import org.jetbrains.org.objectweb.asm.Type
+import org.jetbrains.org.objectweb.asm.tree.AbstractInsnNode
+import org.jetbrains.org.objectweb.asm.tree.LdcInsnNode
+import org.jetbrains.org.objectweb.asm.tree.MethodInsnNode
+import org.jetbrains.org.objectweb.asm.tree.MethodNode
+import org.jetbrains.org.objectweb.asm.tree.VarInsnNode
+import java.io.IOException
 
 /** A successful suspend return may forward a raw boxed value and its caller's continuation unchanged. */
 internal class SuspendReturn private constructor(
-    val exclusion: String?, private val direct: Boolean = false, private val liftArguments: Boolean = false,
+    val exclusion: String?, val synchronous: Boolean = false, private val liftArguments: Boolean = false,
     val shareArguments: Boolean = false,
 ) {
     companion object {
+        @OptIn(UnsafeDuringIrConstructionAPI::class)
         fun plan(value: IrExpression, target: IrSimpleFunction): SuspendReturn {
             val facts = Operand(value, target)
-            if (!facts.suspends && !facts.declaresCode) return SuspendReturn(null, direct = true)
-            // A copied closure has a different JVM identity. Evaluate the arguments once in their
-            // original scope, including on the selected path, when their JVM representations allow it.
+            if (!facts.suspends) return SuspendReturn(null, synchronous = true)
+            val inlineBody = (value as? IrCall)?.inlineBody(target)
+            if (inlineBody == InlineBody.IMMEDIATE) return SuspendReturn(null, synchronous = true)
+            // Share the actual receiver and arguments before selecting the helper. An inline call in
+            // an argument can introduce a class even if its declaration is in another module.
+            if (value is IrCall && (!value.symbol.owner.isInline || inlineBody == InlineBody.FORWARDER) && value.canShareArguments()) {
+                return SuspendReturn(null, shareArguments = true)
+            }
+            if (facts.inlineExpansion) {
+                return SuspendReturn("suspend return would copy an inline expansion outside its original scope")
+            }
             if (facts.declaresCode) {
-                if (value is IrCall && value.canShareArguments()) return SuspendReturn(null, shareArguments = true)
                 return SuspendReturn("return operand contains a declaration that must keep its JVM identity")
             }
             if (!facts.needsCaller) return SuspendReturn(null)
@@ -85,76 +109,66 @@ internal class SuspendReturn private constructor(
         target: IrSimpleFunction, ids: Map<ReturnOperator, Int>, gate: IrBuilderWithScope.(Int) -> IrExpression,
     ): IrExpression = builder.irBlock(resultType = site.type) {
         fun leave(value: IrExpression) = IrReturnImpl(startOffset, endOffset, site.type, site.returnTargetSymbol, value)
-        if (direct) {
-            for ((operator, id) in ids) {
-                val changed = irBlock {
-                    +original.deepCopyWithSymbols(scope.getLocalDeclarationParent())
-                    +leave(with(operator) { constant(target.returnType) })
-                }
-                +irIfThen(context.irBuiltIns.unitType, gate(id), changed)
+        val helper = context.irFactory.buildFun {
+            name = Name.identifier("\$mutaktReturn" + ids.values.first())
+            origin = IrDeclarationOrigin.LOCAL_FUNCTION
+            visibility = DescriptorVisibilities.LOCAL
+            returnType = target.returnType
+            isSuspend = true
+        }.apply { parent = scope.getLocalDeclarationParent() }
+        val helperBuilder = DeclarationIrBuilder(context, helper.symbol, site.startOffset, site.endOffset)
+        val operand = original.deepCopyWithSymbols(helper)
+        val callerArguments = mutableListOf<IrExpression>()
+        if (liftArguments) {
+            val call = operand as IrCall
+            for ((index, argument) in (original as IrCall).arguments.withIndex()) {
+                if (argument == null) continue
+                val parameter = helper.addValueParameter("argument$index", argument.type)
+                call.arguments[index] = helperBuilder.irGet(parameter)
+                callerArguments += argument
             }
-        } else {
-            val helper = context.irFactory.buildFun {
-                name = Name.identifier("\$mutaktReturn" + ids.values.first())
-                origin = IrDeclarationOrigin.LOCAL_FUNCTION
-                visibility = DescriptorVisibilities.LOCAL
-                returnType = target.returnType
-                isSuspend = true
-            }.apply { parent = scope.getLocalDeclarationParent() }
-            val helperBuilder = DeclarationIrBuilder(context, helper.symbol, site.startOffset, site.endOffset)
-            val operand = original.deepCopyWithSymbols(helper)
-            val callerArguments = mutableListOf<IrExpression>()
-            if (liftArguments) {
-                val call = operand as IrCall
-                for ((index, argument) in (original as IrCall).arguments.withIndex()) {
-                    if (argument == null) continue
-                    val parameter = helper.addValueParameter("argument$index", argument.type)
-                    call.arguments[index] = helperBuilder.irGet(parameter)
-                    callerArguments += argument
-                }
+        }
+        // Local declarations in the copy have their own backend identity and enclosing method.
+        operand.acceptVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                element.attributeOwnerId = element
+                element.acceptChildrenVoid(this)
             }
-            // Local declarations in the copy have their own backend identity and enclosing method.
-            operand.acceptVoid(object : IrVisitorVoid() {
-                override fun visitElement(element: IrElement) {
-                    element.attributeOwnerId = element
-                    element.acceptChildrenVoid(this)
-                }
-                override fun visitReturn(expression: IrReturn) {
-                    if (expression.returnTargetSymbol == target.symbol) expression.returnTargetSymbol = helper.symbol
-                    super.visitReturn(expression)
-                }
-            })
-            val replacement = helper.addValueParameter("replacement", target.returnType)
-            helper.body = helperBuilder.irBlockBody {
-                +operand
-                +irReturn(irGet(replacement))
+            override fun visitReturn(expression: IrReturn) {
+                if (expression.returnTargetSymbol == target.symbol) expression.returnTargetSymbol = helper.symbol
+                super.visitReturn(expression)
             }
-            +helper
-            for ((operator, id) in ids) {
-                val call = irCall(helper).apply {
-                    for ((index, argument) in callerArguments.withIndex()) {
-                        this.arguments[index] = argument.deepCopyWithSymbols(scope.getLocalDeclarationParent())
-                    }
-                    this.arguments[callerArguments.size] = with(operator) { constant(target.returnType) }
+        })
+        val replacement = helper.addValueParameter("replacement", target.returnType)
+        helper.body = helperBuilder.irBlockBody {
+            +operand
+            +irReturn(irGet(replacement))
+        }
+        +helper
+        for ((operator, id) in ids) {
+            val call = irCall(helper).apply {
+                for ((index, argument) in callerArguments.withIndex()) {
+                    this.arguments[index] = argument.deepCopyWithSymbols(scope.getLocalDeclarationParent())
                 }
-                +irIfThen(context.irBuiltIns.unitType, gate(id), leave(call))
+                this.arguments[callerArguments.size] = with(operator) { constant(target.returnType) }
             }
+            +irIfThen(context.irBuiltIns.unitType, gate(id), leave(call))
         }
         +site
     }
 }
 
 @OptIn(UnsafeDuringIrConstructionAPI::class)
-private class Operand(value: IrExpression, target: IrSimpleFunction) : IrVisitorVoid() {
+private class Operand(value: IrElement, target: IrSimpleFunction) : IrVisitorVoid() {
     // The suspension intrinsic inlines its literal callback directly into the caller. That wrapper has no
     // independent JVM identity. Declarations inside the callback still require their original scope.
-    private val intrinsicCallback = (value as? IrCall)?.let { call ->
-        if (call.symbol.owner.fqNameWhenAvailable?.asString() == "kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn") {
-            (call.arguments.singleOrNull() as? IrFunctionExpression)?.function
-        } else null
+    private val intrinsicCall = (value as? IrCall)?.takeIf { call ->
+        call.symbol.owner.fqNameWhenAvailable?.asString() == "kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn"
     }
+    private val intrinsicCallback = (intrinsicCall?.arguments?.singleOrNull() as? IrFunctionExpression)?.function
     var suspends = false
     var declaresCode = false
+    var inlineExpansion = false
     var inlineParameter = false
     private var reified = false
     private val loops = mutableSetOf<IrLoop>()
@@ -179,7 +193,14 @@ private class Operand(value: IrExpression, target: IrSimpleFunction) : IrVisitor
         super.visitCallableReference(expression)
     }
     override fun visitFunctionAccess(expression: IrFunctionAccessExpression) {
-        if ((expression.symbol.owner as? IrSimpleFunction)?.isSuspend == true) suspends = true
+        val function = expression.symbol.owner as? IrSimpleFunction
+        if (function?.isSuspend == true) suspends = true
+        if (function?.isInline == true && expression !== intrinsicCall) {
+            // These standard extensions only pass a Result to resumeWith. Their arguments (and any
+            // user inline expansions inside them) are still visited.
+            val name = function.fqNameWhenAvailable?.asString()
+            if (name != "kotlin.coroutines.resume" && name != "kotlin.coroutines.resumeWithException") inlineExpansion = true
+        }
         if (expression.usesReifiedOperation()) reified = true
         super.visitFunctionAccess(expression)
     }
@@ -207,6 +228,95 @@ private class Operand(value: IrExpression, target: IrSimpleFunction) : IrVisitor
         super.visitReturn(expression)
     }
 }
+
+private enum class InlineBody { IMMEDIATE, FORWARDER, UNKNOWN }
+
+private var IrSimpleFunction.cachedBinaryBody: InlineBody? by irAttribute(copyByDefault = false)
+
+/** A suspend inline call can use the single synchronous evaluation if its body and the code
+ * substituted for its arguments cannot suspend. An inline parameter typed () -> Int can suspend. */
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+private fun IrCall.inlineBody(target: IrSimpleFunction): InlineBody? {
+    val function = symbol.owner
+    if (!function.isInline || !function.isSuspend || arguments.any { it == null }) return null
+    val body = if (function.origin == IrDeclarationOrigin.DEFINED) {
+        val facts = Operand(function.body ?: return null, target)
+        if (facts.suspends || facts.inlineExpansion) return null
+        InlineBody.IMMEDIATE
+    } else {
+        function.cachedBinaryBody ?: (function.binaryInlineBody() ?: InlineBody.UNKNOWN).also { function.cachedBinaryBody = it }
+    }
+    if (body == InlineBody.IMMEDIATE) {
+        for ((parameter, argument) in function.parameters.zip(arguments)) {
+            val facts = Operand(argument!!, target)
+            if (facts.suspends || parameter.isInlineParameter() && (argument !is IrFunctionExpression || facts.inlineExpansion)) return null
+        }
+    }
+    return body
+}
+
+/** Only inspect a resolved top-level JVM function with an unambiguous Kotlin metadata signature.
+ * Check both the regular method and its inline template. Kotlin uses suspension markers in
+ * templates and may supply the real continuation only when inlining into the caller. */
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+private fun IrSimpleFunction.binaryInlineBody(): InlineBody? {
+    val binary = (containerSource as? JvmPackagePartSource)?.knownJvmBinaryClass as? VirtualFileKotlinClass ?: return null
+    if (fqNameWhenAvailable?.parent() != binary.classId.packageFqName) return null
+    // The backend can replace a built-in stub with an intrinsic instead of inlining its bytecode.
+    if (binary.classId.packageFqName.startsWith(Name.identifier("kotlin"))) return null
+    val header = binary.classHeader
+    val (names, pkg) = JvmProtoBufUtil.readPackageDataFrom(header.data ?: return null, header.strings ?: return null)
+    val proto = pkg.functionList.singleOrNull { names.getString(it.name) == name.asString() } ?: return null
+    val signature = JvmProtoBufUtil.getJvmMethodSignature(proto, names, TypeTable(pkg.typeTable)) ?: return null
+    val types = Type.getArgumentTypes(signature.desc)
+    if (types.lastOrNull()?.descriptor != "Lkotlin/coroutines/Continuation;") return null
+    val continuationSlot = types.dropLast(1).sumOf { it.size }
+    val bytes = try { binary.file.contentsToByteArray() } catch (_: IOException) { return null }
+    val methods = mutableListOf<MethodNode>()
+    ClassReader(bytes).accept(object : ClassVisitor(Opcodes.ASM9) {
+        override fun visitMethod(access: Int, name: String, desc: String, generic: String?, exceptions: Array<out String>?): MethodVisitor? {
+            if (desc != signature.desc || (name != signature.name && name != signature.name + "\$\$forInline")) return null
+            return MethodNode(Opcodes.ASM9, access, name, desc, generic, exceptions).also(methods::add)
+        }
+    }, ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
+    if (methods.none { it.name == signature.name }) return null
+    if (methods.any { it.access and Opcodes.ACC_STATIC == 0 || it.instructions.size() == 0 }) return null
+    if (methods.all { method -> method.instructions.none { it.usesContinuation(continuationSlot) } }) return InlineBody.IMMEDIATE
+    return InlineBody.FORWARDER.takeIf { methods.all { m -> m.instructions.all { it.isForwardingInstruction() } } }
+}
+
+private fun AbstractInsnNode.usesContinuation(slot: Int): Boolean = when (this) {
+    is VarInsnNode -> `var` == slot && opcode == Opcodes.ALOAD
+    is MethodInsnNode -> owner == "kotlin/jvm/internal/InlineMarker" ||
+        name == "getCOROUTINE_SUSPENDED" || "Lkotlin/coroutines/Continuation;" in desc
+    else -> false
+}
+
+/** A forwarding template can test its input type without introducing a class at the call site.
+ * Its outgoing suspend calls return directly, optionally through Kotlin's marker. */
+private fun AbstractInsnNode.isForwardingInstruction(): Boolean {
+    if (opcode < 0) return true
+    if (this is LdcInsnNode) return cst is String || cst is Int
+    if (this !is MethodInsnNode) return opcode in forwardingOpcodes
+    fun AbstractInsnNode.nextOpcode() = generateSequence(next) { it.next }.firstOrNull { it.opcode >= 0 }
+    if (owner == "kotlin/jvm/internal/Intrinsics" && name == "reifiedOperationMarker" &&
+        desc == "(ILjava/lang/String;)V" && nextOpcode()?.opcode == Opcodes.INSTANCEOF) return true
+    if (owner == "kotlin/jvm/internal/InlineMarker" && name == "mark" ||
+        owner == "dev/mutakt/runtime/MutantSwitch" && name == GENERATED_GATE_NAME) return true
+    if (!(opcode == Opcodes.INVOKESTATIC && desc.endsWith("Lkotlin/coroutines/Continuation;)Ljava/lang/Object;") ||
+        owner == "kotlin/jvm/functions/Function1" && name == "invoke")) return false
+    val after = nextOpcode() ?: return false
+    if (after.opcode == Opcodes.ARETURN) return true
+    val marker = after.nextOpcode() as? MethodInsnNode ?: return false
+    return after.opcode == Opcodes.ICONST_1 && marker.owner == "kotlin/jvm/internal/InlineMarker" &&
+        marker.name == "mark" && marker.nextOpcode()?.opcode == Opcodes.ARETURN
+}
+
+private val forwardingOpcodes = setOf(
+    Opcodes.ALOAD, Opcodes.ASTORE, Opcodes.ILOAD, Opcodes.ISTORE, Opcodes.ARETURN, Opcodes.ACONST_NULL,
+    Opcodes.ICONST_M1, Opcodes.ICONST_0, Opcodes.ICONST_1, Opcodes.ICONST_2, Opcodes.ICONST_3, Opcodes.ICONST_4,
+    Opcodes.ICONST_5, Opcodes.BIPUSH, Opcodes.SIPUSH, Opcodes.IFEQ, Opcodes.IFNE, Opcodes.GOTO, Opcodes.NOP, Opcodes.INSTANCEOF,
+)
 
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 private fun IrCall.canShareArguments(): Boolean {

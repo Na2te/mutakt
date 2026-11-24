@@ -162,3 +162,12 @@ Windows Gradle에서 컴파일러 테스트 142개가 모두 통과했다. 소�
 - 같은 캐시를 쓰는 같은 이름의 소비 프로젝트를 두 경로에 만들었다. 두 번째 카탈로그의 소스 경로는 두 번째 프로젝트를 가리켰다. 단독 K2 실행에서는 외부 인라인 코드 때문에 커진 주 생성자와 보조 생성자를 복원한 뒤에도 원본과 같은 값을 얻었다. [캐시 위치 회귀](../gradle-plugin/src/test/kotlin/dev/mutakt/gradle/CompilerWiringTest.kt)
 - JVM 메서드 크기 상한은 Kotlin의 마지막 최적화 전에 적용된다. 반복 2,042회 예제에서 크기 상한은 153,352바이트였고, 같은 시점에 ASM으로 인코딩한 크기는 130,851바이트였다. 마지막 최적화까지 허용하면 실제 변이 메서드는 61,406바이트로 들어맞았다. 크기 보호를 적용한 빌드는 원래 61,393바이트 메서드를 복원해 본문 ID 1개를 제외했고, 안쪽 람다 ID 2개는 동작했다. 이 보수적인 제외가 남으며 `scope.tsv`의 `bytecode_fallback`에 근거와 개수가 남는다.
 - 소비 프로젝트에서 Compose와 atomicfu JVM IR 변환을 실제로 켰다. 생성 클래스의 Compose 함수에 `Composer` 인자가 추가됐고 atomicfu 필드는 `java.util.concurrent.atomic.AtomicInteger`가 됐다. 일반 실행·비활성·다른 모듈 ID 출력은 모두 `down/up/other/positive`였다. ID 네 개를 각각 켜면 해당 비교만 달라졌다. Parcelize는 Android 35의 `Parcelable`로 별도 K2 컴파일했다. 생성된 `CREATOR.newArray(3)`을 포함한 출력은 일반·비활성에서 `3/down/up`, 키 비교 두 ID에서 각각 `3/up/down`, `3/up/up`였다. 이 실행은 JVM에서 했으며 실제 기기에서 Parcel을 쓰거나 읽는 경로는 측정 범위 밖이다.
+
+## 11월 24일 후속 검증
+
+| 재현한 문제 | 수정 및 검증 기준 |
+|---|---|
+| 외부 모듈의 `inline fun <reified T> tag()`가 만드는 익명 클래스의 이름이 계측만으로 `$tag$1`에서 `$tag$2`로 바뀌었다. Astra와 Opus가 일반 빌드, 계측 비활성, 다른 모듈 ID를 대조해 확인했다. | 동기적으로 완료되는 코루틴 반환은 원래 호출 위치에서 값을 한 번 계산한다. 혼합 enum 분기도 실행되는 본문을 한 번만 생성한다. `indy`와 `class`에서 세 함수의 반환값, 클래스 이름 전체, 객체 생성 횟수와 호출 흔적을 대조한다. 여섯 ID는 각각 연산자 하나만 바꾼 Kotlin과 비교한다. [외부 모듈 회귀](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/ExternalInlineIdentityTest.kt) |
+| 혼합 enum 분기에서 람다로 키를 계산하거나 분기 본문에 정수 switch가 있으면, 실행할 수 있는 비교도 생략됐다. | 일반 함수로 키를 계산하는 분기는 원래 순서대로 한 번 실행한다. Kotlin이 먼저 enum의 `ordinal()`을 읽는 경우는 그대로 보존한다. 잘못된 null이 필드 읽기 전에 던지는 NPE와 복원된 정수 키 세 개를 검사한다. [enum 회귀](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/MixedEnumResultTest.kt) |
+| 불변 정수 `x - x`의 `ZeroReturn`과 `x < y && x >= y`의 두 번째 비교에 붙은 `ConditionalBoundary`가 점수 분모에 들어갔다. 두 변이는 가능한 입력 모두에서 원본과 같다. | 전자는 뺄셈을 덧셈으로 바꾸는 ID를 유지한다. 후자는 두 값이 같을 수 없음을 증명한 경로에서만 경계 ID를 뺀다. getter, 정수의 축소 변환, 같을 수 있는 두 값, 부동소수점 비교를 대조군에 넣었다. [정수 반환](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/FoldedReturnTest.kt) · [경계 비교](../compiler-plugin/src/test/kotlin/dev/mutakt/compiler/ComparisonReachabilityTest.kt) · [Gradle 점수](../gradle-plugin/src/test/kotlin/dev/mutakt/gradle/RunMetadataTest.kt) |
+| 큰 메서드에서는 Kotlin의 마지막 최적화에 앞서 유효한 본문 변이를 버렸다. `repeat(1)`을 2,042번 쓴 소비 함수의 상한 추정은 153,352바이트였다. | 인식한 JVM 백엔드에서 Kotlin 최적화를 사본에 적용하고 JVM 한도 안에 들어가는지 검사한다. 재현 함수의 실제 코드 길이는 마지막 명령까지 61,407바이트였다. 복구한 `:m#6`은 `g(1)`을 2에서 0으로 바꾸고, 안쪽 람다의 `#4`와 `#5`는 각각 1과 3을 반환했다. |

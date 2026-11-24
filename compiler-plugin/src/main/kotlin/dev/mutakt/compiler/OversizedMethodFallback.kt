@@ -2,21 +2,29 @@ package dev.mutakt.compiler
 
 import org.jetbrains.kotlin.backend.jvm.extensions.ClassGenerator
 import org.jetbrains.kotlin.backend.jvm.extensions.ClassGeneratorExtension
+import org.jetbrains.kotlin.backend.jvm.extensions.descriptorOrigin
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
+import org.jetbrains.kotlin.codegen.optimization.OptimizationClassBuilder
+import org.jetbrains.kotlin.codegen.optimization.OptimizationMethodVisitor
+import org.jetbrains.kotlin.codegen.state.GenerationState
 import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.util.fileOrNull
+import org.jetbrains.kotlin.resolve.jvm.diagnostics.JvmDeclarationOrigin
+import org.jetbrains.kotlin.resolve.jvm.diagnostics.JvmDeclarationOriginKind
 import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.Handle
 import org.jetbrains.org.objectweb.asm.Type
 import org.jetbrains.org.objectweb.asm.ClassWriter
 import org.jetbrains.org.objectweb.asm.ConstantDynamic
+import org.jetbrains.org.objectweb.asm.MethodTooLargeException
 import org.jetbrains.org.objectweb.asm.tree.LabelNode
 import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.tree.AbstractInsnNode
 import org.jetbrains.org.objectweb.asm.tree.ClassNode
+import org.jetbrains.org.objectweb.asm.tree.FrameNode
 import org.jetbrains.org.objectweb.asm.tree.IntInsnNode
 import org.jetbrains.org.objectweb.asm.tree.LdcInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodInsnNode
@@ -36,14 +44,18 @@ import java.io.File
 /**
  * 외부 inline 본문까지 펼친 JVM 코드를 검사함. 64KB를 넘을 수 있으면 이미 컴파일된 원본 메서드로 되돌리고
  * 최종 카탈로그에서 사용처를 대조하도록 복원한 메서드와 ID를 기록함. 원본과 변이 컴파일은 같은 moduleName/옵션을 사용해야 함.
+ *
+ * 이 생성기가 받는 코드는 Kotlin의 최적화 전이라 인라인 표지·임시 변수가 남아 최종 코드보다 훨씬 큼. 최적화 전 상한이 넘어도
+ * [EmittedCode]가 Kotlin의 최적화를 사본에 돌려 최종 코드가 상한 안임을 보이면 되돌리지 않음.
  */
 internal class OversizedMethodFallback(
     private val originalRoots: List<File>,
     private val finalizer: MutationCatalogFinalizer?,
     private val messages: MessageCollector,
 ) : ClassGeneratorExtension {
-    override fun generateClass(generator: ClassGenerator, declaration: IrClass?): ClassGenerator =
-        object : ClassGenerator by generator {
+    override fun generateClass(generator: ClassGenerator, declaration: IrClass?): ClassGenerator {
+        val emitted = EmittedCode.below(generator)
+        return object : ClassGenerator by generator {
             private var className = ""
 
             override fun defineClass(version: Int, access: Int, name: String, signature: String?, superName: String, interfaces: Array<out String>) {
@@ -59,7 +71,7 @@ internal class OversizedMethodFallback(
                         super.visitEnd()
                         val ids = mutantIds(method)
                         val size = maximumCodeSize(method)
-                        if (ids.isEmpty() || size <= 65_535) {
+                        if (ids.isEmpty() || size <= 65_535 || emitted?.fits(method, declaration) == true) {
                             method.accept(target)
                             return
                         }
@@ -77,6 +89,7 @@ internal class OversizedMethodFallback(
                 }
             }
         }
+    }
 
     private fun recordFallback(
         ids: Set<String>, method: String, size: Long, declaration: IrFunction?,
@@ -96,6 +109,85 @@ internal class OversizedMethodFallback(
         // Kotlin의 출력 방문자가 스택 프레임을 다시 계산함. 원본 StackMapTable을 함께 넘기면 거부함.
         ClassReader(file.readBytes()).accept(original, ClassReader.SKIP_FRAMES)
         return original.methods.singleOrNull { it.name == name && it.desc == descriptor }
+    }
+}
+
+/**
+ * 이 생성기가 넘긴 메서드에 Kotlin이 클래스 파일을 쓰기 전에 돌리는 최적화(`OptimizationMethodVisitor`)를, 같은 [state]와 같은
+ * 규칙으로 고른 필수 변환 여부로 사본에 돌려 최종 코드가 JVM 상한 안인지 봄. 실제 출력에는 원래 [MethodNode]를 그대로 넘겨
+ * Kotlin이 같은 입력을 한 번 더 최적화함.
+ *
+ * 아래 빌더가 Kotlin 2.4.21의 CLI 사슬(`ClassGeneratorAdapter` → `ClassNameCollectionClassBuilder` → `OptimizationClassBuilder` →
+ * `BinaryClassWriter`)일 때만 만듦. 다른 플러그인의 생성기나 모르는 빌더가 끼면 그 단계가 코드를 바꿀 수 있어 null이고, 기존의
+ * 최적화 전 상한으로만 판단함. 공개 API가 없는 연결은 리플렉션으로 읽으며, 읽지 못해도 null임.
+ */
+internal class EmittedCode private constructor(private val state: GenerationState) {
+    /** 판단하지 못하면(최적화나 쓰기가 실패하면) false라 기존처럼 원본으로 되돌림. [method]는 바꾸지 않음. */
+    fun fits(method: MethodNode, declaration: IrFunction?): Boolean = try {
+        // ClassGeneratorAdapter가 아래 빌더에 넘기는 origin과 같음. OptimizationClassBuilder는 이것으로 필수 변환만 할지 정함.
+        val origin = declaration?.descriptorOrigin ?: JvmDeclarationOrigin.NO_ORIGIN
+        val mandatoryOnly = origin.originKind == JvmDeclarationOriginKind.INLINE_VERSION_OF_SUSPEND_FUN
+        val exceptions = method.exceptions?.toTypedArray()
+        val optimized = MethodNode(Opcodes.ASM9, method.access, method.name, method.desc, method.signature, exceptions)
+        method.instructions.resetLabels()
+        method.accept(OptimizationMethodVisitor(optimized, mandatoryOnly, state, method.access, method.name, method.desc, method.signature, exceptions))
+        fitsJvmCodeLimit(optimized)
+    } catch (_: Exception) {
+        false
+    } finally {
+        // accept는 라벨을 새로 만들지 않음. 사본이 남긴 라벨 연결을 끊어야 실제 출력이 자기 라벨을 만듦.
+        method.instructions.resetLabels()
+    }
+
+    companion object {
+        private const val ADAPTER = "org.jetbrains.kotlin.backend.jvm.extensions.ClassGeneratorAdapter"
+        private const val NAME_COLLECTION = "org.jetbrains.kotlin.codegen.ClassNameCollectionClassBuilderFactory\$ClassNameCollectionClassBuilder"
+        private const val CONCRETE = "org.jetbrains.kotlin.codegen.AbstractClassBuilder\$Concrete"
+        private const val BINARY_WRITER = "org.jetbrains.kotlin.codegen.ClassBuilderFactories\$BinaryClassWriter"
+
+        fun below(generator: ClassGenerator): EmittedCode? = try {
+            fun field(owner: Any, name: String): Any? = owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)
+            var builder = if (generator.javaClass.name == ADAPTER) field(generator, "builder") else null
+            if (builder?.javaClass?.name == NAME_COLLECTION) builder = field(builder, "delegate")
+            val optimizer = builder as? OptimizationClassBuilder
+            val base = optimizer?.delegate
+            if (optimizer == null || base?.javaClass?.name != CONCRETE || base.visitor.javaClass.name != BINARY_WRITER) null
+            else (field(optimizer, "generationState") as? GenerationState)?.let(::EmittedCode)
+        } catch (_: ReflectiveOperationException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+}
+
+/**
+ * [method]를 새 클래스에 써서 코드 길이가 JVM 상한(65,535바이트) 안인지 봄. 실제 클래스보다 짧게 재지 않도록 상수 풀 앞을 채워
+ * 모든 `ldc`를 3바이트 `ldc_w`로 쓰게 하고, switch마다 정렬 바이트의 최댓값인 3바이트를 `nop`으로 앞에 둠. 그 밖의 명령 길이는 상수 풀과
+ * 위치에 달려 있지 않음. 명령이 길어지면 분기 거리도 늘 뿐이라, 실제 클래스에서 `goto_w`로 늘어나는 분기는 여기서도 늘어남.
+ */
+internal fun fitsJvmCodeLimit(method: MethodNode): Boolean {
+    val copy = MethodNode(Opcodes.ASM9, method.access, method.name, method.desc, method.signature, method.exceptions?.toTypedArray())
+    method.instructions.resetLabels()
+    method.accept(copy)
+    method.instructions.resetLabels()
+    for (node in copy.instructions.toArray()) {
+        when (node) {
+            // 프레임은 코드 길이에 들지 않음. 계산하지 않고 쓰는 이 클래스에는 맞지 않을 수 있어 뺌.
+            is FrameNode -> copy.instructions.remove(node)
+            is TableSwitchInsnNode, is LookupSwitchInsnNode -> repeat(3) { copy.instructions.insertBefore(node, InsnNode(Opcodes.NOP)) }
+        }
+    }
+    val writer = ClassWriter(0)
+    writer.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "dev/mutakt/CodeLength", null, "java/lang/Object", null)
+    repeat(256) { writer.newUTF8("\u0000$it") }
+    copy.accept(writer)
+    writer.visitEnd()
+    return try {
+        writer.toByteArray()
+        true
+    } catch (_: MethodTooLargeException) {
+        false
     }
 }
 

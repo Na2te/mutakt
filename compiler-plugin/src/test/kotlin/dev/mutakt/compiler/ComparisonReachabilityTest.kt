@@ -85,6 +85,51 @@ class ComparisonReachabilityTest {
     }
 
     @Test
+    fun `an integral boundary is omitted only when equality is impossible at that comparison`(@TempDir dir: File) {
+        val source = """
+            fun strict(x: Int, y: Long): Boolean {
+                if (x.toLong() < y) return y <= x.toLong() // different
+                return false
+            }
+            fun sameChar(x: Char, y: Char): Boolean {
+                if (x <= y) return y <= x // can be equal
+                return false
+            }
+            fun narrowed(x: Int): Boolean {
+                if (x > Short.MAX_VALUE) return x.toShort() <= 0 // can be zero after narrowing
+                return false
+            }
+            fun unordered(x: Double, y: Double): Boolean {
+                if (x < y) return y <= x // IEEE comparison
+                return false
+            }
+        """.trimIndent()
+        val catalog = File(dir, "bounds.tsv")
+        val compiled = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        val eliminated = File(dir, SCOPE_FILE_NAME).readLines().drop(1).map { it.split('\t') }
+        fun line(tag: String) = source.lines().indexOfFirst { it.endsWith("// $tag") } + 1
+        fun right(tag: String) = source.lines()[line(tag) - 1].indexOf("return ") + "return ".length + 1
+        fun boundary(tag: String) = mutants.single {
+            it.operator == "ConditionalBoundary" && it.line == line(tag) && it.column == right(tag)
+        }.id
+        val tag = "different"
+        assertTrue(mutants.none { it.operator == "ConditionalBoundary" && it.line == line(tag) && it.column == right(tag) })
+        assertTrue(eliminated.any { it[0] == "eliminated" && it[2] == line(tag).toString() &&
+            it[4] == "ConditionalBoundary;column=${right(tag)}" })
+        assertEquals(false, compiled.call("strict", Int.MIN_VALUE, Long.MAX_VALUE))
+        assertEquals(true, compiled.call("sameChar", 'a', 'a'))
+        activeMutant = boundary("can be equal")
+        assertEquals(false, compiled.call("sameChar", 'a', 'a'))
+        activeMutant = NO_MUTANT
+        assertEquals(true, compiled.call("narrowed", 65536))
+        activeMutant = boundary("can be zero after narrowing")
+        assertEquals(false, compiled.call("narrowed", 65536))
+        activeMutant = boundary("IEEE comparison")
+        assertEquals(false, compiled.call("unordered", Double.NaN, 0.0))
+    }
+
+    @Test
     fun `relations follow aliases nested paths and intervening stable values`(@TempDir dir: File) {
         val source = """
             fun cycle(x: Long, y: Long, z: Long, marker: Int): String {
