@@ -7,12 +7,15 @@ import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.irAttribute
 import org.jetbrains.kotlin.ir.builders.IrBuilderWithScope
 import org.jetbrains.kotlin.ir.builders.declarations.addValueParameter
+import org.jetbrains.kotlin.ir.builders.declarations.addTypeParameter
 import org.jetbrains.kotlin.ir.builders.declarations.buildFun
 import org.jetbrains.kotlin.ir.builders.irBlock
 import org.jetbrains.kotlin.ir.builders.irBlockBody
 import org.jetbrains.kotlin.ir.builders.irCall
+import org.jetbrains.kotlin.ir.builders.irEqeqeq
 import org.jetbrains.kotlin.ir.builders.irGet
 import org.jetbrains.kotlin.ir.builders.irIfThen
+import org.jetbrains.kotlin.ir.builders.irIfThenElse
 import org.jetbrains.kotlin.ir.builders.irReturn
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
@@ -42,15 +45,19 @@ import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.IrTypeProjection
 import org.jetbrains.kotlin.ir.types.classifierOrNull
+import org.jetbrains.kotlin.ir.types.defaultType
 import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
+import org.jetbrains.kotlin.ir.util.file
 import org.jetbrains.kotlin.ir.util.isInlineParameter
 import org.jetbrains.kotlin.ir.util.isNullable
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.name.Name
+import org.jetbrains.kotlin.name.CallableId
+import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.load.java.JvmAnnotationNames
 import org.jetbrains.kotlin.load.kotlin.JvmPackagePartSource
 import org.jetbrains.kotlin.load.kotlin.VirtualFileKotlinClass
@@ -62,16 +69,22 @@ import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type
 import org.jetbrains.org.objectweb.asm.tree.AbstractInsnNode
+import org.jetbrains.org.objectweb.asm.tree.FieldInsnNode
+import org.jetbrains.org.objectweb.asm.tree.IincInsnNode
+import org.jetbrains.org.objectweb.asm.tree.InsnNode
+import org.jetbrains.org.objectweb.asm.tree.IntInsnNode
+import org.jetbrains.org.objectweb.asm.tree.JumpInsnNode
 import org.jetbrains.org.objectweb.asm.tree.LdcInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodNode
+import org.jetbrains.org.objectweb.asm.tree.TypeInsnNode
 import org.jetbrains.org.objectweb.asm.tree.VarInsnNode
 import java.io.IOException
 
 /** A successful suspend return may forward a raw boxed value and its caller's continuation unchanged. */
 internal class SuspendReturn private constructor(
     val exclusion: String?, val synchronous: Boolean = false, private val liftArguments: Boolean = false,
-    val shareArguments: Boolean = false,
+    val shareArguments: Boolean = false, private val guardMarker: Boolean = false,
 ) {
     companion object {
         @OptIn(UnsafeDuringIrConstructionAPI::class)
@@ -79,7 +92,7 @@ internal class SuspendReturn private constructor(
             val facts = Operand(value, target)
             if (!facts.suspends) return SuspendReturn(null, synchronous = true)
             val inlineBody = (value as? IrCall)?.inlineBody(target)
-            if (inlineBody == InlineBody.IMMEDIATE) return SuspendReturn(null, synchronous = true)
+            if (inlineBody == InlineBody.IMMEDIATE) return SuspendReturn(null, guardMarker = true)
             // Share the actual receiver and arguments before selecting the helper. An inline call in
             // an argument can introduce a class even if its declaration is in another module.
             if (value is IrCall && (!value.symbol.owner.isInline || inlineBody == InlineBody.FORWARDER) && value.canShareArguments()) {
@@ -104,10 +117,44 @@ internal class SuspendReturn private constructor(
     }
 
     /** Build the selected path from the original operand. All other IDs still take the native return. */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
     fun emit(
         context: IrPluginContext, builder: DeclarationIrBuilder, site: IrReturn, original: IrExpression,
         target: IrSimpleFunction, ids: Map<ReturnOperator, Int>, gate: IrBuilderWithScope.(Int) -> IrExpression,
     ): IrExpression = builder.irBlock(resultType = site.type) {
+        if (guardMarker) {
+            // A nominally synchronous suspend inline can forward an erased Object, including the
+            // suspension marker. Keep that marker and the original box in the same erased JVM slot.
+            val marker = context.finderForSource(target.file).findProperties(CallableId(FqName("kotlin.coroutines.intrinsics"), Name.identifier("COROUTINE_SUSPENDED")))
+                .single().owner.getter!!
+            val select = context.irFactory.buildFun {
+                name = Name.identifier("\$mutaktSelect" + ids.values.first())
+                origin = IrDeclarationOrigin.LOCAL_FUNCTION
+                visibility = DescriptorVisibilities.LOCAL
+            }.apply {
+                parent = scope.getLocalDeclarationParent()
+                val type = addTypeParameter("T", context.irBuiltIns.anyNType).defaultType
+                returnType = type
+                val value = addValueParameter("value", type)
+                val active = addValueParameter("active", context.irBuiltIns.booleanType)
+                val replacement = addValueParameter("replacement", type)
+                body = DeclarationIrBuilder(context, symbol).irBlockBody {
+                    +irIfThen(context.irBuiltIns.unitType, irEqeqeq(irGet(value), irCall(marker)), irReturn(irGet(value)))
+                    +irReturn(irIfThenElse(type, irGet(active), irGet(replacement), irGet(value)))
+                }
+            }
+            +select
+            site.value = ids.entries.fold(site.value) { value, (operator, id) ->
+                irCall(select.symbol, type = target.returnType).apply {
+                    typeArguments[0] = target.returnType
+                    arguments[0] = value
+                    arguments[1] = gate(id)
+                    arguments[2] = with(operator) { constant(target.returnType) }
+                }
+            }
+            +site
+            return@irBlock
+        }
         fun leave(value: IrExpression) = IrReturnImpl(startOffset, endOffset, site.type, site.returnTargetSymbol, value)
         val helper = context.irFactory.buildFun {
             name = Name.identifier("\$mutaktReturn" + ids.values.first())
@@ -280,9 +327,10 @@ private fun IrSimpleFunction.binaryInlineBody(): InlineBody? {
         }
     }, ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
     if (methods.none { it.name == signature.name }) return null
-    if (methods.any { it.access and Opcodes.ACC_STATIC == 0 || it.instructions.size() == 0 }) return null
+    if (methods.any { it.access and Opcodes.ACC_STATIC == 0 || it.instructions.size() == 0 ||
+            it.instructions.any { op -> op is MethodInsnNode && "NON_LOCAL_RETURN" in op.owner } }) return null
     if (methods.all { method -> method.instructions.none { it.usesContinuation(continuationSlot) } }) return InlineBody.IMMEDIATE
-    return InlineBody.FORWARDER.takeIf { methods.all { m -> m.instructions.all { it.isForwardingInstruction() } } }
+    return InlineBody.FORWARDER.takeIf { methods.all { m -> m.tryCatchBlocks.isNullOrEmpty() && m.instructions.all { it.isForwardingInstruction(continuationSlot) } } }
 }
 
 private fun AbstractInsnNode.usesContinuation(slot: Int): Boolean = when (this) {
@@ -292,31 +340,63 @@ private fun AbstractInsnNode.usesContinuation(slot: Int): Boolean = when (this) 
     else -> false
 }
 
-/** A forwarding template can test its input type without introducing a class at the call site.
- * Its outgoing suspend calls return directly, optionally through Kotlin's marker. */
-private fun AbstractInsnNode.isForwardingInstruction(): Boolean {
+/** Check the actual inline template. Each continuation load must reach a tail delegate, and every
+ * return must receive its result directly. Labels inside either sequence may be jump targets. */
+private fun AbstractInsnNode.isForwardingInstruction(slot: Int): Boolean {
     if (opcode < 0) return true
-    if (this is LdcInsnNode) return cst is String || cst is Int
-    if (this !is MethodInsnNode) return opcode in forwardingOpcodes
-    fun AbstractInsnNode.nextOpcode() = generateSequence(next) { it.next }.firstOrNull { it.opcode >= 0 }
-    if (owner == "kotlin/jvm/internal/Intrinsics" && name == "reifiedOperationMarker" &&
-        desc == "(ILjava/lang/String;)V" && nextOpcode()?.opcode == Opcodes.INSTANCEOF) return true
-    if (owner == "kotlin/jvm/internal/InlineMarker" && name == "mark" ||
-        owner == "dev/mutakt/runtime/MutantSwitch" && name == GENERATED_GATE_NAME) return true
-    if (!(opcode == Opcodes.INVOKESTATIC && desc.endsWith("Lkotlin/coroutines/Continuation;)Ljava/lang/Object;") ||
-        owner == "kotlin/jvm/functions/Function1" && name == "invoke")) return false
-    val after = nextOpcode() ?: return false
-    if (after.opcode == Opcodes.ARETURN) return true
-    val marker = after.nextOpcode() as? MethodInsnNode ?: return false
-    return after.opcode == Opcodes.ICONST_1 && marker.owner == "kotlin/jvm/internal/InlineMarker" &&
-        marker.name == "mark" && marker.nextOpcode()?.opcode == Opcodes.ARETURN
+    if (this is VarInsnNode && `var` == slot) return opcode == Opcodes.ALOAD && followingMarker(Opcodes.ICONST_0).isSuspendDelegate()
+    if (opcode == Opcodes.ARETURN) return precedingMarker(Opcodes.ICONST_1).isSuspendDelegate()
+    return when (this) {
+        is LdcInsnNode -> when (val value = cst) {
+            is String, is Number -> true
+            is Type -> value.sort == Type.OBJECT && value.internalName.isStableClassReference()
+            else -> false // bootstrap handles and constant-dynamic sites
+        }
+        is TypeInsnNode -> desc.isStableClassReference()
+        is FieldInsnNode -> owner.isStableClassReference() && desc.isStableClassReference()
+        is MethodInsnNode -> when {
+            !owner.isStableClassReference() || !desc.isStableClassReference() -> false
+            isSuspendDelegate() -> {
+                val load = precedingMarker(Opcodes.ICONST_0) as? VarInsnNode
+                load?.opcode == Opcodes.ALOAD && load.`var` == slot && followingMarker(Opcodes.ICONST_1)?.opcode == Opcodes.ARETURN
+            }
+            owner == "kotlin/jvm/internal/InlineMarker" -> isInlineMarker() && when (previous?.opcode) {
+                Opcodes.ICONST_0 -> next.isSuspendDelegate()
+                Opcodes.ICONST_1 -> previous.previous.isSuspendDelegate() && next?.opcode == Opcodes.ARETURN
+                else -> false
+            }
+            owner == "kotlin/jvm/internal/Intrinsics" && name == "reifiedOperationMarker" -> {
+                val kind = previous?.previous?.opcode
+                desc == "(ILjava/lang/String;)V" && (kind == Opcodes.ICONST_3 && next?.opcode == Opcodes.INSTANCEOF ||
+                    kind == Opcodes.ICONST_4 && (next as? LdcInsnNode)?.cst == Type.getType("Ljava/lang/Object;"))
+            }
+            else -> name != "needClassReification" && name != "getCOROUTINE_SUSPENDED" &&
+                "kotlin/coroutines/Continuation" !in desc && !owner.startsWith("kotlin/jvm/functions/")
+        }
+        // Bootstrap sites (including indy lambdas), switch tables and other unrecognized operands stay opaque.
+        is InsnNode, is IntInsnNode, is IincInsnNode, is VarInsnNode, is JumpInsnNode ->
+            opcode != Opcodes.JSR && opcode != Opcodes.RET
+        else -> false
+    }
 }
 
-private val forwardingOpcodes = setOf(
-    Opcodes.ALOAD, Opcodes.ASTORE, Opcodes.ILOAD, Opcodes.ISTORE, Opcodes.ARETURN, Opcodes.ACONST_NULL,
-    Opcodes.ICONST_M1, Opcodes.ICONST_0, Opcodes.ICONST_1, Opcodes.ICONST_2, Opcodes.ICONST_3, Opcodes.ICONST_4,
-    Opcodes.ICONST_5, Opcodes.BIPUSH, Opcodes.SIPUSH, Opcodes.IFEQ, Opcodes.IFNE, Opcodes.GOTO, Opcodes.NOP, Opcodes.INSTANCEOF,
+// Anonymous/local classes, SAM wrappers, singleton lambda fields and enum mapping owners generated
+// by Kotlin all have '$' in their binary name. Restrict references to top-level named classes.
+private fun String.isStableClassReference() = '$' !in this && !contains("kotlin/coroutines/intrinsics/CoroutineSingletons")
+
+private fun AbstractInsnNode?.isSuspendDelegate() = this is MethodInsnNode && (
+    opcode == Opcodes.INVOKESTATIC && desc.endsWith("Lkotlin/coroutines/Continuation;)Ljava/lang/Object;") ||
+        opcode == Opcodes.INVOKEINTERFACE && owner == "kotlin/jvm/functions/Function1" && name == "invoke" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;"
 )
+
+private fun AbstractInsnNode?.isInlineMarker() = this is MethodInsnNode && owner == "kotlin/jvm/internal/InlineMarker" && name == "mark" && desc == "(I)V"
+
+// Kotlin's template can surround the call with ICONST_0/1 and InlineMarker.mark. Keep jump labels visible.
+private fun AbstractInsnNode.followingMarker(constant: Int): AbstractInsnNode? =
+    if (next?.opcode == constant && next.next.isInlineMarker()) next.next.next else next
+
+private fun AbstractInsnNode.precedingMarker(constant: Int): AbstractInsnNode? =
+    if (previous.isInlineMarker() && previous.previous?.opcode == constant) previous.previous.previous else previous
 
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 private fun IrCall.canShareArguments(): Boolean {

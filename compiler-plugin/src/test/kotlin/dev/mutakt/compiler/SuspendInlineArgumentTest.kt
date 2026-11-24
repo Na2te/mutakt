@@ -57,6 +57,91 @@ class SuspendInlineArgumentTest {
     }
 
     @Test
+    fun `collection prefixes of a suspend delegate keep their JVM classes with either producer`(@TempDir dir: File) {
+        val producer = """
+            package external
+            import kotlin.coroutines.intrinsics.*
+            @Suppress("mutakt") suspend fun leaf(xs: List<Int>, trace: MutableList<Any>, park: Boolean): Int =
+                suspendCoroutineUninterceptedOrReturn { c ->
+                    trace.add(xs.javaClass.name); trace.add(c)
+                    if (park) COROUTINE_SUSPENDED else xs[0]
+                }
+            suspend inline fun <reified T> reif(xs: List<Any>, t: MutableList<Any>, p: Boolean): Int =
+                leaf(listOf(if (xs[0] is T) 1 else 0), t, p)
+            suspend inline fun mapped(xs: List<Int>, t: MutableList<Any>, p: Boolean): Int =
+                leaf(xs.map { it + 1 }, t, p)
+            suspend inline fun <reified T> holder(xs: List<Int>, t: MutableList<Any>, p: Boolean): Int =
+                leaf(listOf(xs[0] + if (T::class == Int::class) 1 else 0), t, p)
+            suspend inline fun declared(xs: List<Int>, t: MutableList<Any>, p: Boolean): Int {
+                t.add(object { override fun toString() = "token" })
+                return leaf(xs, t, p)
+            }
+            suspend inline fun rotate(xs: List<Int>, t: MutableList<Any>, p: Boolean): Int =
+                leaf(listOf(Integer.rotateLeft(xs[0], 2)), t, p)
+            @Suppress("mutakt") fun record(t: MutableList<Any>, op: java.util.function.IntUnaryOperator): Int {
+                t.add(op)
+                return op.applyAsInt(3)
+            }
+            suspend inline fun indy(xs: List<Int>, t: MutableList<Any>, p: Boolean): Int =
+                leaf(listOf(record(t) { n -> n + xs[0] }), t, p)
+            suspend inline fun escape(xs: List<Int>, t: MutableList<Any>, p: Boolean): Int =
+                suspendCoroutineUninterceptedOrReturn { c ->
+                    t.add(c)
+                    if (p) COROUTINE_SUSPENDED else xs[0]
+                }
+        """.trimIndent()
+        val names = listOf("reif", "mapped", "holder", "rotate", "declared", "indy", "escape")
+        val calls = listOf("reif<Int>", "mapped", "holder<Int>", "rotate", "declared", "indy", "escape")
+        val src = names.zip(calls).joinToString("\n") { (name, call) ->
+            "suspend fun $name(xs: List<Int>, t: MutableList<Any>, p: Boolean): Int = external.$call(xs, t, p)"
+        }
+        for (mode in listOf("indy", "class")) for (instrumentProducer in listOf(false, true)) {
+            val flags = listOf("-Xlambdas=$mode", "-Xsam-conversions=indy")
+            val catalog = File(dir, "$mode-$instrumentProducer.tsv")
+            val library = compile(producer, enabled = instrumentProducer, module = ":lib", arguments = flags) as URLClassLoader
+            fun consumer(enabled: Boolean): ClassLoader {
+                val output = compile(src, catalog.takeIf { enabled }, module = ":b", enabled = enabled,
+                    additionalClasspath = listOf(File(library.urLs.single().toURI())), arguments = flags) as URLClassLoader
+                return URLClassLoader(output.urLs, library)
+            }
+            val plain = consumer(false)
+            val instrumented = consumer(true)
+            val sites = MutantCatalog.read(catalog)
+            assertEquals(listOf(1, 2, 3, 4), sites.map { it.line })
+            assertEquals(listOf(5, 6, 7), File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("suspend_return\t") }.map { it.split('\t')[2].toInt() })
+            for (id in listOf(NO_MUTANT, ":other#0") + sites.map { it.id }) {
+                activeMutant = id
+                for ((index, name) in names.withIndex()) for (park in listOf(false, true)) {
+                    val selected = sites.any { it.line == index + 1 && it.id == id }
+                    val nativeTrace = mutableListOf<Any>()
+                    val trace = mutableListOf<Any>()
+                    val native = Sink()
+                    val sink = Sink()
+                    val original = plain.call(name, listOf(1000), nativeTrace, park, native)
+                    val actual = instrumented.call(name, listOf(1000), trace, park, sink)
+                    // Compare the concrete collection class and every anonymous object allocated by the expansion.
+                    fun prefix(events: List<Any>) = events.dropLast(1).map {
+                        if (it is String) it else it.javaClass.name.substringBefore("\$\$Lambda")
+                    }
+                    assertEquals(prefix(nativeTrace), prefix(trace), "$mode $instrumentProducer $name $id")
+                    if (!selected) assertEquals(nativeTrace.last() === native, trace.last() === sink)
+                    if (park) {
+                        assertSame(COROUTINE_SUSPENDED, original)
+                        assertSame(COROUTINE_SUSPENDED, actual)
+                        val box: Any = Integer::class.java.getConstructor(Int::class.javaPrimitiveType).newInstance(1000)
+                        @Suppress("UNCHECKED_CAST")
+                        (nativeTrace.last() as Continuation<Any?>).resumeWith(Result.success(box))
+                        @Suppress("UNCHECKED_CAST")
+                        (trace.last() as Continuation<Any?>).resumeWith(Result.success(box))
+                        if (selected) assertEquals(0, sink.completed!!.getOrThrow())
+                        else assertSame(native.completed!!.getOrThrow(), sink.completed!!.getOrThrow())
+                    } else assertEquals(if (selected) 0 else original, actual)
+                }
+            }
+        }
+    }
+
+    @Test
     fun `binary inline returns distinguish an immediate expansion from a suspending inline argument`(@TempDir dir: File) {
         val external = compile(library, enabled = false) as URLClassLoader
         val dependency = listOf(File(external.urLs.single().toURI()))
@@ -78,17 +163,26 @@ class SuspendInlineArgumentTest {
                 }
             suspend fun tail(trace: MutableList<Any>): Int = other.forwardSuspending { waitFor(trace) } // @tail
             suspend fun typed(value: Any): Int = other.typed<String>(value) // @typed
+            suspend fun resumedExit(trace: MutableList<Any>): Int =
+                other.forward { // @resumedExit
+                    if (waitFor(trace) == 7) return 11
+                    9
+                }
         """.trimIndent()
         for (mode in listOf("indy", "class")) {
             val args = listOf("-Xlambdas=$mode")
-            val plain = compile(src, enabled = false, arguments = args, additionalClasspath = dependency)
             val catalog = File(dir, "$mode.tsv")
-            val instrumented = compile(src, catalog, arguments = args, additionalClasspath = dependency)
+            fun consumer(catalogFile: File?): URLClassLoader {
+                val output = compile(src, catalogFile, enabled = catalogFile != null, arguments = args, additionalClasspath = dependency)
+                return URLClassLoader((output as URLClassLoader).urLs, external)
+            }
+            val plain = consumer(null)
+            val instrumented = consumer(catalog)
             val sites = MutantCatalog.read(catalog)
             fun line(marker: String) = src.lines().indexOfFirst { it.endsWith("// @$marker") } + 1
             fun id(marker: String) = sites.single { it.line == line(marker) }.id
             val skipped = File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("suspend_return\t") }
-            assertEquals(listOf(line("delayed")), skipped.map { it.split('\t')[2].toInt() }, mode)
+            assertEquals(listOf(line("delayed"), line("resumedExit")), skipped.map { it.split('\t')[2].toInt() }, mode)
             val value: Any = java.lang.Integer::class.java.getConstructor(Int::class.javaPrimitiveType).newInstance(1000)
             for (active in listOf(NO_MUTANT, ":other#0", id("token"), id("raw"), id("nonlocal"), id("tail"), id("typed"))) {
                 activeMutant = active
@@ -96,12 +190,13 @@ class SuspendInlineArgumentTest {
                 val token = instrumented.call("token", trace, Sink())
                 assertEquals(plain.call("token", mutableListOf<Any>(), Sink())!!.javaClass.name, trace.single().javaClass.name)
                 assertSame(if (active == id("token")) null else trace[0], token)
-                for (box in listOf(value, null, Any())) {
+                for (box in listOf(value, null, Any(), COROUTINE_SUSPENDED)) {
                     val original = runCatching { plain.call("raw", listOf(box), Sink()) }
                     val actual = runCatching { instrumented.call("raw", listOf(box), Sink()) }
                     assertEquals(original.exceptionOrNull()?.cause?.javaClass, actual.exceptionOrNull()?.cause?.javaClass)
                     if (original.isSuccess) {
-                        if (active == id("raw")) assertEquals(0, actual.getOrThrow())
+                        if (original.getOrThrow() === COROUTINE_SUSPENDED) assertSame(COROUTINE_SUSPENDED, actual.getOrThrow())
+                        else if (active == id("raw")) assertEquals(0, actual.getOrThrow())
                         else assertSame(original.getOrThrow(), actual.getOrThrow())
                     }
                 }
@@ -111,6 +206,16 @@ class SuspendInlineArgumentTest {
                     assertEquals(if (active == id("typed")) 0 else plain.call("typed", input, Sink()), instrumented.call("typed", input, Sink()))
                 }
                 assertEquals(8, instrumented.call("delayed", true, mutableListOf<Any>(), Sink()))
+                val failure = IllegalStateException("resume")
+                for (outcome in listOf(Result.success(7), Result.success(8), Result.failure(failure))) {
+                    val caller = Sink()
+                    val calls = mutableListOf<Any>()
+                    assertSame(COROUTINE_SUSPENDED, instrumented.call("resumedExit", calls, caller))
+                    @Suppress("UNCHECKED_CAST")
+                    (calls.single() as Continuation<Int>).resumeWith(outcome)
+                    if (outcome.isFailure) assertSame(failure, caller.completed!!.exceptionOrNull())
+                    else assertEquals(if (outcome.getOrThrow() == 7) 11 else 9, caller.completed!!.getOrThrow())
+                }
                 for (name in listOf("delayed", "tail")) {
                     fun run(loader: ClassLoader, sink: Sink, calls: MutableList<Any>): Any? =
                         if (name == "delayed") loader.call(name, false, calls, sink) else loader.call(name, calls, sink)
