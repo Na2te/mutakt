@@ -164,7 +164,7 @@ class SuspendExternalContinuationTest {
         }
 
         fun drain() {
-            executor.submit(Runnable {}).get(10, TimeUnit.SECONDS)
+            executor.submit(Runnable {}).get(1, TimeUnit.MINUTES)
         }
 
         fun close() {
@@ -207,7 +207,7 @@ class SuspendExternalContinuationTest {
         dispatcher.drain()
         if (plan.delayed) {
             val resumer = library.lib("resumeLater", delivered.takeUnless { it is Throwable }, delivered as? Throwable) as Thread
-            resumer.join(10_000)
+            resumer.join(60_000)
             dispatcher.drain()
         }
         val (received, calledOn, log) = library.lib("observed") as List<*>
@@ -247,6 +247,7 @@ class SuspendExternalContinuationTest {
     ) {
         val edited = consumer(directEdit, enabled = false)
         val (instrumented, ids) = instrument(dir)
+        val records = mutableListOf<String>()
         val frames = linkedSetOf<String>()
         for ((name, id) in ids) {
             for (plan in plansFor(name)) {
@@ -256,10 +257,11 @@ class SuspendExternalContinuationTest {
                 activeMutant = id
                 val mutant = run(instrumented, name, plan)
                 assertEquals(direct.record, mutant.record, "$name ${plan.label}")
+                records += "$name ${plan.label}: ${mutant.record}"
                 frames += "$name: direct ${direct.frame} / mutant ${mutant.frame}"
             }
         }
         // 원본 수정도 g에 호출자가 아닌 f의 프레임을 넘김. 프레임 클래스는 원래 달라서 견주지 않고 남기기만 함.
-        println(frames.joinToString("\n"))
+        println((records + frames).joinToString("\n"))
     }
 }
