@@ -384,12 +384,15 @@ class ForkedTestsTest {
 
         assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("hardlink", 30_000))
 
+        // 바깥 원본은 지우기가 되든 거부되든 그대로여야 함.
         val attributes = Files.readAttributes(outside.toPath(), DosFileAttributes::class.java)
         assertTrue(attributes.isReadOnly, "the file the link points to lost its read-only attribute")
         assertEquals("keep", outside.readText())
-        // 읽기 전용 링크가 임시 디렉터리를 지우지 못하게 막지 않음.
-        assertEquals(emptyList<String>(), leftovers(File(dir, "tmp")), "the read-only link kept the temp directory")
-        assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") })
+        // Windows 10 1809 전이나 POSIX 지우기가 없는 파일 시스템은 읽기 전용 링크가 든 폴더를 지우지 못하고 남김.
+        if (supportsReadOnlyDelete(dir)) {
+            assertEquals(emptyList<String>(), leftovers(File(dir, "tmp")), "the read-only link kept the temp directory")
+            assertEquals(emptyList<String>(), work.list()!!.filter { it.startsWith("run-") })
+        }
     }
 
     @Test
@@ -405,7 +408,9 @@ class ForkedTestsTest {
         val attributes = Files.readAttributes(outside.toPath(), DosFileAttributes::class.java)
         assertTrue(attributes.isReadOnly, "the file the link points to lost its read-only attribute")
         assertEquals("keep", outside.readText())
-        assertEquals(emptyList<String>(), leftovers(File(dir, "tmp")), "the read-only link kept the temp directory")
+        if (supportsReadOnlyDelete(dir)) {
+            assertEquals(emptyList<String>(), leftovers(File(dir, "tmp")), "the read-only link kept the temp directory")
+        }
     }
 
     @Test
@@ -603,6 +608,34 @@ class ForkedTestsTest {
     }
 
     @Test
+    fun `a folder that cannot be recorded warns once and the run goes on`(@TempDir dir: File) {
+        val tmp = dir.toPath()
+        val warnings = mutableListOf<String>()
+        val tmpDirs = RunTempDirectories(tmp, warn = warnings::add, warned = java.util.concurrent.atomic.AtomicBoolean(false))
+        assertTrue(tmpDirs.tracked)
+        // 기록 디렉터리는 쓸 수 있다고 확인한 뒤에 없애, 폴더마다 기록하는 데서만 실패하게 함.
+        val ledger = RunTempDirectories.ledgerFor(tmp)!!
+        Files.delete(ledger)
+
+        val first = tmpDirs.create()
+        val second = tmpDirs.create()
+
+        assertTrue(Files.isDirectory(first) && Files.isDirectory(second), "the run did not get its temp folders")
+        assertEquals(1, warnings.size, "expected one warning, got $warnings")
+        assertTrue(warnings.single().contains(first.toString()), warnings.single())
+    }
+
+    @Test
+    fun `a folder that is recorded does not warn`(@TempDir dir: File) {
+        val warnings = mutableListOf<String>()
+        val tmpDirs = RunTempDirectories(dir.toPath(), warn = warnings::add, warned = java.util.concurrent.atomic.AtomicBoolean(false))
+
+        tmpDirs.create()
+
+        assertEquals(emptyList<String>(), warnings)
+    }
+
+    @Test
     fun `a run folder from an older version keeps its record and the folder it names`(@TempDir dir: File) {
         val work = File(dir, "work").apply { mkdirs() }
         val named = File(dir, "named-by-old-record").apply { mkdirs() }
@@ -746,6 +779,12 @@ class ForkedTestsTest {
         val tmpDir = File(File(dir, "seen-tmpdir.txt").readText())
         assertFalse(tmpDir.exists(), "the temp directory was left behind")
         return tmpDir
+    }
+
+    /** [dir]의 파일 시스템과 이 Windows가 읽기 전용 파일을 속성을 바꾸지 않고 지우는지. */
+    private fun supportsReadOnlyDelete(dir: File): Boolean {
+        val probe = File(dir, "probe.txt").apply { writeText("probe") }.apply { setReadOnly() }
+        return WindowsFiles.deleteIgnoringReadOnly(probe.toPath()).also { probe.setWritable(true); probe.delete() }
     }
 
     /** [tmp]에 남은 것. 임시 디렉터리의 기록 디렉터리는 빼고, 그 안에 남은 기록은 넣음. */

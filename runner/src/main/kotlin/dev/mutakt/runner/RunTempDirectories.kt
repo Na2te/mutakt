@@ -15,6 +15,7 @@ import java.nio.file.attribute.UserPrincipal
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.random.Random
 
@@ -38,25 +39,41 @@ import kotlin.random.Random
  * 디렉터리는 기록 없이 씀. 실행이 끝나면 똑같이 지우지만, 러너가 강제로 끝나면 남음. 디렉터리를 만든 뒤 기록을 쓰기
  * 전에 러너가 끝나도 마찬가지임.
  */
-internal class RunTempDirectories(private val base: Path, private val cleanupWaitMillis: Long = 1_000) {
+internal class RunTempDirectories(
+    private val base: Path,
+    private val cleanupWaitMillis: Long = 1_000,
+    /** 경고를 내보내는 곳. 기본은 표준 오류. */
+    private val warn: (String) -> Unit = System.err::println,
+    /** 기록 실패를 이미 알렸는지. 기본은 러너 프로세스마다 하나라서 실행마다 되풀이하지 않음. */
+    private val warned: AtomicBoolean = RECORD_FAILURE_WARNED,
+) {
     private val self: UserPrincipal? = currentUser(base)
     private val ledger: Path? = self?.let { openLedger(base, it) }
 
     /** 강제로 끝난 실행의 임시 디렉터리를 다음 러너가 찾을 수 있게 기록하는지. */
     val tracked: Boolean get() = ledger != null
 
-    /** [base] 안에 새 임시 디렉터리를 만들고 되도록 기록함. */
+    /**
+     * [base] 안에 새 임시 디렉터리를 만들고 되도록 기록함. 기록 디렉터리는 쓸 수 있는데 이 디렉터리만 기록하지 못하면
+     * 러너 프로세스마다 한 번 경고하고 기록 없이 씀.
+     */
     fun create(): Path {
         val dir = createShortTempDirectory(base)
         val ledger = ledger ?: return dir
-        runCatching {
-            val token = ByteArray(16).also(RANDOM::nextBytes).joinToString("") { "%02x".format(it) }
-            if (!writeToken(dir, token)) return dir
-            val id = identity(dir) ?: return dir
-            val start = SELF.info().startInstant().map { it.toEpochMilli().toString() }.orElse("x")
-            Files.createFile(ledger.resolve(listOf(dir.fileName, SELF.pid(), start, HOST, id, token).joinToString("_")))
+        if (runCatching { record(ledger, dir) }.getOrDefault(false)) return dir
+        if (warned.compareAndSet(false, true)) {
+            warn("mutakt: cannot record run temp folder $dir; it is left behind if the run is killed")
         }
         return dir
+    }
+
+    private fun record(ledger: Path, dir: Path): Boolean {
+        val token = ByteArray(16).also(RANDOM::nextBytes).joinToString("") { "%02x".format(it) }
+        if (!writeToken(dir, token)) return false
+        val id = identity(dir) ?: return false
+        val start = SELF.info().startInstant().map { it.toEpochMilli().toString() }.orElse("x")
+        Files.createFile(ledger.resolve(listOf(dir.fileName, SELF.pid(), start, HOST, id, token).joinToString("_")))
+        return true
     }
 
     /** 이 러너가 만든 [dir]을 지움. 다 지운 뒤에만 기록을 지워 다음 러너가 다시 시도하게 함. */
@@ -116,6 +133,8 @@ internal class RunTempDirectories(private val base: Path, private val cleanupWai
         private val SELF: ProcessHandle = ProcessHandle.current()
 
         private val RANDOM = SecureRandom()
+
+        private val RECORD_FAILURE_WARNED = AtomicBoolean(false)
 
         /** 디렉터리에 붙이는 소유 토큰의 사용자 정의 속성 이름. */
         const val OWNER_ATTRIBUTE = "mutakt.owner"
