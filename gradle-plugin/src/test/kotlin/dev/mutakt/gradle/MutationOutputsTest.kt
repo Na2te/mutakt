@@ -101,6 +101,36 @@ class MutationOutputsTest {
         assertEquals("user replacement", report.readText())
     }
 
+    @Test
+    fun `a run that loses its lock around publication leaves no completed run`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val report = File(dir, "out/report.tsv")
+        val reason = File(dir, "out/reason.txt")
+        val marker = File(dir, "out/run-metadata.tsv")
+        val outputs = MutationOutputs(":mutate", dir, File(dir, "out"), work, report, reason, marker, File(dir, ".gradle/receipt"))
+        outputs.workingReport.writeText(":#0\tGT\tA.kt\t1\tKILLED\t1\n")
+        outputs.workingReason.writeText("reason")
+        outputs.workingMetadata.writeText("status\tcompleted")
+
+        // 내놓기 전에 잃음: 아무것도 내놓지 않음.
+        assertFalse(outputs.publishWhile { false })
+        assertFalse(report.exists() || reason.exists() || marker.exists())
+
+        // 내놓는 사이 잃음: 내놓은 것을 거둠. 그사이 다른 실행이 바꾼 파일은 남김.
+        var checks = 0
+        assertFalse(outputs.publishWhile {
+            if (++checks == 2) reason.writeText("another run's reason")
+            checks == 1
+        })
+        assertFalse(report.exists() || marker.exists())
+        assertEquals("another run's reason", reason.readText())
+        assertEquals("reason", outputs.workingReason.readText(), "a working file was removed")
+        reason.delete()
+
+        assertTrue(outputs.publishWhile { true })
+        assertTrue(report.isFile && reason.isFile && marker.isFile)
+    }
+
     @Test @EnabledOnOs(OS.WINDOWS)
     fun `a locked report fails withdrawal after the completion marker is removed`(@TempDir dir: File) {
         val work = File(dir, "work").apply { mkdirs() }

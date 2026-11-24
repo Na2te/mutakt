@@ -349,6 +349,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
      * 잠금은 OS가 프로세스와 함께 풀어 강제로 끝난 빌드의 잠금은 남지 않음. mutakt끼리만 지키는 잠금이라 일반 컴파일이나
      * 다른 빌드는 막지 않음.
      *
+     * POSIX에서는 쥐는 동안 잠금 파일이 지워지거나 바뀔 수 있음. 그러면 다른 실행이 시작했을 수 있어, 러너를 띄우기 전·러너가
+     * 끝난 뒤·결과를 내놓기 전후에 태스크 잠금을 확인하고, 잃었으면 내놓은 것을 거두고 실패함. 러너가 도는 동안은 러너가 자기
+     * 잠금과 이 태스크 잠금을 지켜보다가 멈춤(러너의 `LockWatch`). 태스크는 띄운 러너를 멈출 수 없어 러너에게 맡김.
+     *
      * 잠금이 지키는 것은 [temporaryDir]의 작업 파일(작업 결과 파일·인자 파일·실행 디렉터리)임. 선언한 출력([report]·
      * [notJudged])은 Gradle이 실행 기록이 없을 때(첫 실행, `.gradle`을 지운 뒤 등) 이 메서드보다 먼저 지울 수 있음. 그것은
      * 지난 실행이 내놓은 결과일 뿐이고, 도는 실행은 시작할 때 이미 지운 뒤 다 판정해야 새로 내놓아 그 판정에는 영향이 없음.
@@ -378,7 +382,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         }
     }
 
-    private fun withMutationLock(action: (File) -> Unit) {
+    private fun withMutationLock(action: (runnerLock: File, taskLock: MutateFileLock) -> Unit) {
         val locks = MutateLockFiles(rootDir.get(), temporaryDir)
         val taskLock = MutateFileLock.acquire(locks.task) ?: throw GradleException(
             "mutakt: another mutate of this project is running (lock ${locks.task}); wait for it to finish. " +
@@ -394,9 +398,26 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                         "(lock $runnerLock); wait for it to end. Its working files in $temporaryDir were not touched.",
                 )
             }
-            action(locks.runner)
+            action(locks.runner, taskLock)
         }
     }
+
+    /** 태스크 잠금을 잃었으면(POSIX에서 잠금 파일이 지워지거나 바뀜) 실패함. 다른 실행이 같은 작업 파일로 시작했을 수 있음. */
+    private fun requireHeld(taskLock: MutateFileLock) {
+        if (!taskLock.stillHeld()) throw lockLost(taskLock.file)
+    }
+
+    /** 태스크 잠금을 쥔 동안만 결과를 내놓음. 내놓는 사이 잃었으면 내놓은 것을 거두고 실패함([MutationOutputs.publishWhile]). */
+    private fun publishHeld(publication: MutationOutputs, taskLock: MutateFileLock) {
+        if (!publication.publishWhile(taskLock::stillHeld)) throw lockLost(taskLock.file)
+    }
+
+    /** 잠금을 잃은 실행의 실패. [file]은 잃은 잠금 파일이고, 러너가 자기 잠금을 잃고 알린 뒤 멈췄으면 null. */
+    private fun lockLost(file: File?) = GradleException(
+        "mutakt: ${file?.let { "the lock file $it" } ?: "a lock file of the mutakt runner (named above)"} was deleted or " +
+            "replaced while $path ran, so another mutate or runner may have started on the same files in $temporaryDir. " +
+            "This run stopped and left no completed results; do not delete .gradle or run clean while mutate runs.",
+    )
 
     private fun publication() = MutationOutputs(path, projectDir.orNull, defaultOutputDirectory.get().asFile, temporaryDir,
         report.get().asFile, notJudged.get().asFile, runMetadata.get().asFile, MutateLockFiles(rootDir.get(), temporaryDir).outputReceipt)
@@ -406,7 +427,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     /** Gradle may delete a newly declared output before the first task action. */
     internal fun verifyOutputOwnership(): Boolean {
         try {
-            withMutationLock { publication().checkDestinations(protectedCatalogs()) }
+            withMutationLock { _, _ -> publication().checkDestinations(protectedCatalogs()) }
         } catch (failure: Exception) {
             // Gradle's normal console wraps exceptions from onlyIf without showing their cause.
             logger.error("mutakt: cannot prepare outputs for $path: ${failure.message}")
@@ -415,7 +436,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         return true
     }
 
-    private fun mutateLocked(runnerLock: File) {
+    private fun mutateLocked(runnerLock: File, taskLock: MutateFileLock) {
         val publication = publication()
         publication.withdraw(protectedCatalogs())
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
@@ -457,7 +478,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 notJudgedFile.writeText("no test classes found, so $mutantsAre not judged")
             }
             writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, "not_judged")
-            publication.publish()
+            publishHeld(publication, taskLock)
             return
         }
         val frameworkProblem = directFrameworkProblem.orNull
@@ -548,6 +569,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 러너가 판정마다 표준 출력에 쓰는 진행 줄을 요약처럼 LIFECYCLE로 남김. 기본값 QUIET이면 `-q`에서도 보임.
         logging.captureStandardOutput(LogLevel.LIFECYCLE)
         logger.lifecycle("mutakt: judging ${mutants(mutantCount)}; initial baseline and mutant runs are followed by failure verification and timeout retries")
+        requireHeld(taskLock)
         val result = exec.javaexec {
             it.executable = java.path
             // 테스트 JVM은 러너의 작업 디렉터리와 환경 변수를 물려받음.
@@ -565,6 +587,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--java", java.path,
                 "--work-dir", temporaryDir.path,
                 "--lock-file", runnerLock.path,
+                // 러너가 이 태스크 잠금도 지켜봄. 잠근 뒤 쓴 값이 그 이름의 파일에 그대로인지 봄.
+                "--task-lock-file", taskLock.file.path,
+                "--task-lock-token", taskLock.token,
                 "--root-dir", rootDir.get().path,
                 "--gradle-user-home", gradleUserHome.get().path,
                 "--snapshot-max-bytes", snapshotMaxBytes.get().toString(),
@@ -584,6 +609,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 if (ignoredPatterns.isNotEmpty()) it.args("--test-filter-timeout-multiplier", "10")
             }
         }
+        requireHeld(taskLock)
+        if (result.exitValue == RUNNER_LOCK_LOST) throw lockLost(null)
         if (result.exitValue != 0) throw GradleException("mutakt runner failed with exit code ${result.exitValue}")
         // 러너가 정상 종료 코드로 끝났는데 판정이 모자라면 러너 JVM이 도중에 끝난 것임.
         val reportLines = reportFile.takeIf { it.isFile }?.readLines().orEmpty()
@@ -595,7 +622,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 러너가 판정할 수 없다고 알린 경우(테스트 클래스 없음, `test`의 `onlyIf`가 거짓)도 판정한 것이 없음.
         val status = if (judged == 0 && notJudgedFile.isFile) "not_judged" else "completed"
         writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, status)
-        publication.publish()
+        publishHeld(publication, taskLock)
     }
 
     /**
@@ -779,6 +806,9 @@ abstract class MutateSummaryTask : DefaultTask() {
 
 /** 러너가 도는 가장 낮은 Java. 러너를 11용으로 컴파일함(루트 build.gradle.kts). */
 private const val RUNNER_MIN_JAVA = 11
+
+/** 러너가 쥔 잠금 파일을 잃고 멈췄을 때의 종료 코드. 러너의 `EXIT_LOCK_LOST`와 같아야 함. */
+private const val RUNNER_LOCK_LOST = 4
 
 /**
  * 테스트를 돌릴 JDK에서 러너가 도는지 확인함.

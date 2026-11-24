@@ -18,8 +18,8 @@ import kotlin.system.exitProcess
  * --classpath-file <파일> --jvm-args-file <파일> --java <java 실행 파일> --work-dir <작업 디렉터리>
  * --root-dir <빌드 루트 디렉터리> [--max-parallel-forks <수>] [--test-timeout-millis <밀리초>
  * --test-max-parallel-forks <수> --test-filter-timeout-multiplier <배수>] [--not-judged <미판정 이유 파일>]
- * [--timeout-floor-millis <밀리초>] [--lock-file <잠금 파일>] [--gradle-user-home <디렉터리>]
- * [--snapshot-max-bytes <바이트>] [--snapshot-max-files <수>]`와
+ * [--timeout-floor-millis <밀리초>] [--lock-file <잠금 파일> --task-lock-file <잠금 파일> --task-lock-token <값>]
+ * [--gradle-user-home <디렉터리>] [--snapshot-max-bytes <바이트>] [--snapshot-max-files <수>]`와
  * [TEST_SELECTION_OPTIONS]임. 클래스패스 파일에는 테스트 JVM의 클래스패스를 한 줄에
  * 하나씩, JVM 인자 파일에는 테스트 JVM의 인자를 NUL로 구분해 적음. 동시 실행 수는 주지 않으면 1임. `test` 태스크의 시간
  * 제한을 주지 않으면 기준 실행에 제한이 없음.
@@ -60,6 +60,17 @@ fun main(args: Array<String>) {
             exitProcess(EXIT_WORK_DIR_BUSY)
         }
     }
+    // POSIX에서는 쥔 잠금 파일이 지워지거나 바뀔 수 있어 지켜봄([LockWatch]). `mutate`가 띄운 러너는 태스크 잠금을 쥐지
+    // 않지만, 태스크는 띄운 러너를 멈출 수 없어 러너가 그 잠금도 봄. 태스크가 잠근 뒤 적은 값(`--task-lock-token`)이 그 이름의
+    // 파일에 그대로인지 확인함. 러너가 뜨기 전에 잃었으면 작업 디렉터리를 건드리기 전에 멈춤.
+    val taskLock = options["--task-lock-file"]?.let(::File)?.let { file ->
+        val token = options.getValue("--task-lock-token")
+        file to { WorkDirLock.stillHeldElsewhere(file, token) }
+    }
+    val watched: List<Pair<File, () -> Boolean>> = workDirLocks.map { it.file to it::stillHeld } + listOfNotNull(taskLock)
+    val lockWatch = LockWatch(watched, workDir)
+    lockWatch.check()
+    lockWatch.start()
     // Windows의 System.load도 native encoding을 거침. 테스트의 TMP/TEMP를 상속한 러너가 그 경로에
     // JNA DLL을 풀면 Job Object를 만들기 전에 실패함. 테스트 환경은 그대로 두고 러너의 추출 위치만 바꿈.
     if (System.getProperty("os.name").startsWith("Windows") && System.getProperty("jna.tmpdir") == null &&
@@ -107,7 +118,7 @@ fun main(args: Array<String>) {
     val status = try {
         runMutants(
             options, workDir, maxParallelForks, gradle, snapshot.map(classpath), snapshot.mapJavaAgents(jvmArgs), logCharset,
-            snapshot.copyRoot,
+            snapshot.copyRoot, lockWatch::check,
         )
     } catch (e: Throwable) {
         failure = e
@@ -120,10 +131,13 @@ fun main(args: Array<String>) {
             failure?.addSuppressed(e) ?: System.err.println("mutakt: could not delete the classpath copy: ${e.message}")
         }
     }
+    // 잠금을 잃은 채 끝나면 판정의 성패와 상관없이 잃었다고 알림. 끝까지 쥐었을 때만 정상으로 끝나고, `mutate`는 그때만
+    // 결과를 내놓음.
+    lockWatch.check()
     if (status != 0) exitProcess(status)
 }
 
-/** 변이체를 판정함. 처리한 실패는 1을, 그 밖에는 0을 돌려줌. */
+/** 변이체를 판정함. 처리한 실패는 1을, 그 밖에는 0을 돌려줌. 결과 파일에 쓰기 직전마다 [checkLocks]로 잠금을 확인함. */
 private fun runMutants(
     options: Map<String, String>,
     workDir: File,
@@ -133,6 +147,7 @@ private fun runMutants(
     jvmArgs: List<String>,
     logCharset: Charset?,
     copyRoot: File,
+    checkLocks: () -> Unit,
 ): Int {
     val tests = ForkedTests(
         java = File(options.getValue("--java")),
@@ -156,6 +171,7 @@ private fun runMutants(
     fun mutantCount(count: Int) = "$count ${if (count == 1) "mutant is" else "mutants are"}"
     // 판정할 수 없을 때 빈 결과와 사유를 남기고 정상으로 끝남. 사유는 `mutate`가 읽어 알림.
     fun notJudged(reason: String) {
+        checkLocks()
         val report = File(options.getValue("--report"))
         report.parentFile?.mkdirs()
         report.writeText("")
@@ -177,6 +193,7 @@ private fun runMutants(
             // 판정 하나가 오래 걸려도 출력이 끊기지 않게 함. 진행 줄처럼 `mutate`가 Gradle 로그로 옮김.
             stillRunning = ::println,
             testsRunningWhenInterrupted = tests::testsRunningWhenInterrupted,
+            beforeReport = checkLocks,
         ).run(mutants, File(options.getValue("--report")))
     } catch (_: NoTestClassesException) {
         notJudged("no test classes found, so ${mutantCount(mutants.size)} not judged")
@@ -231,6 +248,9 @@ internal const val SNAPSHOT_DIR = "cp"
 
 /** 다른 러너가 작업 디렉터리를 쓰고 있어 시작하지 않았을 때의 종료 코드. */
 internal const val EXIT_WORK_DIR_BUSY = 3
+
+/** 쥔 잠금 파일이 지워지거나 바뀌어 멈췄을 때의 종료 코드([LockWatch]). `mutate` 태스크가 같은 값으로 알아봄. */
+internal const val EXIT_LOCK_LOST = 4
 
 /** 러너가 끝날 때까지 쥐는 작업 디렉터리 잠금들. GC로 닫히지 않게 붙잡아 둠. */
 @Volatile
