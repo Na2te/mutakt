@@ -54,9 +54,9 @@ internal class OversizedMethodFallback(
     private val messages: MessageCollector,
 ) : ClassGeneratorExtension {
     override fun generateClass(generator: ClassGenerator, declaration: IrClass?): ClassGenerator {
-        val emitted = EmittedCode.below(generator)
         return object : ClassGenerator by generator {
             private var className = ""
+            private val emitted by lazy { EmittedCode.below(generator) }
 
             override fun defineClass(version: Int, access: Int, name: String, signature: String?, superName: String, interfaces: Array<out String>) {
                 className = name
@@ -117,8 +117,8 @@ internal class OversizedMethodFallback(
  * 규칙으로 고른 필수 변환 여부로 사본에 돌려 최종 코드가 JVM 상한 안인지 봄. 실제 출력에는 원래 [MethodNode]를 그대로 넘겨
  * Kotlin이 같은 입력을 한 번 더 최적화함.
  *
- * 아래 빌더가 Kotlin 2.4.21의 CLI 사슬(`ClassGeneratorAdapter` → `ClassNameCollectionClassBuilder` → `OptimizationClassBuilder` →
- * `BinaryClassWriter`)일 때만 만듦. 다른 플러그인의 생성기나 모르는 빌더가 끼면 그 단계가 코드를 바꿀 수 있어 null이고, 기존의
+ * 아래 빌더가 Kotlin 2.4.21의 `GenerationState`가 CLI와 Gradle 컴파일에 만드는 사슬(`ClassGeneratorAdapter` →
+ * `ClassNameCollectionClassBuilder` → `OptimizationClassBuilder` → `BinaryClassWriter`)일 때만 만듦. 다른 플러그인의 생성기나 모르는 빌더가 끼면 그 단계가 코드를 바꿀 수 있어 null이고, 기존의
  * 최적화 전 상한으로만 판단함. 공개 API가 없는 연결은 리플렉션으로 읽으며, 읽지 못해도 null임.
  */
 internal class EmittedCode private constructor(private val state: GenerationState) {
