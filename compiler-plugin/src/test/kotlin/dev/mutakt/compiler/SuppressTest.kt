@@ -97,6 +97,50 @@ class SuppressTest {
     }
 
     @Test
+    fun `expressions and statements marked @Suppress("mutakt") keep their code`(@TempDir dir: File) {
+        val lines = listOf(
+            "fun sink(b: Boolean) { if (b) println() }" to ' ',
+            // 원본과 늘 같은 `ZeroReturn`과 산술 변이를 함께 뺌. 억제하지 않은 쌍은 둘 다 받음.
+            "fun cancelled(x: Int) = @Suppress(\"mutakt\") (x - x)" to 'S',
+            "fun cancelledKept(x: Int) = x - x" to 'M',
+            // 식 안에서는 괄호로 묶은 부분만 빠짐. 곱셈과 비교, Boolean 반환값은 그대로 변이함.
+            "fun mixed(x: Int) = (x * 3) > @Suppress(\"mutakt\") (x - 1)" to ' ',
+            "fun statements(x: Int): Int {" to ' ',
+            "    @Suppress(\"mutakt\") sink(x > 0)" to 'S',
+            "    sink(x > 1)" to 'M',
+            "    @Suppress(\"mutakt\") if (x == 5) sink(true)" to 'S',
+            "    if (x == 6) sink(true)" to 'M',
+            "    @Suppress(\"mutakt\") Thread { sink(x < 4) }.start()" to 'S',
+            "    Thread { sink(x < 5) }.start()" to 'M',
+            "    var z = x" to ' ',
+            "    @Suppress(\"mutakt\") z = z / 2" to 'S',
+            "    z = z / 3" to 'M',
+            "    if (z > 100) {" to 'M',
+            "        @Suppress(\"mutakt\") return x % 2" to 'S',
+            "    }" to ' ',
+            "    return x % 3" to 'M',
+            "}" to ' ',
+        )
+        val catalog = File(dir, "catalog/mutants.tsv")
+        catalog.parentFile.mkdirs()
+        compile(lines.joinToString("\n") { it.first }, catalog, arguments = listOf("-Werror"))
+
+        val mutated = MutantCatalog.read(catalog).groupBy({ it.line }, { it.operator })
+        fun marked(mark: Char) = lines.indices.filter { lines[it].second == mark }.map { it + 1 }
+        assertEquals(emptyMap<Int, List<String>>(), mutated.filterKeys { it in marked('S') }, "all mutants: $mutated")
+        assertEquals(emptyList<Int>(), marked('M').filter { it !in mutated }, "all mutants: $mutated")
+        assertEquals(
+            listOf("ConditionalBoundary", "FalseReturn", "NegateComparison", "ReplaceArithmetic", "TrueReturn"),
+            mutated[4].orEmpty().sorted(), "all mutants: $mutated",
+        )
+        val scope = File(catalog.parentFile, SCOPE_FILE_NAME).readLines().drop(1).map { it.split('\t') }
+        assertEquals(
+            listOf(2, 4, 6, 8, 10, 13, 16).map { it.toString() to "expression" },
+            scope.filter { it[0] == "suppressed" }.map { it[2] to it[3] },
+        )
+    }
+
+    @Test
     fun `a file marked @file Suppress("mutakt") gets no mutants`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         compile("@file:Suppress(\"mutakt\")\nval adult = 18 > 0\nfun isAdult(age: Int) = age >= 18", catalog)

@@ -199,6 +199,9 @@ class MutationTransformer(
     // 크기 상한 때문에 변이하지 않기로 한 지점. 상한 안에서 앞쪽만 고르므로 뒤쪽 호출·`&&`·`||`·`return`이 들어감.
     private val skippedSites = mutableSetOf<IrElement>()
 
+    /** `@Suppress("mutakt")`를 붙인 식·문장 안의 IR 식. [skippedSites]에도 넣어 변이하지 않고, 메서드 상한에도 세지 않음. */
+    private val suppressedCode = mutableSetOf<IrElement>()
+
     // 이미 표시한 `when` 블록. 크기를 셀 때와 변환할 때 두 번 만나도 한 번만 표시함.
     private val markedBlocks = mutableSetOf<IrBlock>()
     private val literalWhens = mutableMapOf<IrBlock, LiteralWhen>()
@@ -239,6 +242,7 @@ class MutationTransformer(
         isMutantActive = runtime?.functions?.singleOrNull { it.owner.name == IS_MUTANT_ACTIVE }
             ?: error("mutakt: mutakt-runtime must be on the compile classpath and match the compiler plugin version (missing $GENERATED_GATE_NAME)")
         hasActiveMutant = runtime.functions.singleOrNull { it.owner.name.asString() == "hasActiveMutant" }
+        suppressExpressions(declaration)
         skipOversizedInitializers(declaration, declaration.name)
         return super.visitFile(declaration)
     }
@@ -423,6 +427,27 @@ class MutationTransformer(
         }
     }
 
+    /**
+     * [file]에서 `@Suppress("mutakt")`를 붙인 식·문장마다 [scope]에 남기고, 그 소스 범위 안의 IR 식을 [suppressedCode]에 넣음.
+     * 범위 안의 람다·지역 클래스도 함께 빠짐. 크기 상한을 세기 전에 해야 이 지점들이 상한을 차지하지 않음.
+     */
+    private fun suppressExpressions(file: IrFile) {
+        val ranges = suppressedExpressionRanges(file)
+        if (ranges.isEmpty()) return
+        ranges.sortedBy { it.first }.forEach { scope.add("suppressed", file.fileEntry.name, lineOf(it.first), "expression") }
+        file.acceptChildrenVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                if (element is IrExpression && element.startOffset >= 0 &&
+                    ranges.any { element.startOffset >= it.first && element.endOffset <= it.last + 1 }
+                ) {
+                    suppressedCode += element
+                    skippedSites += element
+                }
+                element.acceptChildrenVoid(this)
+            }
+        })
+    }
+
     /** `@Suppress("mutakt")`가 붙어 변이하지 않는 [declaration]을 [scope]에 남김. */
     private fun recordSuppressed(declaration: IrDeclaration, name: String) {
         scope.add("suppressed", file.fileEntry.name, lineOf(declaration.startOffset), name)
@@ -512,7 +537,7 @@ class MutationTransformer(
         var suppressed = if (suppressedProperty || (element as? IrDeclaration)?.isSuppressed() == true) 1 else 0
         val inlinedLambdas = mutableMapOf<IrFunction, Int>()
         fun countSite(source: IrExpression, kind: Char, weight: Long = copies, position: Int = source.startOffset) {
-            if (suppressed > 0 || source in unreachable) return
+            if (suppressed > 0 || source in suppressedCode || source in unreachable) return
             val key = SiteKey(source.startOffset, source.endOffset, kind, (source as? IrCall)?.symbol)
             sites += Site(source, key, weight, position)
         }
@@ -1193,7 +1218,8 @@ class MutationTransformer(
      */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun returnMutations(expression: IrReturn): List<ReturnOperator> {
-        if (expression in skippedSites) return emptyList()
+        // 반환값 변이는 그 식의 값을 바꾸므로, 억제한 식을 돌려주는 `return`도 바꾸지 않음(`= @Suppress("mutakt") (x - x)`).
+        if (expression in skippedSites || expression.value in suppressedCode) return emptyList()
         if (expression.startOffset == UNDEFINED_OFFSET || expression.value.type.isNothing()) return emptyList()
         val target = expression.returnTargetSymbol.owner as? IrSimpleFunction ?: return emptyList()
         if (target.origin != IrDeclarationOrigin.DEFINED && target.origin != IrDeclarationOrigin.LOCAL_FUNCTION) return emptyList()
