@@ -73,8 +73,9 @@ fun main(args: Array<String>) {
     val maxParallelForks = options["--max-parallel-forks"]?.toInt() ?: 1
     val gradle = options["--gradle-test-configuration"]?.let { GradleTestCommand(File(it)) }
     val classpath = File(options.getValue("--classpath-file")).readLines().filter { it.isNotBlank() }.map(::File)
-    // 테스트 JVM이 읽는 클래스패스를 한 번 복사해 기준 실행과 모든 변이체가 같은 바이트를 읽게 함([ClasspathSnapshot]).
-    // 작업 디렉터리의 잠금을 쥔 뒤라 앞 러너가 남긴 복사본을 지워도 됨.
+    val jvmArgs = File(options.getValue("--jvm-args-file")).readText().split('\u0000').filter { it.isNotEmpty() }
+    // 테스트 JVM이 읽는 클래스패스와 `-javaagent` jar를 한 번 복사해 기준 실행과 모든 변이체가 같은 바이트를 읽게 함
+    // ([ClasspathSnapshot]). 작업 디렉터리의 잠금을 쥔 뒤라 앞 러너가 남긴 복사본을 지워도 됨.
     val snapshot = try {
         ClasspathSnapshot.take(
             classpath + gradle?.snapshotInputs.orEmpty(),
@@ -85,6 +86,8 @@ fun main(args: Array<String>) {
                 maxFiles = options["--snapshot-max-files"]?.toLong() ?: SnapshotLimits().maxFiles,
             ),
             warn = System.err::println,
+            javaAgents = javaAgentJars(jvmArgs) + gradle?.javaAgents.orEmpty(),
+            rootDir = File(options.getValue("--root-dir")),
         ).also { taken ->
             try {
                 options["--test-class-names-file"]?.let { taken.requireClasses(File(it).readLines().filter(String::isNotBlank)) }
@@ -102,7 +105,10 @@ fun main(args: Array<String>) {
     // main에서 돌아감.
     var failure: Throwable? = null
     val status = try {
-        runMutants(options, workDir, maxParallelForks, gradle, snapshot.map(classpath), logCharset, snapshot.copyRoot)
+        runMutants(
+            options, workDir, maxParallelForks, gradle, snapshot.map(classpath), snapshot.mapJavaAgents(jvmArgs), logCharset,
+            snapshot.copyRoot,
+        )
     } catch (e: Throwable) {
         failure = e
         throw e
@@ -124,13 +130,14 @@ private fun runMutants(
     maxParallelForks: Int,
     gradle: GradleTestCommand?,
     classpath: List<File>,
+    jvmArgs: List<String>,
     logCharset: Charset?,
     copyRoot: File,
 ): Int {
     val tests = ForkedTests(
         java = File(options.getValue("--java")),
         classpath = classpath,
-        jvmArgs = File(options.getValue("--jvm-args-file")).readText().split('\u0000').filter { it.isNotEmpty() },
+        jvmArgs = jvmArgs,
         testRunArgs = options.filterKeys { it in TEST_SELECTION_OPTIONS }.flatMap { (name, value) -> listOf(name, value) },
         workDir = workDir,
         rootDir = File(options.getValue("--root-dir")),

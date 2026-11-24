@@ -389,8 +389,8 @@ What this guarantees: the run without mutants and all mutant runs read the same 
 After copying, mutakt reads every source again; if anything changed, it copies once more, and if it changed again,
 `mutate` stops. It cannot prove that independently written files came from one build, so start `mutate` when no other
 build is writing them. Test classes that are missing from the copy stop the run. In `testExecution` `gradle` mode the
-nested `Test` task gets the copy for its classpath and `testClassesDirs`; if a `doFirst` action or plugin puts other
-values back, `mutate` stops instead of judging on live classes.
+nested `Test` task gets the copy for its classpath, `testClassesDirs` and `-javaagent` arguments; if a `doFirst` action
+or plugin puts another classpath or `testClassesDirs` back, `mutate` stops instead of judging on live classes.
 
 - The copy is limited to 1 GiB and 200,000 files: `mutakt { snapshotMaxBytes.set(…); snapshotMaxFiles.set(…) }`.
   Above a limit `mutate` fails and says which limit to raise; it never falls back to the live classpath.
@@ -404,8 +404,16 @@ values back, `mutate` stops instead of judging on live classes.
   dependency store are read in place, so their `Class-Path` (as in `jaxb-runtime` 2.3) resolves as under `test`.
 - A link (symbolic link, Windows junction) inside a classpath directory stops the run; a classpath entry that is itself
   a link is copied from its target.
-- Not copied, and so still read live: files a test opens by path, `-javaagent` jars, files that configuration on the
-  classpath points to by absolute path (Robolectric's `test_config.properties`, for one), and anything outside the
+- `-javaagent` jars follow the same rules: a copied agent's argument points to the copy and keeps its options after
+  `=`; agents from Gradle's dependency store are read in place. A copied agent whose manifest has `Boot-Class-Path`
+  stops the run, as `Class-Path` does. An agent that is missing or not a file while copying keeps its argument.
+- AGP's `com/android/tools/test_config.properties` (read by Robolectric) in a copied directory or jar: the files and
+  directories its `android_merged_manifest`, `android_merged_resources`, `android_merged_assets` and
+  `android_resource_apk` name by absolute path inside the build's root directory are copied too, and only the copy of
+  the properties file is changed to point at them. Other keys, relative paths, URLs, and paths that are missing or
+  outside the root directory stay as they are.
+- Not copied, and so still read live: files a test opens by path, other absolute paths in classpath configuration,
+  `-javaagent`s that an `@` argument file, `JAVA_TOOL_OPTIONS` or a `doFirst` action adds, and anything else outside the
   classpath. The copy also does not keep tests from colliding on ports, databases or other shared resources.
 
 If a test changes classes in the copy during the run, `mutate` stops with
@@ -770,7 +778,7 @@ source comparison then share the same mutant ID. This order is independent of th
 | Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters, categories, groups, hooks, finalizers (except JaCoCo reports), `onlyIf` and class splitting select it automatically; forced `"junit"` warns |
 | On macOS, a process that left the test's process group with `setsid`, and on every OS a process started through another service (Docker, `systemd-run`, ssh, Windows task scheduler or WMI) | Stop it in the test; descendants are terminated automatically on Windows (Job Object) and Linux (subreaper) |
 | A build that finishes writing some class files before mutakt copies them and others after can leave a copy that mixes two builds when each file was stable while it was checked; later changes no longer matter ([more](#how-mutate-runs-your-tests)) | Start `mutate` when no other build of the project runs |
-| Files the tests read by path, `-javaagent` jars and absolute paths in classpath configuration (Robolectric) are not copied and are read live | Do not build the project while `mutate` runs |
+| Files the tests read by path, absolute paths in classpath configuration other than the project files AGP's test config names, and `-javaagent`s that `@` argument files, `JAVA_TOOL_OPTIONS` or `doFirst` add are not copied and are read live ([more](#how-mutate-runs-your-tests)) | Do not build the project while `mutate` runs |
 | On Linux and macOS, deleting `.gradle/mutakt/locks` while `mutate` runs (or `build/tmp/mutate`, such as with `clean`, while a runner started by hand runs) lets a second run start on the same files; on Windows the held lock files cannot be deleted | Do not delete `.gradle` or run `clean` while a run is in progress |
 | A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until a later `mutate` on the same machine, and for good when the folder was not recorded ([above](#parallel-runs-opt-in)) | Run `mutate` again; delete unrecorded folders by hand |
 | On Windows before 10 version 1809, or on file systems without that delete (FAT, some network shares), a run's `java.io.tmpdir` that holds hard links to read-only files stays | Clone with `--no-hardlinks`, or copy the files |

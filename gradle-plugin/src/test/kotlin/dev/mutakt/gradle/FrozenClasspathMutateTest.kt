@@ -86,6 +86,93 @@ class FrozenClasspathMutateTest {
         assertFalse(File(sample.dir, "build/tmp/mutate/cp").exists(), "the classpath copy was left behind")
     }
 
+    /**
+     * 프로젝트 안의 jar를 `-javaagent`로 쓰는 프로젝트. 기준 실행의 테스트가 그 jar를 같은 자리에 버전 2로 덮어씀. 다른 빌드가
+     * 에이전트를 다시 만든 것과 같음. 뒤 실행이 원본을 읽으면 모든 변이체가 잘못 KILLED가 됨. jar는 `test`가 의존하지 않는
+     * 태스크로 먼저 만들어, Gradle 실행 방식의 별도 빌드가 다시 만들어 되돌리지 않음.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = ["junit", "gradle"])
+    fun `a -javaagent jar rewritten in place during the run does not change the verdicts`(execution: String, @TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        File(dir, "build.gradle.kts").appendText(
+            """
+
+            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            mutakt { testExecution.set("$execution") }
+            val agent = sourceSets.create("agent")
+            tasks.register<Jar>("agentJar") {
+                from(agent.output)
+                destinationDirectory.set(layout.projectDirectory.dir("libs"))
+                archiveFileName.set("agent.jar")
+                manifest { attributes("Premain-Class" to "agent.Agent") }
+            }
+            val liveAgent = file("libs/agent.jar")
+            tasks.test {
+                jvmArgs("-javaagent:${'$'}liveAgent=frozen")
+                systemProperty("liveAgent", liveAgent.invariantSeparatorsPath)
+            }
+            """.trimIndent(),
+        )
+        sample.source(
+            "src/agent/java/agent/Agent.java",
+            """
+            package agent;
+            public final class Agent {
+                public static void premain(String options, java.lang.instrument.Instrumentation instrumentation) throws Exception {
+                    System.setProperty("agentOptions", options);
+                    try (java.io.InputStream in = Agent.class.getResourceAsStream("/agent-version.txt")) {
+                        System.setProperty("agentVersion", new String(in.readAllBytes(), "UTF-8"));
+                    }
+                }
+            }
+            """,
+        )
+        sample.source("src/agent/resources/agent-version.txt", "1")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgentTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+            import java.io.File
+            class AgentTest {
+                @Test fun agent() {
+                    assertEquals("frozen", System.getProperty("agentOptions"))
+                    assertEquals("1", System.getProperty("agentVersion"))
+                    if (!System.getProperty("mutakt.mutant").isNullOrEmpty()) return
+                    val live = File(System.getProperty("liveAgent"))
+                    val rebuilt = java.io.ByteArrayOutputStream().also { out ->
+                        java.util.jar.JarFile(live).use { old ->
+                            java.util.jar.JarOutputStream(out, old.manifest).use { jar ->
+                                jar.putNextEntry(java.util.zip.ZipEntry("agent/Agent.class"))
+                                old.getInputStream(old.getEntry("agent/Agent.class")).use { it.copyTo(jar) }
+                                jar.closeEntry()
+                                jar.putNextEntry(java.util.zip.ZipEntry("agent-version.txt"))
+                                jar.write("2".toByteArray())
+                                jar.closeEntry()
+                            }
+                        }
+                    }.toByteArray()
+                    // 지우거나 옮기지 않고 같은 자리에 덮어씀. 원본을 연 JVM이 있어도 Windows에서 막히지 않음.
+                    live.writeBytes(rebuilt)
+                }
+            }
+            """,
+        )
+
+        sample.gradle("agentJar").build()
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        val statuses = File(dir, "build/mutakt/report.tsv").readLines().filter { it.isNotBlank() }.map { it.split('\t')[4] }
+        assertTrue(statuses.isNotEmpty() && statuses.all { it == "SURVIVED" }, statuses.toString())
+        val liveVersion = java.util.jar.JarFile(File(dir, "libs/agent.jar")).use { jar ->
+            jar.getInputStream(jar.getEntry("agent-version.txt")).use { it.readBytes().toString(Charsets.UTF_8) }
+        }
+        assertEquals("2", liveVersion, "the run without mutants did not rewrite the agent")
+        assertFalse(File(dir, "build/tmp/mutate/cp").exists(), "the classpath copy was left behind")
+    }
+
     @Test
     fun `a test task hook that puts the live classpath back stops mutate instead of judging`(@TempDir dir: File) {
         val sample = SampleProject(dir, published = true)
