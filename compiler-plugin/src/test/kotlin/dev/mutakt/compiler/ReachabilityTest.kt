@@ -59,7 +59,7 @@ class ReachabilityTest {
     fun `constant conditions drop only unreachable points and live ones keep their ids`(@TempDir dir: File) {
         val cases = listOf(
             Case("andFalse", "if (false && x > 2) sink = x + 1", ops("ReplaceLogical"), ops("NegateComparison", "ConditionalBoundary", "ReplaceArithmetic")),
-            Case("constCompare", "if (1 > 2) sink = x + 1", ops("NegateComparison", "ConditionalBoundary"), ops("ReplaceArithmetic")),
+            Case("constCompare", "if (1 > 2) sink = x + 1", ops("NegateComparison"), ops("ConditionalBoundary", "ReplaceArithmetic")),
             Case("notDebug", "if (!DEBUG) sink = x + 1", ops("RemoveBooleanNegation"), ops("ReplaceArithmetic")),
             Case("orTrue", "if (true || x > 2) sink = x + 1", ops("ReplaceLogical", "ReplaceArithmetic"), ops("NegateComparison", "ConditionalBoundary")),
             // Positive controls: nothing here is provably dead.
@@ -140,13 +140,13 @@ class ReachabilityTest {
     }
 
     @Test
-    fun `contradictory comparisons of an unchanged value drop only the dead body`(@TempDir dir: File) {
+    fun `contradictory comparisons omit the dead body and the boundary where equality is impossible`(@TempDir dir: File) {
         val conditions = ops("NegateComparison", "NegateComparison", "ConditionalBoundary", "ConditionalBoundary", "ReplaceLogical")
         val body = "return if (x == 7) \"seven\" else \"other\""
         val functions = listOf(
-            // 한 값이 `x > 0`이면서 `x <= 0`일 수는 없음: 조건의 변이는 모두 남고 본문의 `x == 7`만 `eliminated`임.
-            Fn("fun contradiction(x: Int): String { if (x > 0 && x <= 0) { $body }; return \"none\" }", conditions, ops("NegateEquality")),
-            Fn("fun contradictionVal(n: Int): String { val x = n; if (x > 0 && x <= 0) { $body }; return \"none\" }", conditions, ops("NegateEquality")),
+            // 오른쪽을 평가할 때 x > 0이므로 <=를 <로 바꿔도 같고, 본문의 x == 7에도 도달하지 않는다.
+            Fn("fun contradiction(x: Int): String { if (x > 0 && x <= 0) { $body }; return \"none\" }", conditions - "ConditionalBoundary", ops("ConditionalBoundary", "NegateEquality")),
+            Fn("fun contradictionVal(n: Int): String { val x = n; if (x > 0 && x <= 0) { $body }; return \"none\" }", conditions - "ConditionalBoundary", ops("ConditionalBoundary", "NegateEquality")),
             // `||`로 이으면 항상 참이라 else의 본문이 죽음.
             Fn("fun tautology(x: Int): String { if (x > 0 || x <= 0) { return \"all\" } else { $body } }", conditions, ops("NegateEquality")),
             // 양성 대조군: 둘 다 참일 수 있는 구간, 뒤집힌 비교, 중첩, Int의 양 끝과 그 이웃 구간.
@@ -190,8 +190,8 @@ class ReachabilityTest {
             assertEquals(fn.dropped, droppedAt(fn.name), "${fn.name} eliminated")
         }
         fun number(id: String) = "#" + id.substringAfterLast('#')
-        assertEquals((0..4).map { "#$it" }, keptAt("contradiction").map { number(it.id) }.sorted())
-        assertEquals(listOf("#5"), dropped.filter { it[2].toInt() == lineOf("contradiction") }.map { number(it[3]) })
+        assertEquals(listOf("#0", "#1", "#2", "#4"), keptAt("contradiction").map { number(it.id) }.sorted())
+        assertEquals(listOf("#3", "#5"), dropped.filter { it[2].toInt() == lineOf("contradiction") }.map { number(it[3]) }.sorted())
         fun logical(name: String) = keptAt(name).first { it.operator == "ReplaceLogical" }
         assertEquals("#4", number(logical("contradiction").id))
 

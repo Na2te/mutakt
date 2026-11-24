@@ -66,9 +66,18 @@ internal fun auditReachability(dir: File): WitnessReport {
     plain.call("runAll")
     val traced = (plain.call("tracedLines") as String).split(',').filter { it.isNotEmpty() }.map { it.toInt() }.toSet()
     compile(fixture.text, catalog, arguments = listOf("-Xverify-ir=error"))
-    val kept = MutantCatalog.read(catalog).map { it.line }.toSet()
-    val eliminated = File(dir, SCOPE_FILE_NAME).readLines().drop(1).map { it.split('\t') }
-        .filter { it[0] == "eliminated" }.map { it[2].toInt() }.toSet()
+    val sites = MutantCatalog.read(catalog)
+    val removed = File(dir, SCOPE_FILE_NAME).readLines().drop(1).map { it.split('\t') }.filter { it[0] == "eliminated" }
+        .map { Triple(it[2].toInt(), it[4].substringBefore(';'), it[4].substringAfter("column=").toIntOrNull()) }
+    // A point is the `seven() == 7` test it traces, found by its exact column, so a neighbour on the same line (a guard whose
+    // boundary edit is equivalent, say) cannot stand in for it. Points without that test are matched by line.
+    val marker = fixture.markerColumns
+    fun isEliminated(line: Int) = marker[line]?.let { column -> removed.any { it == Triple(line, "NegateEquality", column) } }
+        ?: removed.any { it.first == line }
+    fun isKept(line: Int) = marker[line]?.let { column -> sites.any { it.line == line && it.operator == "NegateEquality" && it.column == column } }
+        ?: sites.any { it.line == line }
+    val kept = fixture.points.keys.filterTo(sortedSetOf()) { isKept(it) }
+    val eliminated = fixture.points.keys.filterTo(sortedSetOf()) { isEliminated(it) }
 
     fun label(line: Int) = "${fixture.points.getValue(line)}@$line"
     val points = fixture.points.keys
@@ -96,6 +105,8 @@ internal class WitnessSource private constructor() {
     private var functions = 0
     private val drivers = mutableListOf<String>()
     val points = sortedMapOf<Int, String>()
+    /** Column of the `seven() == 7` test on a point's line, where that test exists. */
+    val markerColumns = sortedMapOf<Int, Int>()
     val liveControls = sortedSetOf<Int>()
     val deadControls = sortedSetOf<Int>()
     val text: String get() = out.toString()
@@ -109,6 +120,7 @@ internal class WitnessSource private constructor() {
                 if ("//live" in line) liveControls += lineCount
                 if ("//dead" in line) deadControls += lineCount
                 line = line.replace("LINE", lineCount.toString())
+                line.indexOf("seven() == 7").takeIf { it >= 0 }?.let { markerColumns[lineCount] = it + 1 }
             }
             out.appendLine(line)
         }
@@ -281,11 +293,63 @@ internal class WitnessSource private constructor() {
             }
             if (x || y) {
                 if (!x && !y) {
-                    t(LINE); return if (seven() == 7) 7 else 8
+                    t(LINE); return if (seven() == 7) 7 else 8 //dead
+                }
+                if (!x && y) {
+                    t(LINE); return if (seven() == 7) 12 else 13 //live
+                }
+                if (x && !y) {
+                    t(LINE); return if (seven() == 7) 14 else 15 //live
                 }
                 t(LINE); return if (seven() == 7) 9 else 10 //live
             }
             return 11
+        """)
+        // The assignments that remain after a disjunction must still say which combinations are possible.
+        triple("Boolean", "booleans3", """
+            if (x || y || z) {
+                if (!x && !y && !z) {
+                    t(LINE); return if (seven() == 7) 1 else 2 //dead
+                }
+                if (!x && !y && z) {
+                    t(LINE); return if (seven() == 7) 3 else 4 //live
+                }
+                if (!x && y && !z) {
+                    t(LINE); return if (seven() == 7) 5 else 6 //live
+                }
+                if (x && !y && !z) {
+                    t(LINE); return if (seven() == 7) 7 else 8 //live
+                }
+                t(LINE); return if (seven() == 7) 9 else 10 //live
+            }
+            if (x && y) {
+                t(LINE); return if (seven() == 7) 11 else 12 //dead
+            }
+            return 13
+        """)
+        // A var is not a stable value: after `a = false` the earlier disjunction says nothing about it.
+        pair("Boolean", "booleanVar", """
+            var a = x
+            if (a || y) {
+                a = false
+                if (!a && !y) {
+                    t(LINE); return if (seven() == 7) 1 else 2 //live
+                }
+                t(LINE); return if (seven() == 7) 3 else 4 //live
+            }
+            return 5
+        """)
+        pair("Boolean", "booleanBranches", """
+            if (if (x) true else y) {
+                if (!x && !y) {
+                    t(LINE); return if (seven() == 7) 1 else 2 //dead
+                }
+                t(LINE); return if (seven() == 7) 3 else 4 //live
+            }
+            if (x) {
+                t(LINE); return if (seven() == 7) 5 else 6 //dead
+            }
+            return 7
         """)
     }
 

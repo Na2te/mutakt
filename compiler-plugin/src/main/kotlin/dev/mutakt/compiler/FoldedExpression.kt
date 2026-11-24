@@ -17,7 +17,7 @@ import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.ir.visitors.transformChildrenVoid
 
 /** One source edit inside an expression the ordinary Kotlin backend evaluates as a whole. */
-internal class FoldedSite(val source: IrExpression, val operator: MutationOperator?, val reachable: Boolean) {
+internal class FoldedSite(val source: IrExpression, val operator: MutationOperator?, val emitGate: Boolean) {
     val name = operator?.toString() ?: ReplaceLogical.toString()
     val symbol = (source as? IrCall)?.symbol
 
@@ -46,9 +46,9 @@ internal class FoldedExpression(
     private val nodes: Long,
 ) {
     // Several operators can share one source point. Only emitted alternatives consume method space.
-    val reachablePoints = sites.asSequence().filter { it.reachable }.distinctBy { it.source }.toList()
+    val includedPoints = sites.asSequence().filter { it.emitGate }.distinctBy { it.source }.toList()
     // Bound the total number of IR nodes copied before Kotlin folds each alternative.
-    val exceedsCopyBudget = nodes * sites.count { it.reachable } > 65_536L
+    val exceedsCopyBudget = nodes * sites.count { it.emitGate } > 65_536L
 
     companion object {
         fun collect(

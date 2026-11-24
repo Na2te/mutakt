@@ -272,18 +272,18 @@ class RunMetadataTest {
         val output = sample.gradle("mutateAggregate", "-Pmutakt=true").build().output
         val results = File(dir, "build/mutakt")
         val metadata = values(File(results, "run-metadata.tsv"))
-        assertEquals("5", metadata["catalog_mutants"])
-        assertEquals("KILLED=4,SURVIVED=1", metadata["verdicts"])
-        assertEquals("80%", metadata["score"])
+        assertEquals("4", metadata["catalog_mutants"])
+        assertEquals("KILLED=4", metadata["verdicts"])
+        assertEquals("100%", metadata["score"])
         val rows = File(results, "report.tsv").readLines()
         assertEquals(rows, File(results, "aggregate/report.tsv").readLines())
         assertTrue(rows.any { it.startsWith(":#4\tReplaceLogical\t") && "\tKILLED\t" in it })
-        assertTrue(rows.single { "\tSURVIVED\t" in it }.startsWith(":#3\tConditionalBoundary\t"))
-        assertTrue(File(results, "catalog/scope.tsv").readLines().any {
-            it.startsWith("eliminated\t") && "\t:#5\tNegateEquality;" in it
-        })
-        assertTrue("5 mutants, 1 survived, score 80%" in output, output)
-        assertTrue("5 unique mutants, 0 unjudged, 0 unresolved, 0 skipped tasks, score 80%" in output, output)
+        assertEquals(listOf(":#0", ":#1", ":#2", ":#4"), rows.map { it.substringBefore('\t') })
+        val eliminated = File(results, "catalog/scope.tsv").readLines().filter { it.startsWith("eliminated\t") }
+        assertTrue(eliminated.any { "\t:#3\tConditionalBoundary;" in it })
+        assertTrue(eliminated.any { "\t:#5\tNegateEquality;" in it })
+        assertTrue("4 mutants, 0 survived, score 100%" in output, output)
+        assertTrue("4 unique mutants, 0 unjudged, 0 unresolved, 0 skipped tasks, score 100%" in output, output)
     }
 
     @Test
@@ -333,6 +333,33 @@ class RunMetadataTest {
         assertEquals("100%", metadata["score"])
         assertTrue("4 mutants, 0 survived, score 100%" in output, output)
         assertTrue("4 unique mutants, 0 unjudged, 0 unresolved, 0 skipped tasks, score 100%" in output, output)
+    }
+
+    @Test
+    fun `a stable integer minus itself keeps only its arithmetic mutant in the catalog report and both scores`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        // `x - x`는 늘 0이라 0을 돌려주는 반환 변이체는 어떤 테스트로도 잡을 수 없어 목록에 없고, `x + x`만 남음.
+        sample.source("src/main/kotlin/Cancel.kt", "fun cancelled(x: Int): Int = x - x")
+        sample.source("src/test/kotlin/CancelTest.kt", """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+            class CancelTest { @Test fun zero() = assertEquals(0, cancelled(1)) }
+        """)
+        val output = sample.gradle("mutateAggregate", "-Pmutakt=true").build().output
+        val results = File(dir, "build/mutakt")
+
+        val catalog = File(results, "catalog/mutants.tsv").readLines().drop(1).map { it.split('\t') }
+        assertEquals(listOf(listOf(":#0", "ReplaceArithmetic")), catalog.map { it.take(2) })
+        assertTrue(catalog.single()[2].endsWith("Cancel.kt"), catalog.toString())
+        val rows = File(results, "report.tsv").readLines().map { it.split('\t') }
+        assertEquals(File(results, "report.tsv").readLines(), File(results, "aggregate/report.tsv").readLines())
+        assertEquals(listOf(":#0", "ReplaceArithmetic", catalog.single()[2], catalog.single()[3], "KILLED"), rows.single().take(5))
+        val metadata = values(File(results, "run-metadata.tsv"))
+        assertEquals("1", metadata["catalog_mutants"])
+        assertEquals("KILLED=1", metadata["verdicts"])
+        assertEquals("100%", metadata["score"])
+        assertTrue("1 mutant, 0 survived, score 100%" in output, output)
+        assertTrue("1 unique mutants, 0 unjudged, 0 unresolved, 0 skipped tasks, score 100%" in output, output)
     }
 
     @Test

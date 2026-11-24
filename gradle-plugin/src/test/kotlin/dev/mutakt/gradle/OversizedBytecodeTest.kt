@@ -81,4 +81,50 @@ class OversizedBytecodeTest {
         assertEquals(listOf("SURVIVED", "SURVIVED", "SURVIVED", "SURVIVED"), verdicts().values.toList())
         assertEquals(4, onlyBig.output.lineSequence().count { "partial SURVIVED" in it }, onlyBig.output)
     }
+
+    @Test
+    fun `a method that fits after Kotlin optimization keeps its mutants and nested lambda mutants without a fallback`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        // 최적화 전에는 64KB를 넘는 모양이지만 Kotlin이 최적화하면 들어가는 함수. 되돌리지 않고 변이체가 모두 남아야 함.
+        sample.source("src/main/kotlin/G.kt", """
+            @Suppress("mutakt") fun sink(i: Int): Int = i
+            fun g(x: Int): Int {
+                val a = { y: Int -> y > x }
+                val keep = listOf(1, 2, 3).count(a)
+                ${"repeat(1) { sink(100) }\n                ".repeat(2042)}
+                return keep
+            }
+        """)
+        // 어느 값이 나왔는지 시험이 실패한 이름으로 가림: 0이면 `isZero`, 1이면 `isOne`, 3이면 `isThree`가 실패함.
+        sample.source("src/test/kotlin/GTest.kt", """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Assertions.assertNotEquals
+            import org.junit.jupiter.api.Test
+            class GTest {
+                @Test fun ordinary() = assertEquals(2, g(1))
+                @Test fun isZero() = assertNotEquals(0, g(1))
+                @Test fun isOne() = assertNotEquals(1, g(1))
+                @Test fun isThree() = assertNotEquals(3, g(1))
+            }
+        """)
+        val result = sample.gradle("mutate", "-Pmutakt=true").build()
+        assertTrue("left unmutated" !in result.output, result.output)
+
+        val catalog = File(dir, "build/mutakt/catalog/mutants.tsv").readLines().drop(1).map { it.split('\t') }
+        assertEquals(listOf("ConditionalBoundary", "NegateComparison", "ZeroReturn"), catalog.map { it[1] }.sorted())
+        val lambdaLine = File(dir, "src/main/kotlin/G.kt").readLines().indexOfFirst { "val a = " in it } + 1
+        assertEquals(listOf("ConditionalBoundary", "NegateComparison"), catalog.filter { it[3].toInt() == lambdaLine }.map { it[1] }.sorted())
+        val scope = File(dir, "build/mutakt/catalog/scope.tsv").readLines().map { it.split('\t') }
+        assertTrue(scope.none { it[0] == "bytecode_fallback" || it[0] == "partial" }, scope.toString())
+
+        // 켜지 않으면 g(1)은 2이고(대조 실행이 통과), 반환 변이체는 0, 람다의 두 변이체는 1과 3을 돌려줌.
+        val rows = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t') }
+        assertEquals(listOf("KILLED", "KILLED", "KILLED"), rows.map { it[4] })
+        val failed = rows.associate { it[1] to it.drop(6).joinToString(" ") }
+        for ((operator, test) in listOf("ZeroReturn" to "isZero", "NegateComparison" to "isOne", "ConditionalBoundary" to "isThree")) {
+            val failures = failed.getValue(operator)
+            assertTrue("ordinary" in failures && test in failures, "$operator $failures")
+            assertTrue(listOf("isZero", "isOne", "isThree").filter { it != test }.none { it in failures }, "$operator $failures")
+        }
+    }
 }
