@@ -674,8 +674,11 @@ non-local `return` inside the callback. Mutakt records the source location as `s
 the operand needs a reified type, callback or jump target that must stay in the caller and cannot be evaluated
 there before the suspended call. A return operand that defines a lambda, local class or callable reference must also
 keep the JVM identity of that declaration. When the call's arguments can be evaluated once in the caller with the
-same boxing and casts, both paths use those values. For other declaration-bearing operands, the compiler records
-the reason in `suspend_return`. Other returns in that function are considered individually.
+same boxing and casts, both paths use those values. For an external suspend inline call, Mutakt checks the JVM
+inline template. It can retain a caller's return mutant for an immediate result or a tail delegate whose expansion
+keeps its class references. A template that creates a caller-local anonymous class or coroutine lambda during a
+suspending return can require a second expansion. Mutakt records that caller's return as `suspend_return`.
+Other returns in the caller and in the inline function are considered independently.
 
 Where they apply:
 

@@ -95,12 +95,14 @@ import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.load.java.JvmAnnotationNames
 import org.jetbrains.kotlin.name.ClassId
+import org.jetbrains.kotlin.name.CallableId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
 import java.io.File
 
 /** 런타임 모듈의 Java 클래스 `dev.mutakt.runtime.MutantSwitch`. 변이 지점마다 이 클래스의 [IS_MUTANT_ACTIVE]를 부르는 코드를 넣음. */
 private val MUTANT_SWITCH = ClassId(FqName("dev.mutakt.runtime"), Name.identifier("MutantSwitch"))
+private val COROUTINE_SUSPENDED = CallableId(FqName("kotlin.coroutines.intrinsics"), Name.identifier("COROUTINE_SUSPENDED"))
 internal const val GENERATED_GATE_NAME = "isGeneratedMutantActive"
 private val IS_MUTANT_ACTIVE = Name.identifier(GENERATED_GATE_NAME)
 
@@ -181,6 +183,7 @@ class MutationTransformer(
     private lateinit var isMutantActive: IrSimpleFunctionSymbol
     private val suspendReturns = mutableMapOf<IrReturn, SuspendReturn>()
     private var selectSuspendResult: IrSimpleFunctionSymbol? = null
+    private var selectSuspendResultKeepingMarker: IrSimpleFunctionSymbol? = null
     /** 지금까지 넣은 변이체. 변환이 끝나면 목록 파일로 씀. */
     val mutants = mutableListOf<Mutant>()
 
@@ -238,6 +241,7 @@ class MutationTransformer(
         isMutantActive = runtime?.functions?.singleOrNull { it.owner.name == IS_MUTANT_ACTIVE }
             ?: error("mutakt: mutakt-runtime must be on the compile classpath and match the compiler plugin version (missing $GENERATED_GATE_NAME)")
         selectSuspendResult = runtime.functions.singleOrNull { it.owner.name.asString() == "selectSuspendResult" }
+        selectSuspendResultKeepingMarker = runtime.functions.singleOrNull { it.owner.name.asString() == "selectSuspendResultKeepingMarker" }
         skipOversizedInitializers(declaration, declaration.name)
         return super.visitFile(declaration)
     }
@@ -1127,8 +1131,11 @@ class MutationTransformer(
         if (plan?.synchronous == true) {
             // A suspend return forwards an Object. A temporary of the declared Kotlin type can unbox it,
             // or insert a checkcast when the original returned an erased generic value unchanged.
-            val select = selectSuspendResult
-                ?: error("mutakt: mutakt-runtime must match the compiler plugin version (missing selectSuspendResult)")
+            val marker = if (plan.preserveSuspensionMarker) {
+                context.finderForSource(file).findProperties(COROUTINE_SUSPENDED).single().owner.getter!!.symbol
+            } else null
+            val select = (if (marker == null) selectSuspendResult else selectSuspendResultKeepingMarker)
+                ?: error("mutakt: mutakt-runtime must match the compiler plugin version (missing suspend result selector)")
             expression.value = with(builder) {
                 targeting.fold<ReturnOperator, IrExpression>(value) { current, operator ->
                     val id = mutantIndex(expression, operator.toString(), null, returnPosition(expression))
@@ -1137,6 +1144,7 @@ class MutationTransformer(
                         this.arguments[0] = current
                         this.arguments[1] = isActive(id)
                         this.arguments[2] = with(operator) { constant(type) }
+                        if (marker != null) this.arguments[3] = irCall(marker)
                     }
                 }
             }

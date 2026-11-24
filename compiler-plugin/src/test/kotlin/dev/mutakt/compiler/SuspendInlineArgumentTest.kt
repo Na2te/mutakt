@@ -5,8 +5,12 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.jetbrains.org.objectweb.asm.ClassReader
+import org.jetbrains.org.objectweb.asm.tree.ClassNode
+import org.jetbrains.org.objectweb.asm.tree.InvokeDynamicInsnNode
 import java.io.File
 import java.net.URLClassLoader
 import kotlin.coroutines.Continuation
@@ -82,23 +86,30 @@ class SuspendInlineArgumentTest {
                 t.add(op)
                 return op.applyAsInt(3)
             }
-            suspend inline fun indy(xs: List<Int>, t: MutableList<Any>, p: Boolean): Int =
+            suspend inline fun sam(xs: List<Int>, t: MutableList<Any>, p: Boolean): Int =
                 leaf(listOf(record(t) { n -> n + xs[0] }), t, p)
+            suspend inline fun concat(xs: List<Int>, t: MutableList<Any>, p: Boolean): Int {
+                t.add("v=" + xs[0])
+                return leaf(xs, t, p)
+            }
             suspend inline fun escape(xs: List<Int>, t: MutableList<Any>, p: Boolean): Int =
                 suspendCoroutineUninterceptedOrReturn { c ->
                     t.add(c)
                     if (p) COROUTINE_SUSPENDED else xs[0]
                 }
         """.trimIndent()
-        val names = listOf("reif", "mapped", "holder", "rotate", "declared", "indy", "escape")
-        val calls = listOf("reif<Int>", "mapped", "holder<Int>", "rotate", "declared", "indy", "escape")
+        val names = listOf("reif", "mapped", "holder", "rotate", "declared", "sam", "concat", "escape")
+        val calls = listOf("reif<Int>", "mapped", "holder<Int>", "rotate", "declared", "sam", "concat", "escape")
         val src = names.zip(calls).joinToString("\n") { (name, call) ->
             "suspend fun $name(xs: List<Int>, t: MutableList<Any>, p: Boolean): Int = external.$call(xs, t, p)"
         }
         for (mode in listOf("indy", "class")) for (instrumentProducer in listOf(false, true)) {
-            val flags = listOf("-Xlambdas=$mode", "-Xsam-conversions=indy")
+            val flags = listOf("-jvm-target", "17", "-Xlambdas=$mode", "-Xsam-conversions=indy", "-Xstring-concat=indy-with-constants")
             val catalog = File(dir, "$mode-$instrumentProducer.tsv")
             val library = compile(producer, enabled = instrumentProducer, module = ":lib", arguments = flags) as URLClassLoader
+            val classNode = ClassNode()
+            library.getResourceAsStream("external/SourceKt.class")!!.use { ClassReader(it.readBytes()).accept(classNode, ClassReader.SKIP_DEBUG) }
+            assertTrue(classNode.methods.single { it.name == "concat" }.instructions.any { it is InvokeDynamicInsnNode })
             fun consumer(enabled: Boolean): ClassLoader {
                 val output = compile(src, catalog.takeIf { enabled }, module = ":b", enabled = enabled,
                     additionalClasspath = listOf(File(library.urLs.single().toURI())), arguments = flags) as URLClassLoader
@@ -108,7 +119,7 @@ class SuspendInlineArgumentTest {
             val instrumented = consumer(true)
             val sites = MutantCatalog.read(catalog)
             assertEquals(listOf(1, 2, 3, 4), sites.map { it.line })
-            assertEquals(listOf(5, 6, 7), File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("suspend_return\t") }.map { it.split('\t')[2].toInt() })
+            assertEquals(listOf(5, 6, 7, 8), File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("suspend_return\t") }.map { it.split('\t')[2].toInt() })
             for (id in listOf(NO_MUTANT, ":other#0") + sites.map { it.id }) {
                 activeMutant = id
                 for ((index, name) in names.withIndex()) for (park in listOf(false, true)) {
@@ -137,6 +148,31 @@ class SuspendInlineArgumentTest {
                         else assertSame(native.completed!!.getOrThrow(), sink.completed!!.getOrThrow())
                     } else assertEquals(if (selected) 0 else original, actual)
                 }
+            }
+        }
+    }
+
+    @Test
+    fun `the suspended marker passes through two instrumented modules without hiding either return`(@TempDir dir: File) {
+        val base = compile("package leaf\nsuspend inline fun <T> first(xs: List<T>): T = xs[0]", enabled = false) as URLClassLoader
+        val middleCatalog = File(dir, "middle/mutants.tsv")
+        val appCatalog = File(dir, "app/mutants.tsv")
+        fun classes(loader: URLClassLoader) = File(loader.urLs.single().toURI())
+        val middle = compile("package middle\nsuspend inline fun relay(xs: List<Any?>): Any? = leaf.first(xs)",
+            middleCatalog, module = ":middle", additionalClasspath = listOf(classes(base))) as URLClassLoader
+        val app = compile("suspend fun outer(xs: List<Any?>): Any? = middle.relay(xs)",
+            appCatalog, module = ":app", additionalClasspath = listOf(classes(base), classes(middle))) as URLClassLoader
+        val returns = listOf(middleCatalog, appCatalog).map { MutantCatalog.read(it).single() }
+        assertTrue(returns.all { it.operator == "NullReturn" })
+        URLClassLoader(app.urLs + middle.urLs + base.urLs, base.parent).use { client ->
+            val token = Any()
+            for (id in listOf(NO_MUTANT, ":other#1") + returns.map { it.id }) {
+                activeMutant = id
+                val selected = returns.any { it.id == id }
+                val sink = Sink()
+                assertSame(if (selected) null else token, client.call("outer", listOf(token), sink), id)
+                assertSame(COROUTINE_SUSPENDED, client.call("outer", listOf(COROUTINE_SUSPENDED), sink), id)
+                assertNull(sink.completed)
             }
         }
     }

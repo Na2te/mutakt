@@ -90,6 +90,19 @@ public final class MutantSwitch {
     }
 
     /**
+     * Selects an erased inline result while preserving Kotlin's suspended signal.
+     * @param <T> Kotlin return type
+     * @param value original result
+     * @param replace whether the return mutation is selected
+     * @param replacement result of the selected mutation
+     * @param suspended Kotlin's coroutine suspension marker
+     * @return the original marker or the selected result
+     */
+    public static <T> T selectSuspendResultKeepingMarker(T value, boolean replace, T replacement, Object suspended) {
+        return value == suspended ? value : selectSuspendResult(value, replace, replacement);
+    }
+
+    /**
      * JVM 시작 때 켤 변이체 번호. 시스템 프로퍼티가 없을 때만 환경 변수를 봄.
      *
      * <p>프로퍼티가 먼저라서 테스트가 하위 프로세스에 {@code -Dmutakt.mutant=}를 주면 그 프로세스만 변이체 없이 돎.
