@@ -97,12 +97,14 @@ import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.load.java.JvmAnnotationNames
 import org.jetbrains.kotlin.name.ClassId
+import org.jetbrains.kotlin.name.CallableId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
 import java.io.File
 
 /** 런타임 모듈의 Java 클래스 `dev.mutakt.runtime.MutantSwitch`. 변이 지점마다 이 클래스의 [IS_MUTANT_ACTIVE]를 부르는 코드를 넣음. */
 private val MUTANT_SWITCH = ClassId(FqName("dev.mutakt.runtime"), Name.identifier("MutantSwitch"))
+private val COROUTINE_SUSPENDED = CallableId(FqName("kotlin.coroutines.intrinsics"), Name.identifier("COROUTINE_SUSPENDED"))
 internal const val GENERATED_GATE_NAME = "isGeneratedMutantActive"
 private val IS_MUTANT_ACTIVE = Name.identifier(GENERATED_GATE_NAME)
 
@@ -178,10 +180,12 @@ class MutationTransformer(
     private val constantInterpreter by lazy { IrInterpreter(context.irBuiltIns) }
     private lateinit var constantData: IrInterpreterCheckerData
     private val constantPlans = mutableMapOf<IrExpression, FoldedExpression?>()
-    private var unreachable: Set<IrExpression> = emptySet()
+    private lateinit var originalCode: OriginalCodeFacts
+    private val unreachable get() = originalCode.unreachable
     private lateinit var isMutantActive: IrSimpleFunctionSymbol
     private val suspendReturns = mutableMapOf<IrReturn, SuspendReturn>()
-    private var hasActiveMutant: IrSimpleFunctionSymbol? = null
+    private var selectSuspendResult: IrSimpleFunctionSymbol? = null
+    private var selectSuspendResultKeepingMarker: IrSimpleFunctionSymbol? = null
     /** 지금까지 넣은 변이체. 변환이 끝나면 목록 파일로 씀. */
     val mutants = mutableListOf<Mutant>()
 
@@ -235,13 +239,14 @@ class MutationTransformer(
         constantData = IrInterpreterCheckerData(declaration, EvaluationMode.OnlyIntrinsicConst(), context.irBuiltIns)
         constantPlans.clear()
         suspendReturns.clear()
-        unreachable = unreachableExpressions(declaration, context.irBuiltIns, ::constantValue)
+        originalCode = analyzeOriginalCode(declaration, context.irBuiltIns, ::constantValue)
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
         val runtime = context.finderForSource(declaration).findClass(MUTANT_SWITCH)
         isMutantActive = runtime?.functions?.singleOrNull { it.owner.name == IS_MUTANT_ACTIVE }
             ?: error("mutakt: mutakt-runtime must be on the compile classpath and match the compiler plugin version (missing $GENERATED_GATE_NAME)")
-        hasActiveMutant = runtime.functions.singleOrNull { it.owner.name.asString() == "hasActiveMutant" }
+        selectSuspendResult = runtime.functions.singleOrNull { it.owner.name.asString() == "selectSuspendResult" }
+        selectSuspendResultKeepingMarker = runtime.functions.singleOrNull { it.owner.name.asString() == "selectSuspendResultKeepingMarker" }
         suppressExpressions(declaration)
         skipOversizedInitializers(declaration, declaration.name)
         return super.visitFile(declaration)
@@ -606,7 +611,7 @@ class MutationTransformer(
             private fun countFolded(expression: IrExpression): Boolean {
                 val plan = constantPlan(expression) ?: return false
                 nodes += copies
-                if (!plan.exceedsCopyBudget) for (site in plan.reachablePoints) {
+                if (!plan.exceedsCopyBudget) for (site in plan.includedPoints) {
                     countSite(site.source, if (site.operator == null) 'l' else 'c')
                 }
                 return true
@@ -715,12 +720,7 @@ class MutationTransformer(
             val mixed = MixedEnumWhen(builder, subject, choice)
             branchEqualities += mixed.resultComparisons
             super.visitBlock(expression)
-            if (!mixed.hasGate(isMutantActive)) return expression
-            val enabled = hasActiveMutant
-                ?: error("mutakt: mutakt-runtime must match the compiler plugin version (missing hasActiveMutant)")
-            return mixed.emit(builder.irCall(enabled).apply {
-                arguments[0] = builder.irString(module)
-            })
+            return mixed.emit(expression, isMutantActive)
         }
         val branch = sequentialEnumChecks.remove(expression)
         val original = branch?.condition
@@ -759,40 +759,51 @@ class MutationTransformer(
                 val key = it.arguments[1]!!
                 key !is IrGetEnumValue && !key.isNullConst()
             }
-            // Two dispatch trees would define a class or lambda of the dispatch twice. Keep that when's own dispatch.
             val eqeq = context.irBuiltIns.eqeqSymbol
-            val skipReason = "declaration in dispatch".takeIf { runtimeKey && MixedEnumWhen.copiesDeclaration(choice, subject, eqeq) }
-            if (skipReason != null) skipMixedDispatch(enumKeys + MixedEnumWhen.resultComparisons(choice, subject, eqeq), skipReason)
-            if (runtimeKey) {
-                // A nested when that would become a switch is rewritten, and Kotlin would no longer see its
-                // comparisons with the subject where the regular build has them. Leave that nested when as written.
-                for (nested in MixedEnumWhen.nestedComparisonWhens(choice, subject, eqeq)) {
-                    markSubjectlessSwitch(nested)
-                    subjectlessSwitches.remove(nested)?.let { skipMixedDispatch(it.cases.toList(), "rewritten result") }
+            val sequential = runtimeKey && MixedEnumWhen.hasSequentialKey(choice, subject, eqeq) { it.isConstant() }
+            val skipReason = "declaration in dispatch".takeIf {
+                runtimeKey && !sequential && MixedEnumWhen.conditionDeclaresCode(choice, subject, eqeq)
+            }
+            val joins = mutableListOf<IrWhen>()
+            if (skipReason != null) {
+                skipMixedDispatch(enumKeys + MixedEnumWhen.resultComparisons(choice, subject, eqeq), skipReason)
+                // Kotlin still needs to see subject comparisons inside the native branch conditions and results.
+                fun keepShape(value: IrExpression) {
+                    if (value !is IrWhen || MixedEnumWhen.comparisonsIn(value, subject, eqeq).isEmpty()) return
+                    if (value in writtenLogic) joins += value
+                    markSubjectlessSwitch(value)
+                    subjectlessSwitches.remove(value)?.let { skipMixedDispatch(it.cases, "rewritten result") }
+                    value.branches.forEach { keepShape(it.condition); keepShape(it.result) }
                 }
+                branches.forEach { keepShape(it.condition); keepShape(it.result) }
             }
             val mixed = runtimeKey && skipReason == null
             val guarded = if (mixed) {
-                mixedEnumWhens += expression
-                sequentialEnumChecks.remove(expression)
+                if (sequential) {
+                    // A real call prevents the native ordinal read. Preserve that once the gate hides the call.
+                    expression.origin = null
+                    sequentialEnumChecks.remove(expression)
+                    branchEqualities += MixedEnumWhen.resultComparisons(choice, subject, eqeq)
+                } else {
+                    mixedEnumWhens += expression
+                    sequentialEnumChecks.remove(expression)
+                }
                 enumKeys
             } else guardedLiteralKeys(subject, branches, rewritten)
             branchEqualities += guarded
             generatedComparisons.removeAll(guarded.toSet())
             val allowWritten = guarded.isNotEmpty() || rewritten.isEmpty() || expression in literalWhens
-            val joins = mutableListOf<IrWhen>()
             for (branch in branches) {
                 if (!isElseBranch(branch) && branch.condition.testsSubject(subject)) {
                     markCaseLogic(branch.condition, allowWritten, joins)
                 }
             }
-            if (guarded.isNotEmpty() && joins.isNotEmpty()) enumGuardJoins[expression] = joins
+            if ((guarded.isNotEmpty() || skipReason != null) && joins.isNotEmpty()) enumGuardJoins[expression] = joins.distinct()
         }
     }
 
     /**
-     * 분기 조건이나 Boolean 결과 안에 클래스·람다 선언이 있거나 결과 안의 `when`이 switch로 바뀌어 [MixedEnumWhen]의 두 디스패치 트리로 만들 수 없는 `when`의 비교를
-     * 변이하지 않음. 비교는 변이체를 만들지 않고 `dispatch_skipped` 줄로만 남김. 분기 본문과 그 안의 사용자 코드는 그대로 한 번만 변이함.
+     * 원래 enum 분기 모양을 유지해야 하는 비교의 위치와 사유를 기록함. 본문 안의 다른 소스 연산은 계속 변이함.
      */
     private fun skipMixedDispatch(comparisons: List<IrCall>, reason: String) {
         for (call in comparisons.distinct()) {
@@ -1024,7 +1035,10 @@ class MutationTransformer(
                     val reachable = part !in unreachable
                     when {
                         part is IrCall && isMutationPoint(part) ->
-                            operators.filter { it.targets(part, context.irBuiltIns) }.map { FoldedSite(part, it, reachable) }
+                            operators.filter { it.targets(part, context.irBuiltIns) }.map { operator ->
+                                val equivalent = operator == ConditionalBoundary && part in originalCode.equivalentBoundaries
+                                FoldedSite(part, operator, reachable && !equivalent)
+                            }
                         part is IrWhen && logicalOperands(part) != null -> listOf(FoldedSite(part, null, reachable))
                         else -> emptyList()
                     }
@@ -1046,9 +1060,9 @@ class MutationTransformer(
         if (plan.sites.isEmpty()) return expression
         if (plan.exceedsCopyBudget) {
             val line = lineOf(expression.startOffset)
-            val firstSkippedLine = lineOf(plan.reachablePoints.first().source.startOffset)
+            val firstSkippedLine = lineOf(plan.includedPoints.first().source.startOffset)
             scope.add("size_limit", file.fileEntry.name, line, "constant expression",
-                "mutated=0;points=${plan.reachablePoints.size};first_skipped_line=$firstSkippedLine")
+                "mutated=0;points=${plan.includedPoints.size};first_skipped_line=$firstSkippedLine")
             messages.report(CompilerMessageSeverity.FIXED_WARNING, "mutakt: constant expression at ${file.fileEntry.name}:$line not mutated: too large to specialize")
             return expression
         }
@@ -1057,8 +1071,8 @@ class MutationTransformer(
         for (site in plan.sites) {
             if (site.source in skippedSites) continue
             val id = mutantIndex(site.source, site.name, site.symbol)
-            // Keep the source numbering, but do not move a never-executed arm's switch ahead of the condition.
-            if (site.reachable) choices[id] = site
+            // Reserve the number even when the operand is unreachable or the edit has the same result.
+            if (site.emitGate) choices[id] = site
         }
         if (choices.isEmpty()) return expression
         return with(builder) {
@@ -1103,8 +1117,9 @@ class MutationTransformer(
             reads.forEachIndexed { index, read -> expression.arguments[index] = read() }
             // 연산자 여럿이 같은 호출을 바꾸면 `if`가 겹겹이 쌓임. 바깥 `if`일수록 나중 연산자이고 순번이 큼.
             +targeting.fold<MutationOperator, IrExpression>(expression) { current, operator ->
-                val mutated = with(operator) { mutate(expression) { reads[it]() } }
                 val index = mutantIndex(expression, operator.toString(), expression.symbol)
+                if (operator == ConditionalBoundary && expression in originalCode.equivalentBoundaries) return@fold current
+                val mutated = with(operator) { mutate(expression) { reads[it]() } }
                 irIfThenElse(expression.type, isActive(index), mutated, current)
             }
         }
@@ -1176,7 +1191,7 @@ class MutationTransformer(
                 }
             }.statements
         } else emptyList()
-        val original = if (emitSuspend) {
+        val original = if (emitSuspend && !plan.synchronous) {
             expression.value.deepCopyWithSymbols()
         } else null
         for (argument in arguments) argument.transformChildrenVoid()
@@ -1190,6 +1205,28 @@ class MutationTransformer(
         val type = target.returnType
         val value = expression.value
         val builder = DeclarationIrBuilder(context, owner, value.startOffset, value.endOffset)
+        if (plan?.synchronous == true) {
+            // A suspend return forwards an Object. A temporary of the declared Kotlin type can unbox it,
+            // or insert a checkcast when the original returned an erased generic value unchanged.
+            val marker = if (plan.preserveSuspensionMarker) {
+                context.finderForSource(file).findProperties(COROUTINE_SUSPENDED).single().owner.getter!!.symbol
+            } else null
+            val select = (if (marker == null) selectSuspendResult else selectSuspendResultKeepingMarker)
+                ?: error("mutakt: mutakt-runtime must match the compiler plugin version (missing suspend result selector)")
+            expression.value = with(builder) {
+                targeting.fold<ReturnOperator, IrExpression>(value) { current, operator ->
+                    val id = mutantIndex(expression, operator.toString(), null, returnPosition(expression))
+                    irCall(select, type = type).apply {
+                        typeArguments[0] = type
+                        this.arguments[0] = current
+                        this.arguments[1] = isActive(id)
+                        this.arguments[2] = with(operator) { constant(type) }
+                        if (marker != null) this.arguments[3] = irCall(marker)
+                    }
+                }
+            }
+            return expression
+        }
         if (plan != null && original != null) {
             val ids = targeting.associateWith { mutantIndex(expression, it.toString(), null, returnPosition(expression)) }
             val result = plan.emit(context, builder, expression, original, target, ids) { isActive(it) }
@@ -1230,7 +1267,10 @@ class MutationTransformer(
         if (target.isTailrec) return emptyList()
         // `return 1 - 1`처럼 백엔드가 상수 하나로 접는 식은 접힌 값을 기준으로 같은 상수 변이체를 뺌. 접히는 식의 피연산자 변이체는 그대로임.
         val value = constantValue(expression.value) ?: expression.value
-        val operators = RETURN_OPERATORS.filter { it.targets(target.returnType) && !it.alwaysEquals(value) }
+        // `return x - x` on a stable integer is always zero, so a ZeroReturn there is equivalent. Its ReplaceArithmetic is not.
+        val operators = RETURN_OPERATORS.filter {
+            it.targets(target.returnType) && !it.alwaysEquals(value) && !(it === ZeroReturn && expression in originalCode.zeroReturns)
+        }
         if (target.isSuspend && operators.isNotEmpty()) {
             val plan = suspendReturns.getOrPut(expression) { SuspendReturn.plan(expression.value, target) }
             if (plan.exclusion != null) return emptyList()

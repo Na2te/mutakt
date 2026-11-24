@@ -222,14 +222,8 @@ class MixedEnumResultTest {
         }
     """.trimIndent()
 
-    /**
-     * A lambda in a dispatch condition or in a Boolean result would be defined by both dispatch trees. Such a when keeps
-     * its own dispatch: it publishes no mutant for its dispatch comparisons and says so in `dispatch_skipped` rows, while
-     * the sibling branches and the lambda's own body are still mutated once. Off, foreign and unrelated ids match the
-     * regular build, including closure names and a forged null's failure.
-     */
     @Test
-    fun `a declaration inside the dispatch keeps the ordinary when and records the skipped comparisons`(@TempDir dir: File) {
+    fun `comparisons with a lambda in the key or Boolean result retain their own mutation and closure`(@TempDir dir: File) {
         val flags = listOf("-Xlambdas=class", "-Xverify-ir=error")
         val catalog = File(dir, "mutants.tsv")
         val regular = compile(declared, enabled = false, arguments = flags)
@@ -240,18 +234,10 @@ class MixedEnumResultTest {
 
         val lines = declared.lines()
         fun lineOf(marker: String) = lines.indexOfFirst { it.endsWith("// $marker") } + 1
-        val skipped = scope.filter { it[0] == "dispatch_skipped" }
-        for (marker in listOf("keyKey", "keySibling", "operandKey", "forgedKey")) {
-            val rows = skipped.filter { it[2] == lineOf(marker).toString() }
-            assertTrue(rows.isNotEmpty(), "$marker has skipped rows: $skipped")
-            for (row in rows) {
-                assertEquals("NegateEquality", row[3], marker)
-                assertTrue(row[4].startsWith("column=") && row[4].endsWith("reason=declaration in dispatch"), row[4])
-                // A skipped comparison has no mutant: nothing in the catalog sits at its position.
-                val column = row[4].substringAfter("column=").substringBefore(';').toInt()
-                assertTrue(sites.none { it.line == row[2].toInt() && it.column == column && it.operator == "NegateEquality" }, "$marker $row")
-            }
-        }
+        assertTrue(scope.none { it[0] == "dispatch_skipped" })
+        fun comparisons(marker: String) = sites.filter { it.line == lineOf(marker) && it.operator == "NegateEquality" }
+        for (marker in listOf("keyKey", "keySibling", "forgedKey")) assertEquals(1, comparisons(marker).size, marker)
+        assertEquals(2, comparisons("operandKey").size)
 
         fun run(loader: ClassLoader, name: String, index: Int): String {
             val holder = loader.loadClass("Holder").getConstructor().newInstance()
@@ -264,16 +250,22 @@ class MixedEnumResultTest {
             return "$result/${loader.call("getTraceText")}"
         }
         val names = listOf("keyLambda", "operandLambda", "forgedKey")
-        for (id in listOf(NO_MUTANT, ":other#1", ":app#99999") + sites.map { it.id }) {
+        for (id in listOf(NO_MUTANT, ":other#1", ":app#99999")) {
             activeMutant = id
             for (name in names) for (i in 0..2) {
-                val site = sites.firstOrNull { it.id == id }
-                // Only the sibling's own `n > 0` may change anything; everything else behaves like the regular build.
-                if (site != null && lines[site.line - 1].endsWith("// operandSibling") || site != null && lines[site.line - 1].endsWith("// keySibling")) continue
-                if (site != null && name == "operandLambda" && lines[site.line - 1].endsWith("// operandKey")) continue
                 assertEquals(run(regular, name, i), run(instrumented, name, i), "$name $i id=$id")
             }
         }
+        // Flipping via { h.k } changes the branch. The same closure is still observed exactly once.
+        activeMutant = comparisons("keyKey").single().id
+        for ((i, expected) in listOf("matched", "nonpos", "matched").withIndex()) {
+            val trace = run(regular, "keyLambda", i).substringAfter('/')
+            assertTrue(trace.isNotEmpty())
+            assertEquals("$expected/$trace", run(instrumented, "keyLambda", i))
+        }
+        activeMutant = comparisons("forgedKey").single().id
+        val trace = run(regular, "forgedKey", 0).substringAfter('/')
+        assertEquals("matched/$trace", run(instrumented, "forgedKey", 0))
 
         // The sibling objects are mutated once: C reaches them, and `n > 0` negated reads "pos".
         for ((marker, name) in listOf("operandSibling" to "operandLambda", "keySibling" to "keyLambda")) {
@@ -296,6 +288,11 @@ class MixedEnumResultTest {
         @Suppress("mutakt", "UNCHECKED_CAST") fun <T> hole(): T = null as T
         @Suppress("mutakt") fun key(): Int { trace.append("key"); return 1 }
         class Holder { @JvmField val field = E.B }
+        @Suppress("mutakt") inline fun <reified T> holder(h: Holder): Holder {
+            val token = object { override fun toString() = T::class.java.simpleName }
+            trace.append(token.javaClass.name)
+            return h
+        }
         fun forged(h: Holder): Int {
             val x = n + 1
             return when (val s = hole<E>()) {
@@ -310,16 +307,17 @@ class MixedEnumResultTest {
                 else -> when { x == 1 -> if (s == E.A) 10 else 11; x == 2 -> 3; x == 3 -> 4; else -> 5 } // regularSwitch
             }
         }
+        fun inlineReceiver(e: E?, h: Holder): Int {
+            val x = n + 1
+            return when (val s = e ?: hole<E>()) {
+                holder<String>(h).field -> key() // receiverKey
+                else -> when { x == 1 -> if (s == E.A && n > 0) 10 else 11; x == 2 -> 3; x == 3 -> 4; else -> 5 } // receiverSwitch
+            }
+        }
     """.trimIndent()
 
-    /**
-     * A `when` in a result that the compiler turns into a switch is rewritten, and Kotlin would then not see its comparison
-     * with the subject where the regular build does: the regular build fails on a forged null before the key runs, a build that
-     * keeps the outer dispatch but rewrites the inner switch would not. The inner switch keeps its keys unmutated and records
-     * them, the outer dispatch is still mutated, and every inactive id behaves like the regular build.
-     */
     @Test
-    fun `a switch inside a result is left as written so the forged null fails where the regular build fails`(@TempDir dir: File) {
+    fun `a nested switch retains its key mutations and the outer enum retains the native null failure`(@TempDir dir: File) {
         val flags = listOf("-Xlambdas=class", "-Xverify-ir=error")
         val catalog = File(dir, "mutants.tsv")
         val regular = compile(switched, enabled = false, arguments = flags)
@@ -333,30 +331,54 @@ class MixedEnumResultTest {
             loader.call("resetTrace")
             val method = loader.loadClass("SourceKt").methods.single { it.name == name }
             val result = try {
-                if (name == "forged") method.invoke(null, holder) else method.invoke(null, loader.loadClass("E").enumConstants[index], holder)
+                if (name == "forged") method.invoke(null, holder)
+                else method.invoke(null, loader.loadClass("E").enumConstants.getOrNull(index), holder)
             } catch (ex: java.lang.reflect.InvocationTargetException) { ex.targetException.javaClass.name }
             return "$result/${loader.call("getTraceText")}"
         }
         // The regular build's behavior on the forged null is the thing to keep, so first make sure there is one to keep.
         assertEquals("java.lang.NullPointerException/", run(regular, "forged", 0))
+        assertEquals("java.lang.NullPointerException/", run(regular, "inlineReceiver", -1))
         for (id in listOf(NO_MUTANT, ":other#1", ":app#99999")) {
             activeMutant = id
-            for (name in listOf("forged", "regular")) for (i in 0..2) {
+            for (name in listOf("forged", "regular", "inlineReceiver")) for (i in 0..2) {
                 assertEquals(run(regular, name, i), run(instrumented, name, i), "$name $i id=$id")
             }
         }
 
         val lines = switched.lines()
+        val receiverKey = lines.indexOfFirst { it.endsWith("// receiverKey") } + 1
+        val receiverSwitch = lines.indexOfFirst { it.endsWith("// receiverSwitch") } + 1
+        assertTrue(scope.none { it[0] == "dispatch_skipped" })
+        assertEquals(4, sites.count { it.line == receiverSwitch && it.operator == "NegateEquality" })
+        activeMutant = sites.single { it.line == receiverKey && it.operator == "NegateEquality" }.id
+        assertEquals("java.lang.NullPointerException/", run(instrumented, "inlineReceiver", -1))
+        val nativeTrace = run(regular, "inlineReceiver", 0).substringAfter('/')
+        assertTrue(nativeTrace.isNotEmpty())
+        assertEquals("1/${nativeTrace}key", run(instrumented, "inlineReceiver", 0))
+        assertEquals("11/$nativeTrace", run(instrumented, "inlineReceiver", 1))
         for (marker in listOf("forgedSwitch", "regularSwitch")) {
             val line = lines.indexOfFirst { it.endsWith("// $marker") } + 1
-            val rows = scope.filter { it[0] == "dispatch_skipped" && it[2] == line.toString() }
-            assertEquals(3, rows.count { it[4].endsWith("reason=rewritten result") && it[3] == "NegateEquality" }, "$marker: $rows")
-            for (row in rows) {
-                val column = row[4].substringAfter("column=").substringBefore(';').toInt()
-                assertTrue(sites.none { it.line == line && it.column == column && it.operator == "NegateEquality" }, "$marker $row")
+            assertTrue(scope.none { it[0] == "dispatch_skipped" && it[2] == line.toString() })
+            val keys = sites.filter { it.line == line && it.operator == "NegateEquality" }.sortedBy { it.column }
+            assertEquals(4, keys.size, marker)
+            // The nested integer keys occur on either side of the comparison s == E.A.
+            val integerKeys = listOf(keys[0], keys[2], keys[3])
+            for ((index, site) in integerKeys.withIndex()) {
+                activeMutant = site.id
+                for (x in 1..4) {
+                    instrumented.call("setN", x - 1)
+                    if (marker == "forgedSwitch") {
+                        assertEquals("java.lang.NullPointerException/", run(instrumented, "forged", 0))
+                    } else {
+                        for (e in listOf(0, 2)) {
+                            val first = (1..3).firstOrNull { (x == it) != (it == index + 1) }
+                            val expected = when (first) { 1 -> if (e == 0) 10 else 11; 2 -> 3; 3 -> 4; else -> 5 }
+                            assertEquals("$expected/", run(instrumented, "regular", e), "$marker $x $e ${site.id}")
+                        }
+                    }
+                }
             }
-            // The comparison with the subject stays a mutation point: the outer dispatch is still mutated.
-            assertEquals(1, sites.count { it.line == line && it.operator == "NegateEquality" }, "$marker $sites")
         }
         activeMutant = NO_MUTANT
     }

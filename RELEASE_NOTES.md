@@ -3,10 +3,13 @@ Initial release of mutakt, a Kotlin mutation testing tool.
 - Opt-in mutation compilation for Kotlin/JVM, with ordinary JARs and distributions kept free of mutation code.
 - Short circuits, constant branches and contradictory comparisons exclude independently unreachable mutants from the score and JVM method budget. The compiler tracks ordering between immutable primitive operands, including across nested branches and after a guard returns.
 - Reachability follows calls returning `Nothing`, `try`/`finally` and labelled loop exits. Constant returns that fold to the replacement value drop their equivalent return mutant. Independently compiled nested methods keep their own mutation budget.
+- Scores exclude the zero-return mutant for an immutable integer minus itself and boundary changes on integer comparisons where the operands cannot be equal.
+- Unreachable branch bodies can also be identified from correlated Boolean conditions, exception paths and guarded writes to initialized local integers.
 - Inactive suspend return mutants preserve the caller's continuation and boxed result. A selected return can still replace a value delivered after suspension. The scope file identifies return operands that require their enclosing inline or control-flow context.
 - Large literal switches with repeated keys and source-written Boolean joins generate comparison code linear in the number of key occurrences.
-- Mixed enum dispatch shares branch bodies, preserving their local classes, lambda names and reachable mutants. The compiler records comparisons that need Kotlin's original dispatch in `scope.tsv`.
+- Mixed enum dispatch and synchronous suspend returns preserve anonymous class names from external inline functions. Runtime enum keys and nested switches keep independently selectable comparisons while preserving Kotlin's eager null failure.
 - Restoring an oversized method verifies the generated members referenced by the original bytecode. A compatible nested lambda keeps its own mutants. A reference to a different generated member produces a compiler error.
+- A method whose pre-optimization estimate exceeds the JVM limit keeps its mutants when Kotlin's optimizer and bytecode encoder confirm the method fits.
 - Source paths containing a tab or line break produce a diagnostic when a published mutant needs that path in the TSV catalog.
 - The runner checks catalog headers, IDs and source positions before judging. The runtime accepts the exact decimal ID emitted by the compiler.
 - Module scores and aggregate reports check each verdict against the source point in its own task's catalog. Repeated IDs across suites still merge.

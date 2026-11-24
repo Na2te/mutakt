@@ -47,6 +47,9 @@ class SuspendReturnAbiTest {
         suspend fun unboxed(boxes: List<Int>): Int { val r: Int = leaf(boxes); return r } // @unboxed
         suspend fun unboxedPark(boxes: List<Int>): Int { val r: Int = park(boxes); return r } // @unboxedPark
         suspend fun caught(boxes: List<Int>): Int = try { park(boxes) } catch (e: IllegalStateException) { -2 } // @caught
+        suspend fun readInt(boxes: List<Int>): Int = boxes[0] // @readInt
+        suspend fun readBoolean(boxes: List<Boolean>): Boolean = boxes[0] // @readBoolean
+        suspend fun readString(boxes: List<String?>): String? = boxes[0] // @readString
     """.trimIndent()
 
     private val lines = source.lines()
@@ -104,6 +107,10 @@ class SuspendReturnAbiTest {
         // 목록에 몰래 null이 들어온 경우. 일반 빌드가 하는 대로 따라야 함.
         Triple("tailInt", "polluted null", { null }),
         Triple("unboxed", "polluted null", { null }),
+        Triple("readInt", "same box", { box(1000) }),
+        Triple("readInt", "polluted null", { null }),
+        Triple("readBoolean", "polluted null", { null }),
+        Triple("readString", "erased element", { box(1000) }),
     )
 
     private val delayedCases: List<Triple<String, String, (Any?) -> Result<Any?>>> = listOf(
@@ -169,6 +176,14 @@ class SuspendReturnAbiTest {
         assertEquals(0, loader.call("tailInt", listOf(box(1000)), Sink()))
         activeMutant = site("tailNullable")
         assertNull(loader.call("tailNullable", listOf(box(1000)), Sink()))
+        activeMutant = site("readInt")
+        assertEquals(0, loader.call("readInt", listOf(null), Sink()))
+        activeMutant = site("readString")
+        assertNull(loader.call("readString", listOf(box(1000)), Sink()))
+        for (site in mutants.filter { it.line == lineOf("readBoolean") }) {
+            activeMutant = site.id
+            assertEquals(site.operator == "TrueReturn", loader.call("readBoolean", listOf(null), Sink()))
+        }
 
         activeMutant = site("parkInt")
         val sink = Sink()
