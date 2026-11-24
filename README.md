@@ -735,7 +735,7 @@ warning shows only when `compileMutaktKotlin` runs, not when it is up to date or
 inside and without a warning. On a property it leaves out the initializer, delegate, getter and setter; on a local
 variable its initializer; on a parameter its default value. Later assignments are separate code and stay mutated. It
 needs no dependency. On an expression it does nothing: Kotlin keeps no annotations on expressions where mutakt
-works. Each suppressed declaration is a `suppressed` row of `scope.tsv`. It is also the
+works. Each suppressed declaration is a `suppressed` row of `scope.tsv`. The annotation is also the
 way to exclude code intentionally. The Gradle integration also checks generated JVM instructions after external
 inline bodies have been expanded. This check runs before Kotlin's final JVM optimizations. If the size bound exceeds
 65,535 bytes, Mutakt restores the original method and prints the bound. Kotlin may have been able to optimize that
