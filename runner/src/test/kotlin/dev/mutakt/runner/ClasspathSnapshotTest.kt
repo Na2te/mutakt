@@ -431,6 +431,28 @@ class ClasspathSnapshotTest {
     }
 
     @Test
+    fun `a project file the Android test config names through a linked build directory is copied`(@TempDir dir: File) {
+        // 빌드 디렉터리만 링크로 다른 곳(RAM 디스크 등)에 둔 프로젝트. 설정의 경로는 프로젝트 안이지만 실제 경로는 밖임.
+        val project = File(dir, "project")
+        val elsewhere = File(dir, "ramdisk/app-build").apply { file("AndroidManifest.xml", "<manifest/>") }
+        val build = File(project, "app/build").apply { parentFile.mkdirs() }
+        if (!createDirectoryLink(build, elsewhere)) abort<Unit>("cannot create a directory link")
+        val configDir = File(build, "intermediates/unit_test_config_directory/out")
+        File(configDir, TEST_CONFIG).apply {
+            parentFile.mkdirs()
+            writeText(propertiesText(mapOf("android_merged_manifest" to File(build, "AndroidManifest.xml").path)))
+        }
+
+        val snapshot = ClasspathSnapshot.take(listOf(configDir), File(dir, "work/cp"), null, rootDir = project)
+        val copied = Properties().apply { File(snapshot.map(listOf(configDir)).single(), TEST_CONFIG).inputStream().use(::load) }
+
+        val manifest = File(copied.getProperty("android_merged_manifest")).canonicalFile
+        assertTrue(manifest.startsWith(File(dir, "work/cp").canonicalFile), "the manifest is not a copy: $manifest")
+        assertEquals("<manifest/>", manifest.readText())
+        snapshot.close()
+    }
+
+    @Test
     fun `agent jars and files the Android test config names are checked for changes like the classpath`(@TempDir dir: File) {
         val project = File(dir, "project")
         val manifest = File(project, "build/AndroidManifest.xml").apply { parentFile.mkdirs(); writeText("old") }

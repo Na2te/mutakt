@@ -170,7 +170,8 @@ internal class ClasspathSnapshot private constructor(
          * [SnapshotException]. 실패하면 반쯤 만든 복사본을 지움.
          *
          * @param javaAgents `-javaagent` jar([javaAgentJars]). 일반 파일인 것만 복사함.
-         * @param rootDir 빌드 루트. Android 테스트 설정이 가리키는 파일 중 이 안의 것만 복사함. null이면 설정을 고치지 않음.
+         * @param rootDir 빌드 루트. Android 테스트 설정이 가리키는 파일 중 경로나 실제 경로가 이 안인 것만 복사함. null이면 설정을
+         *   고치지 않음.
          */
         fun take(
             classpath: List<File>,
@@ -184,13 +185,14 @@ internal class ClasspathSnapshot private constructor(
         ): ClasspathSnapshot {
             val parent = destination.toPath().toAbsolutePath().normalize()
             val store = gradleUserHome?.let { realPath(it.toPath().resolve("caches/modules-2/files-2.1")) }
-            val buildRoot = rootDir?.let { realPath(it.toPath()) }
+            // 빌드 디렉터리가 링크로 다른 곳(RAM 디스크 등)에 있거나 루트를 링크로 열어도 설정의 경로를 루트 안으로 봄.
+            val buildRoots = rootDir?.toPath()?.let { setOfNotNull(it.toAbsolutePath().normalize(), realPath(it)) }.orEmpty()
             var changed: Path? = null
             repeat(2) { attempt ->
                 var target: Path? = null
                 try {
                     target = freshDirectory(parent, warn)
-                    val snapshot = copy(classpath, javaAgents, parent.toRealPath(), target.toRealPath(), store, buildRoot, limits)
+                    val snapshot = copy(classpath, javaAgents, parent.toRealPath(), target.toRealPath(), store, buildRoots, limits)
                     snapshot.checkManifests()
                     beforeValidation(attempt)
                     changed = snapshot.firstChange() ?: return snapshot
@@ -257,7 +259,7 @@ internal class ClasspathSnapshot private constructor(
             parent: Path,
             targetReal: Path,
             store: Path?,
-            buildRoot: Path?,
+            buildRoots: Set<Path>,
             limits: SnapshotLimits,
         ): ClasspathSnapshot {
             val budget = Budget(limits)
@@ -285,23 +287,23 @@ internal class ClasspathSnapshot private constructor(
             // 없거나 디렉터리인 에이전트는 테스트 JVM도 띄우지 못함. 디렉터리를 통째로 복사하지 않고 인자를 그대로 둠.
             val agents = javaAgents.filter { jar -> pathKey(jar.path)?.let { Files.isRegularFile(it) } == true }
                 .mapNotNullTo(HashSet()) { add(it, loaded = true)?.source }
-            if (buildRoot != null) {
+            if (buildRoots.isNotEmpty()) {
                 for (entry in bySource.values.toList()) {
-                    if (entry.copied) redirectAndroidTestConfig(entry, buildRoot) { add(it, loaded = false) }
+                    if (entry.copied) redirectAndroidTestConfig(entry, buildRoots) { add(it, loaded = false) }
                 }
             }
             return ClasspathSnapshot(parent, targetReal, originals, bySource.mapValues { it.value.copy }, bySource.values.toList(), agents)
         }
 
         /**
-         * 복사한 [entry]에 [ANDROID_TEST_CONFIG]가 있으면 [ANDROID_TEST_CONFIG_PATHS]의 값 중 [buildRoot] 안을 가리키는 절대 경로를
-         * [add]로 복사하고, 복사본의 설정이 그 복사본을 가리키게 고침. 원본 설정은 건드리지 않음. 다른 키와 상대 경로·URL, [buildRoot]
-         * 밖이거나 없는 경로, 복사하지 않은 저장소 파일은 그대로 둠.
+         * 복사한 [entry]에 [ANDROID_TEST_CONFIG]가 있으면 [ANDROID_TEST_CONFIG_PATHS]의 값 중 [buildRoots] 안을 가리키는 절대
+         * 경로(경로 그대로나 실제 경로)를 [add]로 복사하고, 복사본의 설정이 그 복사본을 가리키게 고침. 원본 설정은 건드리지 않음.
+         * 다른 키와 상대 경로·URL, 루트 밖이거나 없는 경로, 복사하지 않은 저장소 파일은 그대로 둠.
          *
          * Robolectric처럼 `Properties.load(InputStream)`로 읽고 `store(OutputStream)`로 써서 Robolectric이 읽는 값은 고친
          * 경로만 바뀜. 읽을 수 없는 설정(`\u` 오류)은 그대로 둬 테스트가 `test`에서처럼 실패함.
          */
-        private fun redirectAndroidTestConfig(entry: Entry, buildRoot: Path, add: (File) -> Entry?) {
+        private fun redirectAndroidTestConfig(entry: Entry, buildRoots: Set<Path>, add: (File) -> Entry?) {
             val properties = Properties()
             try {
                 if (entry.isDirectory) {
@@ -323,8 +325,9 @@ internal class ClasspathSnapshot private constructor(
             var changed = false
             for (key in ANDROID_TEST_CONFIG_PATHS) {
                 val value = properties.getProperty(key) ?: continue
-                val path = runCatching { Path.of(value) }.getOrNull()?.takeIf { it.isAbsolute } ?: continue
-                if (realPath(path)?.startsWith(buildRoot) != true) continue
+                val path = runCatching { Path.of(value) }.getOrNull()?.takeIf { it.isAbsolute }?.normalize() ?: continue
+                val real = realPath(path) ?: continue
+                if (buildRoots.none { root -> path.startsWith(root) || real.startsWith(root) }) continue
                 val copied = add(path.toFile())?.takeIf { it.copied } ?: continue
                 properties.setProperty(key, copied.copy.toString())
                 changed = true
