@@ -637,9 +637,13 @@ so its `ConditionalBoundary` mutant is eliminated. Negating either comparison or
 still change the result. If a guard returns when `x < y`,
 the analysis also rules out a later `if (y > x)` body on the continuing path. A call returning `Nothing` can end
 that path inside a condition, assignment, string template or vararg. A deferred lambda's body runs when invoked.
-The analysis follows normal completion through `try`/`finally` and loop exits. A `catch` that resumes execution or a labelled `break` can
-keep a later branch reachable. The analysis treats mutable reads and getters conservatively and includes `NaN`
-among the possible floating-point inputs.
+The analysis follows normal completion through `try`/`finally` and loop exits. It also tracks which combinations of
+immutable Booleans can reach a branch. For example, inside `if (a || b)`, a body guarded by `!a && !b` is unreachable.
+A handler for an `Exception` inherits only facts that hold at every possible throw in its `try`. A call, cast or
+unboxing that can also throw keeps the corresponding handler path reachable. For a local integer initialized to zero,
+a positive value implies that at least one write ran. The compiler uses a guard on those writes only when it accounts
+for all of them and the guard uses values fixed for that local's lifetime. Getters and other mutable reads can change
+between evaluations. Floating-point comparisons include `NaN` among their possible inputs.
 
 Return-value mutations evaluate the returned expression once, with its side effects and exceptions. In a suspend
 function the replacement happens after successful completion, including a delayed resume. With the return mutant

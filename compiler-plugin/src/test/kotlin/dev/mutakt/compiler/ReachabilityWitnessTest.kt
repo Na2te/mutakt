@@ -327,6 +327,18 @@ internal class WitnessSource private constructor() {
             }
             return 13
         """)
+        // A var is not a stable value: after `a = false` the earlier disjunction says nothing about it.
+        pair("Boolean", "booleanVar", """
+            var a = x
+            if (a || y) {
+                a = false
+                if (!a && !y) {
+                    t(LINE); return if (seven() == 7) 1 else 2 //live
+                }
+                t(LINE); return if (seven() == 7) 3 else 4 //live
+            }
+            return 5
+        """)
         pair("Boolean", "booleanBranches", """
             if (if (x) true else y) {
                 if (!x && !y) {

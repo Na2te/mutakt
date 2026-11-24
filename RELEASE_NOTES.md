@@ -4,6 +4,7 @@ Initial release of mutakt, a Kotlin mutation testing tool.
 - Short circuits, constant branches and contradictory comparisons exclude independently unreachable mutants from the score and JVM method budget. The compiler tracks ordering between immutable primitive operands, including across nested branches and after a guard returns.
 - Reachability follows calls returning `Nothing`, `try`/`finally` and labelled loop exits. Constant returns that fold to the replacement value drop their equivalent return mutant. Independently compiled nested methods keep their own mutation budget.
 - Scores exclude the zero-return mutant for an immutable integer minus itself and boundary changes on integer comparisons where the operands cannot be equal.
+- Unreachable branch bodies can also be identified from correlated Boolean conditions, exception paths and guarded writes to initialized local integers.
 - Inactive suspend return mutants preserve the caller's continuation and boxed result. A selected return can still replace a value delivered after suspension. The scope file identifies return operands that require their enclosing inline or control-flow context.
 - Large literal switches with repeated keys and source-written Boolean joins generate comparison code linear in the number of key occurrences.
 - Mixed enum dispatch and synchronous suspend returns preserve anonymous class names from external inline functions. Runtime enum keys and nested switches keep independently selectable comparisons while preserving Kotlin's eager null failure.

@@ -70,6 +70,12 @@ internal class ValueRelations private constructor(private val edges: Map<IrValue
         return possible
     }
 
+    /** Only the relations between values in [keep]. What passed through another value is not kept. */
+    fun restrictedTo(keep: Set<IrValueSymbol>): ValueRelations {
+        val kept = edges.filterKeys { it in keep }.mapValues { (_, outgoing) -> outgoing.filterKeys { it in keep } }.filterValues { it.isNotEmpty() }
+        return if (kept.isEmpty()) EMPTY else ValueRelations(kept)
+    }
+
     /** The orders both sets allow between each pair. Null when some pair has none left. */
     fun meet(other: ValueRelations): ValueRelations? {
         if (this === other || other === EMPTY) return this

@@ -117,6 +117,14 @@ private fun intersect(left: List<LongRange>, right: List<LongRange>): List<LongR
 }.sortedBy { it.first }
 
 private const val MAX_CASES = 8
+
+/** Only the facts that name values in [keep]. */
+private fun PathFacts.restrictedTo(keep: Set<IrValueSymbol>): PathFacts {
+    val kept = ranges.filterKeys { it in keep }
+    val related = relations.restrictedTo(keep)
+    val assignments = cases?.map { cube -> cube.filterKeys { it in keep } }?.let { unionCases(it, emptyList()) }
+    return if (kept.isEmpty() && related === ValueRelations.EMPTY && assignments == null) unrestricted else PathFacts(kept, related, assignments)
+}
 private val exceptionName = org.jetbrains.kotlin.name.FqName("java.lang.Exception")
 
 /** The Boolean a single-value range pins, or null. */
@@ -183,8 +191,11 @@ internal class OriginalCodeFacts(
 )
 
 internal fun analyzeOriginalCode(file: IrFile, builtIns: IrBuiltIns, constant: (IrExpression) -> IrConst?): OriginalCodeFacts {
-    val analysis = OriginalReachability(builtIns, constant)
-    file.acceptChildren(analysis, unrestricted)
+    val first = OriginalReachability(builtIns, constant).apply { analyze(file) }
+    // A second pass can use what the first learned about every assignment to a local that a test needs an assignment for.
+    // Without a complete local whose assignments give a fact, or none, it would find nothing new.
+    val flags = first.flagResults(file)
+    val analysis = if (flags.isEmpty()) first else OriginalReachability(builtIns, constant, flags).apply { analyze(file) }
     return OriginalCodeFacts(analysis.unreachable, analysis.boundaryCanDiffer.filterValues { !it }.keys, analysis.zeroReturns)
 }
 
@@ -192,8 +203,42 @@ internal fun analyzeOriginalCode(file: IrFile, builtIns: IrBuiltIns, constant: (
 private class OriginalReachability(
     private val builtIns: IrBuiltIns,
     private val constant: (IrExpression) -> IrConst?,
+    // A key means that every write was accounted for. A null value means no write can complete.
+    private val guardedWrites: Map<IrValueSymbol, PathFacts?> = emptyMap(),
 ) : IrVisitor<Unit, PathFacts>() {
     val unreachable = mutableSetOf<IrExpression>()
+
+    // Locals that start at an integer literal, with the facts at each assignment to them, for the flag proof below.
+    private class FlagInfo(val initial: Long, val visible: Set<IrValueSymbol>) {
+        var writes: PathFacts? = null
+        val seen = HashSet<IrSetValue>()
+    }
+    private val flags = HashMap<IrValueSymbol, FlagInfo>()
+    private val scope = ArrayList<IrValueSymbol>()
+    // Locals with a test that their starting value fails: only an assignment can make it pass.
+    private val needed = HashSet<IrValueSymbol>()
+
+    fun analyze(file: IrFile) {
+        file.acceptChildren(this, unrestricted)
+    }
+
+    /** What a second pass can use: for each needed local whose assignments were all seen, their facts or that there are none. */
+    fun flagResults(file: IrFile): Map<IrValueSymbol, PathFacts?> {
+        if (needed.isEmpty()) return emptyMap()
+        val assignments = HashMap<IrValueSymbol, MutableList<IrSetValue>>()
+        file.acceptChildrenVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+            override fun visitSetValue(expression: IrSetValue) {
+                if (expression.symbol in needed) assignments.getOrPut(expression.symbol) { mutableListOf() } += expression
+                super.visitSetValue(expression)
+            }
+        })
+        return needed.mapNotNull { symbol ->
+            val info = flags.getValue(symbol)
+            val complete = assignments[symbol].orEmpty().all { it in info.seen || it in unreachable }
+            if (complete && info.writes !== unrestricted) symbol to info.writes else null
+        }.toMap()
+    }
     val boundaryCanDiffer = mutableMapOf<IrCall, Boolean>()
     val zeroReturns = mutableSetOf<IrReturn>()
     private val integerComparisons = listOf(
@@ -381,7 +426,12 @@ private class OriginalReachability(
 
     override fun visitExpression(expression: IrExpression, data: PathFacts) { afterStatement(expression, data) }
 
-    override fun visitFunction(declaration: IrFunction, data: PathFacts) = declaration.acceptChildren(this, unrestricted)
+    override fun visitFunction(declaration: IrFunction, data: PathFacts) {
+        val mark = scope.size
+        declaration.parameters.mapTo(scope) { it.symbol }
+        declaration.acceptChildren(this, unrestricted)
+        while (scope.size > mark) scope.removeAt(scope.lastIndex)
+    }
 
     override fun visitBlockBody(body: IrBlockBody, data: PathFacts) {
         sequence(body.statements, data)
@@ -392,6 +442,7 @@ private class OriginalReachability(
     }
 
     private fun sequence(statements: List<IrStatement>, entry: PathFacts): PathFacts? {
+        val mark = scope.size
         var path: PathFacts? = entry
         for (statement in statements) {
             // A declaration's position does not determine when its methods run.
@@ -399,7 +450,24 @@ private class OriginalReachability(
             else if (path == null) statement.acceptVoid(markDead)
             else path = afterStatement(statement, path)
         }
+        while (scope.size > mark) scope.removeAt(scope.lastIndex)
         return path
+    }
+
+    /** Remember a `var` that starts at an integer literal. Only values bound before it can be named by facts about its writes. */
+    private fun registerFlag(variable: IrVariable) {
+        if (!variable.isVar || variable.isLateinit) return
+        val type = variable.type
+        if (type != builtIns.intType && type != builtIns.longType && type != builtIns.shortType && type != builtIns.byteType) return
+        val initial = (variable.initializer?.let(::operand) as? Operand.Literal)?.value ?: return
+        flags[variable.symbol] = FlagInfo(initial, scope.toHashSet())
+    }
+
+    private fun recordWrite(assignment: IrSetValue, path: PathFacts?) {
+        val info = flags[assignment.symbol] ?: return
+        if (path == null) return
+        info.writes = joinPaths(info.writes, path.restrictedTo(info.visible))
+        info.seen += assignment
     }
 
     /** Facts reaching the next statement in the same block. Jumps exit this sequence. */
@@ -415,7 +483,12 @@ private class OriginalReachability(
         }
         is IrTry -> afterTry(statement, path)
         is IrLoop -> afterLoop(statement, path)
-        is IrVariable -> statement.initializer.let { if (it == null) path else afterStatement(it, path) }
+        is IrVariable -> {
+            val next = statement.initializer.let { if (it == null) path else afterStatement(it, path) }
+            registerFlag(statement)
+            if (!statement.isVar) scope += statement.symbol
+            next
+        }
         is IrWhen -> {
             var normal: PathFacts? = null
             val fallThrough = visitBranches(statement, path) { body, matched ->
@@ -467,6 +540,7 @@ private class OriginalReachability(
             boundaryCanDiffer[statement] = equal == null || equal.yes != null
         }
         recordThrow(statement, next)
+        if (statement is IrSetValue) recordWrite(statement, next)
         return if (statement is IrExpression && statement.type.isNothing()) null else next
     }
 
@@ -597,15 +671,8 @@ private class OriginalReachability(
         val left = call.arguments[0] ?: return null
         val right = call.arguments[1] ?: return null
         val nan = nanRanks[left.type]
-        val accepted = when (call.symbol) {
-            builtIns.eqeqSymbol -> if (nan == null) OrderMask.EQUAL else return null
-            in builtIns.ieee754equalsFunByOperandType.values -> OrderMask.EQUAL
-            in builtIns.lessFunByOperandType.values -> OrderMask.LESS
-            in builtIns.lessOrEqualFunByOperandType.values -> OrderMask.LESS or OrderMask.EQUAL
-            in builtIns.greaterFunByOperandType.values -> OrderMask.GREATER
-            in builtIns.greaterOrEqualFunByOperandType.values -> OrderMask.GREATER or OrderMask.EQUAL
-            else -> return null
-        }
+        val accepted = acceptedOrders(call, nan) ?: return null
+        flagComparison(left, right, accepted, path)?.let { return it }
         return compareOperands(left, right, accepted, path)
     }
 
@@ -615,6 +682,39 @@ private class OriginalReachability(
         primitiveCompareToZero(left, right)?.let { (a, b) -> return compareValues(a, b, accepted, path) }
         primitiveCompareToZero(right, left)?.let { (a, b) -> return compareValues(a, b, OrderMask.reversed(accepted), path) }
         return compareValues(left, right, accepted, path)
+    }
+
+    /** The orders of left to right for which a built-in comparison is true. Null for any other call. */
+    private fun acceptedOrders(call: IrCall, nan: Long?): Int? = when (call.symbol) {
+        builtIns.eqeqSymbol -> if (nan == null) OrderMask.EQUAL else null
+        in builtIns.ieee754equalsFunByOperandType.values -> OrderMask.EQUAL
+        in builtIns.lessFunByOperandType.values -> OrderMask.LESS
+        in builtIns.lessOrEqualFunByOperandType.values -> OrderMask.LESS or OrderMask.EQUAL
+        in builtIns.greaterFunByOperandType.values -> OrderMask.GREATER
+        in builtIns.greaterOrEqualFunByOperandType.values -> OrderMask.GREATER or OrderMask.EQUAL
+        else -> null
+    }
+
+    /**
+     * `flag OP literal` for a local that starts at a literal and is only changed by assignments. The outcome the starting
+     * value is not on can happen only after some assignment ran, so the facts at every assignment hold there. The facts
+     * name only values bound before the local, so a binding of a later loop iteration or a lambda is never confused. The
+     * outcome the starting value is on tells nothing.
+     */
+    private fun flagComparison(left: IrExpression, right: IrExpression, accepted: Int, path: PathFacts): Outcomes? {
+        if (left.type != right.type) return null
+        val (read, literal, orders) = when {
+            left is IrGetValue && flags.containsKey(left.symbol) -> Triple(left, operand(right), accepted)
+            right is IrGetValue && flags.containsKey(right.symbol) -> Triple(right, operand(left), OrderMask.reversed(accepted))
+            else -> return null
+        }
+        if (literal !is Operand.Literal) return null
+        // The side the starting value is not on can only be reached after an assignment.
+        val satisfied = orders and OrderMask.of(flags.getValue(read.symbol).initial.compareTo(literal.value)) != 0
+        needed += read.symbol
+        if (read.symbol !in guardedWrites) return null
+        val afterWrite = meetPaths(path, guardedWrites[read.symbol])
+        return if (satisfied) Outcomes(path, afterWrite) else Outcomes(afterWrite, path)
     }
 
     private fun primitiveCompareToZero(expression: IrExpression, zero: IrExpression): Pair<IrExpression, IrExpression>? {
