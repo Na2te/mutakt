@@ -143,6 +143,37 @@ class SuppressTest {
     }
 
     @Test
+    fun `an expression annotation follows imports, aliases and a same-named annotation`(@TempDir dir: File) {
+        // 별칭으로 들여온 `kotlin.Suppress`와 완전한 이름은 빠짐. 바깥 `&&`는 괄호 안만 빠지고 나머지는 변이함.
+        val aliased = File(dir, "aliased/mutants.tsv").apply { parentFile.mkdirs() }
+        compile(
+            "import kotlin.Suppress as Quiet\n" +
+                "fun cancelled(x: Int) = @Quiet(\"mutakt\") (x - x)\n" +
+                "fun both(a: Int, b: Int) = @kotlin.Suppress(\"mutakt\") (a > 0) && b > 1",
+            aliased,
+        )
+        val byLine = MutantCatalog.read(aliased).groupBy({ it.line }, { it.operator })
+        assertEquals(
+            mapOf(3 to listOf("ConditionalBoundary", "FalseReturn", "NegateComparison", "ReplaceLogical", "TrueReturn")),
+            byLine.mapValues { it.value.sorted() },
+        )
+        // 같은 패키지에 만든 `Suppress`는 `kotlin.Suppress`가 아니라 변이를 막지 않음. 완전한 이름은 여전히 막음.
+        val shadowed = File(dir, "shadowed/mutants.tsv").apply { parentFile.mkdirs() }
+        compile(
+            "package p\n" +
+                "@Target(AnnotationTarget.EXPRESSION) @Retention(AnnotationRetention.SOURCE)\n" +
+                "annotation class Suppress(vararg val names: String)\n" +
+                "fun mine(x: Int) = @Suppress(\"mutakt\") (x - 1)\n" +
+                "fun theirs(x: Int) = @kotlin.Suppress(\"mutakt\") (x - 1)",
+            shadowed,
+        )
+        assertEquals(
+            mapOf(4 to listOf("ReplaceArithmetic", "ZeroReturn")),
+            MutantCatalog.read(shadowed).groupBy({ it.line }, { it.operator }).mapValues { it.value.sorted() },
+        )
+    }
+
+    @Test
     fun `a file marked @file Suppress("mutakt") gets no mutants`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         compile("@file:Suppress(\"mutakt\")\nval adult = 18 > 0\nfun isAdult(age: Int) = age >= 18", catalog)

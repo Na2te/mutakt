@@ -432,7 +432,8 @@ class MutationTransformer(
      * 범위 안의 람다·지역 클래스도 함께 빠짐. 크기 상한을 세기 전에 해야 이 지점들이 상한을 차지하지 않음.
      */
     private fun suppressExpressions(file: IrFile) {
-        val ranges = suppressedExpressionRanges(file)
+        val finder = context.finderForSource(file)
+        val ranges = suppressedExpressionRanges(file) { finder.findClass(it) != null }
         if (ranges.isEmpty()) return
         ranges.sortedBy { it.first }.forEach { scope.add("suppressed", file.fileEntry.name, lineOf(it.first), "expression") }
         file.acceptChildrenVoid(object : IrVisitorVoid() {
