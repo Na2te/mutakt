@@ -69,8 +69,8 @@ private val ANDROID_TEST_CONFIG_PATHS =
  * - 복사하지 않는 것: Gradle의 내용 주소 저장소(`<gradleUserHome>/caches/modules-2/files-2.1/<group>/<module>/<version>/
  *   <SHA-1>/<file>`)에 있고 내용의 SHA-1이 그 디렉터리 이름과 같은 파일. 이름이 내용으로 정해져 바뀌지 않는다고 봄. 그 밖의
  *   캐시(변환 결과 등)와 모든 디렉터리는 복사함.
- * - `-javaagent` jar도 같은 규칙으로 복사함([mapJavaAgents]). JVM이 에이전트 jar를 클래스패스 끝에 붙여서 `Class-Path`
- *   검사도 같음. 복사한 에이전트 jar는 매니페스트에 `Boot-Class-Path`가 있어도 실패함.
+ * - `-javaagent` jar도 같은 규칙으로 복사함([mapJavaAgents]). 매니페스트에 `Class-Path`·`Boot-Class-Path`가 있는 에이전트
+ *   jar는 복사하지 않고 인자를 그대로 둬 이전처럼 그 자리에서 읽음([copyableAgent]). 실행을 멈추지 않음.
  * - 복사한 항목에 AGP의 [ANDROID_TEST_CONFIG]가 있으면 그 설정이 가리키는 빌드 루트 안의 파일도 복사하고, 복사본 설정만
  *   그 복사본을 가리키게 고침([redirectAndroidTestConfig]).
  * - 없는 항목은 뺌. 나중에 생긴 디렉터리가 실행 중에 보이지 않음.
@@ -107,8 +107,8 @@ internal class ClasspathSnapshot private constructor(
 
     /**
      * [jvmArgs]에서 [take]가 받은 `-javaagent:<jar>`의 jar를 그 복사본(저장소 jar는 그 실제 경로)으로 바꾼 인자. `=`부터의
-     * 에이전트 옵션과 인자 순서는 그대로임. 복사할 때 일반 파일이 아니던 jar(없음·디렉터리)는 인자를 그대로 둬, 테스트 JVM이
-     * `test`에서처럼 뜨지 못함. `@` 인자 파일 안의 에이전트는 보지 않음.
+     * 에이전트 옵션과 인자 순서는 그대로임. 복사하지 않은 jar(없음·디렉터리, 매니페스트에 `Class-Path`·`Boot-Class-Path`가
+     * 있거나 매니페스트를 읽을 수 없음)는 인자를 그대로 둬 `test`처럼 그 자리에서 읽음. `@` 인자 파일 안의 에이전트는 보지 않음.
      */
     fun mapJavaAgents(jvmArgs: List<String>): List<String> = jvmArgs.map { arg ->
         val (jar, options) = javaAgent(arg) ?: return@map arg
@@ -123,7 +123,7 @@ internal class ClasspathSnapshot private constructor(
     fun requireClasses(classNames: List<String>) {
         val missing = classNames.filterTo(LinkedHashSet()) { name ->
             val relative = name.replace('.', '/') + ".class"
-            entries.none { it.loaded && it.contains(relative) }
+            entries.none { it.onClasspath && it.contains(relative) }
         }
         if (missing.isNotEmpty()) throw SnapshotException(
             "mutakt: test classes ${missing.take(5)}${if (missing.size > 5) " and ${missing.size - 5} more" else ""} " +
@@ -153,8 +153,8 @@ internal class ClasspathSnapshot private constructor(
         /** 디렉터리면 상대 경로(`/` 구분)마다, 파일이면 빈 이름 하나에 크기와 해시. */
         val files: Map<String, Record>,
         val isDirectory: Boolean,
-        /** 테스트 JVM이 클래스를 찾는 항목(클래스패스·에이전트 jar)인지. Android 테스트 설정이 가리키기만 하는 파일은 거짓. */
-        val loaded: Boolean,
+        /** 클래스패스 항목인지. 에이전트 jar로만 받았거나 Android 테스트 설정이 가리키기만 하는 항목은 거짓. */
+        val onClasspath: Boolean,
     ) {
         fun contains(relative: String): Boolean = if (isDirectory) relative in files else runCatching {
             ZipFile(copy.toFile()).use { it.getEntry(relative) != null }
@@ -169,7 +169,7 @@ internal class ClasspathSnapshot private constructor(
          * 못 지운 것은 [warn]으로 알리고 남김. 원본이 복사 중에 바뀌면 새 디렉터리에 한 번 다시 하고, 그래도 바뀌면
          * [SnapshotException]. 실패하면 반쯤 만든 복사본을 지움.
          *
-         * @param javaAgents `-javaagent` jar([javaAgentJars]). 일반 파일인 것만 복사함.
+         * @param javaAgents `-javaagent` jar([javaAgentJars]). 일반 파일이고 [copyableAgent]인 것만 복사함.
          * @param rootDir 빌드 루트. Android 테스트 설정이 가리키는 파일 중 경로나 실제 경로가 이 안인 것만 복사함. null이면 설정을
          *   고치지 않음.
          */
@@ -193,7 +193,7 @@ internal class ClasspathSnapshot private constructor(
                 try {
                     target = freshDirectory(parent, warn)
                     val snapshot = copy(classpath, javaAgents, parent.toRealPath(), target.toRealPath(), store, buildRoots, limits)
-                    snapshot.checkManifests()
+                    snapshot.checkManifestClassPaths()
                     beforeValidation(attempt)
                     changed = snapshot.firstChange() ?: return snapshot
                     discard(target, warn)
@@ -266,7 +266,7 @@ internal class ClasspathSnapshot private constructor(
             val originals = LinkedHashMap<Path, Path?>()
             val bySource = LinkedHashMap<Path, Entry>()
             // [file]을 복사한 항목. 같은 실제 경로를 이미 복사했으면 그 항목이고, 없으면 null.
-            fun add(file: File, loaded: Boolean): Entry? {
+            fun add(file: File, onClasspath: Boolean): Entry? {
                 val source = realPath(file.toPath())
                 originals[file.toPath().toAbsolutePath().normalize()] = source
                 if (source == null) return null
@@ -274,22 +274,27 @@ internal class ClasspathSnapshot private constructor(
                 val attributes = Files.readAttributes(source, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
                 val copy = targetReal.resolve(bySource.size.toString())
                 val entry = when {
-                    attributes.isDirectory -> copyDirectory(source, copy, parent, budget, loaded)
+                    attributes.isDirectory -> copyDirectory(source, copy, parent, budget, onClasspath)
                     attributes.isRegularFile && store != null && isContentAddressed(source, store) ->
-                        Entry(source, source, copied = false, mapOf("" to record(source, attributes, "SHA-1")), isDirectory = false, loaded)
-                    attributes.isRegularFile -> copyFile(source, copy, budget, loaded)
+                        Entry(source, source, copied = false, mapOf("" to record(source, attributes, "SHA-1")), isDirectory = false, onClasspath)
+                    attributes.isRegularFile -> copyFile(source, copy, budget, onClasspath)
                     else -> throw SnapshotException("mutakt: test classpath entry $source is neither a file nor a directory")
                 }
                 bySource[source] = entry
                 return entry
             }
-            classpath.forEach { add(it, loaded = true) }
-            // 없거나 디렉터리인 에이전트는 테스트 JVM도 띄우지 못함. 디렉터리를 통째로 복사하지 않고 인자를 그대로 둠.
-            val agents = javaAgents.filter { jar -> pathKey(jar.path)?.let { Files.isRegularFile(it) } == true }
-                .mapNotNullTo(HashSet()) { add(it, loaded = true)?.source }
+            classpath.forEach { add(it, onClasspath = true) }
+            // 없거나 디렉터리인 에이전트는 테스트 JVM도 띄우지 못하고, [copyableAgent]가 아닌 에이전트는 복사본에서 다른 것을 읽음.
+            // 둘 다 복사하지 않고 인자를 그대로 둠.
+            val agents = javaAgents
+                .filter { jar -> pathKey(jar.path)?.let { Files.isRegularFile(it) && copyableAgent(it) } == true }
+                .mapNotNull { add(it, onClasspath = false) }
+                // 확인한 뒤 복사하기 전에 jar가 바뀌었으면 그 복사본은 쓰지 않고 그 자리에서 읽음.
+                .filter { !it.copied || copyableAgent(it.copy) }
+                .mapTo(HashSet()) { it.source }
             if (buildRoots.isNotEmpty()) {
                 for (entry in bySource.values.toList()) {
-                    if (entry.copied) redirectAndroidTestConfig(entry, buildRoots) { add(it, loaded = false) }
+                    if (entry.copied && entry.onClasspath) redirectAndroidTestConfig(entry, buildRoots) { add(it, onClasspath = false) }
                 }
             }
             return ClasspathSnapshot(parent, targetReal, originals, bySource.mapValues { it.value.copy }, bySource.values.toList(), agents)
@@ -343,20 +348,36 @@ internal class ClasspathSnapshot private constructor(
         }
 
         /**
-         * 복사한 jar 중 매니페스트에 `Class-Path`가 있는 것이 있으면 실패함. 복사한 에이전트 jar는 `Boot-Class-Path`가 있어도
-         * 실패함. 복사본(테스트가 실제로 읽는 바이트)을 읽음.
+         * 에이전트 jar [jar]를 복사본으로 바꿔도 되는지. 매니페스트의 `Class-Path`·`Boot-Class-Path`는 jar가 있는 자리를 기준으로
+         * 풀려(절대 경로면 원본을 읽음) 복사본에서는 다른 것을 읽거나 아무것도 읽지 못함. 그런 jar와 매니페스트를 읽을 수 없는 jar는
+         * 거짓이라 복사하지 않고 이전처럼 그 자리에서 읽음(프로젝트에 둔 APM 에이전트 등). zip이 아닌 파일은 JVM도 에이전트로 띄우지
+         * 못해 복사해도 같으므로 참.
+         */
+        private fun copyableAgent(jar: Path): Boolean = try {
+            java.util.jar.JarFile(jar.toFile()).use { file ->
+                val attributes = file.manifest?.mainAttributes
+                listOf("Class-Path", "Boot-Class-Path").all { attributes?.getValue(it).isNullOrBlank() }
+            }
+        } catch (_: ZipException) {
+            true
+        } catch (_: IOException) {
+            false
+        }
+
+        /**
+         * 복사한 클래스패스 jar 중 매니페스트에 `Class-Path`가 있는 것이 있으면 실패함. 복사본(테스트가 실제로 읽는 바이트)을 읽음.
          *
          * `Class-Path`는 jar가 있는 자리를 기준으로 풀리고, 가리킨 항목은 그 jar 바로 뒤에 끼어 클래스패스의 다른 항목보다 먼저
          * 찾힘. 절대 `file:` 경로는 복사본이 아닌 원본을 읽음. jar를 따로 옮기면 무엇을 읽는지와 같은 이름의 클래스·리소스 중
-         * 무엇이 이기는지가 바뀔 수 있어, 그 순서와 대상을 지킨다고 보일 수 없는 동안은 받지 않음. 에이전트의 `Boot-Class-Path`도
-         * 에이전트 jar의 자리를 기준으로 풀려 같음.
+         * 무엇이 이기는지가 바뀔 수 있어, 그 순서와 대상을 지킨다고 보일 수 없는 동안은 받지 않음.
          *
          * 복사하지 않은 저장소 jar는 보지 않음. 그 자리에서 읽으므로 `Class-Path`도 `test` 태스크와 똑같이 풀림.
-         * `jaxb-runtime` 2.3처럼 저장소 jar에 `Class-Path`가 있는 일은 흔함. Android 테스트 설정이 가리키기만 하는 파일도 보지 않음.
+         * `jaxb-runtime` 2.3처럼 저장소 jar에 `Class-Path`가 있는 일은 흔함. 에이전트 jar로만 받은 항목과 Android 테스트 설정이
+         * 가리키기만 하는 파일도 보지 않음. 그런 속성이 있는 에이전트는 복사하기 전에 [copyableAgent]로 거름.
          */
-        private fun ClasspathSnapshot.checkManifests() {
+        private fun ClasspathSnapshot.checkManifestClassPaths() {
             for (entry in entries) {
-                if (entry.isDirectory || !entry.copied || !entry.loaded) continue
+                if (entry.isDirectory || !entry.copied || !entry.onClasspath) continue
                 val jar = try {
                     java.util.jar.JarFile(entry.copy.toFile())
                 } catch (_: ZipException) {
@@ -366,27 +387,20 @@ internal class ClasspathSnapshot private constructor(
                     throw SnapshotException("mutakt: cannot open ${entry.source} to check its manifest (${e.message}).")
                 }
                 // 열리는 jar의 매니페스트를 읽지 못하면 Class-Path가 없다고 볼 수 없어 실패함.
-                val attributes = try {
-                    jar.use { it.manifest?.mainAttributes }
+                val classPath = try {
+                    jar.use { it.manifest?.mainAttributes?.getValue("Class-Path") }
                 } catch (e: IOException) {
                     throw SnapshotException(
                         "mutakt: cannot read the manifest of ${entry.source} (${e.message}), so mutakt cannot tell whether it has " +
                             "a manifest Class-Path, which a classpath copy does not support. Fix or replace the jar.",
                     )
                 }
-                val classPath = attributes?.getValue("Class-Path")
-                if (!classPath.isNullOrBlank()) throw SnapshotException(
+                if (classPath.isNullOrBlank()) continue
+                throw SnapshotException(
                     "mutakt: ${entry.source} has a manifest Class-Path (${classPath.trim().take(200)}). mutakt runs the tests " +
                         "on a copy of the test classpath and cannot keep what such references load or their search order, so " +
                         "it does not support jars with a manifest Class-Path on the test classpath. Use a jar without that " +
                         "manifest attribute.",
-                )
-                val bootClassPath = attributes?.getValue("Boot-Class-Path")
-                if (entry.source in agents && !bootClassPath.isNullOrBlank()) throw SnapshotException(
-                    "mutakt: the -javaagent jar ${entry.source} has a manifest Boot-Class-Path (${bootClassPath.trim().take(200)}). " +
-                        "mutakt runs the tests with a copy of the agent and cannot keep what such references load, so it does not " +
-                        "support copied agents with a Boot-Class-Path. Use an agent from a dependency repository, which mutakt " +
-                        "reads in place, or one without that manifest attribute.",
                 )
             }
         }
@@ -417,7 +431,7 @@ internal class ClasspathSnapshot private constructor(
             }
         }
 
-        private fun copyDirectory(source: Path, copy: Path, excluded: Path, budget: Budget, loaded: Boolean): Entry {
+        private fun copyDirectory(source: Path, copy: Path, excluded: Path, budget: Budget, onClasspath: Boolean): Entry {
             Files.createDirectories(copy)
             val files = LinkedHashMap<String, Record>()
             val change = walk(source, excluded, onDirectory = { relative -> Files.createDirectories(copy.resolve(relative)) }) { relative, file, attributes ->
@@ -428,10 +442,10 @@ internal class ClasspathSnapshot private constructor(
                 Files.setLastModifiedTime(written, attributes.lastModifiedTime())
             }
             if (change != null) throw ChangedDuringCopy(change)
-            return Entry(source, copy, copied = true, files, isDirectory = true, loaded)
+            return Entry(source, copy, copied = true, files, isDirectory = true, onClasspath)
         }
 
-        private fun copyFile(source: Path, copyDir: Path, budget: Budget, loaded: Boolean): Entry {
+        private fun copyFile(source: Path, copyDir: Path, budget: Budget, onClasspath: Boolean): Entry {
             Files.createDirectories(copyDir)
             // 이름을 그대로 둠. 확장자로 jar를 알아보는 도구가 있음.
             val copy = copyDir.resolve(source.fileName.toString())
@@ -441,7 +455,7 @@ internal class ClasspathSnapshot private constructor(
             } catch (e: IOException) {
                 throw ChangedDuringCopy(source)
             }
-            return Entry(source, copy, copied = true, mapOf("" to record), isDirectory = false, loaded)
+            return Entry(source, copy, copied = true, mapOf("" to record), isDirectory = false, onClasspath)
         }
 
         /**

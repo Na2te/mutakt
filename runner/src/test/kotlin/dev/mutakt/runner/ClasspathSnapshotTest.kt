@@ -345,17 +345,21 @@ class ClasspathSnapshotTest {
     }
 
     @Test
-    fun `a copied agent jar with a manifest Boot-Class-Path or Class-Path stops the copy`(@TempDir dir: File) {
-        val boot = jar(File(dir, "libs/boot-agent.jar"), "a/A.class" to "A", attributes = mapOf("Premain-Class" to "a.A", "Boot-Class-Path" to "boot.jar"))
-        val classPath = jar(File(dir, "libs/cp-agent.jar"), "a/A.class" to "A", attributes = mapOf("Premain-Class" to "a.A", "Class-Path" to "dep.jar"))
-        for ((agent, attribute) in listOf(boot to "manifest Boot-Class-Path", classPath to "manifest Class-Path")) {
-            val failure = assertThrows(SnapshotException::class.java) {
-                ClasspathSnapshot.take(emptyList(), File(dir, "work/cp"), null, javaAgents = listOf(agent))
-            }
-            assertTrue(attribute in failure.message!!, failure.message)
-            assertFalse(File(dir, "work/cp").exists(), "$attribute left a partial copy")
-        }
-        // Boot-Class-Path는 에이전트를 띄울 때만 읽힘. 클래스패스에만 있는 jar라면 막지 않음.
+    fun `an agent jar with a manifest Class-Path or Boot-Class-Path is read in place with its argument unchanged`(@TempDir dir: File) {
+        // 프로젝트에 둔 APM 에이전트처럼 jar 옆의 파일을 가리키는 에이전트. 복사본에서는 그 파일을 읽지 못해 이전처럼 그 자리에서 읽음.
+        val boot = jar(File(dir, "vendor/boot-agent.jar"), "a/A.class" to "A", attributes = mapOf("Premain-Class" to "a.A", "Boot-Class-Path" to "boot.jar"))
+        val classPath = jar(File(dir, "vendor/cp-agent.jar"), "a/A.class" to "A", attributes = mapOf("Premain-Class" to "a.A", "Class-Path" to "dep.jar"))
+        val args = listOf("-javaagent:$boot=mode=a", "-javaagent:$classPath")
+
+        val snapshot = ClasspathSnapshot.take(emptyList(), File(dir, "work/cp"), null, javaAgents = javaAgentJars(args))
+
+        assertEquals(args, snapshot.mapJavaAgents(args))
+        assertEquals(emptyList<String>(), File(dir, "work/cp").listFiles()!!.single().list()!!.toList(), "an agent was copied")
+        snapshot.close()
+        // 클래스패스 jar의 Class-Path는 그대로 실행을 멈춤.
+        val failure = assertThrows(SnapshotException::class.java) { take(dir, listOf(classPath)) }
+        assertTrue("manifest Class-Path" in failure.message!!, failure.message)
+        // Boot-Class-Path는 에이전트를 띄울 때만 읽힘. 클래스패스 jar라면 막지 않음.
         take(dir, listOf(boot)).close()
     }
 

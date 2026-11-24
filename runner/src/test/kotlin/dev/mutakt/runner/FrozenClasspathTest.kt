@@ -10,6 +10,7 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.lang.instrument.Instrumentation
+import java.lang.management.ManagementFactory
 import java.util.Properties
 import java.util.concurrent.TimeUnit
 import java.util.jar.Attributes
@@ -90,6 +91,23 @@ class UsesFrozenAgent {
             // 지우거나 옮기지 않고 같은 자리에 덮어씀. 원본을 연 JVM이 있어도 Windows에서 막히지 않음.
             File(System.getProperty("mutakt.test.liveAgent")).writeBytes(File(System.getProperty("mutakt.test.rebuiltAgent")).readBytes())
         }
+    }
+}
+
+/**
+ * 매니페스트에 `Boot-Class-Path`가 있는 에이전트(프로젝트에 둔 APM 에이전트 등)로 도는 테스트. 그 경로는 에이전트 jar의 자리를
+ * 기준으로 풀려 원본 자리에서 읽어야 함. 인자가 그대로이고 jar 옆의 `boot.jar`가 부트 클래스패스에 붙었는지 봄.
+ * [FrozenClasspathTest]가 띄운 러너에서만 돎.
+ */
+@EnabledIfSystemProperty(named = "mutakt.test.vendorAgent", matches = ".+")
+class UsesVendorAgent {
+    @Test
+    fun run() {
+        val agents = ManagementFactory.getRuntimeMXBean().inputArguments.filter { it.startsWith("-javaagent:") }
+        val expected = "-javaagent:" + System.getProperty("mutakt.test.vendorAgent") + "=vendor"
+        check(agents == listOf(expected)) { "the agent argument changed: $agents" }
+        check(System.getProperty("mutakt.test.agentOptions") == "vendor") { "the agent did not start" }
+        check(ClassLoader.getSystemResource("vendor-boot.txt") != null) { "the Boot-Class-Path next to the agent jar was not loaded" }
     }
 }
 
@@ -181,25 +199,8 @@ class FrozenClasspathTest {
 
     @Test
     fun `an agent jar rewritten during the run does not change the verdicts and keeps its options`(@TempDir dir: File) {
-        // 에이전트 클래스는 에이전트 jar에만 둠. 클래스패스에 같은 클래스가 있으면 JVM이 그쪽을 읽어 jar의 버전이 보이지 않음.
-        val agentClass = File(ownTestClasses, "dev/mutakt/runner/FrozenTestAgent.class").readBytes()
-        fun agentJar(file: File, version: String) = file.apply {
-            parentFile.mkdirs()
-            val manifest = Manifest().apply {
-                mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
-                mainAttributes[Attributes.Name("Premain-Class")] = FrozenTestAgent::class.java.name
-            }
-            JarOutputStream(outputStream(), manifest).use { jar ->
-                jar.putNextEntry(ZipEntry("dev/mutakt/runner/FrozenTestAgent.class"))
-                jar.write(agentClass)
-                jar.closeEntry()
-                jar.putNextEntry(ZipEntry("agent-version.txt"))
-                jar.write(version.toByteArray())
-                jar.closeEntry()
-            }
-        }
-        val agent = agentJar(File(dir, "agent/build/libs/agent.jar"), "1")
-        val rebuilt = agentJar(File(dir, "rebuilt/agent.jar"), "2")
+        val agent = agentJar(File(dir, "agent/build/libs/agent.jar"), "agent-version.txt" to "1")
+        val rebuilt = agentJar(File(dir, "rebuilt/agent.jar"), "agent-version.txt" to "2")
 
         val (output, statuses) = judge(
             dir, UsesFrozenAgent::class.java, listOf(liveClasses(dir, UsesFrozenAgent::class.java)) + runnerClasspath(),
@@ -209,6 +210,24 @@ class FrozenClasspathTest {
         assertEquals(listOf("SURVIVED"), statuses, output)
         assertTrue(agent.readBytes().contentEquals(rebuilt.readBytes()), "the run without mutants did not rewrite the agent")
         assertFalse(File(dir, "work/$SNAPSHOT_DIR").exists(), "the classpath copy was left behind")
+    }
+
+    @Test
+    fun `an agent jar with a manifest Boot-Class-Path is read in place with its argument and the run goes on`(@TempDir dir: File) {
+        val vendor = File(dir, "project/vendor")
+        val agent = agentJar(File(vendor, "agent.jar"), attributes = mapOf("Boot-Class-Path" to "boot.jar"))
+        JarOutputStream(File(vendor, "boot.jar").outputStream()).use { jar ->
+            jar.putNextEntry(ZipEntry("vendor-boot.txt"))
+            jar.write("boot".toByteArray())
+            jar.closeEntry()
+        }
+
+        val (output, statuses) = judge(
+            dir, UsesVendorAgent::class.java, listOf(liveClasses(dir, UsesVendorAgent::class.java)) + runnerClasspath(),
+            listOf("-javaagent:$agent=vendor", "-Dmutakt.test.vendorAgent=$agent"),
+        )
+
+        assertEquals(listOf("SURVIVED"), statuses, output)
     }
 
     @Test
@@ -249,6 +268,29 @@ class FrozenClasspathTest {
     /** [ownTestClasses]를 뺀 이 JVM의 클래스패스. 러너와 JUnit이 들어 있음. */
     private fun runnerClasspath() = System.getProperty("java.class.path").split(File.pathSeparator).map(::File)
         .filter { it.canonicalFile != ownTestClasses.canonicalFile }
+
+    /**
+     * [FrozenTestAgent]를 띄우는 에이전트 jar. [entries]는 jar에, [attributes]는 매니페스트에 더함. 에이전트 클래스는 이 jar에만
+     * 있음([runnerClasspath]가 뺌). 클래스패스에 같은 클래스가 있으면 JVM이 그쪽을 읽어 jar의 내용이 보이지 않음.
+     */
+    private fun agentJar(file: File, vararg entries: Pair<String, String>, attributes: Map<String, String> = emptyMap()) = file.apply {
+        parentFile.mkdirs()
+        val manifest = Manifest().apply {
+            mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
+            mainAttributes[Attributes.Name("Premain-Class")] = FrozenTestAgent::class.java.name
+            attributes.forEach { (name, value) -> mainAttributes[Attributes.Name(name)] = value }
+        }
+        JarOutputStream(outputStream(), manifest).use { jar ->
+            jar.putNextEntry(ZipEntry("dev/mutakt/runner/FrozenTestAgent.class"))
+            jar.write(File(ownTestClasses, "dev/mutakt/runner/FrozenTestAgent.class").readBytes())
+            jar.closeEntry()
+            entries.forEach { (name, text) ->
+                jar.putNextEntry(ZipEntry(name))
+                jar.write(text.toByteArray())
+                jar.closeEntry()
+            }
+        }
+    }
 
     /** [testClass]의 클래스 파일만 담은 디렉터리. 테스트 JVM이 테스트 클래스를 여기서 찾음. */
     private fun liveClasses(dir: File, testClass: Class<*>) = File(dir, "live-classes").also { live ->
