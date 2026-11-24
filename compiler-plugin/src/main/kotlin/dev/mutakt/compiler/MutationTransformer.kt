@@ -437,7 +437,8 @@ class MutationTransformer(
         ranges.sortedBy { it.first }.forEach { scope.add("suppressed", file.fileEntry.name, lineOf(it.first), "expression") }
         file.acceptChildrenVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) {
-                if (element is IrExpression && element.startOffset >= 0 &&
+                // 식 본문의 암시적 `return`처럼 길이가 없는 생성 코드는 범위 끝에 놓여도 그 식의 일부가 아님.
+                if (element is IrExpression && element.startOffset >= 0 && element.startOffset < element.endOffset &&
                     ranges.any { element.startOffset >= it.first && element.endOffset <= it.last + 1 }
                 ) {
                     suppressedCode += element
