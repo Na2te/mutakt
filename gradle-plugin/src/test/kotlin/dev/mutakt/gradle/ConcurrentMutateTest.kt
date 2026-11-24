@@ -1,12 +1,17 @@
 package dev.mutakt.gradle
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.DisabledOnOs
+import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -71,6 +76,67 @@ class ConcurrentMutateTest {
         }
     }
 
+
+    /**
+     * 도는 `mutate`의 잠금 파일을 지움. POSIX에서는 쥔 잠금 파일도 지워져 다른 실행이 같은 이름에 새 잠금을 잡고 같은 작업
+     * 파일로 시작할 수 있음. [deleted]는 `.gradle`을 지울 때처럼 잠금 디렉터리 전체, 태스크 잠금 파일 하나(러너가 그 값으로
+     * 지켜봄), `clean`처럼 작업 디렉터리임. 러너가 알아채 테스트 JVM을 끝내고, `mutate`는 결과 없이 실패해야 함.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = ["lock directory", "task lock", "working directory"])
+    @DisabledOnOs(OS.WINDOWS)
+    fun `mutate stops without results when a lock file of the run is deleted`(deleted: String, @TempDir dir: File) {
+        val sample = SampleProject(dir)
+        val started = File(dir, "started")
+        val release = File(dir, "release")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        // 실행마다 테스트 JVM의 PID를 남기고 풀어 줄 때까지 기다림. 첫 실행(변이체 없음)에서 잠금을 지움.
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.io.File
+            class AgeTest {
+                @Test fun adult() {
+                    File("${started.invariantSeparatorsPath}.part").writeText(ProcessHandle.current().pid().toString())
+                    File("${started.invariantSeparatorsPath}.part").renameTo(File("${started.invariantSeparatorsPath}"))
+                    val deadline = System.currentTimeMillis() + 300_000
+                    while (!File("${release.invariantSeparatorsPath}").exists() && System.currentTimeMillis() < deadline) {
+                        Thread.sleep(50)
+                    }
+                    assertTrue(isAdult(18))
+                }
+            }
+            """,
+        )
+        val threads = Executors.newSingleThreadExecutor()
+        try {
+            val run = threads.submit<String> { sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output }
+            val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(5)
+            while (!started.exists() && !run.isDone && System.nanoTime() < deadline) Thread.sleep(100)
+            assertTrue(started.exists(), "mutate did not start its tests")
+            val testJvm = ProcessHandle.of(started.readText().toLong()).orElseThrow()
+
+            val work = File(dir, "build/tmp/mutate")
+            when (deleted) {
+                "lock directory" -> assertTrue(File(dir, ".gradle/mutakt/locks").deleteRecursively())
+                "task lock" -> Files.delete(MutateLockFiles(dir, work).task.toPath())
+                "working directory" -> work.deleteRecursively().also { assertFalse(File(work, ".runner.lock").exists()) }
+            }
+
+            val output = run.get(3, TimeUnit.MINUTES)
+            assertTrue("was deleted or replaced while this run held it" in output, output)
+            assertTrue("was deleted or replaced while :mutate ran" in output, output)
+            runCatching { testJvm.onExit().get(30, TimeUnit.SECONDS) }
+            assertFalse(testJvm.isAlive, "the test JVM kept running after the lock was lost")
+            assertFalse(File(dir, "build/mutakt/report.tsv").exists() || File(dir, "build/mutakt/run-metadata.tsv").exists())
+        } finally {
+            release.createNewFile()
+            threads.shutdown()
+            threads.awaitTermination(10, TimeUnit.MINUTES)
+        }
+    }
 
     /**
      * 다른 러너가 쥔 잠금 하나만 남은 채 `mutate`를 돌림. [runner]는 Gradle이 사라진 뒤 아직 끝나지 않은 러너(`.gradle`의

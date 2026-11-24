@@ -1,11 +1,13 @@
 package dev.mutakt.runner
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.DisabledOnOs
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
@@ -15,7 +17,10 @@ import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import kotlin.streams.toList
 
 /** 작업 디렉터리를 잠근 뒤 [FakeRunner]처럼 실행 하나를 띄우고 기다리는 러너. 실제 러너처럼 잠금을 쥔 채 실행함. */
 object FakeLockedRunner {
@@ -239,7 +244,115 @@ class WorkDirLockTest {
         WorkDirLock.acquire(lockFile)!!.use {
             assertThrows(IOException::class.java) { Files.delete(lockFile.toPath()) }
             assertNull(WorkDirLock.acquire(lockFile))
+            assertTrue(it.stillHeld())
         }
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    fun `a held lock sees when its file is deleted or replaced, without releasing it`(@TempDir dir: File) {
+        val lockFile = File(dir, "locks/a.lock")
+        checkNotNull(WorkDirLock.acquire(lockFile)).use { held ->
+            assertTrue(held.stillHeld())
+            // 이 JVM이 쥔 파일은 값을 읽느라 열고 닫지 않음. 닫으면 POSIX에서 잠금이 풀림.
+            assertTrue(WorkDirLock.stillHeldElsewhere(lockFile, "not its value"))
+            assertEquals("BUSY", probe(lockFile), "checking the lock released it")
+
+            Files.delete(lockFile.toPath())
+            assertFalse(held.stillHeld(), "a deleted lock file still counts as held")
+            lockFile.writeText("a new file of the same name")
+            assertFalse(held.stillHeld(), "a new file of the same name counts as the held one")
+        }
+        val other = File(dir, "locks/b.lock")
+        checkNotNull(WorkDirLock.acquire(other)).use { held ->
+            val replacement = File(dir, "locks/replacement").apply { writeText("") }
+            Files.move(replacement.toPath(), other.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            assertFalse(held.stillHeld(), "a file moved over the lock file counts as the held one")
+        }
+    }
+
+    /**
+     * POSIX에서 도는 러너의 잠금 파일을 지우거나 바꿈. 그러면 다른 실행이 같은 이름에 새 잠금을 잡을 수 있어, 러너는 곧 알아채
+     * 테스트 JVM을 끝내고 판정 없이 멈춰야 함. `mutate`가 띄운 러너(`mutate:`로 시작하는 경우)는 받은 러너 잠금과 작업 디렉터리의
+     * 잠금을 쥐고, `mutate`가 쥔 태스크 잠금은 `mutate`가 그 파일에 쓴 값으로 지켜봄.
+     */
+    @ParameterizedTest
+    @ValueSource(
+        strings = [
+            "work directory lock deleted", "work directory lock replaced", "work directory deleted", "task lock deleted",
+            "mutate: runner lock deleted", "mutate: task lock deleted",
+        ],
+    )
+    @DisabledOnOs(OS.WINDOWS)
+    fun `a runner that loses a lock file stops its test JVM and judges nothing more`(case: String, @TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val release = File(dir, "inputs/release")
+        val taskLockFile = MutateLockPaths(dir, work).task
+        val runnerLockFile = File(dir, "gradle-locks/x.runner.lock")
+        // mutate가 잠그고 값을 쓴 태스크 잠금 파일. 러너는 그 값만 봄. 이 JVM이 잠그면 값을 읽느라 닫을 때 잠금이 풀려 잠그지 않음.
+        val token = "the value mutate wrote into its task lock"
+        val managed = if (!case.startsWith("mutate:")) emptyArray() else {
+            taskLockFile.parentFile.mkdirs()
+            taskLockFile.writeText(token)
+            arrayOf("--lock-file", runnerLockFile.path, "--task-lock-file", taskLockFile.path, "--task-lock-token", token)
+        }
+        val output = File(dir, "runner-output.txt")
+        val runner = java(
+            "dev.mutakt.runner.MainKt", *managed,
+            *runnerArgs(dir, work, testClass = BlocksUntilReleased::class.java.name, jvmArgs = "-Dmutakt.test.release=$release"),
+        ).redirectOutput(output).start()
+        try {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+            while (!File(release.parentFile, "started").exists() && runner.isAlive && System.nanoTime() < deadline) Thread.sleep(20)
+            assertTrue(File(release.parentFile, "started").exists(), "the runner did not start its tests: ${output.readText()}")
+            val testProcesses = runner.descendants().toList()
+            assertTrue(testProcesses.isNotEmpty())
+
+            val workLock = File(work, WorkDirLock.FILE_NAME)
+            when (case) {
+                "work directory lock deleted" -> Files.delete(workLock.toPath())
+                "work directory lock replaced" -> Files.move(
+                    File(dir, "replacement").apply { writeText("") }.toPath(), workLock.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE,
+                )
+                // `clean`처럼 작업 디렉터리를 통째로 지움. 테스트 JVM이 그사이 파일을 만들면 디렉터리가 남을 수 있어 잠금 파일만 확인함.
+                "work directory deleted" -> work.deleteRecursively().also { assertFalse(workLock.exists()) }
+                "task lock deleted", "mutate: task lock deleted" -> Files.delete(taskLockFile.toPath())
+                "mutate: runner lock deleted" -> Files.delete(runnerLockFile.toPath())
+                else -> error(case)
+            }
+
+            assertTrue(runner.waitFor(60, TimeUnit.SECONDS), "the runner kept running after losing its lock")
+            assertEquals(EXIT_LOCK_LOST, runner.exitValue(), output.readText())
+            assertTrue("was deleted or replaced while this run held it" in output.readText(), output.readText())
+            runCatching { CompletableFuture.allOf(*testProcesses.map { it.onExit() }.toTypedArray()).get(30, TimeUnit.SECONDS) }
+            assertEquals(emptyList<ProcessHandle>(), testProcesses.filter { it.isAlive }, "a test process kept running")
+            assertFalse(File(dir, "inputs/report.tsv").exists(), "a verdict was written after the lock was lost")
+        } finally {
+            release.writeText("go")
+            if (runner.isAlive) runner.destroyForcibly().waitFor()
+        }
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    fun `a runner whose task lock is no longer the file mutate locked stops before changing the working files`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val working = mapOf(
+            File(work, "java-0.args") to "written by another run",
+            File(work, "run-other/command.bin") to "another run's runner",
+        ).onEach { (file, text) -> file.parentFile.mkdirs(); file.writeText(text) }
+        // mutate가 잠근 파일이 지워지고 같은 이름에 다른 실행의 잠금 파일이 생긴 상황. 그 파일에는 다른 값이 있음.
+        val taskLockFile = MutateLockPaths(dir, work).task.apply { parentFile.mkdirs(); writeText("another run's value") }
+        val runner = java(
+            "dev.mutakt.runner.MainKt", *runnerArgs(dir, work), "--lock-file", File(dir, "gradle-locks/x.runner.lock").path,
+            "--task-lock-file", taskLockFile.path, "--task-lock-token", "the value mutate wrote into the file it locked",
+        ).start()
+        val output = runner.inputStream.reader(nativeCharset).use { it.readText() }
+        assertTrue(runner.waitFor(60, TimeUnit.SECONDS))
+        working.forEach { (file, text) -> assertEquals(text, file.readText(), "$file was changed") }
+        assertEquals(EXIT_LOCK_LOST, runner.exitValue(), output)
+        assertTrue("was deleted or replaced while this run held it" in output, output)
     }
 
     /**

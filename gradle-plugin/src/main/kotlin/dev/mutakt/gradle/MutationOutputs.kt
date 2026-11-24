@@ -88,9 +88,25 @@ internal class MutationOutputs(
         file.isFile && !Files.isSymbolicLink(file.toPath()) && previous.getProperty("$role.path") == file.canonicalPath &&
             previous.getProperty("$role.sha256") == digest(file)
 
-    fun publish() {
+    /**
+     * [stillHeld]가 참일 때만 내놓고 참을 돌려줌. 내놓기 전에 거짓이면 아무것도 내놓지 않음. 내놓은 뒤 거짓이면 내놓은 것을
+     * 완료 표시(메타데이터)부터 거둬 완료된 실행을 남기지 않음. 그사이 내용이 바뀐 파일은 다른 실행이 내놓은 것이라 남김.
+     */
+    fun publishWhile(stillHeld: () -> Boolean): Boolean {
+        if (!stillHeld()) return false
+        val published = publish()
+        if (stillHeld()) return true
+        for ((file, sha256) in published.entries.sortedBy { it.key != metadata }) {
+            if (Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) && digest(file) == sha256) Files.deleteIfExists(file.toPath())
+        }
+        return false
+    }
+
+    /** 결과를 내놓고, 내놓은 파일과 그 SHA-256을 돌려줌. 메타데이터를 마지막에 옮김. */
+    fun publish(): Map<File, String> {
         val sources = listOf("report" to workingReport, "not-judged" to workingReason, "run metadata" to workingMetadata)
         val staged = linkedMapOf<File, File>()
+        val digests = linkedMapOf<File, String>()
         val published = mutableListOf<File>()
         try {
             val ownership = Properties()
@@ -103,7 +119,7 @@ internal class MutationOutputs(
                 staged[target] = partial
                 Files.copy(source.toPath(), partial.toPath(), REPLACE_EXISTING)
                 ownership["$role.path"] = target.canonicalPath
-                ownership["$role.sha256"] = digest(partial)
+                ownership["$role.sha256"] = digest(partial).also { digests[target] = it }
             }
             Files.createDirectories(receipt.parentFile.toPath())
             val nextReceipt = Files.createTempFile(receipt.parentFile.toPath(), ".ownership-", ".part")
@@ -117,6 +133,7 @@ internal class MutationOutputs(
                 Files.move(partial.toPath(), target.toPath(), ATOMIC_MOVE)
                 published += target
             }
+            return digests
         } catch (failure: Throwable) {
             for (file in published.asReversed()) {
                 try { Files.deleteIfExists(file.toPath()) } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
