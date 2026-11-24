@@ -21,9 +21,13 @@ internal class GradleTestCommand(configuration: File) {
      */
     val snapshotInputs: List<File> get() = SNAPSHOT_LISTS.flatMap { entries(it) }.map(::File)
 
+    /** 별도 빌드의 테스트 JVM이 받는 `-javaagent` jar. 러너는 이것도 복사함([ClasspathSnapshot.mapJavaAgents]). */
+    val javaAgents: List<File> get() = javaAgentJars(entries("jvmArg"))
+
     /**
-     * 별도 빌드의 `Test` 태스크가 [snapshot]의 복사본을 읽게 클래스패스와 `testClassesDirs`를 바꿈. 그 태스크는 시작할 때
-     * 실제로 받은 두 값을 이 값과 비교해 적음([CLASSPATH_CHECK]). 다르면 러너가 판정을 멈춤.
+     * 별도 빌드의 `Test` 태스크가 [snapshot]의 복사본을 읽게 클래스패스와 `testClassesDirs`, JVM 인자의 `-javaagent` jar를
+     * 바꿈. 그 태스크는 시작할 때 실제로 받은 클래스패스와 `testClassesDirs`를 이 값과 비교해 적음([CLASSPATH_CHECK]). 다르면
+     * 러너가 판정을 멈춤. JVM 인자는 init script가 `allJvmArgs`에 그대로 넣음.
      */
     fun useSnapshot(snapshot: ClasspathSnapshot) {
         for (name in SNAPSHOT_LISTS) {
@@ -32,6 +36,7 @@ internal class GradleTestCommand(configuration: File) {
             settings.setProperty("$name.count", mapped.size.toString())
             mapped.forEachIndexed { index, file -> settings.setProperty("$name.$index", file.path) }
         }
+        snapshot.mapJavaAgents(entries("jvmArg")).forEachIndexed { index, arg -> settings.setProperty("jvmArg.$index", arg) }
         settings.setProperty("frozenClasspath", "true")
     }
 
