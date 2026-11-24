@@ -5,7 +5,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 
-/** `@Suppress("mutakt")`를 붙인 함수·클래스·파일만 변이하지 않는지 봄. */
+/** `@Suppress("mutakt")`를 붙인 선언만 변이하지 않는지 봄. */
 class SuppressTest {
     @Test
     fun `functions and classes marked @Suppress("mutakt") get no mutants`(@TempDir dir: File) {
@@ -33,6 +33,66 @@ class SuppressTest {
             listOf(1 to "NegateComparison", 1 to "ConditionalBoundary", 1 to "TrueReturn", 1 to "FalseReturn",
                 9 to "NegateEquality", 9 to "TrueReturn", 9 to "FalseReturn"),
             MutantCatalog.read(catalog).map { it.line to it.operator },
+        )
+    }
+
+    @Test
+    fun `properties, local variables and parameters marked @Suppress("mutakt") keep their code`(@TempDir dir: File) {
+        // 줄마다 기대하는 것: 'S'는 변이체 없음, 'M'은 하나 이상, ' '는 보지 않음. 억제하지 않은 같은 모양의 쌍이 바로 뒤에 있어
+        // 애너테이션이 없으면 그 코드가 변이됨을 함께 확인함.
+        val lines = listOf(
+            "fun cores() = Runtime.getRuntime().availableProcessors()" to ' ',
+            "@Suppress(\"mutakt\") val limit = cores() > 2" to 'S',
+            "val open = cores() > 1" to 'M',
+            "class Box(val x: Int) {" to ' ',
+            "    @Suppress(\"mutakt\") val positive = x > 0" to 'S',
+            "    val kept = x > 1" to 'M',
+            "    @Suppress(\"mutakt\") val negative: Boolean get() = x < 0" to 'S',
+            "    val nonNegative: Boolean get() = x >= 0" to 'M',
+            "    @Suppress(\"mutakt\") var count = 0" to ' ',
+            "        set(value) { field = if (value < 0) 0 else value }" to 'S',
+            "    var other = 0" to ' ',
+            "        set(value) { field = if (value > 9) 9 else value }" to 'M',
+            "    @Suppress(\"mutakt\") val lazyFlag by lazy { x > 1 }" to 'S',
+            "    val lazyKept by lazy { x > 2 }" to 'M',
+            "}" to ' ',
+            "fun local(x: Int): Boolean {" to ' ',
+            "    @Suppress(\"mutakt\") val a = x > 0" to 'S',
+            "    val c = x == 1" to 'M',
+            "    @Suppress(\"mutakt\") val b by lazy { x < 0 }" to 'S',
+            "    val d by lazy { x > 5 }" to 'M',
+            "    return a && b && c && d" to 'M',
+            "}" to ' ',
+            "fun defaults(" to ' ',
+            "    @Suppress(\"mutakt\") x: Int = cores() + 1," to 'S',
+            "    y: Int = cores() * 2," to 'M',
+            ") = x - y" to 'M',
+            "fun pick(x: Int) = when (@Suppress(\"mutakt\") val y = x + 1) {" to 'S',
+            "    2 -> \"two\"" to 'M',
+            "    else -> \"other \$y\"" to ' ',
+            "}" to ' ',
+            "fun pickKept(x: Int) = when (val z = x - 1) {" to 'M',
+            "    3 -> \"three\"" to 'M',
+            "    else -> \"other \$z\"" to ' ',
+            "}" to ' ',
+        )
+        val catalog = File(dir, "catalog/mutants.tsv")
+        catalog.parentFile.mkdirs()
+        compile(lines.joinToString("\n") { it.first }, catalog, arguments = listOf("-Werror"))
+
+        val mutated = MutantCatalog.read(catalog).groupBy({ it.line }, { it.operator })
+        fun marked(mark: Char) = lines.indices.filter { lines[it].second == mark }.map { it + 1 }
+        assertEquals(emptyMap<Int, List<String>>(), mutated.filterKeys { it in marked('S') }, "all mutants: $mutated")
+        assertEquals(emptyList<Int>(), marked('M').filter { it !in mutated }, "all mutants: $mutated")
+        // 억제한 선언은 Gradle 요약이 세도록 `scope.tsv`에 하나씩 남음.
+        val scope = File(catalog.parentFile, SCOPE_FILE_NAME).readLines().drop(1).map { it.split('\t') }
+        assertEquals(
+            listOf(
+                "2" to "property limit", "5" to "property positive", "7" to "property negative", "9" to "property count",
+                "13" to "property lazyFlag", "17" to "variable a", "19" to "property b", "24" to "parameter x",
+                "27" to "variable y",
+            ),
+            scope.filter { it[0] == "suppressed" }.map { it[2] to it[3] },
         )
     }
 

@@ -673,7 +673,7 @@ Where they apply:
 | Property initializers, `init` blocks, and source arguments of plain, empty-body and overriding enum entries | Compiler-generated enum names, ordinals and entry arrays |
 | Subjectless `when`, guard expressions, the case keys listed below, and ordinary comparisons such as a variable key or a `Long` subject | Compiler-generated joins (the `,` and guard links of a branch) and the arithmetic inside a constant switch key such as `BASE + 1` |
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |
-| | Functions, classes and files marked `@Suppress("mutakt")`, with all they contain |
+| | Files, classes, functions, properties, local variables and parameters marked `@Suppress("mutakt")`, with all they contain |
 | | Mutation points of a function, lambda or initializer group beyond what fits in its JVM method (about 500, fewer if very long) |
 
 A JVM method holds at most 64 KB of bytecode, so a function with more than 500 mutation points, or a very long one
@@ -732,7 +732,10 @@ copies of an inline mutation). The scope includes its format version, module and
 warning shows only when `compileMutaktKotlin` runs, not when it is up to date or from the build cache.
 
 `@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything
-inside and without a warning. It needs no dependency and does nothing on properties or expressions. It is also the
+inside and without a warning. On a property it leaves out the initializer, delegate, getter and setter; on a local
+variable its initializer; on a parameter its default value. Later assignments are separate code and stay mutated. It
+needs no dependency. On an expression it does nothing: Kotlin keeps no annotations on expressions where mutakt
+works. Each suppressed declaration is a `suppressed` row of `scope.tsv`. It is also the
 way to exclude code intentionally. The Gradle integration also checks generated JVM instructions after external
 inline bodies have been expanded. This check runs before Kotlin's final JVM optimizations. If the size bound exceeds
 65,535 bytes, Mutakt restores the original method and prints the bound. Kotlin may have been able to optimize that
