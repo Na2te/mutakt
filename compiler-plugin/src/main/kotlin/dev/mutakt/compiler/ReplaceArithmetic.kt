@@ -39,12 +39,21 @@ data object ReplaceArithmetic : MutationOperator {
     private fun alwaysSame(call: IrCall, builtIns: IrBuiltIns): Boolean {
         val owner = (call.symbol.owner.parent as? IrClass)?.symbol
         if (owner !in listOf(builtIns.byteClass, builtIns.shortClass, builtIns.intClass, builtIns.longClass)) return false
-        val right = ((call.arguments[1] as? IrConst)?.value as? Number)?.toLong() ?: return false
+        val right = integerConstant(call.arguments[1]) ?: return false
         return when (call.symbol.owner.name.asString()) {
             "plus", "minus" -> right == 0L
             "times", "div" -> right == 1L || right == -1L
             else -> false
         }
+    }
+
+    /** 정수 상수의 값. Kotlin은 `-1`은 상수로 접지만 `-1L`은 `1L.unaryMinus()` 호출로 남김. */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun integerConstant(expression: IrExpression?): Long? = when {
+        expression is IrConst -> (expression.value as? Number)?.toLong()
+        expression is IrCall && expression.symbol.owner.name.asString() == "unaryMinus" && expression.arguments.size == 1 ->
+            integerConstant(expression.arguments[0])?.let { -it }
+        else -> null
     }
 
     override fun IrBuilderWithScope.mutate(call: IrCall, operand: (Int) -> IrExpression): IrExpression =
