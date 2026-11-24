@@ -204,8 +204,7 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
 
 - `operators_in_catalog` counts mutants by operator. `operator_contract` lists every active compiler operator.
   The summary shows included, excluded and file-suppressed source counts, separately suppressed declarations (counting
-  suppressed expressions),
-  size-limited declarations, restored JVM methods and partial mutants with their verdicts. `compiler_skipped_code`
+  suppressed expressions), size-limited declarations, restored JVM methods and partial mutants with their verdicts. `compiler_skipped_code`
   lists `size_limit` and `bytecode_fallback`, plus `suspend_return` and `dispatch_skipped` when the compiler recorded
   at least one row of that kind; each of those also has its own entry with the count. Without such rows the value is
   unchanged, and an unverified scope reports all of them as `unknown`. The compiler counts a
@@ -735,12 +734,13 @@ warning shows only when `compileMutaktKotlin` runs, not when it is up to date or
 `@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything
 inside and without a warning. On a property it leaves out the initializer, delegate, getter and setter; on a local
 variable its initializer; on a parameter its default value. Later assignments are separate code and stay mutated.
-Before a statement it leaves out the whole statement. Inside an expression it applies, as Kotlin reads annotations,
-only to the operand right after it, so put the part in parentheses: `fun f(x: Int) = @Suppress("mutakt") (x - x)`
+On a line of its own before a statement it leaves out the whole statement. Followed by more code on the same line or
+inside an expression, it applies, as Kotlin reads annotations, only to the operand right after it (Kotlin warns when
+that is the left side of an assignment), so put the part in parentheses: `fun f(x: Int) = @Suppress("mutakt") (x - x)`
 leaves out the subtraction and the return mutant of its value, the way to drop a mutant you have shown to be
 equivalent. It needs no dependency. Each suppressed declaration or expression is a `suppressed` row of `scope.tsv`
-(named `expression` for an expression). The annotation is also the
-way to exclude code intentionally. The Gradle integration also checks generated JVM instructions after external
+(named `expression` for an expression). The annotation is also the way to exclude code intentionally. The Gradle
+integration also checks generated JVM instructions after external
 inline bodies have been expanded. This check runs before Kotlin's final JVM optimizations. If the size bound exceeds
 65,535 bytes, Mutakt restores the original method and prints the bound. Kotlin may have been able to optimize that
 method below the limit. The `bytecode_fallback` row records how many IDs the restoration removed.

@@ -113,7 +113,9 @@ class SuppressTest {
             "    @Suppress(\"mutakt\") Thread { sink(x < 4) }.start()" to 'S',
             "    Thread { sink(x < 5) }.start()" to 'M',
             "    var z = x" to ' ',
-            "    @Suppress(\"mutakt\") z = z / 2" to 'S',
+            // 같은 줄에 쓰면 Kotlin은 대입의 왼쪽에만 붙이고 경고함. 문장 전체에는 줄을 바꿔 붙임.
+            "    @Suppress(\"mutakt\")" to ' ',
+            "    z = z / 2" to 'S',
             "    z = z / 3" to 'M',
             "    if (z > 100) {" to 'M',
             "        @Suppress(\"mutakt\") return x % 2" to 'S',
@@ -135,7 +137,7 @@ class SuppressTest {
         )
         val scope = File(catalog.parentFile, SCOPE_FILE_NAME).readLines().drop(1).map { it.split('\t') }
         assertEquals(
-            listOf(2, 4, 6, 8, 10, 13, 16).map { it.toString() to "expression" },
+            listOf(2, 4, 6, 8, 10, 14, 17).map { it.toString() to "expression" },
             scope.filter { it[0] == "suppressed" }.map { it[2] to it[3] },
         )
     }
