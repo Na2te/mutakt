@@ -771,7 +771,7 @@ source comparison then share the same mutant ID. This order is independent of th
 | On macOS, a process that left the test's process group with `setsid`, and on every OS a process started through another service (Docker, `systemd-run`, ssh, Windows task scheduler or WMI) | Stop it in the test; descendants are terminated automatically on Windows (Job Object) and Linux (subreaper) |
 | A build that finishes writing some class files before mutakt copies them and others after can leave a copy that mixes two builds when each file was stable while it was checked; later changes no longer matter ([more](#how-mutate-runs-your-tests)) | Start `mutate` when no other build of the project runs |
 | Files the tests read by path, `-javaagent` jars and absolute paths in classpath configuration (Robolectric) are not copied and are read live | Do not build the project while `mutate` runs |
-| On Linux and macOS, a run whose lock files are deleted (`.gradle/mutakt/locks`, or `build/tmp/mutate` with `clean`) stops within about a second and fails without results ([more](#composite-builds)), but a run started in that second can still have its working files changed by it; on Windows the held lock files cannot be deleted | Do not delete `.gradle` or run `clean` while a run is in progress |
+| On Linux and macOS, deleting `.gradle/mutakt/locks` while `mutate` prepares or publishes (before or after its runner), or together with `build/tmp/mutate`, lets a second `mutate` start on the same files. The first run stops at its next lock check, within about a second, and fails without results ([more](#composite-builds)); until then it can still change the second run's working files. On Windows the held lock files cannot be deleted | Do not delete `.gradle` or run `clean` while a run is in progress |
 | A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until a later `mutate` on the same machine, and for good when the folder was not recorded ([above](#parallel-runs-opt-in)) | Run `mutate` again; delete unrecorded folders by hand |
 | On Windows before 10 version 1809, or on file systems without that delete (FAT, some network shares), a run's `java.io.tmpdir` that holds hard links to read-only files stays | Clone with `--no-hardlinks`, or copy the files |
 | A kill by a flaky test looks like any other ([more](#flaky-tests)) | Raise `failureRepeats`; recheck single mutants with `MUTAKT_MUTANT` |
@@ -891,11 +891,14 @@ operating system releases them when a process ends, even a killed one. They only
 [Known limits](#known-limits)).
 
 On Windows a held lock file cannot be deleted. On Linux and macOS it can, by deleting `.gradle` or with `clean`, which
-removes the runner's lock in `build/tmp/mutate`; another run could then take a new lock of the same name. A run checks
-that its lock files are still the files it locked every quarter second and before it writes a verdict or publishes
-results. When one was deleted or replaced, it stops its test JVMs, judges no further mutants, publishes nothing (or
-withdraws what it had just published) and fails with `mutakt: the lock file ... was deleted or replaced ...`, because
-another run may have started on the same files. Run `mutate` again when no other run is using the project.
+removes the runner's lock in `build/tmp/mutate`. While a runner runs, the lock left in the other place still refuses a
+second `mutate` or a runner started by hand with the same `--root-dir`. While `mutate` prepares or publishes, before or
+after its runner, or when both places are deleted, a second run can take new locks of the same names. A run therefore
+checks that its lock files are still the files it locked: every quarter second while its runner runs, before it starts
+the runner, and before it writes a verdict or publishes results. When one was deleted or replaced, it stops its test
+JVMs, judges no further mutants, publishes nothing (or withdraws what it had just published) and fails with
+`mutakt: the lock file ... was deleted or replaced ...`, because another run may have started on the same files. Run
+`mutate` again when no other run is using the project.
 
 ### Troubleshooting
 

@@ -11,9 +11,13 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 class ConcurrentMutateTest {
     @Test
@@ -78,14 +82,14 @@ class ConcurrentMutateTest {
 
 
     /**
-     * 도는 `mutate`의 잠금 파일을 지움. POSIX에서는 쥔 잠금 파일도 지워져 다른 실행이 같은 이름에 새 잠금을 잡고 같은 작업
-     * 파일로 시작할 수 있음. [deleted]는 `.gradle`을 지울 때처럼 잠금 디렉터리 전체, 태스크 잠금 파일 하나(러너가 그 값으로
-     * 지켜봄), `clean`처럼 작업 디렉터리임. 러너가 알아채 테스트 JVM을 끝내고, `mutate`는 결과 없이 실패해야 함.
+     * 러너가 도는 동안 `mutate`의 잠금 파일을 지우거나 바꿈. POSIX에서는 쥔 잠금 파일도 지워져 다른 실행이 같은 이름에 새 잠금을
+     * 잡을 수 있음. [lost]는 `.gradle`을 지울 때처럼 잠금 디렉터리 전체, 태스크 잠금 파일 하나(러너가 그 값으로 지켜봄)를 지우거나
+     * 새 파일로 바꾼 것, `clean`처럼 작업 디렉터리를 지운 것임. 러너가 알아채 테스트 JVM을 끝내고, `mutate`는 결과 없이 실패해야 함.
      */
     @ParameterizedTest
-    @ValueSource(strings = ["lock directory", "task lock", "working directory"])
+    @ValueSource(strings = ["lock directory", "task lock", "task lock replaced", "working directory"])
     @DisabledOnOs(OS.WINDOWS)
-    fun `mutate stops without results when a lock file of the run is deleted`(deleted: String, @TempDir dir: File) {
+    fun `mutate stops without results when a lock file of the run is deleted or replaced`(lost: String, @TempDir dir: File) {
         val sample = SampleProject(dir)
         val started = File(dir, "started")
         val release = File(dir, "release")
@@ -119,10 +123,12 @@ class ConcurrentMutateTest {
             val testJvm = ProcessHandle.of(started.readText().toLong()).orElseThrow()
 
             val work = File(dir, "build/tmp/mutate")
-            when (deleted) {
+            val locks = MutateLockFiles(dir, work)
+            when (lost) {
                 "lock directory" -> assertTrue(File(dir, ".gradle/mutakt/locks").deleteRecursively())
-                "task lock" -> Files.delete(MutateLockFiles(dir, work).task.toPath())
-                "working directory" -> work.deleteRecursively().also { assertFalse(File(work, ".runner.lock").exists()) }
+                "task lock" -> Files.delete(locks.task.toPath())
+                "task lock replaced" -> replace(locks.task)
+                "working directory" -> work.deleteRecursively().also { assertFalse(locks.localRunner.exists()) }
             }
 
             val output = run.get(3, TimeUnit.MINUTES)
@@ -136,6 +142,65 @@ class ConcurrentMutateTest {
             threads.shutdown()
             threads.awaitTermination(10, TimeUnit.MINUTES)
         }
+    }
+
+    /**
+     * `mutate`가 러너를 띄우기 전, 태스크 잠금만 쥐고 준비하는 동안 그 잠금 파일을 지우거나 바꿈. 그때는 러너 잠금을 아무도
+     * 쥐지 않아 다른 `mutate`가 새 잠금을 잡고 시작할 수 있음. 이 `mutate`는 러너를 띄우지 않고 결과 없이 실패해야 함.
+     *
+     * 준비 중에 멈추려고 태스크가 차례로 쓰는 두 인자 파일 자리에 FIFO를 둠. FIFO는 읽는 쪽이 열 때까지 쓰는 쪽이 열지 못함.
+     * 첫 FIFO를 끝까지 읽은 뒤에는 태스크가 둘째 FIFO 앞에서 멈춰 있고, 둘째를 읽으면 이어 감.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = ["deleted", "replaced"])
+    @DisabledOnOs(OS.WINDOWS)
+    fun `mutate fails before starting its runner when its task lock is lost while it prepares`(lost: String, @TempDir dir: File) {
+        val sample = SampleProject(dir)
+        val ran = File(dir, "tests-ran")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source(
+            "src/test/kotlin/AgeTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.io.File
+            class AgeTest {
+                @Test fun adult() {
+                    File("${ran.invariantSeparatorsPath}").createNewFile()
+                    assertTrue(isAdult(18))
+                }
+            }
+            """,
+        )
+        val work = File(dir, "build/tmp/mutate").apply { mkdirs() }
+        val fifos = listOf(File(work, "test-class-names.txt"), File(work, "test-classpath.txt"))
+        fifos.forEach { assertEquals(0, ProcessBuilder("mkfifo", it.path).inheritIO().start().waitFor()) }
+        val threads = Executors.newSingleThreadExecutor()
+        try {
+            val run = threads.submit<String> { sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output }
+            fun drain(fifo: File) = CompletableFuture.supplyAsync { fifo.readText() }.get(5, TimeUnit.MINUTES)
+            assertTrue(drain(fifos[0]).isNotBlank(), "mutate did not write the test class names")
+            val taskLock = MutateLockFiles(dir, work).task
+            if (lost == "deleted") Files.delete(taskLock.toPath()) else replace(taskLock)
+            drain(fifos[1])
+
+            val output = run.get(3, TimeUnit.MINUTES)
+            assertTrue("${taskLock.name} was deleted or replaced while :mutate ran" in output, output)
+            assertFalse("while this run held it" in output, "the runner was started: $output")
+            assertFalse(ran.exists(), "tests ran after the task lock was lost")
+            assertFalse(File(dir, "build/mutakt/report.tsv").exists() || File(dir, "build/mutakt/run-metadata.tsv").exists())
+        } finally {
+            // 러너가 떠서 FIFO를 읽으려 막혀 있으면 빈 내용으로 풀어 줌. 읽는 쪽이 없으면 여는 데몬 스레드만 남음.
+            fifos.forEach { fifo -> thread(isDaemon = true) { runCatching { FileOutputStream(fifo).close() } } }
+            threads.shutdown()
+            threads.awaitTermination(10, TimeUnit.MINUTES)
+        }
+    }
+
+    /** [file]을 같은 이름의 새 파일로 바꿈. 지운 자리에 다른 실행이 새 잠금 파일을 만든 것과 같음. */
+    private fun replace(file: File) {
+        val replacement = Files.createTempFile(file.parentFile.toPath(), "replacement", ".tmp")
+        Files.move(replacement, file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
     }
 
     /**
