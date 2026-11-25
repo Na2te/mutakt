@@ -69,16 +69,19 @@ class LogicalMutationTest {
     @Test
     fun `nested chains mutate each operator separately without copying operands`() {
         val catalog = File(temp, "chain.tsv")
-        val loader = compile("""
+        val source = """
             val log = StringBuilder()
             fun v(name: String, value: Boolean): Boolean { log.append(name); return value }
             fun chain(a: Boolean, b: Boolean, c: Boolean): String { log.clear(); val r = v("a", a) && v("b", b) || v("c", c); return "${'$'}log${'$'}r" }
-        """, catalog)
-        // `v`의 Boolean 반환값 변이체 둘 뒤에 안쪽 `&&`, 바깥 `||` 순서임. 둘 다 식이 시작하는 같은 자리를 가리킴.
+        """.trimIndent()
+        val loader = compile(source, catalog)
+        // `v`의 Boolean 반환값 변이체 둘 뒤에 안쪽 `&&`, 바깥 `||` 순서임. 왼쪽 피연산자는 같은 자리에서 시작하지만
+        // 각각 자기 연산자 자리를 가리킴.
         val mutants = MutantCatalog.read(catalog)
         assertEquals(listOf("TrueReturn", "FalseReturn", "ReplaceLogical", "ReplaceLogical"), mutants.map { it.operator })
         val (inner, outer) = mutants.filter { it.operator == "ReplaceLogical" }
-        assertEquals(inner.line to inner.column, outer.line to outer.column)
+        val lines = source.lines()
+        assertEquals(listOf("&&", "||"), listOf(inner, outer).map { lines[it.line - 1].substring(it.column - 1, it.column + 1) })
 
         fun expected(innerOr: Boolean, outerOr: Boolean, a: Boolean, b: Boolean, c: Boolean): String {
             val log = StringBuilder()
@@ -210,6 +213,33 @@ class LogicalMutationTest {
                 "points from line 502 on are not mutated" in output,
             "$output",
         )
+    }
+
+    @Test
+    fun `long left-nested chains compile where plain Kotlin does`() {
+        // 고리마다 재귀하면 400개쯤에서 StackOverflowError가 났음. Kotlin 자체는 500개 가까이 컴파일함.
+        val terms = 400
+        val source = """
+            fun all(a: IntArray): Boolean = ${(0 until terms).joinToString(" && ") { "a[$it] > 0" }}
+            fun any(s: String): Boolean = ${(0 until terms).joinToString(" || ") { "s == \"k$it\"" }}
+        """.trimIndent()
+        val regular = compile(source, enabled = false)
+        val catalog = File(temp, "long.tsv")
+        val loader = compile(source, catalog)
+        // 첫 항만 거짓이면 `&&` 사슬은 거짓, 마지막 키만 맞으면 `||` 사슬은 참임.
+        val firstFails = IntArray(terms) { if (it == 0) 0 else 1 }
+        val inputs = listOf("all" to IntArray(terms) { 1 }, "all" to firstFails, "any" to "k${terms - 1}", "any" to "x")
+        fun values(loader: ClassLoader) = inputs.map { (name, input) -> loader.call(name, input) }
+        assertEquals(listOf(true, false, true, false), values(regular))
+        for (id in listOf(NO_MUTANT, "#99999")) {
+            activeMutant = id
+            assertEquals(values(regular), values(loader), id)
+        }
+        // 맨 안쪽 `&&`를 `||`로 바꾸면 `(a[0] > 0 || a[1] > 0) && …`라 첫 항이 거짓이어도 참임.
+        val line = source.lines().first()
+        val innermost = MutantCatalog.read(catalog).single { it.operator == "ReplaceLogical" && it.line == 1 && it.column == line.indexOf("&&") + 1 }
+        activeMutant = innermost.id
+        assertEquals(listOf(true, true, true, false), values(loader))
     }
 }
 

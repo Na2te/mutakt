@@ -168,9 +168,11 @@ The **score** is caught mutants × 100 / all mutants, rounded down. If any resul
 from the denominator to inflate the score. The summary lists the survivors. If mutants
 timed out, its first line says so (`, 2 timed out (counted as killed)`) and they are listed after the survivors.
 
-A location is `<path from the module directory>:<line>:<column>`, counted from 1. It points at the start of the
-comparison (its left operand), not at the operator. A comparison at the end of a multi-line call chain shows the
-chain's first line, as a stack trace does.
+A location is `<path from the module directory>:<line>:<column>`, counted from 1. A comparison, arithmetic, `==`,
+`&&` or `||` mutant points at its operator token, so `y * x + 1` gives `*` and `+` different columns and a comparison
+at the end of a multi-line call chain shows the operator's line. Other mutants point at the start of their
+expression, a call at its name. Mutant IDs do not depend on locations. Earlier mutakt versions pointed operators
+at their left operand, so a catalog from an older version can show another column, or line, for the same ID.
 
 `build/mutakt/report.tsv` has one row per mutant, no header, and six fixed tab-separated columns:
 
@@ -613,7 +615,7 @@ testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
 | `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
 | `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`) |
 | `RemoveBooleanNegation` | Explicit built-in Boolean `!a` or `a.not()` → `a`; excludes custom operators and generated negations (`!=`, `!in`, `!is`, null guards). Equivalent mutants can occur. |
-| `RemoveUnitCall` | Remove ordinary calls returning exactly `Unit` (including Java `void` and ordinary functions named `invoke`), while evaluating the receiver and supplied arguments once in order. Excludes nullable/value returns, inline, suspend, generic, accessor, function-value, `operator fun invoke`, omitted-default, inherited fake override, nonordinary-origin and `kotlin.*` runtime/helper calls. |
+| `RemoveUnitCall` | Remove ordinary calls returning exactly `Unit` (including Java `void` and ordinary functions named `invoke`), while evaluating the receiver and supplied arguments once in order. A null Java receiver still fails at the call, after the arguments, and the removed call does not fail. A `@JvmStatic` function of an `object` initializes the object only when called, so its removed call leaves the object uninitialized. Excludes nullable/value returns, inline, suspend, generic, accessor, function-value, `operator fun invoke`, omitted-default, inherited fake override, nonordinary-origin and `kotlin.*` runtime/helper calls. |
 | `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types. Skips integer `x + 0`, `x - 0`, `x * 1`, `x / 1`, `x * -1` and `x / -1` with the constant on the right, whose replacement always gives the same value; floating-point ones stay, since `-0.0 + 0.0` is `0.0` |
 | `ReplaceLogical` | `a && b` ↔ `a \|\| b`, keeping short-circuit evaluation. Excludes the `,` and guard joins of `when (x)` branches and expressions inside calls rewritten by power-assert. |
 | `TrueReturn`, `FalseReturn` | Return `true` / `false` from a function declared to return `Boolean` |
@@ -672,7 +674,8 @@ still be changed to addition. Repeated getter calls, narrowing conversions and f
 evaluated separately. `-0.0` is still mutated to `0.0`. A mutant can still be equivalent when the
 value happens to equal the constant on every tested path, for example a `hashCode()` that is never compared or a
 nullable result that is always `null` in practice. In the catalog, a return mutant points at the `return` keyword, or
-at the start of the expression for an expression body.
+at the start of the expression for an expression body, which for a call chain such as `xs.asSequence()` followed
+by `.count()` on a later line is the start of `xs`.
 
 A synchronous operand of a suspend return runs once in the original function. This also preserves the JVM
 class name of an anonymous object created by an inline function from another module. An erased result can
@@ -720,7 +723,9 @@ one method. When not even the first point fits, the function is not mutated at a
 classes, so they still get their own budget; only lambdas passed to inline functions are skipped with it.
 
 A supported `when` key gets one `NegateEquality` per source occurrence, including each key of a comma-separated group
-and each repeat of the same key.
+and each repeat of the same key. An `if`/`else if` chain that compares one value with constants, such as
+`if (m == "GET" || m == "HEAD" || m == "OPTIONS")`, is the same subjectless `when` to the backend and keeps its switch
+the same way.
 
 - `Int`, `Char` and `UInt` constants (for example `0u`, `0x80000000u`, `UInt.MAX_VALUE`), including keys the compiler
   folds, such as `BASE + 1`. Operations inside such a constant switch key are not mutated separately.

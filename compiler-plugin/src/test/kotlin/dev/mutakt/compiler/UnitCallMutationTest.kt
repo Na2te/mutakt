@@ -97,6 +97,70 @@ class UnitCallMutationTest {
         assertEquals("argument", loader.call("throwing"))
     }
 
+    /** 함수 [name]을 부르고 기록과 함께 결과를 돌려줌. 예외는 종류와 메시지로 적음. */
+    private fun observe(loader: ClassLoader, name: String, vararg args: Any?): String {
+        val result = runCatching { loader.call(name, *args) }.fold({ "=$it" }, {
+            val error = (it as java.lang.reflect.InvocationTargetException).targetException
+            "!${error.javaClass.simpleName}"
+        })
+        val trace = loader.loadClass("SourceKt").getMethod("getTrace").invoke(null)
+        return "$trace$result"
+    }
+
+    @Test
+    fun `a null Java receiver fails at the call after its arguments, as in Kotlin`() {
+        val source = """
+            import dev.mutakt.compiler.JavaReceivers
+            val trace = StringBuilder()
+            fun arg(t: String): String { trace.append("[arg${'$'}t]"); return t }
+            fun send(missing: Boolean) { trace.clear(); JavaReceivers.make(missing).runWith(arg("A")) }
+        """.trimIndent()
+        val regular = compile(source, enabled = false)
+        val catalog = File(temp, "receiver.tsv")
+        val loader = compile(source, catalog)
+        val call = MutantCatalog.read(catalog).single { it.operator == "RemoveUnitCall" }
+        val plain = listOf(true, false).map { observe(regular, "send", it) }
+        assertEquals(listOf("[argA]!NullPointerException", "[argA]=null"), plain)
+        for (id in listOf(NO_MUTANT, "#999")) {
+            activeMutant = id
+            assertEquals(plain, listOf(true, false).map { observe(loader, "send", it) }, id)
+        }
+        // 호출만 뺀 소스처럼 받는 쪽과 인자는 계산하고 NPE는 내지 않음.
+        activeMutant = call.id
+        assertEquals(listOf("[argA]=null", "[argA]=null"), listOf(true, false).map { observe(loader, "send", it) })
+    }
+
+    /** 같은 클래스를 새로 읽는 클래스로더. `object`의 초기화를 처음부터 다시 봄. */
+    private fun fresh(loader: ClassLoader) = (loader as java.net.URLClassLoader).let { java.net.URLClassLoader(it.urLs, it.parent) }
+
+    @Test
+    fun `an object is initialized where Kotlin initializes it`() {
+        val source = """
+            val trace = StringBuilder()
+            fun arg(t: String): String { trace.append("[arg${'$'}t]"); return t }
+            object Registry { init { trace.append("[init]") }; @JvmStatic fun add(s: String) { trace.append("[add${'$'}s]") } }
+            object Members { init { trace.append("[members]") }; fun add(s: String) { trace.append("[member${'$'}s]") } }
+            class Host { companion object { init { trace.append("[host]") }; @JvmStatic fun add(s: String) { trace.append("[host${'$'}s]") } } }
+            fun register() { Registry.add(arg("B")); Members.add(arg("C")); Host.add(arg("D")) }
+        """.trimIndent()
+        val regular = compile(source, enabled = false)
+        val catalog = File(temp, "object.tsv")
+        val loader = compile(source, catalog)
+        val plain = observe(fresh(regular), "register")
+        assertEquals("[argB][init][addB][members][argC][memberC][host][argD][hostD]=null", plain)
+        for (id in listOf(NO_MUTANT, "#999")) {
+            activeMutant = id
+            assertEquals(plain, observe(fresh(loader), "register"), id)
+        }
+        val (static, member, companion) = MutantCatalog.read(catalog).filter { it.operator == "RemoveUnitCall" }.map { it.id }
+        activeMutant = static
+        assertEquals("[argB][members][argC][memberC][host][argD][hostD]=null", observe(fresh(loader), "register"))
+        activeMutant = member
+        assertEquals("[argB][init][addB][members][argC][host][argD][hostD]=null", observe(fresh(loader), "register"))
+        activeMutant = companion
+        assertEquals("[argB][init][addB][members][argC][memberC][host][argD]=null", observe(fresh(loader), "register"))
+    }
+
     @Test
     fun `inline suspend generic accessor function value and omitted default calls are excluded`() {
         val catalog = File(temp, "excluded.tsv")
