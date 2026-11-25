@@ -40,6 +40,7 @@ import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrLocalDelegatedProperty
 import org.jetbrains.kotlin.ir.declarations.IrProperty
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
+import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrValueDeclaration
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.declarations.IrVariable
@@ -53,12 +54,15 @@ import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
 import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.expressions.IrGetField
+import org.jetbrains.kotlin.ir.expressions.IrGetObjectValue
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrReturn
 import org.jetbrains.kotlin.ir.expressions.IrSetValue
 import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
+import org.jetbrains.kotlin.ir.expressions.impl.IrTypeOperatorCallImpl
 import org.jetbrains.kotlin.ir.expressions.IrVararg
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.interpreter.IrInterpreter
@@ -113,6 +117,9 @@ private val INTRINSIC_CONST_EVALUATION = FqName("kotlin.internal.IntrinsicConstE
 
 /** 사용자가 함수·클래스·파일을 변이에서 빼려고 `@Suppress("mutakt")`로 붙이는 애너테이션. */
 private val SUPPRESS = FqName("kotlin.Suppress")
+
+/** `object` 함수를 JVM static 메서드로도 내는 애너테이션. */
+private val JVM_STATIC = FqName("kotlin.jvm.JvmStatic")
 
 /**
  * 변이를 넣을 함수의 출처. 사용자가 직접 쓴 함수·지역 함수·람다만 해당함.
@@ -1119,7 +1126,16 @@ class MutationTransformer(
             // 피연산자를 임시 변수에 한 번만 계산하고 비교만 갈래로 나눔. 갈래마다 피연산자를 복사하면 비교가 중첩될 때
             // 코드가 갈래 수의 거듭제곱으로 불어남.
             val parameters = expression.symbol.owner.parameters
-            val reads = expression.arguments.mapIndexed { i, argument -> readOnce(argument!!, parameters[i].type) }
+            val reads = expression.arguments.mapIndexed { i, argument ->
+                val receiver = parameters[i].kind == IrParameterKind.DispatchReceiver
+                when {
+                    // `@JvmStatic`인 `object` 함수는 받는 쪽 값을 읽지 않고 호출할 때 초기화함. 미리 읽으면 `init`이 인자보다 앞섬.
+                    receiver && argument is IrGetObjectValue && expression.symbol.owner.isObjectStatic() ->
+                        ({ argument.deepCopyWithSymbols() })
+                    receiver -> readReceiverOnce(argument!!, parameters[i].type)
+                    else -> readOnce(argument!!, parameters[i].type)
+                }
+            }
             reads.forEachIndexed { index, read -> expression.arguments[index] = read() }
             // 연산자 여럿이 같은 호출을 바꾸면 `if`가 겹겹이 쌓임. 바깥 `if`일수록 나중 연산자이고 순번이 큼.
             +targeting.fold<MutationOperator, IrExpression>(expression) { current, operator ->
@@ -1366,5 +1382,25 @@ class MutationTransformer(
         } else value.implicitCastIfNeededTo(type)
         val temporary = irTemporary(evaluated, irType = type)
         return { irGet(temporary) }
+    }
+
+    /**
+     * 받는 쪽 값을 [readOnce]처럼 한 번만 계산함. Java가 돌려준 값을 받는 쪽으로 쓰면 Kotlin은 널 검사(`IMPLICIT_NOTNULL`)를
+     * 넣지 않고 호출 자체가 NPE를 냄. 인자보다 먼저 검사하지 않게 임시 변수는 널이 될 수 있는 원래 값으로 두고, 쓰는 자리에서
+     * 같은 검사를 다시 붙임. 기본 타입은 원래 코드처럼 계산 직후 풀어서 unboxing이 같은 자리에서 NPE를 냄.
+     */
+    private fun IrStatementsBuilder<*>.readReceiverOnce(value: IrExpression, parameterType: IrType): () -> IrExpression {
+        if (value !is IrTypeOperatorCall || value.operator != IrTypeOperator.IMPLICIT_NOTNULL) return readOnce(value, parameterType)
+        if (parameterType.isPrimitiveType()) return readOnce(value.argument, parameterType)
+        val temporary = irTemporary(value.argument, irType = value.argument.type)
+        return {
+            IrTypeOperatorCallImpl(value.startOffset, value.endOffset, value.type, IrTypeOperator.IMPLICIT_NOTNULL, value.typeOperand, irGet(temporary))
+        }
+    }
+
+    /** `object`(동반 객체 제외)의 `@JvmStatic` 함수. 호출이 static이라 받는 쪽 `INSTANCE`를 읽지 않음. */
+    private fun IrSimpleFunction.isObjectStatic(): Boolean {
+        val owner = parent as? IrClass ?: return false
+        return owner.kind == ClassKind.OBJECT && !owner.isCompanion && hasAnnotation(JVM_STATIC)
     }
 }

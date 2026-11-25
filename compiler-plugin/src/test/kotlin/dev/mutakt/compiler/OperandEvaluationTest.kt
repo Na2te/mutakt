@@ -30,6 +30,24 @@ class OperandEvaluationTest {
     }
 
     @Test
+    fun `a null Java receiver of arithmetic or negation fails as in Kotlin`() {
+        val source = """
+            import dev.mutakt.compiler.JavaReceivers
+            fun plus(missing: Boolean) = JavaReceivers.boxed(missing) + 1
+            fun not(missing: Boolean) = !JavaReceivers.flag(missing)
+        """.trimIndent()
+        // Kotlin은 받는 쪽을 검사하지 않고 바로 풀어서, NPE 메시지가 `intValue()`·`booleanValue()` 호출을 가리킴.
+        fun failure(loader: ClassLoader, name: String) =
+            (runCatching { loader.call(name, true) }.exceptionOrNull() as java.lang.reflect.InvocationTargetException).targetException
+                .let { "${it.javaClass.simpleName}: ${it.message}" }
+        val regular = compile(source, enabled = false)
+        val loader = compile(source)
+        for (name in listOf("plus", "not")) {
+            assertEquals(failure(regular, name), failure(loader, name), name)
+        }
+    }
+
+    @Test
     fun `operands are evaluated once and in order`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         val loader = compile(
