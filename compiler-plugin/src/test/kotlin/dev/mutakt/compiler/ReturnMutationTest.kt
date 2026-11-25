@@ -289,13 +289,16 @@ class ReturnMutationTest {
                 return xs
                     .size
             }
+            fun plusOne(a: Int): Int = a
+                .plus(1)
         """.trimIndent()
         val catalog = File(temp, "chain.tsv")
         compile(source, catalog)
         val returns = MutantCatalog.read(catalog).filter { it.operator.endsWith("Return") }
-        // 식 본문은 식이 시작하는 자리, `return`은 그 키워드 자리임.
+        // 식 본문은 식이 시작하는 자리, `return`은 그 키워드 자리임. 안쪽 변이가 피연산자를 바꾸기 전의 자리임.
         assertEquals(
-            listOf("ZeroReturn 2:5", "TrueReturn 5:35", "FalseReturn 5:35", "NullReturn 7:32", "ZeroReturn 9:34", "ZeroReturn 12:5"),
+            listOf("ZeroReturn 2:5", "TrueReturn 5:35", "FalseReturn 5:35", "NullReturn 7:32", "ZeroReturn 9:34", "ZeroReturn 12:5",
+                "ZeroReturn 15:28"),
             returns.map { "${it.operator} ${it.line}:${it.column}" },
         )
     }

@@ -109,7 +109,10 @@ class ComparisonReachabilityTest {
         val mutants = MutantCatalog.read(catalog)
         val eliminated = File(dir, SCOPE_FILE_NAME).readLines().drop(1).map { it.split('\t') }
         fun line(tag: String) = source.lines().indexOfFirst { it.endsWith("// $tag") } + 1
-        fun right(tag: String) = source.lines()[line(tag) - 1].indexOf("return ") + "return ".length + 1
+        // 반환하는 비교의 연산자 자리. 목록의 열은 연산자를 가리킴.
+        fun right(tag: String) = source.lines()[line(tag) - 1].let { text ->
+            text.indexOf(" <= ", text.indexOf("return ")) + 2
+        }
         fun boundary(tag: String) = mutants.single {
             it.operator == "ConditionalBoundary" && it.line == line(tag) && it.column == right(tag)
         }.id
@@ -215,7 +218,7 @@ class ComparisonReachabilityTest {
             .map { it[2].toInt() to it[4].substringAfter("column=").toInt() }.toSet()
         source.lines().forEachIndexed { index, line ->
             if ("// dead" in line || "// live" in line) {
-                val position = index + 1 to line.indexOf("marker ==") + 1
+                val position = index + 1 to line.indexOf("marker ==") + "marker ".length + 1
                 assertEquals("// live" in line, position in kept, line)
                 assertEquals("// dead" in line, position in removed, line)
             }

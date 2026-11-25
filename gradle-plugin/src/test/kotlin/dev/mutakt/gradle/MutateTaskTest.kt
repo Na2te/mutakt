@@ -36,7 +36,7 @@ class MutateTaskTest {
         val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t').let { row -> row[1] to row[4] } }
         assertEquals(listOf("NegateComparison" to "KILLED", "ConditionalBoundary" to "SURVIVED",
             "TrueReturn" to "KILLED", "FalseReturn" to "KILLED"), statuses)
-        assertTrue("survived  src/main/kotlin/Age.kt:1:25  ConditionalBoundary" in output, output)
+        assertTrue("survived  src/main/kotlin/Age.kt:1:29  ConditionalBoundary" in output, output)
     }
 
     @Test
@@ -66,14 +66,14 @@ class MutateTaskTest {
         val survivors = output.lines().filter { it.startsWith("  survived  ") }.sorted()
         assertEquals(
             listOf(
-                "  survived  src/main/kotlin/a/Util.kt:2:31  ConditionalBoundary",
-                "  survived  src/main/kotlin/a/Util.kt:2:31  ReplaceLogical",
                 "  survived  src/main/kotlin/a/Util.kt:2:31  TrueReturn",
-                "  survived  src/main/kotlin/a/Util.kt:2:40  ConditionalBoundary",
-                "  survived  src/main/kotlin/b/Util.kt:2:31  ConditionalBoundary",
-                "  survived  src/main/kotlin/b/Util.kt:2:31  ReplaceLogical",
+                "  survived  src/main/kotlin/a/Util.kt:2:33  ConditionalBoundary",
+                "  survived  src/main/kotlin/a/Util.kt:2:37  ReplaceLogical",
+                "  survived  src/main/kotlin/a/Util.kt:2:42  ConditionalBoundary",
                 "  survived  src/main/kotlin/b/Util.kt:2:31  TrueReturn",
-                "  survived  src/main/kotlin/b/Util.kt:2:40  ConditionalBoundary",
+                "  survived  src/main/kotlin/b/Util.kt:2:33  ConditionalBoundary",
+                "  survived  src/main/kotlin/b/Util.kt:2:37  ReplaceLogical",
+                "  survived  src/main/kotlin/b/Util.kt:2:42  ConditionalBoundary",
             ),
             survivors,
             output,
@@ -513,7 +513,7 @@ class MutateTaskTest {
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
 
         assertTrue("mutakt: 4 mutants, 1 survived, 1 timed out (counted as killed), score 75%" in output, output)
-        assertTrue("  timed out  src/main/kotlin/Age.kt:1:25  ConditionalBoundary" in output, output)
+        assertTrue("  timed out  src/main/kotlin/Age.kt:1:29  ConditionalBoundary" in output, output)
     }
 
     @Test
@@ -594,7 +594,7 @@ class MutateTaskTest {
         // 변이체를 다시 돌리지 않고 지난 결과에서 점수를 읽음.
         assertEquals(TaskOutcome.UP_TO_DATE, same.task(":mutate")?.outcome, same.output)
         assertTrue("mutakt: 4 mutants, 2 survived, score 50%" in same.output, same.output)
-        assertTrue("survived  src/main/kotlin/Age.kt:1:25  ConditionalBoundary" in same.output, same.output)
+        assertTrue("survived  src/main/kotlin/Age.kt:1:29  ConditionalBoundary" in same.output, same.output)
         // 지난 결과 파일은 남아 있지만 그 점수를 실패한 이번 실행의 결과처럼 찍지 않음.
         assertFalse("score 50%" in failed, failed)
     }

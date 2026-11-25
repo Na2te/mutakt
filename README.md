@@ -168,9 +168,11 @@ The **score** is caught mutants × 100 / all mutants, rounded down. If any resul
 from the denominator to inflate the score. The summary lists the survivors. If mutants
 timed out, its first line says so (`, 2 timed out (counted as killed)`) and they are listed after the survivors.
 
-A location is `<path from the module directory>:<line>:<column>`, counted from 1. It points at the start of the
-comparison (its left operand), not at the operator. A comparison at the end of a multi-line call chain shows the
-chain's first line, as a stack trace does.
+A location is `<path from the module directory>:<line>:<column>`, counted from 1. A comparison, arithmetic, `==`,
+`&&` or `||` mutant points at its operator token, so `y * x + 1` gives `*` and `+` different columns and a comparison
+at the end of a multi-line call chain shows the operator's line. Other mutants point at the start of their
+expression, a call at its name. Mutant IDs do not depend on locations. Earlier mutakt versions pointed operators
+at their left operand, so a catalog from an older version can show another column, or line, for the same ID.
 
 `build/mutakt/report.tsv` has one row per mutant, no header, and six fixed tab-separated columns:
 

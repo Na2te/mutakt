@@ -115,6 +115,10 @@ private val IS_MUTANT_ACTIVE = Name.identifier(GENERATED_GATE_NAME)
 /** 컴파일러가 상수로 계산해도 된다고 표시한 표준 라이브러리 연산(`Int.plus` 등)에 붙는 애너테이션. */
 private val INTRINSIC_CONST_EVALUATION = FqName("kotlin.internal.IntrinsicConstEvaluation")
 
+/** 줄·열을 연산자 자리로 적는 이항 연산자. */
+private val BINARY_POINT_OPERATORS = listOf(NegateComparison, ConditionalBoundary, NegateEquality, ReplaceArithmetic, ReplaceLogical)
+    .map { it.toString() }.toSet()
+
 /** 사용자가 함수·클래스·파일을 변이에서 빼려고 `@Suppress("mutakt")`로 붙이는 애너테이션. */
 private val SUPPRESS = FqName("kotlin.Suppress")
 
@@ -818,9 +822,10 @@ class MutationTransformer(
         for (call in comparisons.distinct()) {
             generatedComparisons += call
             if (call.startOffset == UNDEFINED_OFFSET) continue
-            val column = file.fileEntry.getColumnNumber(call.startOffset) + 1
+            val position = pointPosition(call, NegateEquality.toString())
+            val column = file.fileEntry.getColumnNumber(position) + 1
             scope.add(
-                "dispatch_skipped", file.fileEntry.name, lineOf(call.startOffset), NegateEquality.toString(),
+                "dispatch_skipped", file.fileEntry.name, lineOf(position), NegateEquality.toString(),
                 "column=$column;reason=$reason",
             )
         }
@@ -1122,6 +1127,8 @@ class MutationTransformer(
                 irIfThenElse(expression.type, expression, irEquals(isActive(id), irFalse()), isActive(id))
             }
         }
+        // 피연산자를 임시 변수로 바꾸면 소스 자리를 잃어서 연산자 자리는 먼저 찾아 둠.
+        val positions = targeting.associateWith { pointPosition(expression, it.toString()) }
         return builder.irBlock(resultType = expression.type) {
             // 피연산자를 임시 변수에 한 번만 계산하고 비교만 갈래로 나눔. 갈래마다 피연산자를 복사하면 비교가 중첩될 때
             // 코드가 갈래 수의 거듭제곱으로 불어남.
@@ -1139,7 +1146,7 @@ class MutationTransformer(
             reads.forEachIndexed { index, read -> expression.arguments[index] = read() }
             // 연산자 여럿이 같은 호출을 바꾸면 `if`가 겹겹이 쌓임. 바깥 `if`일수록 나중 연산자이고 순번이 큼.
             +targeting.fold<MutationOperator, IrExpression>(expression) { current, operator ->
-                val index = mutantIndex(expression, operator.toString(), expression.symbol)
+                val index = mutantIndex(expression, operator.toString(), expression.symbol, positions.getValue(operator))
                 if (operator == ConditionalBoundary && expression in originalCode.equivalentBoundaries) return@fold current
                 val mutated = with(operator) { mutate(expression) { reads[it]() } }
                 irIfThenElse(expression.type, isActive(index), mutated, current)
@@ -1197,8 +1204,9 @@ class MutationTransformer(
     override fun visitReturn(expression: IrReturn): IrExpression {
         val targeting = returnMutations(expression)
         val plan = suspendReturns[expression]
+        // 안쪽 변이가 피연산자를 임시 변수로 바꾸기 전에 자리를 찾음.
+        val position = returnPosition(expression)
         if (plan?.exclusion != null) {
-            val position = returnPosition(expression)
             val column = file.fileEntry.getColumnNumber(position) + 1
             scope.add("suspend_return", file.fileEntry.name, lineOf(position), "column=$column", plan.exclusion)
         }
@@ -1220,7 +1228,7 @@ class MutationTransformer(
         expression.transformChildrenVoid()
         if (owner == null || targeting.isEmpty()) return expression
         if (expression in unreachable) {
-            targeting.forEach { mutantIndex(expression, it.toString(), call = null, position = returnPosition(expression)) }
+            targeting.forEach { mutantIndex(expression, it.toString(), call = null, position = position) }
             return expression
         }
         val target = expression.returnTargetSymbol.owner as IrSimpleFunction
@@ -1237,7 +1245,7 @@ class MutationTransformer(
                 ?: error("mutakt: mutakt-runtime must match the compiler plugin version (missing suspend result selector)")
             expression.value = with(builder) {
                 targeting.fold<ReturnOperator, IrExpression>(value) { current, operator ->
-                    val id = mutantIndex(expression, operator.toString(), null, returnPosition(expression))
+                    val id = mutantIndex(expression, operator.toString(), null, position)
                     irCall(select, type = type).apply {
                         typeArguments[0] = type
                         this.arguments[0] = current
@@ -1250,7 +1258,7 @@ class MutationTransformer(
             return expression
         }
         if (plan != null && original != null) {
-            val ids = targeting.associateWith { mutantIndex(expression, it.toString(), null, returnPosition(expression)) }
+            val ids = targeting.associateWith { mutantIndex(expression, it.toString(), null, position) }
             val result = plan.emit(context, builder, expression, original, target, ids, suspendHolder) { isActive(it) }
             return if (arguments.isEmpty()) result else builder.irBlock(resultType = expression.type) {
                 arguments.forEach { +it }
@@ -1263,7 +1271,7 @@ class MutationTransformer(
             val original = irTemporary(value.implicitCastIfNeededTo(type), irType = type)
             +targeting.fold<ReturnOperator, IrExpression>(irGet(original)) { current, operator ->
                 // 식 본문(`fun f() = a`)의 반환은 식 끝에 놓여서, 줄·열은 `return`이나 식이 시작하는 앞쪽 자리로 적음.
-                val index = mutantIndex(expression, operator.toString(), call = null, position = returnPosition(expression))
+                val index = mutantIndex(expression, operator.toString(), call = null, position = position)
                 irIfThenElse(type, isActive(index), with(operator) { constant(type) }, current)
             }
         }
@@ -1314,11 +1322,11 @@ class MutationTransformer(
     /**
      * [expression] 자리의 변이체 번호. 처음이면 [mutants]에 넣음. 같은 소스 자리를 복사한 식은 같은 번호를 받음.
      *
-     * getLineNumber·getColumnNumber는 0부터 셈. 줄·열은 연산자가 아니라 식이 시작하는 자리임. 여러 줄에 걸친 호출 사슬
-     * 끝의 비교는 사슬의 첫 줄이 됨. 컴파일러가 바이트코드에 적는 줄 번호와 같음. [position]을 주면 줄·열만 그 자리로 적음.
+     * getLineNumber·getColumnNumber는 0부터 셈. 줄·열은 [pointPosition]이라 이항 연산자는 그 연산자 자리임. 번호를 가르는
+     * 열쇠는 식의 범위라서 줄·열과 상관없음. [position]을 주면 줄·열만 그 자리로 적음.
      */
     private fun mutantIndex(
-        expression: IrExpression, operator: String, call: IrSimpleFunctionSymbol?, position: Int = expression.startOffset,
+        expression: IrExpression, operator: String, call: IrSimpleFunctionSymbol?, position: Int = pointPosition(expression, operator),
     ): Int {
         val point = SourceMutation(file.fileEntry.name, expression.startOffset, expression.endOffset, operator, call)
         return sourceMutants.getOrPut(point) {
@@ -1328,6 +1336,31 @@ class MutationTransformer(
             mutants += Mutant("$module#$index", operator, file.fileEntry.name, line, column)
             index
         }
+    }
+
+    /**
+     * 변이체의 줄·열로 적을 자리. 비교·산술·`==`·`&&`·`||`는 두 피연산자 사이에 쓴 연산자 자리임. `y * x + 1`의 두 연산이나
+     * `a && b && c`의 두 `&&`처럼 왼쪽 피연산자가 같은 자리에서 시작해도 서로 다른 열이 됨. 소스에서 연산자를 찾지 못하면
+     * 식이 시작하는 자리임.
+     */
+    private fun pointPosition(expression: IrExpression, operator: String): Int {
+        if (operator !in BINARY_POINT_OPERATORS) return expression.startOffset
+        val operands = when (expression) {
+            is IrWhen -> ReplaceLogical.operands(expression)?.let { it.left to it.right }
+            is IrCall -> binaryOperands(expression)
+            else -> null
+        } ?: return expression.startOffset
+        return writtenLogic.operatorOffset(operands.first.endOffset, minOf(operands.second.startOffset, expression.endOffset))
+            ?: expression.startOffset
+    }
+
+    /** 이항 연산 호출의 두 피연산자. `compareTo`를 거치는 `a < b`는 `compareTo(a, b) < 0`이라 안쪽 호출의 것임. */
+    private fun binaryOperands(call: IrCall): Pair<IrExpression, IrExpression>? {
+        val left = call.arguments.getOrNull(0) ?: return null
+        val right = call.arguments.getOrNull(1) ?: return null
+        if (call.arguments.size != 2) return null
+        if (left.endOffset in 0..right.startOffset) return left to right
+        return (left as? IrCall)?.let(::binaryOperands)
     }
 
     /** [GENERATED_GATE_NAME] 호출. [OversizedMethodFallback]이 바로 앞의 두 상수로 번호를 읽음. */

@@ -105,7 +105,7 @@ internal class WitnessSource private constructor() {
     private var functions = 0
     private val drivers = mutableListOf<String>()
     val points = sortedMapOf<Int, String>()
-    /** Column of the `seven() == 7` test on a point's line, where that test exists. */
+    /** Column of the `==` in the `seven() == 7` test on a point's line, where that test exists. */
     val markerColumns = sortedMapOf<Int, Int>()
     val liveControls = sortedSetOf<Int>()
     val deadControls = sortedSetOf<Int>()
@@ -120,7 +120,7 @@ internal class WitnessSource private constructor() {
                 if ("//live" in line) liveControls += lineCount
                 if ("//dead" in line) deadControls += lineCount
                 line = line.replace("LINE", lineCount.toString())
-                line.indexOf("seven() == 7").takeIf { it >= 0 }?.let { markerColumns[lineCount] = it + 1 }
+                line.indexOf("seven() == 7").takeIf { it >= 0 }?.let { markerColumns[lineCount] = it + "seven() ".length + 1 }
             }
             out.appendLine(line)
         }

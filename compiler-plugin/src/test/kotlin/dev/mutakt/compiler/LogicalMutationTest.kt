@@ -69,16 +69,19 @@ class LogicalMutationTest {
     @Test
     fun `nested chains mutate each operator separately without copying operands`() {
         val catalog = File(temp, "chain.tsv")
-        val loader = compile("""
+        val source = """
             val log = StringBuilder()
             fun v(name: String, value: Boolean): Boolean { log.append(name); return value }
             fun chain(a: Boolean, b: Boolean, c: Boolean): String { log.clear(); val r = v("a", a) && v("b", b) || v("c", c); return "${'$'}log${'$'}r" }
-        """, catalog)
-        // `v`의 Boolean 반환값 변이체 둘 뒤에 안쪽 `&&`, 바깥 `||` 순서임. 둘 다 식이 시작하는 같은 자리를 가리킴.
+        """.trimIndent()
+        val loader = compile(source, catalog)
+        // `v`의 Boolean 반환값 변이체 둘 뒤에 안쪽 `&&`, 바깥 `||` 순서임. 왼쪽 피연산자는 같은 자리에서 시작하지만
+        // 각각 자기 연산자 자리를 가리킴.
         val mutants = MutantCatalog.read(catalog)
         assertEquals(listOf("TrueReturn", "FalseReturn", "ReplaceLogical", "ReplaceLogical"), mutants.map { it.operator })
         val (inner, outer) = mutants.filter { it.operator == "ReplaceLogical" }
-        assertEquals(inner.line to inner.column, outer.line to outer.column)
+        val lines = source.lines()
+        assertEquals(listOf("&&", "||"), listOf(inner, outer).map { lines[it.line - 1].substring(it.column - 1, it.column + 1) })
 
         fun expected(innerOr: Boolean, outerOr: Boolean, a: Boolean, b: Boolean, c: Boolean): String {
             val log = StringBuilder()
