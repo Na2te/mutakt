@@ -271,4 +271,32 @@ class ReturnMutationTest {
         // Java가 `@NotNull`이라 해 놓고 null을 돌려줘도 반환 타입이 nullable이면 기준 실행은 null을 그대로 돌려줌.
         assertNull(code.call("boxedLying"), "boxedLying")
     }
+
+    @Test
+    fun `an expression body return points at the start of its receiver chain`() {
+        val source = """
+            fun count(xs: List<Int>): Int =
+                xs.asSequence()
+                    .filter { it > 0 }
+                    .count()
+            fun has(xs: List<Int>): Boolean = xs
+                .any { it > 5 }
+            fun nameOf(x: Any?): String? = x
+                ?.toString()
+            val List<Int>.total: Int get() = this
+                .sum()
+            fun explicit(xs: List<Int>): Int {
+                return xs
+                    .size
+            }
+        """.trimIndent()
+        val catalog = File(temp, "chain.tsv")
+        compile(source, catalog)
+        val returns = MutantCatalog.read(catalog).filter { it.operator.endsWith("Return") }
+        // 식 본문은 식이 시작하는 자리, `return`은 그 키워드 자리임.
+        assertEquals(
+            listOf("ZeroReturn 2:5", "TrueReturn 5:35", "FalseReturn 5:35", "NullReturn 7:32", "ZeroReturn 9:34", "ZeroReturn 12:5"),
+            returns.map { "${it.operator} ${it.line}:${it.column}" },
+        )
+    }
 }

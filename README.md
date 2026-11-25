@@ -672,7 +672,8 @@ still be changed to addition. Repeated getter calls, narrowing conversions and f
 evaluated separately. `-0.0` is still mutated to `0.0`. A mutant can still be equivalent when the
 value happens to equal the constant on every tested path, for example a `hashCode()` that is never compared or a
 nullable result that is always `null` in practice. In the catalog, a return mutant points at the `return` keyword, or
-at the start of the expression for an expression body.
+at the start of the expression for an expression body, which for a call chain such as `xs.asSequence()` followed
+by `.count()` on a later line is the start of `xs`.
 
 A synchronous operand of a suspend return runs once in the original function. This also preserves the JVM
 class name of an anonymous object created by an inline function from another module. An erased result can

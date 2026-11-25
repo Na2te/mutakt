@@ -1348,8 +1348,31 @@ class MutationTransformer(
     private fun isMutationPoint(call: IrCall): Boolean = isCandidatePoint(call) && call !in skippedSites
 
     /** 반환 변이체의 줄·열로 적을 자리. 식 본문(`fun f() = a`)의 반환은 식 끝에 놓여서 식이 시작하는 자리로 적음. */
-    private fun returnPosition(expression: IrReturn): Int =
-        if (expression.value.startOffset in 0 until expression.startOffset) expression.value.startOffset else expression.startOffset
+    private fun returnPosition(expression: IrReturn): Int {
+        val start = sourceStart(expression.value)
+        return if (start in 0 until expression.startOffset) start else expression.startOffset
+    }
+
+    /**
+     * [value]의 소스가 시작하는 자리. K2는 `a.b()`·`a?.b()`를 `b` 자리에 두어서, 받는 쪽 사슬을 따라 내려가며 가장 앞의
+     * 자리를 찾음. 첫 인자·`?.`·`?:`의 임시 변수·형 변환의 대상을 따라감. 식의 범위를 벗어난 자리는 보지 않음.
+     */
+    private fun sourceStart(value: IrExpression): Int {
+        var start = value.startOffset
+        var current: IrExpression? = value
+        while (current != null) {
+            if (current.startOffset in 0 until start && current.endOffset <= value.endOffset) start = current.startOffset
+            current = when (current) {
+                is IrFunctionAccessExpression -> current.arguments.firstOrNull()
+                is IrGetField -> current.receiver
+                is IrTypeOperatorCall -> current.argument
+                is IrBlock -> (current.statements.firstOrNull() as? IrVariable)?.initializer
+                    ?.takeIf { current.origin == IrStatementOrigin.SAFE_CALL || current.origin == IrStatementOrigin.ELVIS }
+                else -> null
+            }
+        }
+        return start
+    }
 
     /**
      * [value]를 한 번만 계산해 두고, 그 값을 읽는 새 식을 만드는 함수를 돌려줌. 상수는 변수 없이 복사함.
