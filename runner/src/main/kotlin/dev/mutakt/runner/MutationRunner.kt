@@ -51,6 +51,8 @@ private const val TIMEOUT_CONFIRM_ROUNDS = 2
  * @param nanoTime 기준 실행과 [stillRunning]의 경과 시간을 재는 시계. 테스트가 가짜 시계를 넣어 기준 실행 시간과 heartbeat가
  *   벽시계·부하에 기대지 않게 함.
  * @param awaitHeartbeat 실행이 끝나기를 [heartbeatMillis] 동안 기다려 끝났으면 참. 테스트가 가짜 시계와 함께 바꿈.
+ * @param beforeReport 판정을 결과 파일에 적기 직전마다 [run]을 부른 스레드에서 불림. 던지거나 돌아오지 않으면 그 판정은
+ *   적지 않음. 러너는 여기서 잠금을 잃지 않았는지 봄([LockWatch]).
  */
 class MutationRunner(
     private val runTests: (mutant: String, timeoutMillis: Long?) -> RunResult,
@@ -68,6 +70,7 @@ class MutationRunner(
     private val nanoTime: () -> Long = System::nanoTime,
     private val awaitHeartbeat: (finished: CountDownLatch, millis: Long) -> Boolean =
         { finished, millis -> finished.await(millis, TimeUnit.MILLISECONDS) },
+    private val beforeReport: () -> Unit = {},
 ) {
     init {
         require(maxParallelForks >= 1) { "mutakt: maxParallelForks must be at least 1, but was $maxParallelForks" }
@@ -148,6 +151,7 @@ class MutationRunner(
             }
             mutants.zip(statuses).forEachIndexed { index, (mutant, status) ->
                 val (verdict, killedBy) = status.get()
+                beforeReport()
                 MutationReport.append(report, mutant, verdict, killedBy)
                 progress(index + 1, mutants.size)
             }

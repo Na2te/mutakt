@@ -203,8 +203,8 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
   `unjudged_mutants`, `verdicts`, `unresolved`, `score` and `score_unavailable_reason`.
 
 - `operators_in_catalog` counts mutants by operator. `operator_contract` lists every active compiler operator.
-  The summary shows included, excluded and file-suppressed source counts, separately suppressed declarations,
-  size-limited declarations, restored JVM methods and partial mutants with their verdicts. `compiler_skipped_code`
+  The summary shows included, excluded and file-suppressed source counts, separately suppressed declarations (counting
+  suppressed expressions), size-limited declarations, restored JVM methods and partial mutants with their verdicts. `compiler_skipped_code`
   lists `size_limit` and `bytecode_fallback`, plus `suspend_return` and `dispatch_skipped` when the compiler recorded
   at least one row of that kind; each of those also has its own entry with the count. Without such rows the value is
   unchanged, and an unverified scope reports all of them as `unknown`. The compiler counts a
@@ -389,8 +389,8 @@ What this guarantees: the run without mutants and all mutant runs read the same 
 After copying, mutakt reads every source again; if anything changed, it copies once more, and if it changed again,
 `mutate` stops. It cannot prove that independently written files came from one build, so start `mutate` when no other
 build is writing them. Test classes that are missing from the copy stop the run. In `testExecution` `gradle` mode the
-nested `Test` task gets the copy for its classpath and `testClassesDirs`; if a `doFirst` action or plugin puts other
-values back, `mutate` stops instead of judging on live classes.
+nested `Test` task gets the copy for its classpath, `testClassesDirs` and `-javaagent` arguments; if a `doFirst` action
+or plugin puts another classpath or `testClassesDirs` back, `mutate` stops instead of judging on live classes.
 
 - The copy is limited to 1 GiB and 200,000 files: `mutakt { snapshotMaxBytes.set(…); snapshotMaxFiles.set(…) }`.
   Above a limit `mutate` fails and says which limit to raise; it never falls back to the live classpath.
@@ -404,9 +404,19 @@ values back, `mutate` stops instead of judging on live classes.
   dependency store are read in place, so their `Class-Path` (as in `jaxb-runtime` 2.3) resolves as under `test`.
 - A link (symbolic link, Windows junction) inside a classpath directory stops the run; a classpath entry that is itself
   a link is copied from its target.
-- Not copied, and so still read live: files a test opens by path, `-javaagent` jars, files that configuration on the
-  classpath points to by absolute path (Robolectric's `test_config.properties`, for one), and anything outside the
-  classpath. The copy also does not keep tests from colliding on ports, databases or other shared resources.
+- `-javaagent` jars follow the same rules: a copied agent's argument points to the copy and keeps its options after
+  `=`; agents from Gradle's dependency store are read in place. An agent whose manifest has `Class-Path` or
+  `Boot-Class-Path` (resolved next to the jar, as in some vendor APM agents) or cannot be read, and an agent that is
+  missing or not a file while copying, is not copied: its argument stays as it is and the run goes on.
+- AGP's `com/android/tools/test_config.properties` (read by Robolectric) in a copied directory or jar: the files and
+  directories its `android_merged_manifest`, `android_merged_resources`, `android_merged_assets` and
+  `android_resource_apk` name by absolute path inside the build's root directory are copied too, and only the copy of
+  the properties file is changed to point at them. Other keys, relative paths, URLs, and paths that are missing or
+  outside the root directory stay as they are.
+- Not copied, and so still read live: files a test opens by path, other absolute paths in classpath configuration,
+  `-javaagent` jars whose manifest has `Class-Path` or `Boot-Class-Path`, `-javaagent`s that an `@` argument file,
+  `JAVA_TOOL_OPTIONS` or a `doFirst` action adds, and anything else outside the classpath. The copy also does not keep
+  tests from colliding on ports, databases or other shared resources.
 
 If a test changes classes in the copy during the run, `mutate` stops with
 `mutakt: classes the tests load changed during the run`.
@@ -604,7 +614,7 @@ testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
 | `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`) |
 | `RemoveBooleanNegation` | Explicit built-in Boolean `!a` or `a.not()` → `a`; excludes custom operators and generated negations (`!=`, `!in`, `!is`, null guards). Equivalent mutants can occur. |
 | `RemoveUnitCall` | Remove ordinary calls returning exactly `Unit` (including Java `void` and ordinary functions named `invoke`), while evaluating the receiver and supplied arguments once in order. Excludes nullable/value returns, inline, suspend, generic, accessor, function-value, `operator fun invoke`, omitted-default, inherited fake override, nonordinary-origin and `kotlin.*` runtime/helper calls. |
-| `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types |
+| `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types. Skips integer `x + 0`, `x - 0`, `x * 1`, `x / 1`, `x * -1` and `x / -1` with the constant on the right, whose replacement always gives the same value; floating-point ones stay, since `-0.0 + 0.0` is `0.0` |
 | `ReplaceLogical` | `a && b` ↔ `a \|\| b`, keeping short-circuit evaluation. Excludes the `,` and guard joins of `when (x)` branches and expressions inside calls rewritten by power-assert. |
 | `TrueReturn`, `FalseReturn` | Return `true` / `false` from a function declared to return `Boolean` |
 | `ZeroReturn` | Return `0` from a function declared to return non-null `Byte`, `Short`, `Int`, `Long`, `Float` or `Double` |
@@ -688,7 +698,7 @@ Where they apply:
 | Property initializers, `init` blocks, and source arguments of plain, empty-body and overriding enum entries | Compiler-generated enum names, ordinals and entry arrays |
 | Subjectless `when`, guard expressions, the case keys listed below, and ordinary comparisons such as a variable key or a `Long` subject | Compiler-generated joins (the `,` and guard links of a branch) and the arithmetic inside a constant switch key such as `BASE + 1` |
 | Generated sources outside the build directory, such as a committed `src/generated` | Sources in the module's build directory (KSP, kapt, Wire output) |
-| | Functions, classes and files marked `@Suppress("mutakt")`, with all they contain |
+| | Files, classes, functions, properties, local variables, parameters, statements and expressions marked `@Suppress("mutakt")`, with all they contain |
 | | Mutation points of a function, lambda or initializer group beyond what fits in its JVM method (about 500, fewer if very long) |
 
 A JVM method holds at most 64 KB of bytecode, so a function with more than 500 mutation points, or a very long one
@@ -746,8 +756,17 @@ copies of an inline mutation). The scope includes its format version, module and
 warning shows only when `compileMutaktKotlin` runs, not when it is up to date or from the build cache.
 
 `@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything
-inside and without a warning. It needs no dependency and does nothing on properties or expressions. It is also the
-way to exclude code intentionally. The Gradle integration also checks generated JVM instructions after external
+inside and without a warning. On a property it leaves out the initializer, delegate, getter and setter; on a local
+variable its initializer; on a parameter its default value. Later assignments are separate code and stay mutated.
+On a line of its own before a statement it leaves out the whole statement. Followed by more code on the same line or
+inside an expression, it applies, as Kotlin reads annotations, only to the operand right after it (Kotlin warns when
+that is the left side of an assignment), so put the part in parentheses: `fun f(x: Int) = @Suppress("mutakt") (x - x)`
+leaves out the subtraction and the return mutant of its value, the way to drop a mutant you have shown to be
+equivalent. On expressions the name is matched as written and resolved like Kotlin does: `kotlin.Suppress`, an import
+alias of it, or `Suppress` unless an import or a class of the same package names another `Suppress`; a type alias
+is not followed. It needs no dependency. Each suppressed declaration or expression is a `suppressed` row of `scope.tsv`
+(named `expression` for an expression). The annotation is also the way to exclude code intentionally. The Gradle
+integration also checks generated JVM instructions after external
 inline bodies have been expanded. If the initial estimate exceeds 65,535 bytes, Mutakt checks whether Kotlin's
 optimizer can fit the instrumented method within the JVM limit. On a recognized compiler backend it runs the same
 optimizer on a copy and checks the encoded size, allowing for wide constants and switch padding. If that check
@@ -786,10 +805,10 @@ source comparison then share the same mutant ID. This order is independent of th
 | Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters, categories, groups, hooks, finalizers (except JaCoCo reports), `onlyIf` and class splitting select it automatically; forced `"junit"` warns |
 | On macOS, a process that left the test's process group with `setsid`, and on every OS a process started through another service (Docker, `systemd-run`, ssh, Windows task scheduler or WMI) | Stop it in the test; descendants are terminated automatically on Windows (Job Object) and Linux (subreaper) |
 | A build that finishes writing some class files before mutakt copies them and others after can leave a copy that mixes two builds when each file was stable while it was checked; later changes no longer matter ([more](#how-mutate-runs-your-tests)) | Start `mutate` when no other build of the project runs |
-| Files the tests read by path, `-javaagent` jars and absolute paths in classpath configuration (Robolectric) are not copied and are read live | Do not build the project while `mutate` runs |
-| On Linux and macOS, deleting `.gradle/mutakt/locks` while `mutate` runs (or `build/tmp/mutate`, such as with `clean`, while a runner started by hand runs) lets a second run start on the same files; on Windows the held lock files cannot be deleted | Do not delete `.gradle` or run `clean` while a run is in progress |
+| Files the tests read by path, absolute paths in classpath configuration other than the project files AGP's test config names, `-javaagent` jars with a manifest `Class-Path` or `Boot-Class-Path`, and `-javaagent`s that `@` argument files, `JAVA_TOOL_OPTIONS` or `doFirst` add are not copied and are read live ([more](#how-mutate-runs-your-tests)) | Do not build the project while `mutate` runs |
+| On Linux and macOS, deleting `.gradle/mutakt/locks` while `mutate` prepares or publishes (before or after its runner), or together with `build/tmp/mutate`, lets another run start on the same files. The first run stops at its next lock check, within about a second, and fails without results ([more](#composite-builds)); until then it can still change the other run's working files. On Windows the held lock files cannot be deleted | Do not delete `.gradle` or run `clean` while a run is in progress |
 | A cancelled `mutate` leaves the `java.io.tmpdir` of its unfinished runs until a later `mutate` on the same machine, and for good when the folder was not recorded ([above](#parallel-runs-opt-in)) | Run `mutate` again; delete unrecorded folders by hand |
-| On Windows before 10 version 1809, or on file systems without that delete (FAT, some network shares), a run's `java.io.tmpdir` that holds hard links to read-only files stays | Clone with `--no-hardlinks`, or copy the files |
+| On Windows before 10 version 1809, or on file systems without that delete (some network shares), a run's `java.io.tmpdir` that holds hard links to read-only files stays | Clone with `--no-hardlinks`, or copy the files |
 | A kill by a flaky test looks like any other ([more](#flaky-tests)) | Raise `failureRepeats`; recheck single mutants with `MUTAKT_MUTANT` |
 
 ### Artifact isolation
@@ -905,6 +924,16 @@ The locks are files in `.gradle/mutakt/locks` under the build's root directory, 
 operating system releases them when a process ends, even a killed one. They only coordinate `mutate` runs: compiling,
 `test` or another build of the project are not blocked and can still change the classes a run is using (see
 [Known limits](#known-limits)).
+
+On Windows a held lock file cannot be deleted. On Linux and macOS it can, by deleting `.gradle` or with `clean`, which
+removes the runner's lock in `build/tmp/mutate`. While a runner runs, the lock left in the other place still refuses a
+second `mutate` or a runner started by hand with the same `--root-dir`. While `mutate` prepares or publishes, before or
+after its runner, or when both places are deleted, a second run can take new locks of the same names. A run therefore
+checks that its lock files are still the files it locked: every quarter second while its runner runs, before it starts
+the runner, and before it writes a verdict or publishes results. When one was deleted or replaced, it stops its test
+JVMs, judges no further mutants, publishes nothing (or withdraws what it had just published) and fails with
+`mutakt: the lock file ... was deleted or replaced ...`, because another run may have started on the same files. Run
+`mutate` again when no other run is using the project.
 
 ### Troubleshooting
 

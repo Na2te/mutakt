@@ -31,17 +31,32 @@ import java.util.UUID
  * 잠금 파일은 `clean`이 지우지 않는 곳(`.gradle/mutakt/locks`)에 둠. OS 잠금은 이름이 아니라 열린 파일에 걸려서, 쥐고 있는
  * 동안 파일이 지워지고 같은 이름으로 다시 생기면 다른 프로세스가 새 파일을 잠글 수 있음. Windows에서는 지우기를 허용하지
  * 않고 열어 쥐는 동안 지워지지 않음. 잠근 뒤 무작위 값을 그 파일에 써서 이름으로 다시 읽어, 그사이 이름이 다른 파일로
- * 바뀌었으면 잠근 것으로 보지 않음. POSIX에서 쥐는 동안 잠금 파일이 지워지는 것은 막지 못함.
+ * 바뀌었으면 잠근 것으로 보지 않음. POSIX에서 쥐는 동안 잠금 파일이 지워지는 것은 막지 못해, 쥔 쪽이 [stillHeld]로
+ * 지켜보다가 멈춤([LockWatch]).
  *
  * 잠금은 OS가 프로세스와 함께 풂. 강제로 끝난 러너의 잠금은 남지 않음. mutakt끼리만 지키는 잠금이라 일반 컴파일이나
  * 다른 빌드는 막지 않음.
  */
 internal class WorkDirLock private constructor(
+    private val path: Path,
     private val key: Any,
     private val channel: FileChannel,
     private val lock: FileLock,
     private val nameCheck: FileChannel,
 ) : Closeable {
+    /** 잠근 파일의 이름. */
+    val file: File get() = path.toFile()
+
+    /**
+     * [file]이 아직 이 잠금이 쥔 파일을 가리키는지. 지워졌거나 다른 파일로 바뀌었으면 거짓이고, 그 이름에는 다른 프로세스가
+     * 새 잠금을 잡을 수 있음. 이름의 파일 키만 읽고 기술자는 열지 않음. 쥐는 동안 지우지 못하게 연 파일(Windows)은 늘 참.
+     */
+    fun stillHeld(): Boolean = DELETION_REFUSED || try {
+        identity(path) == key
+    } catch (_: IOException) {
+        false
+    }
+
     override fun close() = synchronized(HELD) {
         if (HELD[key] !== this) return
         HELD.remove(key)
@@ -88,9 +103,10 @@ internal class WorkDirLock private constructor(
                     return null
                 }
                 val lock = acquired ?: return null
+                // 이름 확인 전에 읽음. 확인이 맞으면 이 값이 잠근 파일의 것이고, 그 뒤 이름이 바뀌면 [stillHeld]가 알아챔.
+                val key = try { identity(path) } catch (_: IOException) { return null }
                 nameCheck = openNameCheck(channel, path) ?: return null
-                val key = identity(path)
-                return WorkDirLock(key, channel, lock, nameCheck).also {
+                return WorkDirLock(path, key, channel, lock, nameCheck).also {
                     HELD[key] = it
                     handedOver = true
                 }
@@ -158,14 +174,32 @@ internal class WorkDirLock private constructor(
             failure?.let { throw it }
         }
 
-        /** Windows에서는 쥐는 동안 지워지지 않게 지우기 공유를 허용하지 않음. */
-        private fun lockOpenOptions(): Array<OpenOption> {
-            val options = mutableListOf<OpenOption>(StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)
-            if (System.getProperty("os.name").startsWith("Windows")) {
-                runCatching { Class.forName("com.sun.nio.file.ExtendedOpenOption").getField("NOSHARE_DELETE").get(null) as OpenOption }
-                    .getOrNull()?.let(options::add)
+        /**
+         * 다른 프로세스가 쥔 잠금 파일 [file]이 아직 그 이름에 있는지. 그 프로세스가 잠근 뒤 적은 값 [token](`mutate` 태스크의
+         * `MutateFileLock.token`)이 그대로인지 읽어 봄. 이 JVM은 [file]을 잠그지 않아야 함. POSIX에서는 쥔 파일을 열었다 닫으면
+         * 그 잠금이 풀려서, 이 클래스로 쥔 파일이면 열지 않고 [stillHeld]로 봄. 지우지 못하게 쥐는 OS(Windows)에서는 늘 참.
+         */
+        fun stillHeldElsewhere(file: File, token: String): Boolean = synchronized(HELD) {
+            if (DELETION_REFUSED) return true
+            val path = file.toPath().toAbsolutePath().normalize()
+            try {
+                HELD[identity(path)]?.let { return it.stillHeld() }
+                Files.readAllBytes(path).contentEquals(token.toByteArray(Charsets.US_ASCII))
+            } catch (_: IOException) {
+                false
             }
-            return options.toTypedArray()
         }
+
+        /** Windows에서 쥐는 동안 지워지지 않게 지우기 공유를 허용하지 않는 옵션. 이 JDK에 없거나 Windows가 아니면 null. */
+        private val NOSHARE_DELETE: OpenOption? = if (!System.getProperty("os.name").startsWith("Windows")) null else
+            runCatching { Class.forName("com.sun.nio.file.ExtendedOpenOption").getField("NOSHARE_DELETE").get(null) as OpenOption }
+                .getOrNull()
+
+        /** 쥐는 동안 잠금 파일을 지우지 못하게 여는지. 그러면 쥔 이름을 지켜볼 것이 없음([stillHeld]). */
+        val DELETION_REFUSED = NOSHARE_DELETE != null
+
+        private fun lockOpenOptions(): Array<OpenOption> = listOfNotNull<OpenOption>(
+            StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE, NOSHARE_DELETE,
+        ).toTypedArray()
     }
 }

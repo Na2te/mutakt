@@ -90,6 +90,19 @@ class MutationRunnerTest {
     }
 
     @Test
+    fun `a verdict is written only after the check right before it passes`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        var checks = 0
+        // 러너는 이 확인에서 잠금을 잃었으면 멈춤(LockWatch). 여기서는 세 번째 판정을 적기 전에 멈춤.
+        val stop = assertThrows<IllegalStateException> {
+            MutationRunner(runTests = { _, _ -> passing }, beforeReport = { check(++checks < 3) { "lock lost" } }).run(mutants, report)
+        }
+
+        assertEquals("lock lost", stop.message)
+        assertEquals(listOf("#0", "#1"), MutationReport.read(report).map { it.id })
+    }
+
+    @Test
     fun `runs that time out or end without results are judged and the rest still run`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
         val calls = mutableListOf<Pair<String, Long?>>()

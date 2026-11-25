@@ -49,19 +49,36 @@ internal class MutateLockFiles(rootDir: File, workDir: File) {
  * 프로세스 간 잠금. [acquire]가 돌려준 것을 닫을 때까지 쥠. 같은 JVM 안에서도 두 번 잡을 수 없음.
  *
  * OS 잠금은 이름이 아니라 열린 파일에 걸림. Windows에서는 지우기를 허용하지 않고 열어 쥐는 동안 지워지지 않음. 잠근 뒤
- * 무작위 값을 써서 이름으로 다시 읽어, 그사이 이름이 다른 파일로 바뀌었으면 잠근 것으로 보지 않음. POSIX에서 쥐는 동안
- * 잠금 파일이 지워지는 것은 막지 못함. mutakt끼리만 지키는 잠금이라 일반 컴파일이나 다른 빌드는 막지 않음.
+ * 무작위 값([token])을 써서 이름으로 다시 읽어, 그사이 이름이 다른 파일로 바뀌었으면 잠근 것으로 보지 않음. POSIX에서 쥐는
+ * 동안 잠금 파일이 지워지는 것은 막지 못해, 쥔 쪽이 [stillHeld]로 확인함. mutakt끼리만 지키는 잠금이라 일반 컴파일이나
+ * 다른 빌드는 막지 않음.
  *
  * POSIX의 잠금(`fcntl`)은 프로세스에 걸려, 같은 파일의 기술자를 하나라도 닫으면 그 프로세스의 잠금이 모두 풀림. 그래서 쥐는
  * 동안 이 파일의 기술자를 닫지 않음. 이름 확인에 연 기술자도 놓을 때까지 열어 두고, 이 JVM이 이미 쥔 파일은 다시 잡으려 해도
  * 새로 열지 않고 거절함.
  */
 internal class MutateFileLock private constructor(
+    private val path: Path,
     private val key: Any,
+    /** 잠근 뒤 이 파일에 쓴 무작위 값. 파일의 내용 전부이고, 다른 프로세스가 이 파일이 아직 그 이름에 있는지 볼 때 씀. */
+    val token: String,
     private val channel: FileChannel,
     private val lock: FileLock,
     private val nameCheck: FileChannel,
 ) : Closeable {
+    /** 잠근 파일의 이름. */
+    val file: File get() = path.toFile()
+
+    /**
+     * [file]이 아직 이 잠금이 쥔 파일을 가리키는지. 지워졌거나 다른 파일로 바뀌었으면 거짓이고, 그 이름에는 다른 프로세스가
+     * 새 잠금을 잡을 수 있음. 이름의 파일 키만 읽고 기술자는 열지 않음. 쥐는 동안 지우지 못하게 연 파일(Windows)은 늘 참.
+     */
+    fun stillHeld(): Boolean = NOSHARE_DELETE != null || try {
+        identity(path) == key
+    } catch (_: IOException) {
+        false
+    }
+
     override fun close() = synchronized(HELD) {
         if (HELD[key] !== this) return
         HELD.remove(key)
@@ -105,9 +122,11 @@ internal class MutateFileLock private constructor(
                     return null
                 }
                 val lock = acquired ?: return null
-                nameCheck = openNameCheck(channel, path) ?: return null
-                val key = identity(path)
-                return MutateFileLock(key, channel, lock, nameCheck).also {
+                // 이름 확인 전에 읽음. 확인이 맞으면 이 값이 잠근 파일의 것이고, 그 뒤 이름이 바뀌면 [stillHeld]가 알아챔.
+                val key = try { identity(path) } catch (_: IOException) { return null }
+                val token = UUID.randomUUID().toString()
+                nameCheck = openNameCheck(channel, path, token.toByteArray(Charsets.US_ASCII)) ?: return null
+                return MutateFileLock(path, key, token, channel, lock, nameCheck).also {
                     HELD[key] = it
                     handedOver = true
                 }
@@ -134,12 +153,11 @@ internal class MutateFileLock private constructor(
         private const val LOCK_POSITION = Long.MAX_VALUE - 1
 
         /**
-         * 쥔 파일에 무작위 값을 쓰고 [path]로 새로 열어 다시 읽음. 읽은 값이 같으면 그 기술자를 돌려줌. 다르면 null이고, 이름이
-         * 다른 파일을 가리키게 됐거나 다른 프로그램이 이 파일에 썼을 수 있어 잠근 것으로 보지 않음. 돌려준 기술자는 잠금을 놓을
-         * 때까지 닫지 않아야 함([close]). 이 함수가 연 기술자는 이 함수가 맡아, 값이 다르거나 예외가 나면 여기서 닫음.
+         * 쥔 파일에 무작위 값 [nonce]를 쓰고 [path]로 새로 열어 다시 읽음. 읽은 값이 같으면 그 기술자를 돌려줌. 다르면 null이고,
+         * 이름이 다른 파일을 가리키게 됐거나 다른 프로그램이 이 파일에 썼을 수 있어 잠근 것으로 보지 않음. 돌려준 기술자는 잠금을
+         * 놓을 때까지 닫지 않아야 함([close]). 이 함수가 연 기술자는 이 함수가 맡아, 값이 다르거나 예외가 나면 여기서 닫음.
          */
-        private fun openNameCheck(channel: FileChannel, path: Path): FileChannel? {
-            val nonce = UUID.randomUUID().toString().toByteArray(Charsets.US_ASCII)
+        private fun openNameCheck(channel: FileChannel, path: Path, nonce: ByteArray): FileChannel? {
             channel.truncate(0)
             channel.write(ByteBuffer.wrap(nonce), 0)
             channel.force(false)
@@ -175,14 +193,13 @@ internal class MutateFileLock private constructor(
             failure?.let { throw it }
         }
 
-        /** Windows에서는 쥐는 동안 지워지지 않게 지우기 공유를 허용하지 않음. */
-        private fun lockOpenOptions(): Array<OpenOption> {
-            val options = mutableListOf<OpenOption>(StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)
-            if (System.getProperty("os.name").startsWith("Windows")) {
-                runCatching { Class.forName("com.sun.nio.file.ExtendedOpenOption").getField("NOSHARE_DELETE").get(null) as OpenOption }
-                    .getOrNull()?.let(options::add)
-            }
-            return options.toTypedArray()
-        }
+        /** Windows에서 쥐는 동안 지워지지 않게 지우기 공유를 허용하지 않는 옵션. 이 JDK에 없거나 Windows가 아니면 null. */
+        private val NOSHARE_DELETE: OpenOption? = if (!System.getProperty("os.name").startsWith("Windows")) null else
+            runCatching { Class.forName("com.sun.nio.file.ExtendedOpenOption").getField("NOSHARE_DELETE").get(null) as OpenOption }
+                .getOrNull()
+
+        private fun lockOpenOptions(): Array<OpenOption> = listOfNotNull<OpenOption>(
+            StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE, NOSHARE_DELETE,
+        ).toTypedArray()
     }
 }

@@ -12,11 +12,17 @@ import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.io.FileInputStream
+import java.io.StringWriter
 import java.math.BigInteger
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.Properties
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+
+/** AGP가 만들고 Robolectric이 읽는 설정의 클래스패스 안 이름. */
+private const val TEST_CONFIG = "com/android/tools/test_config.properties"
 
 class ClasspathSnapshotTest {
     @Test
@@ -304,20 +310,212 @@ class ClasspathSnapshotTest {
         }
     }
 
+    @Test
+    fun `-javaagent jars are copied like classpath jars and their arguments keep the agent options`(@TempDir dir: File) {
+        val home = File(dir, "gradle-home")
+        val built = jar(File(dir, "agent/build/libs/agent.jar"), "agent/A.class" to "A", attributes = mapOf("Premain-Class" to "agent.A"))
+        // 저장소 jar는 그 자리에서 읽어 Boot-Class-Path도 test 태스크와 같이 풀림.
+        val stored = storeJar(home, "g/agent/1.0", "agent-1.0.jar", "s/S.class" to "S", attributes = mapOf("Boot-Class-Path" to "boot.jar"))
+        val directory = File(dir, "agent/build/classes").apply { file("x/X.class", "X") }
+        val args = listOf(
+            "-Xmx64m",
+            // 옵션은 첫 `=` 뒤의 전부. 경로나 `=`가 들어 있어도 그대로 둠.
+            "-javaagent:$built=destfile=${File(dir, "out.exec")},mode=a=b",
+            "-javaagent:$stored",
+            "-javaagent:${File(dir, "missing.jar")}=x",
+            "-javaagent:$directory",
+            "-javaagent:",
+            "-javaagent:=options",
+        )
+
+        val snapshot = ClasspathSnapshot.take(emptyList(), File(dir, "work/cp"), home, javaAgents = javaAgentJars(args))
+        val mapped = snapshot.mapJavaAgents(args)
+
+        val copy = File(mapped[1].removePrefix("-javaagent:").substringBefore('='))
+        assertTrue(copy.canonicalFile.startsWith(File(dir, "work/cp").canonicalFile), "${mapped[1]} is not a copy")
+        assertEquals("agent.jar", copy.name)
+        assertTrue(copy.readBytes().contentEquals(built.readBytes()))
+        assertEquals(args[1].substringAfter('='), mapped[1].substringAfter('='), "the agent options changed")
+        assertEquals(stored.canonicalFile, File(mapped[2].removePrefix("-javaagent:")).canonicalFile, "a store agent was copied")
+        // 다른 인자와 테스트 JVM이 띄우지 못하는 에이전트(없음·디렉터리·빈 경로)는 그대로 둠. 디렉터리를 복사하지도 않음.
+        assertEquals(listOf(args[0]) + args.drop(3), listOf(mapped[0]) + mapped.drop(3))
+        assertEquals(listOf("0"), File(dir, "work/cp").listFiles()!!.single().list()!!.toList())
+        snapshot.close()
+        assertTrue(built.isFile && File(directory, "x/X.class").isFile, "an original was changed")
+    }
+
+    @Test
+    fun `an agent jar with a manifest Class-Path or Boot-Class-Path is read in place with its argument unchanged`(@TempDir dir: File) {
+        // 프로젝트에 둔 APM 에이전트처럼 jar 옆의 파일을 가리키는 에이전트. 복사본에서는 그 파일을 읽지 못해 이전처럼 그 자리에서 읽음.
+        val boot = jar(File(dir, "vendor/boot-agent.jar"), "a/A.class" to "A", attributes = mapOf("Premain-Class" to "a.A", "Boot-Class-Path" to "boot.jar"))
+        val classPath = jar(File(dir, "vendor/cp-agent.jar"), "a/A.class" to "A", attributes = mapOf("Premain-Class" to "a.A", "Class-Path" to "dep.jar"))
+        val args = listOf("-javaagent:$boot=mode=a", "-javaagent:$classPath")
+
+        val snapshot = ClasspathSnapshot.take(emptyList(), File(dir, "work/cp"), null, javaAgents = javaAgentJars(args))
+
+        assertEquals(args, snapshot.mapJavaAgents(args))
+        assertEquals(emptyList<String>(), File(dir, "work/cp").listFiles()!!.single().list()!!.toList(), "an agent was copied")
+        snapshot.close()
+        // 클래스패스 jar의 Class-Path는 그대로 실행을 멈춤.
+        val failure = assertThrows(SnapshotException::class.java) { take(dir, listOf(classPath)) }
+        assertTrue("manifest Class-Path" in failure.message!!, failure.message)
+        // Boot-Class-Path는 에이전트를 띄울 때만 읽힘. 클래스패스 jar라면 막지 않음.
+        take(dir, listOf(boot)).close()
+    }
+
+    @Test
+    fun `the Android test config in a copied directory points to copies of the project files it names`(@TempDir dir: File) {
+        val project = File(dir, "project")
+        val intermediates = File(project, "app/build/intermediates")
+        val manifest = File(intermediates, "merged_manifest/AndroidManifest.xml").apply { parentFile.mkdirs(); writeText("<manifest/>") }
+        val assets = File(intermediates, "assets").apply { file("a.txt", "asset"); file("x/InAssets.class", "X") }
+        val apk = File(intermediates, "apk_for_local_test/apk-for-local-test.ap_").apply { parentFile.mkdirs(); writeText("apk") }
+        val other = File(intermediates, "other.txt").apply { writeText("other") }
+        val outside = File(dir, "sdk/res").apply { file("values/v.xml", "outside") }
+        val configDir = File(intermediates, "unit_test_config_directory/out")
+        val config = File(configDir, TEST_CONFIG).apply {
+            parentFile.mkdirs()
+            writeText(propertiesText(mapOf(
+                "android_merged_manifest" to manifest.path,
+                "android_merged_assets" to assets.path,
+                "android_resource_apk" to apk.path,
+                "android_merged_resources" to outside.path,
+                "android_custom_package" to "com.example",
+                "android_other_file" to other.path,
+            )))
+        }
+        val before = config.readBytes()
+
+        val snapshot = ClasspathSnapshot.take(listOf(configDir), File(dir, "work/cp"), null, rootDir = project)
+        val copied = Properties().apply { File(snapshot.map(listOf(configDir)).single(), TEST_CONFIG).inputStream().use(::load) }
+
+        for (key in listOf("android_merged_manifest", "android_merged_assets", "android_resource_apk")) {
+            val copy = File(copied.getProperty(key)).canonicalFile
+            assertTrue(copy.startsWith(File(dir, "work/cp").canonicalFile), "$key is not a copy: $copy")
+        }
+        assertEquals("<manifest/>", File(copied.getProperty("android_merged_manifest")).readText())
+        assertEquals("asset", File(copied.getProperty("android_merged_assets"), "a.txt").readText())
+        assertEquals("apk", File(copied.getProperty("android_resource_apk")).readText())
+        // 프로젝트 밖의 경로, 경로가 아닌 값과 모르는 키는 그대로 둠.
+        assertEquals(outside.path, copied.getProperty("android_merged_resources"))
+        assertEquals("com.example", copied.getProperty("android_custom_package"))
+        assertEquals(other.path, copied.getProperty("android_other_file"))
+        assertTrue(before.contentEquals(config.readBytes()), "the original config was changed")
+        // 설정이 가리키기만 하는 디렉터리는 클래스패스가 아님.
+        assertThrows(SnapshotException::class.java) { snapshot.requireClasses(listOf("x.InAssets")) }
+        snapshot.close()
+    }
+
+    @Test
+    fun `the Android test config in a copied jar changes in the copy only, and values it cannot copy stay`(@TempDir dir: File) {
+        val project = File(dir, "project")
+        val apk = File(project, "build/apk-for-local-test.ap_").apply { parentFile.mkdirs(); writeText("apk") }
+        val values = mapOf(
+            "android_resource_apk" to apk.path,
+            "android_merged_manifest" to File(project, "build/missing/AndroidManifest.xml").path,
+            "android_merged_assets" to "build/assets",
+            "android_merged_resources" to "jar:file:/libs/res.jar!/res",
+        )
+        val jar = jar(File(dir, "libs/config.jar"), TEST_CONFIG to propertiesText(values), "c/C.class" to "C")
+        val before = jar.readBytes()
+
+        val snapshot = ClasspathSnapshot.take(listOf(jar), File(dir, "work/cp"), null, rootDir = project)
+        val copied = ZipFile(snapshot.map(listOf(jar)).single()).use { zip ->
+            assertEquals("C", zip.getInputStream(zip.getEntry("c/C.class")).use { it.readBytes().toString(Charsets.UTF_8) })
+            Properties().apply { zip.getInputStream(zip.getEntry(TEST_CONFIG)).use(::load) }
+        }
+
+        val apkCopy = File(copied.getProperty("android_resource_apk")).canonicalFile
+        assertTrue(apkCopy.startsWith(File(dir, "work/cp").canonicalFile), "the resource APK is not a copy: $apkCopy")
+        assertEquals("apk", apkCopy.readText())
+        // 없는 경로, 상대 경로와 URL은 그대로 둠.
+        assertEquals(values - "android_resource_apk", (copied.stringPropertyNames() - "android_resource_apk").associateWith { copied.getProperty(it) })
+        assertTrue(before.contentEquals(jar.readBytes()), "the original jar was changed")
+        snapshot.close()
+    }
+
+    @Test
+    fun `a project file the Android test config names through a linked build directory is copied`(@TempDir dir: File) {
+        // 빌드 디렉터리만 링크로 다른 곳(RAM 디스크 등)에 둔 프로젝트. 설정의 경로는 프로젝트 안이지만 실제 경로는 밖임.
+        val project = File(dir, "project")
+        val elsewhere = File(dir, "ramdisk/app-build").apply { file("AndroidManifest.xml", "<manifest/>") }
+        val build = File(project, "app/build").apply { parentFile.mkdirs() }
+        if (!createDirectoryLink(build, elsewhere)) abort<Unit>("cannot create a directory link")
+        val configDir = File(build, "intermediates/unit_test_config_directory/out")
+        File(configDir, TEST_CONFIG).apply {
+            parentFile.mkdirs()
+            writeText(propertiesText(mapOf("android_merged_manifest" to File(build, "AndroidManifest.xml").path)))
+        }
+
+        val snapshot = ClasspathSnapshot.take(listOf(configDir), File(dir, "work/cp"), null, rootDir = project)
+        val copied = Properties().apply { File(snapshot.map(listOf(configDir)).single(), TEST_CONFIG).inputStream().use(::load) }
+
+        val manifest = File(copied.getProperty("android_merged_manifest")).canonicalFile
+        assertTrue(manifest.startsWith(File(dir, "work/cp").canonicalFile), "the manifest is not a copy: $manifest")
+        assertEquals("<manifest/>", manifest.readText())
+        snapshot.close()
+    }
+
+    @Test
+    fun `agent jars and files the Android test config names are checked for changes like the classpath`(@TempDir dir: File) {
+        val project = File(dir, "project")
+        val manifest = File(project, "build/AndroidManifest.xml").apply { parentFile.mkdirs(); writeText("old") }
+        val configDir = File(project, "build/config")
+        File(configDir, TEST_CONFIG).apply { parentFile.mkdirs(); writeText(propertiesText(mapOf("android_merged_manifest" to manifest.path))) }
+        val agent = jar(File(project, "build/agent.jar"), "a/A.class" to "old")
+        fun snapshot(beforeValidation: (Int) -> Unit) = ClasspathSnapshot.take(
+            listOf(configDir), File(dir, "work/cp"), null, javaAgents = listOf(agent), rootDir = project, beforeValidation = beforeValidation,
+        )
+
+        val once = snapshot { attempt ->
+            if (attempt == 0) {
+                manifest.writeText("new")
+                jar(agent, "a/A.class" to "new")
+            }
+        }
+        val config = Properties().apply { File(once.map(listOf(configDir)).single(), TEST_CONFIG).inputStream().use(::load) }
+        assertEquals("new", File(config.getProperty("android_merged_manifest")).readText())
+        val agentCopy = File(once.mapJavaAgents(listOf("-javaagent:$agent")).single().removePrefix("-javaagent:"))
+        assertTrue(agentCopy.readBytes().contentEquals(agent.readBytes()), "the agent was not copied again")
+        once.close()
+
+        for (changing in listOf(manifest, agent)) {
+            val failure = assertThrows(SnapshotException::class.java) { snapshot { attempt -> changing.writeText("v$attempt") } }
+            assertTrue("changed while mutakt was copying" in failure.message!!, "${changing.name}: ${failure.message}")
+            assertFalse(File(dir, "work/cp").exists())
+        }
+    }
+
     private fun take(dir: File, classpath: List<File>, limits: SnapshotLimits = SnapshotLimits(), gradleHome: File? = null) =
         ClasspathSnapshot.take(classpath, File(dir, "work/cp"), gradleHome, limits)
+
+    /** [home]의 의존성 저장소 자리(`<group>/<module>/<version>/<SHA-1>/<name>`)에 내용과 이름이 맞는 jar를 만듦. */
+    private fun storeJar(home: File, module: String, name: String, vararg entries: Pair<String, String>, attributes: Map<String, String>): File {
+        val placeholder = jar(File(home, "caches/modules-2/files-2.1/$module/PLACEHOLDER/$name"), *entries, attributes = attributes)
+        val stored = File(placeholder.parentFile.parentFile, sha1(placeholder))
+        assertTrue(placeholder.parentFile.renameTo(stored))
+        return File(stored, name)
+    }
+
+    /** AGP처럼 `Properties.store`로 쓴 설정. Windows 경로의 역슬래시도 이스케이프됨. */
+    private fun propertiesText(values: Map<String, String>) =
+        StringWriter().also { writer -> Properties().apply { putAll(values) }.store(writer, null) }.toString()
 
     private fun File.file(path: String, text: String) = File(this, path).apply { parentFile.mkdirs(); writeText(text) }
 
     private fun jar(
-        file: File, vararg entries: Pair<String, String>, classPath: String? = null, manifest: Boolean = classPath != null,
+        file: File,
+        vararg entries: Pair<String, String>,
+        classPath: String? = null,
+        attributes: Map<String, String> = listOfNotNull(classPath?.let { "Class-Path" to it }).toMap(),
+        manifest: Boolean = attributes.isNotEmpty(),
     ): File {
         file.parentFile.mkdirs()
         ZipOutputStream(file.outputStream()).use { zip ->
             if (manifest) {
                 zip.putNextEntry(ZipEntry("META-INF/MANIFEST.MF"))
-                val attribute = classPath?.let { "Class-Path: $it\r\n" }.orEmpty()
-                zip.write("Manifest-Version: 1.0\r\n$attribute\r\n".toByteArray())
+                val lines = attributes.entries.joinToString("") { (name, value) -> "$name: $value\r\n" }
+                zip.write("Manifest-Version: 1.0\r\n$lines\r\n".toByteArray())
                 zip.closeEntry()
             }
             entries.forEach { (name, text) ->

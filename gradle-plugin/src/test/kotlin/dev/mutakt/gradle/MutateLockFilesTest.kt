@@ -1,11 +1,19 @@
 package dev.mutakt.gradle
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.DisabledOnOs
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.TimeUnit
 
 /**
@@ -95,6 +103,39 @@ class MutateLockFilesTest {
         // 러너의 WorkDirLockTest가 같은 입력에 같은 값을 확인함. 직접 띄운 러너가 같은 태스크 잠금을 찾는 근거임.
         assertEquals("083013889f7d3d57", MutateLockFiles.keyOf("/project/build/tmp/mutate"))
         assertEquals("5035ccb40aaaad14", MutateLockFiles.keyOf("/프로젝트/build/tmp/mutate"))
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    fun `a held lock sees when its file is deleted or replaced, without releasing it`(@TempDir dir: File) {
+        val lockFile = File(dir, ".gradle/mutakt/locks/a.mutate.lock")
+        // 러너는 이 값이 그 이름의 파일에 그대로인지로 태스크 잠금을 지켜봄. 쥔 JVM이 읽으면 닫을 때 잠금이 풀려 놓은 뒤에 읽음.
+        val token = MutateFileLock.acquire(lockFile)!!.use { it.token }
+        assertEquals(token, lockFile.readText(Charsets.US_ASCII))
+        MutateFileLock.acquire(lockFile)!!.use { held ->
+            assertTrue(held.stillHeld())
+            assertEquals("BUSY", probe(lockFile), "checking the lock released it")
+            Files.delete(lockFile.toPath())
+            assertFalse(held.stillHeld(), "a deleted lock file still counts as held")
+            lockFile.writeText(held.token)
+            assertFalse(held.stillHeld(), "a new file of the same name with the same value counts as the held one")
+        }
+        val other = File(dir, ".gradle/mutakt/locks/b.mutate.lock")
+        MutateFileLock.acquire(other)!!.use { held ->
+            val replacement = File(dir, "replacement").apply { writeText("") }
+            Files.move(replacement.toPath(), other.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            assertFalse(held.stillHeld(), "a file moved over the lock file counts as the held one")
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a held lock file cannot be deleted, so it stays held`(@TempDir dir: File) {
+        val lockFile = File(dir, ".gradle/mutakt/locks/a.mutate.lock")
+        MutateFileLock.acquire(lockFile)!!.use { held ->
+            assertThrows(IOException::class.java) { Files.delete(lockFile.toPath()) }
+            assertTrue(held.stillHeld())
+        }
     }
 
     @Test
