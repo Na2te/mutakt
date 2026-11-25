@@ -1165,6 +1165,7 @@ class MutationTransformer(
         val literal = subjectlessSwitches[expression]
         val literalOwner = owners.lastOrNull()
         if (literal != null && literalOwner != null) return transformLiteralWhen(expression, literal, literalOwner)
+        logicalChain(expression)?.let { return it }
         expression.transformChildrenVoid()
         val owner = owners.lastOrNull() ?: return expression
         val operands = logicalOperands(expression) ?: return expression
@@ -1191,6 +1192,52 @@ class MutationTransformer(
             val sameAsActive = irEquals(irGet(left), isActive(index))
             +if (operands.isOr) irIfThenElse(expression.type, sameAsActive, operands.right, irGet(left))
             else irIfThenElse(expression.type, sameAsActive, irGet(left), operands.right)
+        }
+    }
+
+    /**
+     * 왼쪽으로 이어진 `a && b && c`·`a || b || c` 사슬을 재귀 없이 바꿈. 둘 이상 이어졌을 때만이고 아니면 null.
+     *
+     * 고리마다 [visitWhen]처럼 `t = 왼쪽; if (t == isMutantActive(id)) …`를 만들되, 한 블록 안에 임시 변수를 차례로 둬서
+     * 고리 수만큼 깊어지지 않음. 번호를 매기는 순서와 피연산자를 계산하는 순서는 고리마다 재귀로 바꿀 때와 같음.
+     */
+    private fun logicalChain(expression: IrWhen): IrExpression? {
+        val owner = owners.lastOrNull() ?: return null
+        fun link(choice: IrWhen): ReplaceLogical.Operands? {
+            markSubjectlessSwitch(choice)
+            if (choice in subjectlessSwitches || choice in savedGuardLeft) return null
+            return logicalOperands(choice)
+        }
+        val links = mutableListOf<IrWhen>()
+        var current: IrExpression = expression
+        while (current is IrWhen) {
+            val operands = link(current) ?: break
+            links += current
+            current = operands.left
+        }
+        if (links.size < 2) return null
+        links.reverse()
+        val boolean = context.irBuiltIns.booleanType
+        val builder = DeclarationIrBuilder(context, owner, expression.startOffset, expression.endOffset)
+        return builder.irBlock(resultType = expression.type) {
+            var value = ReplaceLogical.operands(links.first())!!.left.transform(this@MutationTransformer, null)
+            for (choice in links) {
+                val operands = ReplaceLogical.operands(choice)!!
+                val right = operands.right.transform(this@MutationTransformer, null)
+                val index = mutantIndex(choice, ReplaceLogical.toString(), call = null)
+                value = if (choice in unreachable) {
+                    // 원래 모양 그대로 두고 왼쪽만 앞 고리의 값으로 바꿈.
+                    choice.branches[0].condition = value
+                    if (operands.isOr) choice.branches[1].result = right else choice.branches[0].result = right
+                    choice
+                } else {
+                    val left = irTemporary(value.implicitCastIfNeededTo(boolean), irType = boolean)
+                    val sameAsActive = irEquals(irGet(left), isActive(index))
+                    if (operands.isOr) irIfThenElse(choice.type, sameAsActive, right, irGet(left))
+                    else irIfThenElse(choice.type, sameAsActive, irGet(left), right)
+                }
+            }
+            +value
         }
     }
 
