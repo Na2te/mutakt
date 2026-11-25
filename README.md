@@ -720,7 +720,9 @@ one method. When not even the first point fits, the function is not mutated at a
 classes, so they still get their own budget; only lambdas passed to inline functions are skipped with it.
 
 A supported `when` key gets one `NegateEquality` per source occurrence, including each key of a comma-separated group
-and each repeat of the same key.
+and each repeat of the same key. An `if`/`else if` chain that compares one value with constants, such as
+`if (m == "GET" || m == "HEAD" || m == "OPTIONS")`, is the same subjectless `when` to the backend and keeps its switch
+the same way.
 
 - `Int`, `Char` and `UInt` constants (for example `0u`, `0x80000000u`, `UInt.MAX_VALUE`), including keys the compiler
   folds, such as `BASE + 1`. Operations inside such a constant switch key are not mutated separately.

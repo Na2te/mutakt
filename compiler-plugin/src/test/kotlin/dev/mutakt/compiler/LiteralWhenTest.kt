@@ -426,6 +426,72 @@ class LiteralWhenTest {
     }
 
     @Test
+    fun `if and else-if chains keep the backend switch and its null check`(@TempDir dir: File) {
+        // `if`도 `when`처럼 switch가 됨. 널이 든 대상은 평소 빌드에서 `hashCode()`·unboxing으로 NPE를 냄.
+        fun shapes(flip: Int? = null, and: Int? = null): String {
+            var key = 0
+            fun eq(subject: String, value: String) = "$subject ${if (key++ == flip) "!=" else "=="} $value"
+            val single = listOf("\"GET\"", "\"HEAD\"", "\"OPTIONS\"").map { eq("m", it) }
+            val condition = when (and) {
+                0 -> "${single[0]} && ${single[1]} || ${single[2]}"
+                1 -> "(${single[0]} || ${single[1]}) && ${single[2]}"
+                else -> single.joinToString(" || ")
+            }
+            return """
+                var hit = ""
+                private fun single(m: String) = if ($condition) 1 else 0
+                private fun noElse(s: String) { if (${eq("s", "\"a\"")}) hit = "A" else if (${eq("s", "\"b\"")}) hit = "B" else if (${eq("s", "\"c\"")}) hit = "C" }
+                private fun chainInt(x: Int) = if (${eq("x", "1")}) "a" else if (${eq("x", "2")}) "b" else if (${eq("x", "3")}) "c" else "d"
+                private fun chainChar(c: Char) = if (${eq("c", "'x'")}) 1 else if (${eq("c", "'y'")}) 2 else 0
+                fun callSingle(xs: List<String>) = single(xs[0])
+                fun callNoElse(xs: List<String>): String { hit = ""; noElse(xs[0]); return hit }
+                fun callInt(xs: List<Int>) = chainInt(xs[0])
+                fun callChar(xs: List<Char>) = chainChar(xs[0])
+            """.trimIndent()
+        }
+        val inputs = mapOf(
+            "callSingle" to listOf("GET", "HEAD", "OPTIONS", "PUT"), "callNoElse" to listOf("a", "b", "c", "z"),
+            "callInt" to listOf(0, 1, 2, 3), "callChar" to listOf('x', 'y', 'q'),
+        )
+        fun observe(loader: ClassLoader, name: String, input: Any?) =
+            runCatching { loader.call(name, listOf(input)) }.fold({ it }, { (it as InvocationTargetException).targetException.javaClass })
+        fun values(loader: ClassLoader, nulls: Boolean = true) = inputs.mapValues { (name, keys) ->
+            (keys + if (nulls) listOf(null) else emptyList()).map { observe(loader, name, it) }
+        }
+        val regular = compile(shapes(), enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(shapes(), catalog)
+        for (loader in listOf(regular, compiled)) {
+            val bytecode = ClassNode(Opcodes.ASM9)
+            loader.getResourceAsStream("SourceKt.class")!!.use { ClassReader(it.readBytes()).accept(bytecode, 0) }
+            for (name in listOf("single", "noElse", "chainInt", "chainChar")) {
+                assertTrue(bytecode.methods.single { it.name == name }.instructions.any {
+                    it.opcode == Opcodes.TABLESWITCH || it.opcode == Opcodes.LOOKUPSWITCH
+                }, name)
+            }
+        }
+        val plain = values(regular)
+        assertEquals(List(4) { NullPointerException::class.java }, plain.values.map { it.last() })
+        for (id in listOf(NO_MUTANT, ":other#0", "#99999")) {
+            activeMutant = id
+            assertEquals(plain, values(compiled), id)
+        }
+        val mutants = MutantCatalog.read(catalog)
+        val comparisons = mutants.filter { it.operator == "NegateEquality" }.sortedWith(compareBy({ it.line }, { it.column }))
+        val logical = mutants.filter { it.operator == "ReplaceLogical" }.sortedBy { it.column }
+        assertEquals(11, comparisons.size)
+        assertEquals(2, logical.size)
+        for ((flip, site) in comparisons.withIndex()) {
+            activeMutant = site.id
+            assertEquals(values(compile(shapes(flip = flip), enabled = false), nulls = false), values(compiled, nulls = false), "key $flip")
+        }
+        for ((and, site) in logical.withIndex()) {
+            activeMutant = site.id
+            assertEquals(values(compile(shapes(and = and), enabled = false), nulls = false), values(compiled, nulls = false), "or $and")
+        }
+    }
+
+    @Test
     fun `statement case fallthrough and null enum subjects keep Kotlin behavior`(@TempDir dir: File) {
         val source = """
             enum class E { A, B, C }

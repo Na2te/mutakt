@@ -819,10 +819,14 @@ class MutationTransformer(
         }
     }
 
-    /** The JVM also turns a subjectless when comparing the same local to constants into a switch. */
+    /**
+     * The JVM also turns a subjectless when comparing the same local to constants into a switch.
+     * `if`·`else if`도 같은 `when`이라 함께 봄. 빠뜨리면 변이체가 꺼진 빌드에서도 switch가 if 사슬이 됨.
+     */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun markSubjectlessSwitch(choice: IrWhen) {
-        if (choice.origin != IrStatementOrigin.WHEN || !markedChoices.add(choice) || NegateEquality !in operators) return
+        if (choice.origin != IrStatementOrigin.WHEN && choice.origin != IrStatementOrigin.IF) return
+        if (!markedChoices.add(choice) || NegateEquality !in operators) return
         var first = choice.branches.firstOrNull()?.condition
         while (first is IrWhen && first.origin == IrStatementOrigin.OROR) first = first.branches.firstOrNull()?.condition
         val read = (first as? IrCall)?.arguments?.firstOrNull() as? IrGetValue ?: return
