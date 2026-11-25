@@ -678,6 +678,18 @@ A synchronous operand of a suspend return runs once in the original function. Th
 class name of an anonymous object created by an inline function from another module. An erased result can
 pass through the return unchanged, including the original boxed object.
 
+A suspending operand, such as `suspend fun top(a: Int): Int = leaf(a)`, keeps its original tail call while the
+mutant is inactive. The active path calls a coroutine helper that runs `leaf(a)` and then returns the constant. These
+helpers are public static methods of one generated class per source file, named after the file's JVM class with
+`$mutakt` appended (`HKt$mutakt` for `H.kt`). That class sits in the same package. User classes, objects,
+interfaces and value classes therefore keep the members, nested classes and class file names of an ordinary build.
+Helper names do not contain mutant IDs. A public inline function's expansion in another module can call the helper.
+The receiver and arguments are still evaluated once, in order, in the original function. A helper in another class
+cannot reach some operands without a new accessor in the user class. These are calls to `private`, `protected` or
+local functions, `super` calls, field accesses and local class types. When the helper takes the whole operand, such
+as a `try` expression, a local `var` it reads could change before that read. Mutakt records these returns as
+`suspend_return`.
+
 A suspend return that invokes an unrestricted inline callback can exit its caller. For example, in
 `suspend inline fun forward(block: () -> Int) = block()`, moving `block()` to a coroutine helper would change a
 non-local `return` inside the callback. Mutakt records the source location as `suspend_return` in `scope.tsv` when

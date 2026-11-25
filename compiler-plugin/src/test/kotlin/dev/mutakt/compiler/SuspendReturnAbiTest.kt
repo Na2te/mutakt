@@ -274,7 +274,7 @@ class SuspendReturnAbiTest {
             val regular = compile(src, enabled = false, arguments = args)
             val instrumented = compile(src, catalog, arguments = args)
             fun lambdas(loader: ClassLoader) = loader.loadClass("SourceKt").declaredMethods
-                .filter { "\$lambda\$" in it.name && "mutaktReturn" !in it.name }.map { it.toGenericString() }.toSet()
+                .filter { "\$lambda\$" in it.name }.map { it.toGenericString() }.toSet()
             assertEquals(lambdas(regular), lambdas(instrumented), mode)
             if (mode == "indy") assertTrue(lambdas(regular).size >= 4)
             val site = MutantCatalog.read(catalog).single {
@@ -326,11 +326,14 @@ class SuspendReturnAbiTest {
         }
         val generated = classes(instrumented)
         for (name in generated) Class.forName(name, false, instrumented).declaredMethods
-        assertTrue(generated.containsAll(classes(plain)), "missing original classes: " + (classes(plain) - generated))
+        // 도우미는 따로 둔 SourceKt$mutakt와 그 Continuation 클래스에만 있음.
+        assertEquals(classes(plain), generated.filterNot { it.startsWith("SourceKt\$mutakt") }.toSet())
         fun id(marker: String) = MutantCatalog.read(catalog).single {
             it.operator == "ZeroReturn" && marker in src.lines()[it.line - 1]
         }.id
-        val first = id("// first return")
+        // 지역 함수는 도우미 클래스에서 부를 수 없어 그 반환은 범위 기록에 남음.
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it.first() == "suspend_return" }
+        assertEquals(listOf(src.lines().indexOfFirst { "// first return" in it } + 1), skipped.map { it[2].toInt() })
         val last = id("// last return")
         val nested = id("// nested return")
         val element = box(1000)
@@ -340,10 +343,10 @@ class SuspendReturnAbiTest {
             return listOf(result, result === element, loader.call("seenCont") === sink, loader.call("getObserved"))
         }
         val name = run(plain, true).last()
-        for (active in listOf(NO_MUTANT, ":foreign#1", first, last, nested)) {
+        for (active in listOf(NO_MUTANT, ":foreign#1", last, nested)) {
             activeMutant = active
             for (takeFirst in listOf(false, true)) {
-                if ((takeFirst && active in listOf(first, nested)) || (!takeFirst && active == last)) {
+                if ((takeFirst && active == nested) || (!takeFirst && active == last)) {
                     val result = run(instrumented, takeFirst)
                     assertEquals(0, result.first())
                     assertEquals(name, result.last())

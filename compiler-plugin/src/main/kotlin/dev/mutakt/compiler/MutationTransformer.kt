@@ -184,6 +184,7 @@ class MutationTransformer(
     private val unreachable get() = originalCode.unreachable
     private lateinit var isMutantActive: IrSimpleFunctionSymbol
     private val suspendReturns = mutableMapOf<IrReturn, SuspendReturn>()
+    private lateinit var suspendHolder: SuspendReturnHolder
     private var selectSuspendResult: IrSimpleFunctionSymbol? = null
     private var selectSuspendResultKeepingMarker: IrSimpleFunctionSymbol? = null
     /** 지금까지 넣은 변이체. 변환이 끝나면 목록 파일로 씀. */
@@ -249,7 +250,8 @@ class MutationTransformer(
         selectSuspendResultKeepingMarker = runtime.functions.singleOrNull { it.owner.name.asString() == "selectSuspendResultKeepingMarker" }
         suppressExpressions(declaration)
         skipOversizedInitializers(declaration, declaration.name)
-        return super.visitFile(declaration)
+        suspendHolder = SuspendReturnHolder(context, declaration)
+        return super.visitFile(declaration).also { suspendHolder.attach() }
     }
 
     override fun visitClass(declaration: IrClass): IrStatement {
@@ -1229,7 +1231,7 @@ class MutationTransformer(
         }
         if (plan != null && original != null) {
             val ids = targeting.associateWith { mutantIndex(expression, it.toString(), null, returnPosition(expression)) }
-            val result = plan.emit(context, builder, expression, original, target, ids) { isActive(it) }
+            val result = plan.emit(context, builder, expression, original, target, ids, suspendHolder) { isActive(it) }
             return if (arguments.isEmpty()) result else builder.irBlock(resultType = expression.type) {
                 arguments.forEach { +it }
                 +result
