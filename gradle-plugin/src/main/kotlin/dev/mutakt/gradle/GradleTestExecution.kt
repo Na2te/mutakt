@@ -4,11 +4,18 @@ import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.GradleException
 import org.gradle.api.internal.GradleInternal
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
+import org.gradle.api.provider.ValueSource
+import org.gradle.api.provider.ValueSourceParameters
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.testing.Test
 import org.gradle.execution.selection.BuildTaskSelector
+import org.gradle.internal.build.BuildStateRegistry
 import org.gradle.util.internal.NameMatcher
 import java.io.File
+import java.nio.file.Files
 
 /** 필터/훅/클래스 분할이 있으면 실제 Test 태스크를 돌리고, 단순한 스위트에는 빠른 Launcher 실행을 유지함. */
 internal fun configureGradleTestExecution(
@@ -65,10 +72,8 @@ internal fun configureGradleTestExecution(
             settings
         })
         task.gradleTestSettings.finalizeValueOnRead()
-        task.gradleBuildFiles.from(project.fileTree(project.rootDir) { tree ->
-            tree.include("**/*.gradle", "**/*.gradle.kts", "**/gradle.properties", "gradle/*.toml")
-            tree.exclude("**/build/**", "**/.gradle/**", "**/.git/**")
-        })
+        task.gradleBuildFiles.from(gradleBuildFiles(project))
+        task.gradleInitScripts.from(gradleInitScripts(project))
         // The dependency graph is built after user configuration, including late Test input registrations.
         val configurationCache = project.gradle.startParameter.isConfigurationCacheRequested
         task.dependsOn(java.util.concurrent.Callable { task.testValueInputs.bind(testTask.get(), configurationCache) })
@@ -135,14 +140,15 @@ private fun MutateTask.canReuseTestResult(): Boolean =
  * 순서는 고정이라 로그와 경고가 같은 글이 됨.
  */
 private fun nativeOnlySettings(project: Project, test: Test, frameworkProblem: String?): List<String> {
-    // mutakt와 JaCoCo 플러그인이 더하는 doFirst 동작은 직접 실행이 이미 대신함.
+    // mutakt와 JaCoCo 플러그인이 더하는 doFirst 동작은 직접 실행이 이미 대신함. Kover의 doFirst는 일반 커버리지 파일을
+    // 지우기만 함. 변이 실행의 Kover 에이전트는 다른 파일에 써서 직접 실행에 그 동작이 필요 없음.
     val knownActions = 1 + (if (project.providers.gradleProperty("mutakt").orNull == "true") 1 else 0) +
         (if (project.plugins.hasPlugin("jacoco")) 1 else 0)
     return buildList {
         frameworkProblem?.let(::add)
         if (test.forkEvery > 0) add("forkEvery")
         if (test.maxParallelForks > 1) add("maxParallelForks")
-        if (test.actions.size > knownActions) add("doFirst/doLast actions")
+        if (test.actions.count { !isKoverAction(it) } > knownActions) add("doFirst/doLast actions")
         if (test.filter.includePatterns.isNotEmpty() || test.filter.excludePatterns.isNotEmpty()) add("filter")
         // JaCoCo 리포트는 중첩 빌드가 이미 꺼서(init script) 직접 실행에서 빠져도 같음.
         val finalizers = test.finalizedBy.getDependencies(test)
@@ -169,3 +175,118 @@ internal fun hasOnlyIfConditions(task: Task): Boolean? = runCatching {
     }
     specs.size > 1 && specs.any { it != null && !it.javaClass.name.startsWith("org.gradle.api.internal.AbstractTask") }
 }.getOrNull()
+
+/** 빌드 스크립트·설정으로 보는 파일 이름. 버전 카탈로그(`*.toml`)도 포함함. */
+private val BUILD_SCRIPT = Regex(""".*\.gradle(\.kts)?|gradle\.properties|.*\.toml""")
+
+/** Gradle이 `init.d`에서 읽는 init script 이름. */
+private val INIT_SCRIPT = Regex(""".*\.gradle(\.kts)?""")
+
+/**
+ * `mutate`의 입력인 이 빌드의 스크립트·설정 파일. 모두 파일 하나하나로 넘김.
+ *
+ * - 각 프로젝트의 빌드 파일과 그 디렉터리 바로 아래의 스크립트·`gradle.properties`. 루트에서는 settings 파일도 여기 듦.
+ *   프로젝트 디렉터리에 두고 `apply(from = ...)`로 읽는 스크립트도 들어감.
+ * - 루트의 `gradle/` 아래 버전 카탈로그와 스크립트.
+ * - buildSrc와 이 빌드에 묶인 다른 빌드(`includeBuild`, build-logic)의 스크립트와 `src` 아래 파일.
+ *
+ * 루트 디렉터리 전체를 파일 트리로 넘기면 안 됨. 빌드 디렉터리를 옮긴 다른 모듈의 출력이 트리 안에 들어 Gradle이 선언하지
+ * 않은 의존으로 멈추고, 읽을 수 없는 디렉터리(root 소유 볼륨 등)에서 `AccessDeniedException`으로 멈춤. `node_modules`
+ * 같은 큰 디렉터리도 매번 훑음.
+ *
+ * 다른 곳에 두고 읽는 스크립트는 알 수 없어 빠짐.
+ */
+private fun gradleBuildFiles(project: Project): Provider<List<File>> = project.providers.of(BuildFileList::class.java) { spec ->
+    spec.parameters.explicit.set(project.provider { project.rootProject.allprojects.map { it.buildFile.path } })
+    spec.parameters.shallowDirs.set(project.provider { project.rootProject.allprojects.map { it.projectDir.path } })
+    spec.parameters.shallowPattern.set(BUILD_SCRIPT.pattern)
+    spec.parameters.deepDirs.set(project.provider {
+        val dirs = linkedSetOf(File(project.rootDir, "gradle"), File(project.rootDir, "buildSrc"))
+        // 플러그인을 대는 빌드(pluginManagement의 includeBuild)는 `Gradle.includedBuilds`에 없을 수 있어 빌드 트리의 목록을 씀.
+        // 내부 API라 읽지 못하면 buildSrc만 봄.
+        runCatching {
+            val registry = (project.gradle as GradleInternal).services.get(BuildStateRegistry::class.java)
+            val root = registry.rootBuild.buildRootDir
+            registry.visitBuilds { build ->
+                // 루트 빌드는 이 빌드에 빌드 로직을 대지 않음. 이 빌드가 묶인 빌드일 때 그 모듈 소스까지 훑지 않게 뺌.
+                if (build.buildRootDir != project.rootDir && build.buildRootDir != root) dirs += build.buildRootDir
+            }
+        }
+        dirs.map { it.path }
+    })
+}.map { paths -> paths.map(::File) }
+
+/**
+ * 이 빌드가 읽는 init script. `-I`로 넘긴 파일과 Gradle이 스스로 찾는 Gradle 사용자 홈의 `init.gradle(.kts)`, 사용자 홈과
+ * Gradle 설치의 `init.d` 안 스크립트임. 없는 파일도 넣어 나중에 생기면 다시 돎.
+ */
+private fun gradleInitScripts(project: Project): Provider<List<File>> = project.providers.of(BuildFileList::class.java) { spec ->
+    val start = project.gradle.startParameter
+    val userHome = project.gradle.gradleUserHomeDir
+    val passed = start.initScripts.map { if (it.isAbsolute) it else File(start.currentDir, it.path) }
+    spec.parameters.explicit.set((passed + File(userHome, "init.gradle") + File(userHome, "init.gradle.kts")).map { it.path })
+    spec.parameters.shallowDirs.set(
+        listOfNotNull(File(userHome, "init.d"), project.gradle.gradleHomeDir?.let { File(it, "init.d") }).map { it.path },
+    )
+    spec.parameters.shallowPattern.set(INIT_SCRIPT.pattern)
+    spec.parameters.deepDirs.set(emptyList())
+}.map { paths -> paths.map(::File) }
+
+/**
+ * 디렉터리를 읽어 만드는 입력 파일 목록.
+ *
+ * 구성 캐시를 저장할 때 플러그인 코드가 디렉터리를 읽으면 Gradle이 그 디렉터리를 구성 입력으로 삼음. 그러면 프로젝트
+ * 디렉터리에 `build`만 생겨도 저장한 구성을 다시 쓰지 못함. ValueSource 안에서 읽으면 구성 입력은 이 목록 값뿐이라 목록이
+ * 바뀔 때만 다시 구성함.
+ */
+internal abstract class BuildFileList : ValueSource<List<String>, BuildFileList.Parameters> {
+    interface Parameters : ValueSourceParameters {
+        /** 있든 없든 그대로 넣을 파일. 없던 파일이 생기면 다시 돌게 함. */
+        val explicit: ListProperty<String>
+
+        /** 바로 아래에서 [shallowPattern]에 맞는 파일만 넣을 디렉터리. */
+        val shallowDirs: ListProperty<String>
+        val shallowPattern: Property<String>
+
+        /** [buildLogicFiles]로 훑을 디렉터리. */
+        val deepDirs: ListProperty<String>
+    }
+
+    override fun obtain(): List<String> {
+        val pattern = Regex(parameters.shallowPattern.get())
+        val files = linkedSetOf<File>()
+        parameters.explicit.get().mapTo(files, ::File)
+        for (dir in parameters.shallowDirs.get()) {
+            files += File(dir).listFiles().orEmpty().filter { it.isFile && pattern.matches(it.name) }.sortedBy { it.name }
+        }
+        for (dir in parameters.deepDirs.get()) files += buildLogicFiles(File(dir))
+        return files.map { it.path }
+    }
+}
+
+/**
+ * 빌드 로직 디렉터리 [dir] 아래의 스크립트·설정 파일과 `src` 아래의 모든 파일.
+ *
+ * `src` 밖의 `build`, `.`으로 시작하는 디렉터리(`.gradle`, `.git` 등), `node_modules`는 들어가지 않음. 읽을 수 없는
+ * 디렉터리와 심볼릭 링크는 건너뜀. Windows 정션처럼 링크로 보이지 않는 고리는 한 번 본 디렉터리로 끊음.
+ */
+internal fun buildLogicFiles(dir: File): List<File> {
+    val found = mutableListOf<File>()
+    val visited = hashSetOf<String>()
+    fun visit(current: File, inSources: Boolean) {
+        val real = runCatching { current.canonicalPath }.getOrNull() ?: return
+        if (!visited.add(real)) return
+        val children = current.listFiles() ?: return
+        for (child in children.sortedBy { it.name }) {
+            if (Files.isSymbolicLink(child.toPath())) continue
+            if (child.isDirectory) {
+                val skipped = child.name.startsWith(".") || child.name == "node_modules" || (!inSources && child.name == "build")
+                if (!skipped) visit(child, inSources || child.name == "src")
+            } else if (child.isFile && (inSources || BUILD_SCRIPT.matches(child.name))) {
+                found += child
+            }
+        }
+    }
+    visit(dir, false)
+    return found
+}

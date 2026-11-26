@@ -134,20 +134,74 @@ private fun hugeMethodJvmArgs(args: List<String>): List<String> =
     else listOf("-XX:-DontCompileHugeMethods") + args
 
 /**
- * JaCoCo 플러그인의 에이전트인지. MutateTask가 실행용으로 꺼낸 jar와 output=none으로 바꾸어 런타임 API는 살리고
- * 일반 커버리지 출력은 건드리지 않음. Mockito 같은 다른 에이전트의 인자는 그대로 넘김.
+ * JaCoCo 에이전트인지. JaCoCo 플러그인의 `jacocoagent.jar`와 Kover가 JaCoCo를 쓸 때 꺼내는
+ * `jacoco-coverage-agent-<버전>.jar`가 해당함. MutateTask가 output=none으로 바꾸어 런타임 API는 살리고 일반 커버리지
+ * 출력은 건드리지 않음. Mockito 같은 다른 에이전트의 인자는 그대로 넘김.
  */
 internal fun isJacocoAgent(jvmArg: String): Boolean =
-    jvmArg.startsWith("-javaagent:") &&
-        File(jvmArg.removePrefix("-javaagent:").substringBefore('=')).name == "jacocoagent.jar"
+    jvmArg.startsWith("-javaagent:") && javaAgentJar(jvmArg).name.let { it == JACOCO_PLUGIN_AGENT || KOVER_JACOCO_AGENT.matches(it) }
+
+/** JaCoCo 플러그인의 에이전트 jar 이름. 이 jar만 MutateTask가 실행용으로 꺼낸 jar로 바꿈. */
+internal const val JACOCO_PLUGIN_AGENT = "jacocoagent.jar"
+
+private val KOVER_JACOCO_AGENT = Regex("""jacoco-coverage-agent-.+\.jar""")
+private val KOVER_AGENT = Regex("""kover-jvm-agent-.+\.jar""")
+
+/** `-javaagent:<jar>=<옵션>`의 jar. */
+internal fun javaAgentJar(jvmArg: String): File = File(jvmArg.removePrefix("-javaagent:").substringBefore('='))
+
+/**
+ * Kover 에이전트 인자(`-javaagent:kover-jvm-agent-<버전>.jar=file:<인자 파일>`)의 인자 파일. Kover 에이전트가 아니면 `null`.
+ *
+ * 인자 파일의 `report.file=`이 일반 `test`의 커버리지 파일(`build/kover/bin-reports/test.ic`)임. MutateTask가 이 줄만
+ * 바꾼 인자 파일을 따로 써서 계측은 그대로 두고 변이 실행의 커버리지는 `mutate`의 임시 디렉터리에 쌓음.
+ */
+internal fun koverAgentArgsFile(jvmArg: String): File? {
+    if (!jvmArg.startsWith("-javaagent:") || !KOVER_AGENT.matches(javaAgentJar(jvmArg).name)) return null
+    val options = jvmArg.substringAfter('=', "")
+    return if (options.startsWith("file:")) File(options.removePrefix("file:")) else null
+}
+
+/**
+ * Kover 인자 파일에서 보고서 위치(`report.file=`, `report.append=`)를 뺀 줄. 읽지 못하면 `null`.
+ *
+ * Kover는 `test`의 JVM 인자를 만들 때 이 파일을 씀. 그래서 JVM 인자를 읽은 바로 뒤에 읽으면 그 인자에 맞는 내용임.
+ */
+internal fun readKoverAgentOptions(argsFile: File): String? = try {
+    argsFile.readLines().filterNot { it.startsWith("report.file=") || it.startsWith("report.append=") }.joinToString("\n")
+} catch (e: java.io.IOException) {
+    null
+}
+
+/**
+ * Kover 플러그인이 `test`에 더한 동작인지. Kover는 `doFirst`로 일반 커버리지 파일을 지움.
+ *
+ * Gradle은 `doFirst`에 넘긴 동작을 내부 클래스(`AbstractTask.TaskActionWrapper`)의 `action` 필드에 감싸 둠. 그 필드를
+ * 반사로 읽어 클래스가 Kover 패키지에 있는지 봄. 읽지 못하면 사용자 동작으로 봄.
+ */
+internal fun isKoverAction(action: Any): Boolean = runCatching {
+    var type: Class<*>? = action.javaClass
+    while (type != null) {
+        val field = type.declaredFields.firstOrNull { it.name == "action" }
+        if (field != null) {
+            field.isAccessible = true
+            return@runCatching field.get(action)?.javaClass?.name?.startsWith("kotlinx.kover.") == true
+        }
+        type = type.superclass
+    }
+    false
+}.getOrDefault(false)
 
 /**
  * 빌드가 `test`에 넣거나 값을 바꾼 환경 변수. Gradle 프로세스와 값이 같으면 물려받은 것으로 봄.
  *
  * 부모 환경을 구성 캐시 입력으로 읽어, 셸과 같은 값을 명시한 경우도 다음 구성에서 다시 구별함.
+ *
+ * 값은 Gradle이 테스트 JVM에 넘길 때처럼 `String.valueOf`로 바꿈. Groovy의 `environment 'X', System.getenv('없는 이름')`은
+ * `null`을 넣고 `test`의 JVM은 네 글자 `"null"`을 받음.
  */
 private fun Test.changedEnvironment(process: Map<String, String>): Map<String, String> {
-    return environment.mapValues { it.value.toString() }.filter { (name, value) -> process[name] != value }
+    return environment.mapValues { "${it.value}" }.filter { (name, value) -> process[name] != value }
 }
 
 /**
@@ -597,6 +651,10 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.testJvmArgs.set(
                 testTask.flatMap { test -> project.provider { test.jvmArgsWithDefaultHeap() } },
             )
+            // Kover는 JVM 인자를 만들면서 인자 파일을 씀. 같은 값을 읽은 바로 뒤에 읽어 그 인자에 맞는 내용을 얻음.
+            task.koverAgentOptions.set(task.testJvmArgs.map { args ->
+                args.mapNotNull(::koverAgentArgsFile).mapNotNull { file -> readKoverAgentOptions(file)?.let { file.path to it } }.toMap()
+            })
             // 환경 변수는 빌드가 `test`에서 바꾼 것만 구성 단계에 정하고 나머지는 실행할 때 읽음. `test.environment`를
             // 통째로 넘기면 구성 캐시에 그때의 셸 환경이 굳음. 그러면 캐시를 다시 쓰는 빌드의 테스트가 이번 셸의 값을 보지 못함.
             // `environmentVariablesPrefixedBy`는 ValueSource라 구성 캐시가 값 대신 읽는 방법을 저장함.
