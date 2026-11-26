@@ -5,7 +5,13 @@ import org.jetbrains.kotlin.ir.builders.irFalse
 import org.jetbrains.kotlin.ir.builders.irNull
 import org.jetbrains.kotlin.ir.builders.irTrue
 import org.jetbrains.kotlin.ir.expressions.IrConst
+import org.jetbrains.kotlin.ir.expressions.IrContainerExpression
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrReturnableBlock
+import org.jetbrains.kotlin.ir.expressions.IrTry
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
+import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.isBoolean
@@ -15,8 +21,10 @@ import org.jetbrains.kotlin.ir.types.isFloat
 import org.jetbrains.kotlin.ir.types.isInt
 import org.jetbrains.kotlin.ir.types.isLong
 import org.jetbrains.kotlin.ir.types.isMarkedNullable
+import org.jetbrains.kotlin.ir.types.isNothing
 import org.jetbrains.kotlin.ir.types.isNullableNothing
 import org.jetbrains.kotlin.ir.types.isShort
+import org.jetbrains.kotlin.ir.util.isElseBranch
 import org.jetbrains.kotlin.ir.util.isNullConst
 
 /**
@@ -87,3 +95,23 @@ data object NullReturn : ReturnOperator {
 
 /** 반환값 변이 연산자 모두. 같은 반환에 여럿이 걸리면 이 순서로 번호를 받음. */
 val RETURN_OPERATORS: List<ReturnOperator> = listOf(TrueReturn, FalseReturn, ZeroReturn, NullReturn)
+
+/**
+ * [value]가 정상으로 끝나는 모든 길에서 [matches]인 식으로 끝나는지. 그렇다면 반환값을 그 상수로 바꿔도 결과가 같음.
+ *
+ * `Nothing` 타입 식(`throw`·`error()`·`TODO()`)은 끝나지 않아 따지지 않음. `if`·`when`은 모든 갈래를, `try`는 본문과
+ * 모든 `catch`를 봄. `finally`는 값을 바꾸지 않음. 블록은 마지막 식을 봄. 그 밖의 식은 [matches]로 가름.
+ * 예: `if (x > 0) true else error("neg")`는 `true`로만 끝나 TrueReturn이 같음. `if (c) true else false`는 아님.
+ */
+internal fun completesOnlyWith(value: IrExpression, matches: (IrExpression) -> Boolean): Boolean = when {
+    value.type.isNothing() -> true
+    // `else`가 없는 `when`은 어느 갈래도 타지 않고 끝날 수 있음.
+    value is IrWhen -> value.branches.lastOrNull()?.let(::isElseBranch) == true &&
+        value.branches.all { completesOnlyWith(it.result, matches) }
+    value is IrTry -> completesOnlyWith(value.tryResult, matches) && value.catches.all { completesOnlyWith(it.result, matches) }
+    // 펼친 inline 함수의 블록은 안쪽 `return`이 블록의 값이 되어 마지막 식만으로는 모름.
+    value is IrContainerExpression && value !is IrReturnableBlock ->
+        (value.statements.lastOrNull() as? IrExpression)?.let { completesOnlyWith(it, matches) } == true
+    value is IrTypeOperatorCall && value.operator == IrTypeOperator.IMPLICIT_CAST -> completesOnlyWith(value.argument, matches)
+    else -> matches(value)
+}

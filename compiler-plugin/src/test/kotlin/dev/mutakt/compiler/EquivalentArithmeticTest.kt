@@ -1,15 +1,16 @@
 package dev.mutakt.compiler
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 
-/** 정수형에서 바꿔도 늘 같은 값을 내는 산술 변이체는 만들지 않는지 봄. */
+/** 바꿔도 늘 같은 값을 내는 산술 변이체는 만들지 않고, 소수 상수의 변이체는 남기는지 봄. */
 class EquivalentArithmeticTest {
     @Test
-    fun `integer arithmetic with an identity constant on the right gets no ReplaceArithmetic`(@TempDir dir: File) {
-        // 'S'는 ReplaceArithmetic 없음, 'M'은 있음. 대조군은 상수가 왼쪽이거나 값이 다르거나 부동소수인 경우임.
+    fun `arithmetic with an identity constant on the right gets no ReplaceArithmetic`(@TempDir dir: File) {
+        // 'S'는 ReplaceArithmetic 없음, 'M'은 있음. 대조군은 상수가 왼쪽이거나 값이 다르거나 부동소수의 `± 0.0`인 경우임.
         val lines = listOf(
             "fun plusZero(x: Int) = x + 0" to 'S',
             "fun minusZero(x: Long) = x - 0L" to 'S',
@@ -28,7 +29,17 @@ class EquivalentArithmeticTest {
             "fun remOne(x: Int) = x % 1" to 'M',
             "fun timesTwo(x: Int) = x * 2" to 'M',
             "fun doublePlusZero(x: Double) = x + 0.0" to 'M',
-            "fun doubleTimesOne(x: Double) = x * 1.0" to 'M',
+            "fun doubleTimesOne(x: Double) = x * 1.0" to 'S',
+            "fun doubleDivMinusOne(x: Double) = x / -1.0" to 'S',
+            "fun floatTimesMinusOne(x: Float) = x * -1f" to 'S',
+            "fun doubleTimesIntOne(x: Double) = x * 1" to 'S',
+            "fun intTimesDoubleOne(x: Int) = x * 1.0" to 'S',
+            "fun doubleMinusZero(x: Double) = x - 0.0" to 'M',
+            "fun intPlusDoubleZero(x: Int) = x + 0.0" to 'M',
+            "fun tax(price: Int) = price * 1.1" to 'M',
+            "fun half(n: Int) = n + 0.5" to 'M',
+            "fun neg(n: Long) = n * -1.5f" to 'M',
+            "fun almostOne(x: Double) = x / 1.0000000000000002" to 'M',
         )
         val catalog = File(dir, "mutants.tsv")
         compile(lines.joinToString("\n") { it.first }, catalog)
@@ -53,5 +64,47 @@ class EquivalentArithmeticTest {
         }
         for (x in listOf(Short.MIN_VALUE, Short.MAX_VALUE)) assertEquals(x * -1, x / -1)
         for (x in listOf(Byte.MIN_VALUE, Byte.MAX_VALUE)) assertEquals(x * -1, x / -1)
+    }
+
+    @Test
+    fun `the left-out floating replacements give the same bits for special values`() {
+        // 비트까지 같아서 `-0.0`·무한대·NaN·비정규수도 구별되지 않음. `± 0.0`은 `-0.0`에서 달라 남김.
+        val doubles = listOf(0.0, -0.0, 3.5, -1e-310, Double.MIN_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY, Double.NaN)
+        for (x in doubles) {
+            assertEquals((x * 1.0).toRawBits(), (x / 1.0).toRawBits(), "$x")
+            assertEquals((x * -1.0).toRawBits(), (x / -1.0).toRawBits(), "$x")
+        }
+        val floats = listOf(0f, -0f, 3.5f, Float.MIN_VALUE, Float.MAX_VALUE, Float.POSITIVE_INFINITY, Float.NaN)
+        for (x in floats) {
+            assertEquals((x * 1f).toRawBits(), (x / 1f).toRawBits(), "$x")
+            assertEquals((x * -1f).toRawBits(), (x / -1f).toRawBits(), "$x")
+        }
+        assertNotEquals((-0.0 + 0.0).toRawBits(), (-0.0 - 0.0).toRawBits())
+    }
+
+    @Test
+    fun `fractional constants keep ReplaceArithmetic and it matches the hand edit`(@TempDir dir: File) {
+        // 소수 상수를 정수로 잘라 0·±1로 보던 때는 `price * 1.1`·`n + 0.5`·`n * -1.5f`의 변이체가 빠졌음.
+        // 반환 변이체가 섞이지 않게 String으로 돌려줌. `ratio`·`flip`은 같은 값이라 변이체가 없고 `shift`는 `-0.0`에서 다름.
+        val source = """
+            fun tax(price: Int): String = "" + price * 1.1
+            fun half(n: Int): String = "" + (n + 0.5)
+            fun neg(n: Long): String = "" + n * -1.5f
+            fun ratio(n: Int): String = "" + n * 1.0
+            fun flip(d: Double): String = "" + (d / -1.0).toRawBits()
+            fun shift(d: Double): String = "" + (d - 0.0).toRawBits()
+        """.trimIndent()
+        val edits = mapOf(
+            ("tax" to "ReplaceArithmetic") to "fun tax_ReplaceArithmetic(price: Int): String = \"\" + price / 1.1",
+            ("half" to "ReplaceArithmetic") to "fun half_ReplaceArithmetic(n: Int): String = \"\" + (n - 0.5)",
+            ("neg" to "ReplaceArithmetic") to "fun neg_ReplaceArithmetic(n: Long): String = \"\" + n / -1.5f",
+            ("shift" to "ReplaceArithmetic") to "fun shift_ReplaceArithmetic(d: Double): String = \"\" + (d + 0.0).toRawBits()",
+        )
+        val ints = listOf(0, 3, 10, -7)
+        val doubles = listOf(0.0, -0.0, 3.5, Double.NaN, Double.MAX_VALUE, Double.MIN_VALUE, Double.NEGATIVE_INFINITY)
+        assertMatchesHandEdits(
+            dir, source, edits,
+            mapOf("tax" to ints, "half" to ints, "neg" to listOf(0L, 3L, -4L), "ratio" to ints, "flip" to doubles, "shift" to doubles),
+        )
     }
 }
