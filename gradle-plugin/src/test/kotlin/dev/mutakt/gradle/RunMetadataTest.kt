@@ -196,6 +196,7 @@ class RunMetadataTest {
         write(
             "suspend_return\tA.kt\t5\tcolumn=9\tcallback", "suspend_return\tA.kt\t8\tcolumn=9\tcallback",
             "dispatch_skipped\tA.kt\t12\tNegateEquality\tcolumn=7;reason=declaration in dispatch",
+            "smart_cast_skipped\tA.kt\t14\tcolumn=5\t-",
         )
         val some = entries()
         assertEquals("2", some["suspend_return"])
