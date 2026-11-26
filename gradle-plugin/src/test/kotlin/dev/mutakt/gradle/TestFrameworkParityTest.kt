@@ -185,6 +185,47 @@ class TestFrameworkParityTest {
         assertTrue("execution_mode\tjunit" in metadata.readLines(), metadata.readText())
     }
 
+    @Test
+    fun `TestNG classes the testng engine skips are found like Gradle's detector`(@TempDir dir: File) {
+        // TestNG 주석은 이름만 맞으면 되어 같은 이름의 주석을 만들어 컴파일함.
+        val sources = File(dir, "src").apply { mkdirs() }
+        listOf("Test", "BeforeSuite", "AfterGroups", "Factory").forEach { name ->
+            File(sources, "org/testng/annotations/$name.java").apply { parentFile.mkdirs() }.writeText(
+                "package org.testng.annotations; @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) " +
+                    "public @interface $name {}",
+            )
+        }
+        val classes = mapOf(
+            "HookOnly" to "public class HookOnly { @org.testng.annotations.BeforeSuite public void hook() {} }",
+            "GroupHookOnly" to "public class GroupHookOnly { @org.testng.annotations.AfterGroups public void hook() {} }",
+            "FactoryOnly" to "public class FactoryOnly { @org.testng.annotations.Factory public Object[] make() { return null; } }",
+            "HookAndTest" to "public class HookAndTest { @org.testng.annotations.BeforeSuite public void hook() {} " +
+                "@org.testng.annotations.Test public void test() {} }",
+            "ClassLevelTest" to "@org.testng.annotations.Test public class ClassLevelTest { " +
+                "@org.testng.annotations.BeforeSuite public void hook() {} }",
+            "AbstractHooks" to "public abstract class AbstractHooks { @org.testng.annotations.BeforeSuite public void hook() {} }",
+            "OnAbstractHooks" to "public class OnAbstractHooks extends AbstractHooks {}",
+            "OnHookOnly" to "public class OnHookOnly extends HookOnly {}",
+            "TestBase" to "public class TestBase { @org.testng.annotations.Test public void test() {} }",
+            "HookOnTestBase" to "public class HookOnTestBase extends TestBase { @org.testng.annotations.BeforeSuite public void hook() {} }",
+            "Plain" to "public class Plain {}",
+        )
+        classes.forEach { (name, text) -> File(sources, "$name.java").writeText(text) }
+        val output = File(dir, "classes")
+        val compiled = javax.tools.ToolProvider.getSystemJavaCompiler().run(null, null, null,
+            "-d", output.path, *sources.walkTopDown().filter { it.extension == "java" }.map { it.path }.toList().toTypedArray())
+        assertEquals(0, compiled)
+        fun outside(vararg names: String) = ClassFileLookup(listOf(output)).use { lookup ->
+            testNGClassOutsideEngine(names.associateWith { File(output, "$it.class") }, lookup::read)
+        }
+        for (name in listOf("HookOnly", "GroupHookOnly", "FactoryOnly")) assertEquals(name, outside("Plain", name))
+        // 상위 클래스의 훅도 Gradle이 따라가서 셈. 추상 클래스의 메서드는 Gradle이 보지 않음.
+        assertEquals("OnHookOnly", outside("OnHookOnly"))
+        assertEquals(null, outside("OnAbstractHooks", "AbstractHooks"))
+        // `@Test`가 클래스나 상위 클래스까지 어디든 있으면 엔진이 고름.
+        assertEquals(null, outside("HookAndTest", "ClassLevelTest", "HookOnTestBase", "TestBase", "Plain"))
+    }
+
     @ParameterizedTest
     @CsvSource("junit4,4.13.2,false", "junit4,4.11,true", "testng,7.10.2,false", "testng,6.14.2,true")
     fun `auto falls back when the native framework has no compatible adapter`(
