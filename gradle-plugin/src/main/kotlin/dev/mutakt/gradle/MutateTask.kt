@@ -29,6 +29,7 @@ import org.gradle.process.ExecOperations
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
 import java.io.IOException
+import java.nio.charset.Charset
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.HexFormat
@@ -51,6 +52,89 @@ private fun contentHash(file: File): String = when {
     } catch (e: IOException) {
         "unreadable"
     }
+}
+
+/**
+ * [args] 중 `java`가 인자 파일로 읽는 `@` 인자와 그 파일. 상대 경로는 [workingDir] 기준임. `@@`로 시작하는 인자는 `@` 하나로
+ * 시작하는 보통 인자이고, `--disable-@files` 뒤의 인자는 파일로 읽지 않음.
+ */
+private fun jvmArgumentFiles(args: List<String>, workingDir: File): List<Pair<String, File>> =
+    args.takeWhile { it != "--disable-@files" }.filter { it.startsWith("@") && !it.startsWith("@@") }.map { arg ->
+        arg to File(arg.removePrefix("@")).let { if (it.isAbsolute) it else File(workingDir, it.path) }
+    }
+
+/** 인자 파일 [file]의 인자. `java`처럼 OS 기본 인코딩으로 읽음. 없거나 읽지 못하면 빈 목록. */
+private fun readJvmArgumentFile(file: File): List<String> = try {
+    val charset = System.getProperty("native.encoding")?.let { runCatching { Charset.forName(it) }.getOrNull() } ?: Charset.defaultCharset()
+    javaArgumentFileTokens(String(file.readBytes(), charset))
+} catch (e: IOException) {
+    emptyList()
+}
+
+/**
+ * `java`의 `@` 인자 파일을 인자로 나눔. 공백·줄바꿈이 인자를 가르고 따옴표(`"`, `'`) 안의 공백은 인자에 듦. `\`는 따옴표
+ * 안에서만 이스케이프임(`\n`·`\t`·`\r`·`\f`, 줄 끝의 `\`는 다음 줄 앞 공백을 건너뛰어 이음). 따옴표 밖의 `#`부터 줄 끝까지는
+ * 주석임. 따옴표 안에서 줄이 바뀌면 그 인자가 끝남.
+ */
+internal fun javaArgumentFileTokens(text: String): List<String> {
+    val tokens = mutableListOf<String>()
+    val token = StringBuilder()
+    var started = false
+    var quote: Char? = null
+    fun end() {
+        if (started) tokens += token.toString()
+        token.clear()
+        started = false
+    }
+    var i = 0
+    while (i < text.length) {
+        val ch = text[i]
+        when {
+            quote != null && ch == quote -> quote = null
+            quote != null && (ch == '\n' || ch == '\r') -> {
+                quote = null
+                end()
+            }
+            quote != null && ch == '\\' && i + 1 < text.length -> {
+                i++
+                when (val next = text[i]) {
+                    'n' -> token.append('\n')
+                    't' -> token.append('\t')
+                    'r' -> token.append('\r')
+                    'f' -> token.append('\u000c')
+                    '\n', '\r' -> while (i + 1 < text.length && text[i + 1] in JAVA_ARGUMENT_SPACE) i++
+                    else -> token.append(next)
+                }
+            }
+            quote != null -> token.append(ch)
+            ch in JAVA_ARGUMENT_SPACE -> end()
+            ch == '#' -> {
+                end()
+                while (i + 1 < text.length && text[i + 1] != '\n' && text[i + 1] != '\r') i++
+            }
+            ch == '"' || ch == '\'' -> {
+                quote = ch
+                started = true
+            }
+            else -> {
+                token.append(ch)
+                started = true
+            }
+        }
+        i++
+    }
+    end()
+    return tokens
+}
+
+/** `java` 인자 파일에서 인자를 가르는 글자. */
+private const val JAVA_ARGUMENT_SPACE = " \t\n\r\u000c"
+
+/** 테스트 JVM이 코드로 읽는 파일을 가리키는 인자(`-javaagent:<jar>[=옵션]`, `-agentpath:<라이브러리>[=옵션]`)의 그 파일. 아니면 `null`. */
+internal fun jvmCodeFile(jvmArg: String): File? = when {
+    jvmArg.startsWith("-javaagent:") -> javaAgentJar(jvmArg)
+    jvmArg.startsWith("-agentpath:") -> File(jvmArg.removePrefix("-agentpath:").substringBefore('='))
+    else -> null
 }
 
 /** 익명 클래스의 이름(`Outer$1`). */
@@ -269,9 +353,23 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     val testJvmArgumentFiles: Provider<List<String>>
         get() = testJvmArgs.zip(testWorkingDir) { args, workingDir ->
-            args.takeWhile { it != "--disable-@files" }.filter { it.startsWith("@") && !it.startsWith("@@") }.map { arg ->
-                val file = File(arg.removePrefix("@")).let { if (it.isAbsolute) it else File(workingDir, it.path) }
-                "$arg\t${contentHash(file)}"
+            jvmArgumentFiles(args, workingDir).map { (arg, file) -> "$arg\t${contentHash(file)}" }
+        }
+
+    /**
+     * 테스트 JVM이 코드로 읽는 `-javaagent` jar와 `-agentpath` 라이브러리마다 인자 그대로의 글과 내용의 해시. 같은 자리의
+     * 파일을 바꿔 끼우면 다시 돎.
+     *
+     * 테스트 클래스패스 밖의 파일은 [testClasspath]가 보지 않아 따로 둠. [testJvmArgs]와 그 `@` 인자 파일 안의 인자를 모두 보고,
+     * 상대 경로는 `java`처럼 [testWorkingDir] 기준으로 찾음. [testJvmArgs]의 JaCoCo·Kover 에이전트는 뺌. 그 jar는 빌드
+     * 스크립트의 플러그인 버전을 따르고, JaCoCo 플러그인의 것은 [jacocoAgent]로 바꿔 씀.
+     */
+    @get:Input
+    val testJvmAgentFiles: Provider<List<String>>
+        get() = testJvmArgs.zip(testWorkingDir) { args, workingDir ->
+            val fromFiles = jvmArgumentFiles(args, workingDir).flatMap { (_, file) -> readJvmArgumentFile(file) }
+            (args.filterNot(::isCoverageAgent) + fromFiles).mapNotNull { arg ->
+                jvmCodeFile(arg)?.let { file -> "$arg\t${contentHash(if (file.isAbsolute) file else File(workingDir, file.path))}" }
             }
         }
 

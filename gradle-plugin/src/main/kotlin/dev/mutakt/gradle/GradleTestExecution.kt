@@ -210,6 +210,8 @@ private val INIT_SCRIPT = Regex(""".*\.gradle(\.kts)?""")
  *   settings 파일과 `gradle/` 아래 파일도 여기 듦. `apply(from = "config/optional/defaults.gradle")`처럼 하위 폴더에 두고
  *   읽는 스크립트도 들어감. 어디서 읽는지는 알 수 없어 그 자리의 스크립트를 모두 넣음.
  * - buildSrc와 이 빌드에 묶인 다른 빌드(`includeBuild`, build-logic)의 스크립트와 `src` 아래 파일.
+ * - Gradle 사용자 홈과 Gradle 설치의 `gradle.properties`. 프로젝트의 것처럼 구성 단계 값(`providers.gradleProperty`)이 되어
+ *   `doFirst` 등에서 `test`를 바꿀 수 있고 중첩 빌드도 같은 파일을 읽음. 없는 파일도 넣어 나중에 생기면 다시 돎.
  *
  * 루트 디렉터리 전체를 파일 트리로 넘기면 안 됨. 빌드 디렉터리를 옮긴 다른 모듈의 출력이 트리 안에 들어 Gradle이 선언하지
  * 않은 의존으로 멈추고, 읽을 수 없는 디렉터리(root 소유 볼륨 등)에서 `AccessDeniedException`으로 멈춤. 그래서 직접 훑어
@@ -219,7 +221,10 @@ private val INIT_SCRIPT = Regex(""".*\.gradle(\.kts)?""")
  * 프로젝트 밖에 두고 읽는 스크립트는 알 수 없어 빠짐.
  */
 private fun gradleBuildFiles(project: Project): Provider<List<File>> = project.providers.of(BuildFileList::class.java) { spec ->
-    spec.parameters.explicit.set(project.provider { project.rootProject.allprojects.map { it.buildFile.path } })
+    spec.parameters.explicit.set(project.provider {
+        val properties = listOfNotNull(project.gradle.gradleUserHomeDir, project.gradle.gradleHomeDir).map { File(it, "gradle.properties") }
+        project.rootProject.allprojects.map { it.buildFile.path } + properties.map { it.path }
+    })
     spec.parameters.shallowDirs.set(emptyList())
     spec.parameters.shallowPattern.set(BUILD_SCRIPT.pattern)
     spec.parameters.scriptDirs.set(project.provider { project.rootProject.allprojects.map { it.projectDir.path } })

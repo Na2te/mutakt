@@ -147,6 +147,10 @@ internal const val JACOCO_PLUGIN_AGENT = "jacocoagent.jar"
 private val KOVER_JACOCO_AGENT = Regex("""jacoco-coverage-agent-.+\.jar""")
 private val KOVER_AGENT = Regex("""kover-jvm-agent-.+\.jar""")
 
+/** JaCoCo·Kover가 넣는 에이전트 인자인지. 그 jar는 빌드 스크립트가 정한 플러그인 버전을 따름. */
+internal fun isCoverageAgent(jvmArg: String): Boolean =
+    isJacocoAgent(jvmArg) || (jvmArg.startsWith("-javaagent:") && KOVER_AGENT.matches(javaAgentJar(jvmArg).name))
+
 /** `-javaagent:<jar>=<옵션>`의 jar. */
 internal fun javaAgentJar(jvmArg: String): File = File(jvmArg.removePrefix("-javaagent:").substringBefore('='))
 
