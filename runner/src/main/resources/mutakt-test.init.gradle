@@ -65,14 +65,35 @@ gradle.projectsEvaluated {
     }
     def runningTests = [:]
     def escape = { value -> value.replace('\\', '\\\\').replace('\t', '\\t').replace('\r', '\\r').replace('\n', '\\n') }
+    // Opened once and overwritten in place: writing a new file and renaming it for every test costs milliseconds per
+    // test on Windows with antivirus. Written bytes are with the OS at once, so a build killed at the limit still leaves
+    // them. A shorter list is padded with blank lines, which the runner skips.
+    def checkpointChannel = null
+    def checkpointLength = 0
+    def checkpointClosed = false
     def checkpoint = { descriptor, started ->
         synchronized (runningTests) {
+            if (checkpointClosed) return
             if (started) runningTests[descriptor] = escape(descriptor.className + '#' + descriptor.name + ' ' + descriptor.displayName)
             else runningTests.remove(descriptor)
-            def staging = new File(runDir, 'running-tests.tmp').toPath()
-            java.nio.file.Files.writeString(staging, runningTests.values().join('\n'))
-            java.nio.file.Files.move(staging, new File(runDir, 'running-tests.txt').toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            if (checkpointChannel == null) {
+                checkpointChannel = java.nio.channels.FileChannel.open(new File(runDir, 'running-tests.txt').toPath(),
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE,
+                    java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)
+            }
+            byte[] text = runningTests.values().join('\n').getBytes(java.nio.charset.StandardCharsets.UTF_8)
+            def buffer = java.nio.ByteBuffer.allocate(Math.max(text.length, checkpointLength)).put(text)
+            while (buffer.hasRemaining()) buffer.put((byte) 10)
+            buffer.flip()
+            long position = 0
+            while (buffer.hasRemaining()) position += checkpointChannel.write(buffer, position)
+            checkpointLength = Math.max(checkpointLength, text.length)
+        }
+    }
+    def closeCheckpoint = {
+        synchronized (runningTests) {
+            checkpointClosed = true
+            checkpointChannel?.close()
         }
     }
     // mutakt bounds every run but the first with its own limits; the task's own timeout must not stop them or be read as a verdict.
@@ -169,14 +190,17 @@ gradle.projectsEvaluated {
             checkpoint(descriptor, true)
         }
         void afterTest(org.gradle.api.tasks.testing.TestDescriptor descriptor, org.gradle.api.tasks.testing.TestResult result) {
+            // Repeats compare these, so the display name stays out: it may print a lambda address, a random value or a time.
+            // Gradle's name already tells invocations apart ('each(int)[1]'); a JUnit 4 Parameterized test keeps its own name.
             if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
-                failedTests.add(escape(descriptor.className + '#' + descriptor.name + ' ' + descriptor.displayName))
+                failedTests.add(escape(descriptor.className + '#' + descriptor.name))
             }
             checkpoint(descriptor, false)
         }
     })
     gradle.taskGraph.afterTask { executed, state ->
         if (executed == task) {
+            closeCheckpoint()
             completed.set(state.failure == null)
             // An onlyIf condition that is false skips the task with 'SKIPPED'; NO-SOURCE and UP-TO-DATE keep their own messages.
             if (state.skipped && state.skipMessage == 'SKIPPED') skipped.set(true)
