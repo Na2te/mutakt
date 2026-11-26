@@ -5,7 +5,10 @@ import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.CleanupMode
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.attribute.AclEntry
@@ -173,6 +176,100 @@ class BuildInputsTest {
         args.writeText("-Dstrict=false")
         assertOutcome(TaskOutcome.SUCCESS, sample.gradle(*mutate).build(), ":mutate")
         assertEquals(weak, statuses(File(dir, "build")))
+    }
+
+    @Test
+    fun `the gradle properties of the Gradle user home are an input`(
+        @TempDir dir: File,
+        // 이 사용자 홈의 데몬이 파일을 쥔 채 남아 Windows에서 지우지 못함. 테스트가 끝나도 지우지 않음.
+        @TempDir(cleanup = CleanupMode.NEVER) home: File,
+    ) {
+        // doFirst가 `test`를 바꾸므로 mutate는 실제 `test`를 중첩 빌드로 돌림. 그 값은 구성 단계에 사용자 홈의 속성에서 옴.
+        val sample = SampleProject(dir, published = true)
+        ageSources(sample, strict = "System.getProperty(\"strict\") == \"true\"")
+        File(dir, "build.gradle.kts").appendText(
+            "\nval strict = providers.gradleProperty(\"strict\").get()\ntasks.test { doFirst { systemProperty(\"strict\", strict) } }\n",
+        )
+        val properties = File(home, "gradle.properties")
+        fun mutate() = sample.gradle("mutate", "-Pmutakt=true").withTestKitDir(home).withEnvironment(System.getenv() + sharedDependencyCache())
+
+        properties.writeText("strict=true\n")
+        assertOutcome(TaskOutcome.SUCCESS, mutate().build(), ":mutate")
+        assertEquals(strong, statuses(File(dir, "build")))
+
+        // 사용자 홈의 속성만 바뀜. 지난 판정을 다시 쓰면 경계값을 더는 확인하지 않는 테스트에 강한 점수가 남음.
+        properties.writeText("strict=false\n")
+        assertOutcome(TaskOutcome.SUCCESS, mutate().build(), ":mutate")
+        assertEquals(weak, statuses(File(dir, "build")))
+    }
+
+    /**
+     * 테스트 클래스패스 밖의 `-javaagent` jar를 같은 자리에서 바꿈. jar는 `test`가 의존하지 않는 태스크로 만들어 `test`의 입력에도
+     * 없음. `argument file`은 그 인자를 `@` 인자 파일에 주석·따옴표와 함께 작업 디렉터리 기준 상대 경로로 둠.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = ["jvmArgs", "argument file"])
+    fun `replacing a -javaagent jar outside the test classpath makes mutate run again`(where: String, @TempDir dir: File) {
+        val sample = SampleProject(dir)
+        ageSources(sample, strict = "System.getProperty(\"strict\") == \"true\"")
+        val argument = if (where == "jvmArgs") "\"-javaagent:\" + file(\"libs/agent.jar\").path" else "\"@agent.args\""
+        File(dir, "build.gradle.kts").appendText(
+            """
+
+            val agent = sourceSets.create("agent")
+            tasks.register<Jar>("agentJar") {
+                from(agent.output)
+                destinationDirectory.set(layout.projectDirectory.dir("libs"))
+                archiveFileName.set("agent.jar")
+                manifest { attributes("Premain-Class" to "agent.Agent") }
+            }
+            tasks.test { jvmArgs($argument) }
+            """.trimIndent(),
+        )
+        File(dir, "agent.args").writeText("# 변이 판정용 에이전트\n\"-javaagent:libs/agent.jar\"\n")
+        sample.source(
+            "src/agent/java/agent/Agent.java",
+            """
+            package agent;
+            public final class Agent {
+                public static void premain(String options, java.lang.instrument.Instrumentation instrumentation) throws Exception {
+                    try (java.io.InputStream in = Agent.class.getResourceAsStream("/strict.txt")) {
+                        System.setProperty("strict", new String(in.readAllBytes(), "UTF-8").trim());
+                    }
+                }
+            }
+            """,
+        )
+        val mutate = arrayOf("mutate", "-Pmutakt=true")
+
+        sample.source("src/agent/resources/strict.txt", "true")
+        sample.gradle("agentJar").build()
+        assertOutcome(TaskOutcome.SUCCESS, sample.gradle(*mutate).build(), ":mutate")
+        assertEquals(strong, statuses(File(dir, "build")))
+
+        // 경로는 그대로이고 jar의 내용만 바뀜. 지난 판정을 다시 쓰면 경계값을 더는 확인하지 않는 테스트에 강한 점수가 남음.
+        sample.source("src/agent/resources/strict.txt", "false")
+        sample.gradle("agentJar").build()
+        assertOutcome(TaskOutcome.SUCCESS, sample.gradle(*mutate).build(), ":mutate")
+        assertEquals(weak, statuses(File(dir, "build")))
+    }
+
+    @Test
+    fun `JVM argument files are split into arguments like java does`() {
+        val text = "# 주석\n\"-javaagent:C:\\\\a b\\\\agent.jar=x\" -Da=1 # 끝 주석\n-Db=\" c\" -javaagent:C:\\x\\y.jar\n'-Dc=\\\n    d'\n"
+        assertEquals(
+            listOf("-javaagent:C:\\a b\\agent.jar=x", "-Da=1", "-Db= c", "-javaagent:C:\\x\\y.jar", "-Dc=d"),
+            javaArgumentFileTokens(text),
+        )
+    }
+
+    /**
+     * 기본 TestKit 디렉터리의 의존성 캐시를 읽기 전용 캐시(`GRADLE_RO_DEP_CACHE`)로 넘기는 환경 변수. 새 사용자 홈이 의존성을
+     * 다시 받지 않게 함. 그 캐시가 아직 없으면 넘기지 않고 저장소에서 받음.
+     */
+    private fun sharedDependencyCache(): Map<String, String> {
+        val caches = File(System.getProperty("java.io.tmpdir"), ".gradle-test-kit-${System.getProperty("user.name")}/caches")
+        return if (File(caches, "modules-2").isDirectory) mapOf("GRADLE_RO_DEP_CACHE" to caches.path) else emptyMap()
     }
 
     /** [dir]의 목록을 읽지 못하게 막고 되돌리는 함수를 돌려줌. POSIX는 권한을 비우고 Windows는 소유자 거부 ACL을 앞에 넣음. */

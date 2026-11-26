@@ -293,13 +293,16 @@ ranges, full settings snapshots and expanded failure-log retention remain future
   every script (`*.gradle`, `*.gradle.kts`), `gradle.properties` and version catalog (`*.toml`) anywhere under a
   project directory (including `gradle/` and subfolders such as `config/`), buildSrc and included builds
   (`includeBuild`, build-logic: their scripts and everything under `src`), init scripts passed with `-I` and those
-  Gradle reads by itself (`init.gradle`, `init.d` in the Gradle user home and installation). Each build file counts
+  Gradle reads by itself (`init.gradle`, `init.d` in the Gradle user home and installation), and `gradle.properties`
+  in the Gradle user home and installation. Each build file counts
   with its path from the root directory, so swapping the contents of `gradle/a/policy.gradle` and
   `gradle/b/policy.gradle` counts as a change. Project build directories (also moved ones), folders named `build`,
   folders starting with `.`, `node_modules` and folders that cannot be read are not searched. A script applied from
   outside the project directories is not tracked; use `--rerun` after changing one.
 - Changing a JVM argument file of `test` (`jvmArgs("@jvm.args")`, read from the test working directory) also makes
-  `mutate` judge everything again.
+  `mutate` judge everything again. So does replacing a `-javaagent` jar or `-agentpath` library at the same path, also
+  one named in such a file (relative paths are read from the test working directory). The agents of JaCoCo and Kover
+  follow the plugin version in the build script and are not hashed.
 - A changed environment variable that the tests see, also one from your shell, makes `mutate` judge everything again.
   Variables that shells and terminals set per folder, session or command do not count: `PWD`, `OLDPWD`, `SHLVL`, `_`,
   `WT_SESSION`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `TMUX_PANE` and names starting with `=` (cmd.exe's `=C:`,
