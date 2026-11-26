@@ -29,8 +29,13 @@ sealed interface RunResult {
      */
     data class StoppedByGradle(val cause: GradleStop, val taskTimeoutMillis: Long?) : RunResult
 
-    /** 결과를 남기지 못하고 끝남. 테스트나 대상 코드가 `System.exit`을 부른 경우 등임. */
-    data class Crashed(val exitCode: Int) : RunResult
+    /**
+     * 결과를 남기지 못하고 끝남. 테스트나 대상 코드가 `System.exit`을 부른 경우 등임.
+     *
+     * @param beforeTests 별도 빌드가 Test 태스크의 테스트를 시작하기 전에 끝남. Gradle 실행 방식만. 잠금 대기·메모리 부족·준비
+     *   태스크 실패처럼 변이 코드가 돌지 않은 실패임.
+     */
+    data class Crashed(val exitCode: Int, val beforeTests: Boolean = false) : RunResult
 }
 
 /** 테스트를 모두 건너뛴 결과와 구별하는 테스트 JVM의 결과 파일 값. */

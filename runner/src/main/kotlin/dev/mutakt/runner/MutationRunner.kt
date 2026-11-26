@@ -110,6 +110,11 @@ class MutationRunner(
         if (baseline == RunResult.NoTestClasses) throw NoTestClassesException()
         if (baseline == RunResult.TestTaskSkipped) throw TestTaskSkippedException()
         if (baseline is RunResult.InvalidResult) throw BaselineFailedException("mutakt: invalid baseline result: ${baseline.reason}")
+        // Gradle 실행 방식에서 별도 빌드가 테스트를 시작하기 전에 실패하면 System.exit·메모리 부족 안내는 맞지 않음.
+        checkBaseline(!(baseline is RunResult.Crashed && baseline.beforeTests)) {
+            "mutakt: the nested Gradle build ended before the test task started its tests even without any mutant; " +
+                "a task the test task depends on may fail, Gradle may have run out of memory, or it could not get a lock"
+        }
         // JUnit은 `OutOfMemoryError`를 테스트 실패로 세지 않고 다시 던져 메모리가 모자란 JVM도 결과 없이 끝남.
         checkBaseline(baseline !is RunResult.Crashed) {
             "mutakt: the test JVM ended without reporting results even without any mutant; " +
@@ -190,8 +195,8 @@ class MutationRunner(
     private fun checkNothingLeftBehind(mutant: Mutant, run: RunResult, timeoutMillis: Long, first: RunResult? = null) {
         // 남은 잠금 파일 같은 상태로 테스트가 끝나지 않을 수 있어 시간 제한을 둠.
         var again = first ?: runControl(mutant, timeoutMillis).result
-        // 시간 초과는 runControl이 ×3으로 한 번 더 확인함. 여기서 또 돌리지 않음.
-        if (!passes(again) && !isTimeout(again)) {
+        // 시간 초과와 틀린 결과 파일은 runControl이 ×3으로 한 번 더 확인함. 여기서 또 돌리지 않음.
+        if (!passes(again) && !isTimeout(again) && again !is RunResult.InvalidResult) {
             again = runControl(mutant, timeoutMillis).result
             if (passes(again)) {
                 warn(
@@ -208,7 +213,12 @@ class MutationRunner(
                 is RunResult.Finished -> "reported test failures; verification then found a failing control run"
                 else -> "ended without results, so its @AfterEach methods and finally blocks may not have run"
             }
-            if (again is RunResult.StoppedByGradle) {
+            if (again is RunResult.InvalidResult) {
+                // 결과 파일이 두 번 연달아 틀린 것은 테스트 실패가 아니라 결과를 남기는 쪽의 문제임.
+                "mutakt: invalid control result for mutant ${mutant.id}: the run without mutants after it left an invalid " +
+                    "test result (${again.reason}) again when run once more, so it is not a verdict. Check the output of the " +
+                    "run without mutants and free disk space."
+            } else if (again is RunResult.StoppedByGradle) {
                 // Gradle이 멈춘 것은 남은 상태나 부하가 아니라 별도 빌드의 제한임. 판정 근거가 아니라 멈춤.
                 "mutakt: the run without mutants after mutant ${mutant.id} was stopped by Gradle " +
                     "(${again.cause}) again when run once more, so it is not a verdict. Run it again when no other Gradle build " +
@@ -241,6 +251,12 @@ class MutationRunner(
      * [TIMEOUT_CONFIRM_RATIO]배 이상이면 그 라운드가 시간 초과를 확인함. [TIMEOUT_CONFIRM_ROUNDS]번 연달아 확인되어야 `TIMED_OUT`임.
      * 앞 라운드의 C2가 다음 라운드의 C1을 겸하고, 라운드마다 M′ 뒤에 새 대조 실행을 돌려 비교함. 확인하지 못한 라운드가
      * 있으면 연속 횟수를 처음부터 세고 한 번만 더 돌아 보고 그래도 안 되면 `UNSTABLE`로 둠.
+     *
+     * 확인되면 `TIMED_OUT`이 될 라운드는 M′ 바로 뒤에 대조 실행 없이 반복(M″)을 한 번 더 돌림(C1 → M′ → M″ → C2). 대조와
+     * 반복이 번갈아 돌기만 하면, 실행마다 번갈아 바뀌는 상태(끝까지 돈 실행이 남긴 파일이 다음 실행을 늦추고 늦은 실행이
+     * 그 파일을 치우는 등)가 늘 반복만 늦춰 바뀌지 않은 변이체도 `TIMED_OUT`이 됨. M″이 제한 전에 끝나면 시간 초과가 재현되지
+     * 않은 것이라 `UNSTABLE`임. 정말 끝나지 않는 변이체는 M″도 제한에 걸림. `failureRepeats`와 상관없이 늘 돌림. 이 상태는
+     * 실패를 다시 돌리는 설정과 무관하게 시간 초과만으로 드러나고, 끝나지 않는 변이체만 반복 한 번(2L 이상)을 더 씀.
      */
     private fun confirmTimeout(mutant: Mutant, first: RunResult, timeoutMillis: Long): Pair<Status, List<String>> {
         fun unstable(reason: String): Pair<Status, List<String>> {
@@ -265,15 +281,25 @@ class MutationRunner(
                 if (repeated is RunResult.Crashed) checkNothingLeftBehind(mutant, repeated, controlLimit)
                 return verdictOf(mutant, repeated)
             }
+            // 확인되면 판정이 끝나는 라운드는 대조 실행 없이 한 번 더 돌림.
+            val backToBack = if (confirmed + 1 >= TIMEOUT_CONFIRM_ROUNDS) runWatched(mutant.id, limit) else null
             val after = runControl(mutant, controlLimit)
             if (!passes(after.result)) {
-                checkNothingLeftBehind(mutant, repeated, controlLimit, after.result)
+                checkNothingLeftBehind(mutant, backToBack?.takeIf { it !is RunResult.Finished } ?: repeated, controlLimit, after.result)
                 return unstable("the control run without mutants did not pass after timeout verification")
             }
+            if (backToBack != null && !isTimeout(backToBack)) {
+                return unstable(
+                    "the timeout did not reproduce when the mutant ran again right after its timed-out repeat ($backToBack); " +
+                        "state that changes between runs, not the mutant, may make every other run slow",
+                )
+            }
+            val repeats = listOfNotNull(repeated, backToBack)
+            val stopped = repeats.firstOrNull { it is RunResult.StoppedByGradle } as RunResult.StoppedByGradle?
             val reason = when {
-                repeated is RunResult.StoppedByGradle ->
-                    "the timeout was not confirmed: Gradle stopped the repeat (${repeated.cause}), not mutakt's limit"
-                repeated == RunResult.TimedOutBeforeTests ->
+                stopped != null ->
+                    "the timeout was not confirmed: Gradle stopped the repeat (${stopped.cause}), not mutakt's limit"
+                RunResult.TimedOutBeforeTests in repeats ->
                     "the timeout was not confirmed: the repeat timed out before its tests started"
                 limit < cappedMultiply(after.millis, TIMEOUT_CONFIRM_RATIO) ->
                     "the timeout was not confirmed: the repeat was stopped at ${limit.milliseconds}, but the run without mutants " +
@@ -295,7 +321,11 @@ class MutationRunner(
     private fun verdictOf(mutant: Mutant, run: RunResult): Pair<Status, List<String>> =
         judge(run) to ((run as? RunResult.Finished)?.failedTests ?: buildList {
             if (run is RunResult.InvalidResult) add("invalid test result: ${run.reason}")
-            if (run is RunResult.Crashed) add("JVM exited without results: exit code ${run.exitCode}; cause unconfirmed")
+            if (run is RunResult.Crashed && run.beforeTests) {
+                add("nested Gradle build ended before the test task started its tests: exit code ${run.exitCode}")
+            } else if (run is RunResult.Crashed) {
+                add("JVM exited without results: exit code ${run.exitCode}; cause unconfirmed")
+            }
             addAll(testsRunningWhenInterrupted(mutant.id))
         })
 
@@ -355,8 +385,8 @@ class MutationRunner(
             repeated.failedTests.toSet() == first.failedTests.toSet()
 
     /**
-     * 변이체 없는 대조 실행. 시간 초과면 제한을 [CONTROL_RETRY_FACTOR]배로 올려 한 번만 다시 돌림. 잠깐의 부하로 긴 실행
-     * 전체가 멈추지 않게 함. 측정값으로 제한을 바꾸지 않아 판정이 부하에 더 기대지 않음.
+     * 변이체 없는 대조 실행. 시간 초과이거나 결과 파일이 틀리면 제한을 [CONTROL_RETRY_FACTOR]배로 올려 한 번만 다시 돌림.
+     * 잠깐의 부하로 긴 실행 전체가 멈추지 않게 함. 측정값으로 제한을 바꾸지 않아 판정이 부하에 더 기대지 않음.
      *
      * 걸린 시간은 시도마다 잰 값의 최댓값임. 시간 초과로 버린 첫 시도도 넣어 "대조 실행도 그만큼 걸렸다"는 증거를 남김.
      */
@@ -365,16 +395,20 @@ class MutationRunner(
         fun attempt(limit: Long): RunResult {
             val start = nanoTime()
             val result = runWatched(NO_MUTANT, limit)
-            if (result is RunResult.InvalidResult) error("mutakt: invalid control result for mutant ${mutant.id}: ${result.reason}")
             millis = maxOf(millis, TimeUnit.NANOSECONDS.toMillis(nanoTime() - start))
             return result
         }
         val first = attempt(timeoutMillis)
-        if (!isTimeout(first)) return Control(first, millis)
+        // 결과 파일이 틀린 실행(제한에 걸린 순간 결과를 옮기던 중이었고 그 뒤에도 옮기지 못함 등)도 판정 근거가 아니라
+        // 시간 초과처럼 한 번 더 돌림. 또 틀리면 호출한 쪽이 멈춤.
+        if (!isTimeout(first) && first !is RunResult.InvalidResult) return Control(first, millis)
         val escalated = cappedMultiply(timeoutMillis, CONTROL_RETRY_FACTOR)
         val again = attempt(escalated)
         if (passes(again)) warn(
-            if (first is RunResult.StoppedByGradle) {
+            if (first is RunResult.InvalidResult) {
+                "mutakt: the run without mutants after mutant ${mutant.id} left an invalid test result (${first.reason}) " +
+                    "but passed when run once more, so judging goes on."
+            } else if (first is RunResult.StoppedByGradle) {
                 "mutakt: the run without mutants after mutant ${mutant.id} was stopped by Gradle (${first.cause}) " +
                     "but passed when run once more, so judging goes on. Another Gradle build may have held a lock."
             } else {
@@ -397,8 +431,8 @@ class MutationRunner(
     /**
      * [runTests]로 테스트를 한 번 돌림. 실행이 [heartbeatMillis]보다 오래 걸리면 그 간격마다 [stillRunning]에 알림.
      *
-     * 끝나지 않는 변이체는 판정까지 L, 대조 실행 두 번, 2L 이상의 반복 한 번이 걸림. 판정은 목록 순서대로 찍어서
-     * 뒤의 판정도 그동안 찍히지 않음. 아무것도 찍지 않으면 출력 없는 작업을 10분 뒤에 끝내는 CI가 실행을 끊음.
+     * 끝나지 않는 변이체는 판정까지 L, 대조 실행 세 번, 2L 이상의 반복 세 번이 걸림([confirmTimeout]). 판정은 목록
+     * 순서대로 찍어서 뒤의 판정도 그동안 찍히지 않음. 아무것도 찍지 않으면 출력 없는 작업을 10분 뒤에 끝내는 CI가 실행을 끊음.
      * 사용자도 멈춘 것과 구별하지 못함.
      */
     private fun runWatched(mutant: String, timeoutMillis: Long?): RunResult {

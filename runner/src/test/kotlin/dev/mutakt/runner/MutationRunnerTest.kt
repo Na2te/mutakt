@@ -76,6 +76,28 @@ class MutationRunnerTest {
     }
 
     @Test
+    fun `a run without mutants that leaves an invalid result once is run again like a timeout`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        val warnings = mutableListOf<String>()
+        val limits = mutableListOf<Long?>()
+        var controls = 0
+        MutationRunner(runTests = { id, limit ->
+            when {
+                id == "#1" -> failing
+                id != NO_MUTANT -> passing
+                // 실패 확인 앞의 대조 실행(기준 뒤 첫 대조)만 결과를 옮기다 제한에 걸린 것처럼 틀린 결과를 남김.
+                ++controls == 2 -> RunResult.InvalidResult("test result publication did not finish")
+                else -> passing.also { if (controls == 3) limits += limit }
+            }
+        }, warn = { warnings += it }, nanoTime = { 0L }).run(mutants, report)
+
+        assertEquals(listOf(Status.SURVIVED, Status.KILLED, Status.SURVIVED, Status.SURVIVED), MutationReport.read(report).map { it.status })
+        assertTrue(warnings.any { "invalid test result" in it && "mutant #1" in it }, warnings.toString())
+        // 다시 돌린 대조 실행은 시간 초과 뒤처럼 2L의 3배를 받음. 기준 실행이 0초라 L = 5_000임.
+        assertEquals(listOf<Long?>(30_000), limits)
+    }
+
+    @Test
     fun `tests that fail under a mutant kill it`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
 
@@ -121,9 +143,10 @@ class MutationRunnerTest {
             listOf(Status.SURVIVED, Status.TIMED_OUT, Status.CRASHED, Status.SURVIVED),
             MutationReport.read(report).map { it.status },
         )
-        // 끝까지 돌지 못한 실행 바로 뒤에만 변이체 없이 다시 돌림. 시간 초과한 변이체는 대조 실행 사이에서 두 라운드 확인함.
+        // 끝까지 돌지 못한 실행 바로 뒤에만 변이체 없이 다시 돌림. 시간 초과한 변이체는 대조 실행 사이에서 두 라운드 확인하고,
+        // 마지막 라운드는 반복을 연달아 두 번 돌림.
         assertEquals(
-            listOf(NO_MUTANT, "#0", "#1", NO_MUTANT, "#1", NO_MUTANT, "#1", NO_MUTANT, "#2", NO_MUTANT, "#3"),
+            listOf(NO_MUTANT, "#0", "#1", NO_MUTANT, "#1", NO_MUTANT, "#1", "#1", NO_MUTANT, "#2", NO_MUTANT, "#3"),
             calls.map { it.first },
         )
         // 처음 기준 실행에만 시간 제한이 없음. 다시 돌리는 실행은 남은 상태에 걸려 멈출 수 있어 제한이 있음.
@@ -690,11 +713,43 @@ class MutationRunnerTest {
             MutationReport.read(report).map { it.status },
         )
         // 대조 실행이 10초라 반복의 제한은 6 × 10s + 5s = 65s임. 첫 실행, 앞 대조, 반복, 뒤 대조 라운드가 연달아 두 번 확인되어야 함. 앞 라운드의 뒤 대조가 다음 라운드의 앞 대조를 겸함.
+        // 마지막 라운드는 대조 실행 없이 반복을 연달아 두 번 돌림.
         assertEquals(
-            listOf(NO_MUTANT, "#0", "#1", NO_MUTANT, "#1", NO_MUTANT, "#1", NO_MUTANT, "#2", "#3"),
+            listOf(NO_MUTANT, "#0", "#1", NO_MUTANT, "#1", NO_MUTANT, "#1", "#1", NO_MUTANT, "#2", "#3"),
             calls.map { it.first },
         )
-        assertEquals(listOf<Long?>(8_000, 65_000, 65_000), calls.filter { it.first == "#1" }.map { it.second })
+        assertEquals(listOf<Long?>(8_000, 65_000, 65_000, 65_000), calls.filter { it.first == "#1" }.map { it.second })
+    }
+
+    @Test
+    fun `a timeout caused by state that alternates between runs is unstable, never timed out`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        val calls = mutableListOf<Pair<String, Long?>>()
+        val clock = RunClock()
+        // 끝까지 돈 실행이 표식을 남기고, 표식을 본 다음 실행은 그것을 치우고 끝나지 않음. 변이체와 상관없이 실행 순서만으로
+        // 느려짐. 대조와 반복이 번갈아 돌면 반복만 늘 표식을 봄.
+        var marker = false
+        val runner = MutationRunner(
+            runTests = { mutant, limit ->
+                calls += mutant to limit
+                val slow = marker
+                marker = !slow
+                if (clock.spend(if (slow) NEVER_MILLIS else 1_000, limit)) RunResult.TimedOut else passing
+            },
+            nanoTime = clock::nanoTime,
+            failureRepeats = 5,
+        )
+
+        runner.run(mutants.take(1), report)
+
+        val verdict = MutationReport.read(report).single()
+        assertEquals(Status.UNSTABLE, verdict.status, verdict.killedBy.toString())
+        assertTrue(verdict.killedBy.any { "right after its timed-out repeat" in it }, verdict.killedBy.toString())
+        // 첫 실행, 앞 대조, 반복, 뒤 대조, 반복 두 번(대조 없이 연달아), 뒤 대조(표식 탓에 한 번 더).
+        assertEquals(
+            listOf(NO_MUTANT, "#0", NO_MUTANT, "#0", NO_MUTANT, "#0", "#0", NO_MUTANT, NO_MUTANT),
+            calls.map { it.first },
+        )
     }
 
     @Test
@@ -711,14 +766,14 @@ class MutationRunnerTest {
         runner.run(mutants.take(2), report)
 
         assertEquals(Status.TIMED_OUT, MutationReport.read(report)[1].status)
-        assertEquals(listOf<Long?>(8_000, 65_000, 245_000, 245_000), calls.filter { it.first == "#1" }.map { it.second })
+        assertEquals(listOf<Long?>(8_000, 65_000, 245_000, 245_000, 245_000), calls.filter { it.first == "#1" }.map { it.second })
     }
 
     @Test
     fun `a round that is not confirmed after a confirmed one starts counting again`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
         val calls = mutableListOf<Pair<String, Long?>>()
-        // 대조 실행 10s, 10s, 40s, 40s, 40s. 첫 라운드는 확인하지만 둘째 라운드는 대조가 느려 확인하지 못함.
+        // 대조 실행 10s, 10s, 40s, 40s, 40s. 첫 라운드는 확인하지만 둘째 라운드(반복 두 번)는 대조가 느려 확인하지 못함.
         val controls = listOf(10_000L, 10_000L, 40_000L, 40_000L, 40_000L)
         val runner = clocked(
             RunClock(), calls,
@@ -729,7 +784,8 @@ class MutationRunnerTest {
 
         assertEquals(Status.TIMED_OUT, MutationReport.read(report)[1].status)
         assertEquals(
-            listOf<Long?>(8_000, 65_000, 65_000, 245_000, 245_000), calls.filter { it.first == "#1" }.map { it.second },
+            listOf<Long?>(8_000, 65_000, 65_000, 65_000, 245_000, 245_000, 245_000),
+            calls.filter { it.first == "#1" }.map { it.second },
         )
     }
 
@@ -793,7 +849,7 @@ class MutationRunnerTest {
 
         assertEquals(Status.TIMED_OUT, MutationReport.read(report)[1].status)
         // 대조 실행이 첫 시도에 16_000을 쓴 것도 센 6 × 16_000 + 5_000.
-        assertEquals(listOf<Long?>(8_000, 101_000, 101_000), limits)
+        assertEquals(listOf<Long?>(8_000, 101_000, 101_000, 101_000), limits)
     }
 
     @Test
@@ -889,10 +945,10 @@ class MutationRunnerTest {
         // 기준 실행과 확인의 대조 실행(C1, C2, C3)은 혼자 돌고, 반복 실행도 혼자 돎.
         assertEquals(List(4) { listOf(NO_MUTANT) }, log.filter { it.first == NO_MUTANT }.map { it.second })
         val own = log.filter { it.first == "#0" }
-        assertEquals(3, own.size)
+        assertEquals(4, own.size)
         assertTrue(own.drop(1).all { it.second == listOf("#0") }, own.toString())
         assertEquals(
-            listOf(NO_MUTANT, "#0", NO_MUTANT, "#0", NO_MUTANT, "#0", NO_MUTANT),
+            listOf(NO_MUTANT, "#0", NO_MUTANT, "#0", NO_MUTANT, "#0", "#0", NO_MUTANT),
             log.map { it.first }.filter { it == NO_MUTANT || it == "#0" },
         )
     }
