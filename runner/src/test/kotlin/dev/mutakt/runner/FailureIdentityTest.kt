@@ -174,6 +174,12 @@ class FailureIdentityTest {
         assertTrue(failure.startsWith("[engine:testng]/") && failure.endsWith("/[invoc:1]"), failure)
     }
 
+    @Test
+    fun `the Gradle init script marks a failure without a stable identity like the runner`() {
+        val script = FailureIdentities::class.java.getResource("/mutakt-test.init.gradle")!!.readText()
+        assertTrue("def noStableIdentity = '$NO_STABLE_IDENTITY'" in script)
+    }
+
     private fun failedTests(dir: File, testClass: Class<*>, failing: Int): List<String> =
         failedTests(dir, testClass, FAILING_PROPERTY to failing.toString())
 

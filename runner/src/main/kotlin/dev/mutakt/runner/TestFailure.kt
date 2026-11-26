@@ -11,6 +11,9 @@ import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.TRUNCATE_EXISTING
 import java.nio.file.StandardOpenOption.WRITE
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.concurrent.ConcurrentHashMap
 
 /** 표시 이름에 탭·개행이 있어도 결과 파일의 행/열 경계를 깨지 않게 함. */
 internal fun escapeField(value: String): String = value.replace("\\", "\\\\")
@@ -65,24 +68,79 @@ internal class RunningTests(private val file: File) : TestExecutionListener {
 }
 
 /**
+ * 반복 실행과 비교할 수 없는 실패 식별자의 머리말. 프레임워크가 실행마다 같은 값을 주지 않아 어느 테스트인지 가릴 수 없는
+ * 실패에 붙임. [MutationRunner]는 이런 실패가 있으면 `KILLED`로 확정하지 않음. Gradle 실행 방식의 init script
+ * (`mutakt-test.init.gradle`)도 같은 글자를 씀.
+ */
+internal const val NO_STABLE_IDENTITY = "no stable identity: "
+
+/**
  * 반복 실행끼리 비교할 실패 식별자를 만듦. 표시 이름은 넣지 않음. 람다 주소·난수·시각이 들어간 표시 이름은 실행마다
  * 달라 같은 실패도 다른 실패로 보임. 표시 이름은 표준 출력의 실패 요약에 남음.
  *
  * 식별자는 JUnit Platform의 unique ID임. Jupiter의 매개변수·동적 테스트는 몇 번째인지(`#1`)로 구분해 그대로 씀.
  * Vintage 엔진은 JUnit 4 `Parameterized`의 매개변수 묶음을 그 이름(`[이름]`)으로 구분해, 이 이름만 묶음의 순서
- * (`[#0]`)로 바꿈. 묶음 순서는 `@Parameters`가 돌려준 순서라 Jupiter의 `#1`과 같은 뜻임. 이 모양이 아닌 unique ID는
- * 그대로 씀.
+ * (`[#0]`)로 바꿈. 묶음 순서는 `@Parameters`가 돌려준 순서라 Jupiter의 `#1`과 같은 뜻임. Suite 안의 클래스도 같음.
+ *
+ * TestNG 엔진(testng-engine)은 호출을 시작한 순서(`[invoc:0]`)로 구분함. 호출이 한 스레드에서 차례로 돌면 데이터 행
+ * 순서와 같아 그대로 씀. 병렬 DataProvider처럼 여러 스레드에서 돌면 시작 순서가 실행마다 바뀌어 다른 행이 같은 번호를
+ * 받음. 그때는 번호 대신 행의 매개변수 값(표시 이름 `[번호] 값`의 `값`, `[row:값]`)으로 구분함. 값이 없거나 그 메서드의
+ * 다른 호출과 같으면 행을 가릴 수 없어 [NO_STABLE_IDENTITY]를 붙임. 그 밖의 unique ID는 그대로 씀.
  */
 internal class FailureIdentities : TestExecutionListener {
     @Volatile private var plan: TestPlan? = null
+
+    /** TestNG 메서드(호출의 부모 unique ID)마다 호출을 시작한 스레드와 호출의 표시 이름. */
+    private val testNgInvocations = ConcurrentHashMap<String, TestNgInvocations>()
 
     override fun testPlanExecutionStarted(testPlan: TestPlan) {
         plan = testPlan
     }
 
+    override fun executionStarted(test: TestIdentifier) {
+        if (!test.isTest || !isTestNgInvocation(test)) return
+        val method = test.parentId.orElse(null) ?: return
+        testNgInvocations.computeIfAbsent(method) { TestNgInvocations() }.add(Thread.currentThread(), test.displayName)
+    }
+
     fun of(test: TestIdentifier): String =
-        plan?.let { runCatching { stableVintageId(test, it) }.getOrNull() } ?: test.uniqueId
+        testNgId(test) ?: plan?.let { runCatching { stableVintageId(test, it) }.getOrNull() } ?: test.uniqueId
+
+    /** 여러 스레드에서 돈 TestNG 호출이면 행의 값으로 만든 식별자. 아니면 null. */
+    private fun testNgId(test: TestIdentifier): String? {
+        if (!isTestNgInvocation(test)) return null
+        val method = test.parentId.orElse(null) ?: return null
+        val invocations = testNgInvocations[method] ?: return null
+        val (threads, rows) = invocations.snapshot()
+        if (threads <= 1) return null
+        val row = rowValues(test.displayName)
+        if (row == null || rows.count { rowValues(it) == row } != 1) return NO_STABLE_IDENTITY + test.uniqueId
+        return UniqueId.parse(method).append("row", row).toString()
+    }
 }
+
+/** 한 TestNG 메서드의 호출 기록. 병렬 호출이 함께 씀. */
+private class TestNgInvocations {
+    private val threads = Collections.newSetFromMap(IdentityHashMap<Thread, Boolean>())
+    private val displayNames = mutableListOf<String>()
+
+    @Synchronized
+    fun add(thread: Thread, displayName: String) {
+        threads += thread
+        displayNames += displayName
+    }
+
+    @Synchronized
+    fun snapshot(): Pair<Int, List<String>> = threads.size to displayNames.toList()
+}
+
+/** 테스트마다 부르므로 다른 엔진은 unique ID를 풀지 않고 거름. */
+private fun isTestNgInvocation(test: TestIdentifier): Boolean =
+    test.uniqueId.startsWith("[engine:testng]") && runCatching { UniqueId.parse(test.uniqueId).segments.last().type == "invoc" }.getOrDefault(false)
+
+/** testng-engine의 호출 표시 이름 `[번호] 값1, 값2`에서 값 부분. 값이 없거나 이 모양이 아니면 null. */
+private fun rowValues(displayName: String): String? =
+    Regex("""^\[\d+] (.+)$""", RegexOption.DOT_MATCHES_ALL).find(displayName)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
 
 /** [test]가 Vintage의 `Parameterized` 묶음 안에 있으면 묶음 이름을 순서로 바꾼 unique ID. 아니면 null. */
 private fun stableVintageId(test: TestIdentifier, plan: TestPlan): String? {
@@ -96,9 +154,10 @@ private fun stableVintageId(test: TestIdentifier, plan: TestPlan): String? {
     val values = segments.map { it.value }.toMutableList()
     var changed = false
     for (k in 2 until segments.size) {
-        // `Parameterized`의 묶음은 클래스(runner) 바로 아래의 `[이름]`이고, 그 안 테스트 이름은 `메서드[이름](클래스)`임.
+        // `Parameterized`의 묶음은 클래스 바로 아래의 `[이름]`이고, 그 안 테스트 이름은 `메서드[이름](클래스)`임. 클래스는
+        // 혼자 돌면 `runner`, Suite 안에서는 `test`임. JVM 메서드 이름에는 `[`가 없어 `[이름]`은 테스트 메서드가 아님.
         val name = segments[k].value
-        if (segments[k].type != "test" || segments[k - 1].type != "runner") continue
+        if (segments[k].type != "test" || segments[k - 1].type !in setOf("runner", "test")) continue
         if (name.length < 2 || !name.startsWith('[') || !name.endsWith(']')) continue
         val index = plan.getChildren(chain[k - 1]).indexOf(chain[k])
         if (index < 0) return null

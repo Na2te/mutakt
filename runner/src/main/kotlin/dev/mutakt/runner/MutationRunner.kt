@@ -332,7 +332,10 @@ class MutationRunner(
     /**
      * 실패 확인은 다른 변이 실행과 겹치지 않음. 대조 실행 → 변이 반복 [failureRepeats]번(연달아) → 대조 실행 순서로 돎.
      * 반복은 처음 어긋난 곳에서 멈추지만 뒤 대조 실행은 그대로 돎. 모든 반복이 첫 실패를 그대로 되풀이해야 `KILLED`이고
-     * 아니면 점수를 확정하지 않음. 반복의 제한은 바로 앞 대조 실행에 맞춘 [repeatLimit]임.
+     * 아니면 점수를 확정하지 않음. 반복의 제한은 바로 앞 대조 실행에 맞춘 [repeatLimit]임. 첫 실패에 [NO_STABLE_IDENTITY]가
+     * 붙은 식별자가 있으면 반복 없이 `UNSTABLE`임.
+     *
+     * 대조 실행이 통과하지 않으면 그 결과를 [checkNothingLeftBehind]의 첫 확인으로 넘김. [confirmTimeout]과 같음.
      */
     private fun verifyFailure(mutant: Mutant, first: RunResult.Finished, baseTimeoutMillis: Long): Pair<Status, List<String>> {
         val timeoutMillis = cappedMultiply(baseTimeoutMillis, 2)
@@ -340,9 +343,14 @@ class MutationRunner(
             warn("mutakt: mutant ${mutant.id} is UNSTABLE: $reason; the mutation score is unavailable")
             return Status.UNSTABLE to (first.failedTests + "verification: $reason")
         }
+        // 반복이 같은 실패를 되풀이했는지 가릴 수 없으면 반복을 돌려도 확정하지 못함.
+        first.failedTests.firstOrNull { it.startsWith(NO_STABLE_IDENTITY) }?.let {
+            return unstable("a failing test has no identity that stays the same between runs, so a repeat cannot show the same failure ($it)")
+        }
         val before = runControl(mutant, timeoutMillis)
+        // 받은 대조 결과를 첫 확인으로 넘김. 시간 초과 확인과 같은 횟수만 돌고, 두 번 틀린 대조 결과는 판정 없이 멈춤.
         if (!passes(before.result)) {
-            checkNothingLeftBehind(mutant, first, timeoutMillis)
+            checkNothingLeftBehind(mutant, first, timeoutMillis, before.result)
             return unstable("the control run without mutants did not pass before verification")
         }
         val limit = repeatLimit(baseTimeoutMillis, before)
@@ -365,7 +373,7 @@ class MutationRunner(
         }
         val after = runControl(mutant, timeoutMillis)
         if (!passes(after.result)) {
-            checkNothingLeftBehind(mutant, last, timeoutMillis)
+            checkNothingLeftBehind(mutant, last, timeoutMillis, after.result)
             return unstable("the control run without mutants did not pass after verification")
         }
         if (mismatch == null) return Status.KILLED to first.failedTests
