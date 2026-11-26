@@ -18,6 +18,7 @@ import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.streams.toList
 
 /**
@@ -64,6 +65,13 @@ class ForkedTests(
     copyRoot: File? = null,
     /** 종료 직후 파일 핸들을 기다리는 최대 시간(밀리초). 테스트만 바꿈. */
     private val cleanupWaitMillis: Long = 1_000,
+    /**
+     * 제한 시간에 걸린 순간 결과 파일을 옮기는 중(`.part`만 있음)이던 실행에서 옮기기가 끝나기를 기다리는 최대 시간(밀리초).
+     * 이 안에 끝나지 않으면 [RunResult.InvalidResult]임.
+     */
+    private val publicationWaitMillis: Long = 2_000,
+    /** 판정을 멈추지 않고 알릴 경고를 받음. 여러 스레드에서 동시에 불릴 수 있음. */
+    private val warn: (String) -> Unit = System.err::println,
 ) {
     /**
      * [result]를 받아도 되는지 실행 디렉터리 [runDir]의 기록으로 확인함. 기록이 `ok`가 아니거나, 판정을 내는 결과(끝남·
@@ -79,6 +87,9 @@ class ForkedTests(
         }
         // 시간 초과인데 기록이 없으면 테스트가 시작하기 전(별도 빌드의 설정 단계 등)에 끝난 것이라 어떤 클래스도 읽지 않음.
         // 판정이 아니므로 받아서 원래대로 제한 시간을 늘려 다시 돌게 함.
+        // 결과 없이 끝났는데 기록이 없으면 별도 빌드가 테스트를 시작하기 전에 실패한 것임(잠금 대기·메모리 부족·준비
+        // 태스크 실패 등). 그 실행만 `Crashed`로 둠. 기준 실행이면 MutationRunner가 멈추고, 변이체면 `CRASHED`라 점수를 내지 않음.
+        if (requireClasspathCheck && record == null && result is RunResult.Crashed) return result.copy(beforeTests = true)
         check(!requireClasspathCheck || record != null || result == RunResult.NoTestClasses || result == RunResult.TestTaskSkipped || result == RunResult.TimedOut ||
             result == RunResult.TimedOutBeforeTests || result is RunResult.StoppedByGradle || result is RunResult.InvalidResult) {
             "mutakt: the test task ended ($result) without reporting that its tests ran on the classpath copy mutakt gave " +
@@ -94,6 +105,9 @@ class ForkedTests(
     private val freeWorkers = LinkedBlockingQueue((1..maxParallelForks).toList())
     private val interruptedTests = ConcurrentHashMap<String, List<String>>()
     private val crashLogs = ConcurrentHashMap<String, String>()
+
+    /** 별도 빌드가 `test` 태스크의 `timeout`을 지우지 못했다고 이미 알렸는지. 실행마다 같은 이유라 한 번만 알림. */
+    private val timeoutNotClearedWarned = AtomicBoolean(false)
 
     /** 실패 요약 없이 끝난 실행에서 마지막 체크포인트에 실행 중이던 테스트. 직접 원인이라는 뜻은 아님. */
     fun testsRunningWhenInterrupted(mutant: String): List<String> =
@@ -180,12 +194,36 @@ class ForkedTests(
                 val running = runDir.resolve("running-tests.txt").toFile()
                 interruptedTests[mutant] = if (result is RunResult.Finished || !running.exists()) emptyList()
                 else running.readLines().filter { it.isNotBlank() }.map { "running at last checkpoint: ${unescapeField(it)}" }
+                if (result is RunResult.Crashed && result.beforeTests && mutant != NO_MUTANT) {
+                    // 변이체 실행의 출력은 baseline.log가 아니라 실행마다 남기는 진단 로그에 있음.
+                    warn(
+                        "mutakt: the nested Gradle build of mutant $mutant ended (exit code ${result.exitCode}) before the " +
+                            "test task started its tests, so the run is CRASHED and the score is unavailable. " +
+                            "Its output: ${crashLogs[mutant] ?: "not retained"}",
+                    )
+                }
             }
         } finally {
+            warnIfTimeoutNotCleared(runDir)
             val deadline = RunTempDirectories.deadlineAfter(cleanupWaitMillis)
             tmpDir?.let { tmpDirs.release(it, deadline) }
             RunTempDirectories.deleteUntil(runDir, deadline)
         }
+    }
+
+    /**
+     * init script가 `test` 태스크의 `timeout`을 지우지 못하고 남긴 기록(이미 확정된 프로퍼티 등)을 실행 디렉터리를 지우기 전에
+     * 읽어 이 객체에서 한 번만 알림. 판정은 바꾸지 않음. 그 `timeout`에 걸린 실행은 [RunResult.StoppedByGradle]이라 판정 근거가 아님.
+     */
+    private fun warnIfTimeoutNotCleared(runDir: Path) {
+        val record = runDir.resolve(TIMEOUT_NOT_CLEARED).toFile()
+        if (!record.isFile || !timeoutNotClearedWarned.compareAndSet(false, true)) return
+        val reason = runCatching { record.readText().trim() }.getOrNull().orEmpty().ifEmpty { "no reason recorded" }
+        warn(
+            "mutakt: the nested Gradle build could not remove the timeout of the test task ($reason), so runs after the " +
+                "first run without mutants can still be stopped by Gradle at that timeout; such runs are never verdicts. " +
+                "Do not finalize the timeout property so that mutakt's own limits bound those runs.",
+        )
     }
 
     /** init script가 남긴 [GRADLE_STOP] 기록. 없거나 알 수 없는 값이면 null이라 호출한 쪽이 `Crashed`로 둠. */
@@ -235,9 +273,15 @@ class ForkedTests(
                 else -> process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)
             }
             // A publisher may finish its atomic rename while this process is checking the deadline.
-            val publishing = File(result.path + ".part").exists()
+            val partial = File(result.path + ".part")
+            val publishing = partial.exists()
             if (result.exists()) return checkedClasspath(runDir, readTestResult(result))
-            if (publishing) return RunResult.InvalidResult("test result publication did not finish")
+            if (publishing) {
+                // 제한 시간에 걸린 순간 결과를 다 쓰고 옮기던 중일 수 있음. 아직 도는 실행이면 옮기기를 잠깐 기다림.
+                // 옮겨진 결과도 형식이 틀리면 readTestResult가 InvalidResult로 둠.
+                if (!finished && awaitPublication(result, partial, process)) return checkedClasspath(runDir, readTestResult(result))
+                return RunResult.InvalidResult("test result publication did not finish")
+            }
             readGradleStop(runDir)?.let { return checkedClasspath(runDir, it) }
             if (!finished) {
                 // Gradle 실행은 Test 태스크가 시작될 때 기록을 남김. 기록이 없으면 변이 코드가 돌지 않았음.
@@ -266,7 +310,20 @@ class ForkedTests(
             }
         }
     }
+
+    /**
+     * [partial]을 [result]로 옮기기가 끝나기를 [publicationWaitMillis]까지 기다림. 옮겨졌으면 참. [partial]이 사라지거나
+     * 실행이 끝나면 더 기다리지 않음.
+     */
+    private fun awaitPublication(result: File, partial: File, process: Process): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(publicationWaitMillis)
+        while (!result.exists() && partial.exists() && process.isAlive && System.nanoTime() - deadline < 0) Thread.sleep(10)
+        return result.exists()
+    }
 }
+
+/** 별도 빌드가 `test` 태스크의 `timeout`을 지우지 못했을 때 init script가 실행 디렉터리에 그 이유를 적는 파일. */
+internal const val TIMEOUT_NOT_CLEARED = "timeout-not-cleared.txt"
 
 /** [processes]를 강제로 끝내고, 포트나 파일을 놓을 때까지 잠시 기다림. */
 internal fun destroyAll(processes: List<ProcessHandle>) {
