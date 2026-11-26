@@ -635,10 +635,10 @@ testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
 |---|---|
 | `NegateComparison` | `a < b` ↔ `a >= b`, `a <= b` ↔ `a > b` |
 | `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
-| `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`) |
+| `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`). Skips an equality on a value that Kotlin smart-casts to a non-null type in the same file (see below) |
 | `RemoveBooleanNegation` | Explicit built-in Boolean `!a` or `a.not()` → `a`; excludes custom operators and generated negations (`!=`, `!in`, `!is`, null guards). Equivalent mutants can occur. |
 | `RemoveUnitCall` | Remove ordinary calls returning exactly `Unit` (including Java `void` and ordinary functions named `invoke`), while evaluating the receiver and supplied arguments once in order. A null Java receiver still fails at the call, after the arguments, and the removed call does not fail. A `@JvmStatic` function of an `object` initializes the object only when called, so its removed call leaves the object uninitialized. Excludes nullable/value returns, inline, suspend, generic, accessor, function-value, `operator fun invoke`, omitted-default, inherited fake override, nonordinary-origin and `kotlin.*` runtime/helper calls. |
-| `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types. Skips integer `x + 0`, `x - 0`, `x * 1`, `x / 1`, `x * -1` and `x / -1` with the constant on the right, whose replacement always gives the same value; floating-point ones stay, since `-0.0 + 0.0` is `0.0` |
+| `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types. Skips `x + 0`, `x - 0`, `x * 1`, `x / 1`, `x * -1` and `x / -1` with a constant of exactly that value on the right, whose replacement always gives the same value. When either operand is `Float` or `Double`, only `* ±1` and `/ ±1` are skipped (both give exactly `x` or `-x`, also for `-0.0`, infinities and `NaN`); `± 0.0` stays, since `-0.0 + 0.0` is `0.0`. Fractional constants such as `price * 1.1`, `n + 0.5` and `n * -1.5f` are always mutated |
 | `ReplaceLogical` | `a && b` ↔ `a \|\| b`, keeping short-circuit evaluation. Excludes the `,` and guard joins of `when (x)` branches and expressions inside calls rewritten by power-assert. |
 | `TrueReturn`, `FalseReturn` | Return `true` / `false` from a function declared to return `Boolean` |
 | `ZeroReturn` | Return `0` from a function declared to return non-null `Byte`, `Short`, `Int`, `Long`, `Float` or `Double` |
@@ -691,7 +691,10 @@ accessors, compiler-generated members and returns of type `Unit` or `Nothing` ar
 references, `Char`, unsigned numbers, value classes, a type parameter `T` without `?`) keep their return values. A
 return of the same constant (`= true` for `TrueReturn`, `0` for `ZeroReturn`, `null` for `NullReturn`) gets no
 mutant, since no test could detect it; this includes a constant expression the compiler folds to that value (`1 - 1`,
-`1 < 2`). Returning `x - x` for the same immutable signed integer also omits `ZeroReturn`. The subtraction can
+`1 < 2`). The same holds when every normal completion of the returned expression gives that constant: each branch of
+an `if` or a `when` with `else`, the body and every `catch` of a `try`, and the last expression of a block. Branches
+of type `Nothing` (`throw`, `error()`, `TODO()`, a call returning `Nothing`) never complete and are ignored, so
+`if (x > 0) true else error("neg")` gets no `TrueReturn`, while `if (c) true else false` keeps both. Returning `x - x` for the same immutable signed integer also omits `ZeroReturn`. The subtraction can
 still be changed to addition. Repeated getter calls, narrowing conversions and floating-point subtraction are
 evaluated separately. `-0.0` is still mutated to `0.0`. A mutant can still be equivalent when the
 value happens to equal the constant on every tested path, for example a `hashCode()` that is never compared or a
@@ -771,6 +774,16 @@ An enum `when` with a runtime key evaluates each reached key and branch body at 
 the subject's ordinal must be read before any key. A nested integer switch in a branch result can therefore
 keep its own key mutations even when a null enum subject must throw before that branch runs.
 
+Kotlin compiles code after `if (count != null)` or `if (code == 404)` for a non-null `count` or `code`: it unboxes the
+`Int`, reads an enum's ordinal or calls a member directly. Inverting such an equality would send `null` into that code
+and throw `NullPointerException`, while the same edit made by hand compiles without the smart cast and returns, for
+example, `"count=null"`. Mutakt therefore leaves an `==`/`!=` unmutated when either operand is a variable, a property
+read on one, or a `val` alias of one (including a `when (x)` subject) that the same file smart-casts from a nullable to
+a non-null type. Two uses handle `null` like the edited source and do not count: a reference-typed value used as the
+receiver of `?.` or `?:` (`s?.length`) and one placed in a string template (`"in:$s"`). The IR does not record which
+check enabled a smart cast, so any such cast of that value counts, also one caused by a different check. Each skipped
+comparison is recorded in `scope.tsv` as `smart_cast_skipped` with its file, line and column.
+
 Some top-level conditions create a class or expand an inline call where Kotlin still needs the original
 condition to choose its dispatch. Mutakt records the affected comparisons in `scope.tsv` as
 `dispatch_skipped`, with their file, line, column and reason. The other source operations in the branch
@@ -788,6 +801,7 @@ not turn this into an error. The compiler also writes `scope.tsv` next to the mu
 `kind  file  line  name  detail` table with rows of kind `operator` (enabled operators), `kotlin`, `source`,
 `suppressed`, `size_limit` (code cut by a size limit), `suspend_return` (a return that requires its original context),
 `dispatch_skipped` (an enum `when` comparison left as written),
+`smart_cast_skipped` (an equality on a smart-cast value left as written),
 `eliminated` (an ID absent from all emitted classes),
 `bytecode_fallback` (restored methods) and `partial` (surviving
 copies of an inline mutation). The scope includes its format version, module and catalog digest. The compiler writes
