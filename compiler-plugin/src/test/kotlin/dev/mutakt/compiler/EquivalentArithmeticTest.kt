@@ -10,7 +10,7 @@ import java.io.File
 class EquivalentArithmeticTest {
     @Test
     fun `arithmetic with an identity constant on the right gets no ReplaceArithmetic`(@TempDir dir: File) {
-        // 'S'는 ReplaceArithmetic 없음, 'M'은 있음. 대조군은 상수가 왼쪽이거나 값이 다르거나 부동소수의 `± 0.0`인 경우임.
+        // 'S'는 ReplaceArithmetic 없음, 'M'은 있음. 대조군은 상수가 왼쪽이거나 값이 다르거나 왼쪽이 부동소수인 `± 0`인 경우임.
         val lines = listOf(
             "fun plusZero(x: Int) = x + 0" to 'S',
             "fun minusZero(x: Long) = x - 0L" to 'S',
@@ -35,7 +35,12 @@ class EquivalentArithmeticTest {
             "fun doubleTimesIntOne(x: Double) = x * 1" to 'S',
             "fun intTimesDoubleOne(x: Int) = x * 1.0" to 'S',
             "fun doubleMinusZero(x: Double) = x - 0.0" to 'M',
-            "fun intPlusDoubleZero(x: Int) = x + 0.0" to 'M',
+            "fun intPlusDoubleZero(x: Int) = x + 0.0" to 'S',
+            "fun bytePlusDoubleZero(x: Byte) = x + 0.0" to 'S',
+            "fun longMinusFloatZero(x: Long) = x - 0f" to 'S',
+            "fun intPlusNegativeZero(x: Int) = x + -0.0" to 'S',
+            "fun doublePlusIntZero(x: Double) = x + 0" to 'M',
+            "fun floatMinusZero(x: Float) = x - 0f" to 'M',
             "fun tax(price: Int) = price * 1.1" to 'M',
             "fun half(n: Int) = n + 0.5" to 'M',
             "fun neg(n: Long) = n * -1.5f" to 'M',
@@ -80,6 +85,45 @@ class EquivalentArithmeticTest {
             assertEquals((x * -1f).toRawBits(), (x / -1f).toRawBits(), "$x")
         }
         assertNotEquals((-0.0 + 0.0).toRawBits(), (-0.0 - 0.0).toRawBits())
+    }
+
+    @Test
+    fun `an integer plus or minus a floating zero gives the same bits`() {
+        // 정수를 바꾼 부동소수는 `-0.0`이 아니라서 `+ ±0.0`과 `- ±0.0`이 같은 비트를 냄. 반올림도 바꾸기 전에 끝남.
+        for (b in Byte.MIN_VALUE..Byte.MAX_VALUE) {
+            val x = b.toByte()
+            assertEquals((x + 0.0).toRawBits(), (x - 0.0).toRawBits(), "$x")
+            assertEquals((x + -0.0).toRawBits(), (x - -0.0).toRawBits(), "$x")
+        }
+        for (x in listOf(Int.MIN_VALUE, -1, 0, 1, 16_777_217, Int.MAX_VALUE)) {
+            assertEquals((x + 0.0).toRawBits(), (x - 0.0).toRawBits(), "$x")
+            assertEquals((x + 0f).toRawBits(), (x - 0f).toRawBits(), "$x")
+        }
+        for (x in listOf(Long.MIN_VALUE, -1L, 0L, 1L, (1L shl 53) + 1, Long.MAX_VALUE)) {
+            assertEquals((x + 0.0).toRawBits(), (x - 0.0).toRawBits(), "$x")
+            assertEquals((x + 0f).toRawBits(), (x - 0f).toRawBits(), "$x")
+        }
+    }
+
+    @Test
+    fun `an integer plus a floating zero gets no ReplaceArithmetic and a floating one matches the hand edit`(@TempDir dir: File) {
+        // 왼쪽이 부동소수라야 `-0.0`에서 `+ 0.0`과 `- 0.0`이 갈림. `Byte + 0.0`을 남기던 때는 어떤 테스트로도 잡을 수 없었음.
+        val source = """
+            fun mixed(x: Byte): String = "" + (x + 0.0).toRawBits()
+            fun mixedFloat(x: Int): String = "" + (x - 0f).toRawBits()
+            fun floating(d: Double): String = "" + (d + 0.0).toRawBits()
+        """.trimIndent()
+        val edits = mapOf(
+            ("floating" to "ReplaceArithmetic") to "fun floating_ReplaceArithmetic(d: Double): String = \"\" + (d - 0.0).toRawBits()",
+        )
+        assertMatchesHandEdits(
+            dir, source, edits,
+            mapOf(
+                "mixed" to (Byte.MIN_VALUE..Byte.MAX_VALUE).map { it.toByte() },
+                "mixedFloat" to listOf(Int.MIN_VALUE, -1, 0, 1, 16_777_217, Int.MAX_VALUE),
+                "floating" to listOf(0.0, -0.0, 3.5, Double.NaN, Double.NEGATIVE_INFINITY),
+            ),
+        )
     }
 
     @Test

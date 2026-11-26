@@ -1,9 +1,11 @@
 package dev.mutakt.compiler
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.time.Duration
 
 /**
  * 스마트 캐스트로 널이 아니라고 컴파일한 값을 읽는 `==`는 뒤집지 않고 `smart_cast_skipped`로 남기는지 봄.
@@ -60,5 +62,53 @@ class SmartCastEqualityTest {
             listOf(3, 4, 5, 6, 7, 8, 8).map { it to "NegateEquality" },
             skipped.sortedBy { it.first },
         )
+    }
+
+    @Test
+    fun `a property read through a smart-cast receiver gets no NegateEquality`(@TempDir dir: File) {
+        // `b == null`을 거른 뒤 `b.n`의 receiver는 `b`를 `Box`로 캐스트한 식임. 이 캐스트 때문에 `b.n`의 경로를 못 찾던
+        // 때는 `b.n != null`을 뒤집어 `Box(null)`에서 NPE가 났고, 손으로 `== null`로 고친 소스는 `"0"`을 냄.
+        val source = """
+            class Box(val n: Int?)
+            class Outer(val box: Box?)
+            fun show(s: String?): String = s?.let { Box(it.toIntOrNull()) }.let { b -> if (b == null) "no box" else if (b.n != null) b.n.hashCode().toString() else "0" }
+            fun deep(s: String?): String = s?.let { Outer(if (it.isEmpty()) null else Box(it.toIntOrNull())) }.let { o -> if (o == null) "none" else if (o.box == null) "no box" else if (o.box.n != null) o.box.n.hashCode().toString() else "0" }
+            fun edited(s: String?): String = s?.let { Box(it.toIntOrNull()) }.let { b -> if (b == null) "no box" else if (b.n == null) "n=${'$'}{b.n}" else "none" }
+        """.trimIndent()
+        // `edited`의 `b.n`은 어디서도 캐스트되지 않아 그 비교는 뒤집음.
+        val edits = mapOf(
+            ("edited" to "NegateEquality") to
+                """fun edited_NegateEquality(s: String?): String = s?.let { Box(it.toIntOrNull()) }.let { b -> if (b == null) "no box" else if (b.n != null) "n=${'$'}{b.n}" else "none" }""",
+        )
+        assertMatchesHandEdits(
+            dir, source, edits,
+            mapOf("show" to listOf(null, "x", "0", "3"), "deep" to listOf(null, "", "x", "3"), "edited" to listOf(null, "x", "3")),
+        )
+
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().drop(1).map { it.split('	') }
+            .filter { it[0] == "smart_cast_skipped" }.map { it[2].toInt() }
+        assertEquals(listOf(3, 3, 4, 4, 4, 5), skipped.sorted())
+    }
+
+    @Test
+    fun `a chain of values each passed twice to a call compiles in linear time`(@TempDir dir: File) {
+        // 일반 함수의 인자까지 경로를 따라가던 때는 `v29`의 비교 하나에 같은 초기화 식을 2^29번 봐서 55초를 넘겼음.
+        val links = 40
+        val source = buildString {
+            appendLine("private fun combine(a: Int, b: Int): Int = a xor b")
+            appendLine("fun equal(x: Int): Boolean {")
+            appendLine("    val v1 = combine(x, x)")
+            for (i in 2..links) appendLine("    val v$i = combine(v${i - 1}, v${i - 1})")
+            appendLine("    return v$links == 0")
+            appendLine("}")
+        }
+        // 첫 컴파일의 JIT·클래스 로딩 시간을 재지 않게 먼저 한 번 컴파일함.
+        compile(source.replace("v$links == 0", "true"), File(dir, "warmup.tsv"))
+        val catalog = File(dir, "mutants.tsv")
+        assertTimeoutPreemptively(Duration.ofSeconds(10)) { compile(source, catalog) }
+
+        // 비교는 스마트 캐스트와 무관해 그대로 뒤집음.
+        val equality = MutantCatalog.read(catalog).filter { it.operator == "NegateEquality" }.map { it.line }
+        assertEquals(listOf(links + 3), equality)
     }
 }
