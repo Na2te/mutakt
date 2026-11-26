@@ -272,6 +272,11 @@ ranges, full settings snapshots and expanded failure-log retention remain future
 - When nothing changed, `mutate` is `UP-TO-DATE` and `mutateSummary` prints the last summary again, or why the
   mutants were not judged. If `mutate` is skipped (`enabled = false`, `onlyIf`), `mutateSummary` prints nothing.
   `./gradlew mutate --rerun -Pmutakt=true` judges everything again.
+- Editing a build file also makes `mutate` judge everything again: the settings file, each project's build file and
+  the scripts and `gradle.properties` directly in each project directory, version catalogs and scripts under
+  `gradle/`, buildSrc and included builds (`includeBuild`, build-logic: their scripts and everything under `src`),
+  init scripts passed with `-I` and those Gradle reads by itself (`init.gradle`, `init.d` in the Gradle user home and
+  installation). A script applied from anywhere else is not tracked; use `--rerun` after changing one.
 - A changed environment variable that the tests see, also one from your shell, makes `mutate` judge everything again.
   Variables that shells and terminals set per folder, session or command do not count: `PWD`, `OLDPWD`, `SHLVL`, `_`,
   `WT_SESSION`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `TMUX_PANE` and names starting with `=` (cmd.exe's `=C:`,
@@ -296,7 +301,8 @@ Launcher directly for simple suites. With `useJUnit()` (including Gradle's JUnit
 Vintage. With `useTestNG()` it selects only the TestNG engine. `useJUnitPlatform()` keeps the task's engine
 and tag filters. When `test` has include/exclude method filters, JUnit 4 categories, TestNG groups, suite XML,
 listeners or ordering options, `forkEvery`,
-`maxParallelForks > 1`, extra task actions such as `doFirst`/`doLast`, `finalizedBy` (except JaCoCo reports) or
+`maxParallelForks > 1`, extra task actions such as `doFirst`/`doLast` (Kover's own `doFirst` does not count),
+`finalizedBy` (except JaCoCo reports) or
 `onlyIf`, it runs the actual Gradle `test` task in a separate build for each run and logs which setting made it
 choose that. This preserves class splitting, per-worker heaps, hooks, task dependencies and finalizers, at the cost
 of Gradle startup time. A test task with `dryRun` enabled, including `./gradlew test --test-dry-run mutate -Pmutakt=true`,
@@ -311,7 +317,9 @@ Set `mutakt { testExecution.set("gradle") }` to always use the actual task, incl
 JUnit 4 categories, TestNG groups and `onlyIf`. `"junit"` uses the direct Launcher and reports native framework
 settings it cannot reproduce or an incompatible adapter. `"auto"` is the default and uses Gradle for those cases.
 The nested build reuses prepared classes, the original Gradle installation and project properties. Its task
-history and test reports are isolated; JaCoCo report finalizers are skipped to preserve ordinary coverage.
+history and test reports are isolated; JaCoCo report finalizers are skipped and Kover's `doFirst` that deletes the
+binary coverage report is removed, to preserve ordinary coverage. Kover report tasks you attach with `finalizedBy` still
+run there.
 It also honors `--offline` and user task exclusions (`-x`) in the calling project's scope. For example,
 `build mutate -x test` skips the ordinary test invocation and still uses the backing test task for mutation
 testing. Other tasks matched by the same exclusion stay excluded. The outer build's `--dependency-verification`,
@@ -324,7 +332,7 @@ Both execution modes use these settings of your `test` task:
 | JDK | `kotlin { jvmToolchain(17) }` |
 | JVM arguments, heap size, assertions | `jvmArgs(...)`, also `jvmArgs("@jvm.args")`; `maxHeapSize` (512 MB per worker if unset, as under `test`); `enableAssertions` |
 | System properties | `systemProperty("mode", "x")` |
-| Environment variables | `environment("MODE", "x")`, applied to the current build's environment, also when the configuration cache is reused |
+| Environment variables | `environment("MODE", "x")`, applied to the current build's environment, also when the configuration cache is reused. A `null` value (Groovy `environment 'X', System.getenv('UNSET')`) reaches the tests as the text `null`, as under `test` |
 | Working directory | `workingDir = file("work")` |
 | Tags and engines | `useJUnitPlatform { excludeTags("slow") }` |
 | Test class patterns and order | `exclude("**/*IT*")`; classes run in the order `test` uses |
@@ -344,8 +352,10 @@ Limitations of direct JUnit execution (use `testExecution.set("gradle")` when th
 | `onlyIf { }` | `"auto"` selects Gradle execution; forced `"junit"` warns that it is not applied and runs the tests anyway |
 | JUnit 4 categories, TestNG groups, suite XML, listeners and ordering | `"auto"` applies the native settings with Gradle. Forced `"junit"` reports which setting requires Gradle |
 
-With either mode, JaCoCo runtime APIs remain available with `output=none`. Mutation runs do not write ordinary
-coverage files or open coverage sockets. Other `-javaagent`s still apply. If you explicitly force `"junit"` while
+With either mode, JaCoCo runtime APIs remain available with `output=none`, also when Kover uses JaCoCo. Kover's own
+agent still instruments the tests and writes to `build/tmp/mutate/kover` instead. Mutation runs do not write or
+delete ordinary coverage files (JaCoCo's `build/jacoco`, Kover's `build/kover/bin-reports`) or open coverage sockets.
+Other `-javaagent`s still apply. If you explicitly force `"junit"` while
 `test` splits classes, its one JVM uses the JVM's default heap unless you configure a heap size.
 
 If the run without mutants fails, `mutate` stops, shows the end of `build/tmp/mutate/baseline.log` and points at

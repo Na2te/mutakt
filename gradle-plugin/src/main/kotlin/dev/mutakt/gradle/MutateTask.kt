@@ -37,6 +37,9 @@ import java.util.Properties
 import java.util.zip.ZipFile
 import javax.inject.Inject
 
+/** mutate가 중첩 빌드에 더하는 init script. 플러그인 리소스에 있고 실행할 때 작업 디렉터리에 꺼냄. */
+private const val NESTED_INIT_SCRIPT = "mutakt-nested.init.gradle"
+
 /** 익명 클래스의 이름(`Outer$1`). */
 private val ANONYMOUS_CLASS = Regex(""".*\$\d+""")
 
@@ -209,10 +212,16 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Internal
     abstract val gradleTestSettings: MapProperty<String, String>
 
+    /** 이 빌드와 빌드 로직의 스크립트·설정 파일. 고치면 `test`의 설정이 바뀔 수 있어 다시 돎. */
     @get:InputFiles
     @get:IgnoreEmptyDirectories
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val gradleBuildFiles: ConfigurableFileCollection
+
+    /** `-I`로 넘긴 init script와 Gradle이 스스로 읽는 init script(`init.gradle`, `init.d`). 중첩 빌드도 같은 파일을 읽음. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val gradleInitScripts: ConfigurableFileCollection
 
     @get:Input
     val gradleTestSettingsFingerprint: String
@@ -223,6 +232,15 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     /** `test` 태스크의 JVM 인자. JaCoCo만 별도의 출력 없는 에이전트로 바꾸고 나머지는 그대로 넘김. */
     @get:Input
     abstract val testJvmArgs: ListProperty<String>
+
+    /**
+     * `test`의 Kover 에이전트 인자 파일에서 보고서 위치를 뺀 내용. 키는 원래 인자 파일의 경로임.
+     *
+     * Kover는 JVM 인자를 만들 때 이 파일을 써서 `clean` 뒤 구성 캐시를 다시 쓰는 빌드에는 파일이 없음. 그래서 내용을 구성
+     * 단계에 읽어 둠.
+     */
+    @get:Input
+    abstract val koverAgentOptions: MapProperty<String, String>
 
     /** 일반 test의 커버리지 출력과 분리한 JaCoCo 에이전트. */
     @get:Optional
@@ -536,13 +554,29 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             writeText((testClasspath.files + runnerClasspath.files).joinToString("\n"))
         }
         // 인자에는 줄바꿈이 들어갈 수 있어, 인자에 절대 들어갈 수 없는 NUL로 구분함.
+        // 변이 실행의 Kover 커버리지는 여기 쌓고 실행마다 비움. 일반 `test`의 파일은 건드리지 않음.
+        val koverReports = File(temporaryDir, "kover").apply { deleteRecursively(); mkdirs() }
+        var koverAgents = 0
         val isolatedJvmArgs = testJvmArgs.get().map { arg ->
-            if (!isJacocoAgent(arg)) arg else {
-                val path = jacocoAgent.orNull?.asFile?.path ?: arg.removePrefix("-javaagent:").substringBefore('=')
-                val options = arg.substringAfter('=', "").split(',').filter { option ->
-                    option.isNotEmpty() && option.substringBefore('=') !in setOf("destfile", "output", "dumponexit", "classdumpdir")
+            val koverArgs = koverAgentArgsFile(arg)
+            when {
+                isJacocoAgent(arg) -> {
+                    val original = javaAgentJar(arg).path
+                    val path = if (javaAgentJar(arg).name == JACOCO_PLUGIN_AGENT) jacocoAgent.orNull?.asFile?.path ?: original else original
+                    val options = arg.substringAfter('=', "").split(',').filter { option ->
+                        option.isNotEmpty() && option.substringBefore('=') !in setOf("destfile", "output", "dumponexit", "classdumpdir")
+                    }
+                    "-javaagent:$path=" + (options + listOf("output=none", "dumponexit=false")).joinToString(",")
                 }
-                "-javaagent:$path=" + (options + listOf("output=none", "dumponexit=false")).joinToString(",")
+                koverArgs != null -> {
+                    // 계측 대상(include/exclude)은 원래 인자 파일을 따르고 보고서 위치만 바꿈.
+                    val options = koverAgentOptions.get()[koverArgs.path] ?: readKoverAgentOptions(koverArgs).orEmpty()
+                    val index = koverAgents++
+                    val argsFile = File(temporaryDir, "kover-agent-$index.args")
+                    argsFile.writeText("report.file=${File(koverReports, "$index.ic").path}\n$options\n")
+                    "-javaagent:${javaAgentJar(arg).path}=file:${argsFile.path}"
+                }
+                else -> arg
             }
         }
         val jvmArgsFile = File(temporaryDir, "test-jvm-args.txt").apply { writeText(isolatedJvmArgs.joinToString("\u0000")) }
@@ -554,6 +588,12 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                     values.forEachIndexed { index, value -> setProperty("$name.$index", value) }
                 }
                 entries("jvmArg", isolatedJvmArgs)
+                // 사용자 init script 뒤에 mutakt의 init script를 더함. 중첩 빌드의 `test`에서 커버리지 도구가 일반 출력을 지우는 동작을 뺌.
+                val nestedInit = File(temporaryDir, NESTED_INIT_SCRIPT).apply {
+                    writeBytes(MutateTask::class.java.getResourceAsStream("/$NESTED_INIT_SCRIPT")!!.use { it.readBytes() })
+                }
+                val userInitScripts = (0 until gradleTestSettings.get()["initScript.count"]!!.toInt()).map { gradleTestSettings.get()["initScript.$it"]!! }
+                entries("initScript", userInitScripts + nestedInit.path)
                 entries("runnerClasspath", runnerClasspath.files.map { it.path })
                 entries("testClasspath", testClasspath.files.map { it.path })
                 entries("testClassesDir", testClassesDirs.files.map { it.path })
