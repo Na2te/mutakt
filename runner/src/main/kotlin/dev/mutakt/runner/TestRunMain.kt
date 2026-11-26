@@ -56,9 +56,10 @@ fun main(args: Array<String>) {
     }
     val request = LauncherDiscoveryRequestBuilder.request().selectors(selectors).filters(*filters(options)).build()
     val listener = SummaryGeneratingListener()
+    val identities = FailureIdentities()
     try {
         val running = RunningTests(File(File(options.getValue("--result")).parentFile, "running-tests.txt"))
-        LauncherFactory.create().execute(request, listener, running)
+        LauncherFactory.create().execute(request, listener, running, identities)
     } catch (e: Throwable) {
         // JUnit은 OutOfMemoryError 같은 오류를 실패로 바꾸지 않고 다시 던짐. 그대로 두면 테스트가 남긴 일반 스레드 때문에
         // JVM이 끝나지 않아, 시간 제한이 없는 기준 실행은 영영 기다림. 결과 파일 없이 끝내면 러너가 결과 없이 끝난 실행으로 판정함.
@@ -74,10 +75,8 @@ fun main(args: Array<String>) {
     listener.summary.printFailuresTo(PrintWriter(diagnosticOutput, true, Charsets.UTF_8))
     // 실패 수에는 테스트 클래스 초기화(@BeforeAll 등) 실패도 들어감.
     val summary = listener.summary
-    val failures = summary.failures.map { failure ->
-        val test = failure.testIdentifier
-        escapeField("${test.uniqueId} ${test.displayName}")
-    }.distinct()
+    // 반복 실행과 비교하는 값이라 실행마다 바뀔 수 있는 표시 이름은 뺌([FailureIdentities]). 표시 이름은 위 요약에 있음.
+    val failures = summary.failures.map { escapeField(identities.of(it.testIdentifier)) }.distinct()
     writeTestResult(File(options.getValue("--result")), summary.testsSucceededCount, summary.totalFailureCount, failures)
     // 판정은 이미 결과 파일에 있음. 테스트가 등록한 hook이 끝나지 않으면 강제로 끝냄. 아니면 시간 초과로 잘못 판정됨.
     Thread {

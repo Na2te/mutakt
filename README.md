@@ -180,11 +180,18 @@ at their left operand, so a catalog from an older version can show another colum
 |---|---|---|---|---|---|
 | `:app#3` | `NegateComparison` | absolute path | `12` | `KILLED` | `9` |
 
-Following columns name the failing tests: JUnit unique ID and display name in direct mode, or class, method and
-display name with Gradle execution. Tabs, line breaks and
-backslashes inside a name are escaped as `\t`, `\n`, `\r` and `\\`. After a crash or timeout, entries prefixed
-`running at last checkpoint:` identify the tests last observed running; they are diagnostic candidates, not proof
-that a particular test caused the JVM to stop. An exit before test execution can leave those columns empty.
+Following columns name the failing tests: the JUnit unique ID in direct mode, or `class#name` as Gradle reports
+the test with Gradle execution. These identities are what a repeat compares (see [Flaky tests](#flaky-tests)), so
+they leave out display names, which may print a lambda address, a random value or a time and differ between runs.
+A parameterized or dynamic test is identified by its position (`[test-template-invocation:#1]`, `each(int)[1]`).
+In direct mode a JUnit 4 `Parameterized` parameter set, whose unique ID carries its name, is identified by its
+position too (`[test:%5B#0%5D]`). With Gradle execution Gradle names a JUnit 4 `Parameterized` test after its
+parameters (`check[name]`), so a `name` pattern that prints a changing value makes a certain kill `UNSTABLE`; use
+`{index}` or a stable `toString`. Tabs, line breaks and backslashes inside a name are escaped as `\t`, `\n`, `\r`
+and `\\`. After a crash or timeout, entries prefixed `running at last checkpoint:` identify the tests last observed
+running, with their display names; they are diagnostic candidates, not proof that a particular test caused the JVM
+to stop. The list is updated in place as each test starts and ends, so it survives a JVM that halts or is stopped
+at the limit. An exit before test execution can leave those columns empty.
 
 The id is the module path and a number. In the path, `%` and characters outside printable ASCII become `%` and
 four hex digits (`:café` → `:caf%00E9`).
