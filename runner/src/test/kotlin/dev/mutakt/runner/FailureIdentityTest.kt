@@ -11,6 +11,10 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.MethodSource
+import org.junit.platform.engine.TestDescriptor
+import org.junit.platform.engine.UniqueId
+import org.junit.platform.engine.support.descriptor.AbstractTestDescriptor
+import org.junit.platform.launcher.TestIdentifier
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
 import org.junit.runners.Suite
@@ -111,6 +115,11 @@ class SequentialTestNgRows {
     fun exercise(row: String) = check(row != System.getProperty(FAILING_ROW_PROPERTY)) { row }
 }
 
+/** testng-engine의 메서드·호출 노드 대역. 테스트 JVM을 띄우지 않고 [FailureIdentities]를 부를 때 씀. */
+private class TestNgDescriptor(id: UniqueId, name: String) : AbstractTestDescriptor(id, name) {
+    override fun getType() = if (uniqueId.segments.last().type == "invoc") TestDescriptor.Type.TEST else TestDescriptor.Type.CONTAINER
+}
+
 class FailureIdentityTest {
     @Test
     fun `a failure keeps its identity when only its display name changes`(@TempDir dir: File) {
@@ -172,6 +181,27 @@ class FailureIdentityTest {
     fun `sequential TestNG rows keep the invocation number`(@TempDir dir: File) {
         val failure = failedTests(dir, SequentialTestNgRows::class.java, ROWS_PROPERTY to "Alpha,Beta", FAILING_ROW_PROPERTY to "Beta").single()
         assertTrue(failure.startsWith("[engine:testng]/") && failure.endsWith("/[invoc:1]"), failure)
+    }
+
+    @Test
+    fun `identities of many parallel TestNG rows take time linear in the rows`() {
+        val rows = 10_000
+        val method = UniqueId.forEngine("testng").append("class", "Rows").append("method", "check()")
+        val parent = TestNgDescriptor(method, "check")
+        val invocations = (0 until rows).map { index ->
+            TestIdentifier.from(TestNgDescriptor(method.append("invoc", "$index"), "[$index] case-$index").also(parent::addChild))
+        }
+        val identities = FailureIdentities()
+        // 행을 두 스레드에 번갈아 나눠 시작함. 병렬 DataProvider처럼 행의 값으로 식별자를 만들게 됨.
+        for (worker in 0..1) {
+            Thread { for (index in worker until rows step 2) identities.executionStarted(invocations[index]) }.apply { start() }.join()
+        }
+        val start = System.nanoTime()
+        val ids = invocations.map(identities::of)
+        val millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+        assertEquals((0 until rows).map { method.append("row", "case-$it").toString() }, ids)
+        // 실패마다 모든 호출을 다시 훑던 때는 행 4,000개에 5초, 10,000개에 30초쯤 걸렸음. 이제 수십 ms임.
+        assertTrue(millis < 3_000, "identities of $rows parallel rows took $millis ms")
     }
 
     @Test

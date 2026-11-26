@@ -90,7 +90,7 @@ internal const val NO_STABLE_IDENTITY = "no stable identity: "
 internal class FailureIdentities : TestExecutionListener {
     @Volatile private var plan: TestPlan? = null
 
-    /** TestNG 메서드(호출의 부모 unique ID)마다 호출을 시작한 스레드와 호출의 표시 이름. */
+    /** TestNG 메서드(호출의 부모 unique ID)마다 호출을 시작한 스레드와 행 값의 개수. */
     private val testNgInvocations = ConcurrentHashMap<String, TestNgInvocations>()
 
     override fun testPlanExecutionStarted(testPlan: TestPlan) {
@@ -100,7 +100,7 @@ internal class FailureIdentities : TestExecutionListener {
     override fun executionStarted(test: TestIdentifier) {
         if (!test.isTest || !isTestNgInvocation(test)) return
         val method = test.parentId.orElse(null) ?: return
-        testNgInvocations.computeIfAbsent(method) { TestNgInvocations() }.add(Thread.currentThread(), test.displayName)
+        testNgInvocations.computeIfAbsent(method) { TestNgInvocations() }.add(Thread.currentThread(), rowValues(test.displayName))
     }
 
     fun of(test: TestIdentifier): String =
@@ -111,36 +111,46 @@ internal class FailureIdentities : TestExecutionListener {
         if (!isTestNgInvocation(test)) return null
         val method = test.parentId.orElse(null) ?: return null
         val invocations = testNgInvocations[method] ?: return null
-        val (threads, rows) = invocations.snapshot()
-        if (threads <= 1) return null
+        if (invocations.threadCount() <= 1) return null
         val row = rowValues(test.displayName)
-        if (row == null || rows.count { rowValues(it) == row } != 1) return NO_STABLE_IDENTITY + test.uniqueId
+        if (row == null || invocations.rowCount(row) != 1) return NO_STABLE_IDENTITY + test.uniqueId
         return UniqueId.parse(method).append("row", row).toString()
     }
 }
 
-/** 한 TestNG 메서드의 호출 기록. 병렬 호출이 함께 씀. */
+/**
+ * 한 TestNG 메서드의 호출 기록. 병렬 호출이 함께 씀.
+ *
+ * 행 값마다 개수를 호출이 시작할 때 세어 둠. 실패마다 모든 호출을 다시 훑으면 실패 식별자를 만드는 데 호출 수의 제곱이
+ * 들어 행 4000개에 수 초가 걸림.
+ */
 private class TestNgInvocations {
     private val threads = Collections.newSetFromMap(IdentityHashMap<Thread, Boolean>())
-    private val displayNames = mutableListOf<String>()
+    private val rowCounts = HashMap<String, Int>()
 
+    /** [row]는 호출 표시 이름의 행 값([rowValues]). 없으면 null이고 세지 않음. */
     @Synchronized
-    fun add(thread: Thread, displayName: String) {
+    fun add(thread: Thread, row: String?) {
         threads += thread
-        displayNames += displayName
+        if (row != null) rowCounts.merge(row, 1, Int::plus)
     }
 
     @Synchronized
-    fun snapshot(): Pair<Int, List<String>> = threads.size to displayNames.toList()
+    fun threadCount(): Int = threads.size
+
+    @Synchronized
+    fun rowCount(row: String): Int = rowCounts[row] ?: 0
 }
 
 /** 테스트마다 부르므로 다른 엔진은 unique ID를 풀지 않고 거름. */
 private fun isTestNgInvocation(test: TestIdentifier): Boolean =
     test.uniqueId.startsWith("[engine:testng]") && runCatching { UniqueId.parse(test.uniqueId).segments.last().type == "invoc" }.getOrDefault(false)
 
+private val invocationName = Regex("""^\[\d+] (.+)$""", RegexOption.DOT_MATCHES_ALL)
+
 /** testng-engine의 호출 표시 이름 `[번호] 값1, 값2`에서 값 부분. 값이 없거나 이 모양이 아니면 null. */
 private fun rowValues(displayName: String): String? =
-    Regex("""^\[\d+] (.+)$""", RegexOption.DOT_MATCHES_ALL).find(displayName)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+    invocationName.find(displayName)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
 
 /** [test]가 Vintage의 `Parameterized` 묶음 안에 있으면 묶음 이름을 순서로 바꾼 unique ID. 아니면 null. */
 private fun stableVintageId(test: TestIdentifier, plan: TestPlan): String? {
