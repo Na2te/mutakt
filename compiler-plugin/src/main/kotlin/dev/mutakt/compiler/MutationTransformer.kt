@@ -191,6 +191,12 @@ class MutationTransformer(
     private val constantInterpreter by lazy { IrInterpreter(context.irBuiltIns) }
     private lateinit var constantData: IrInterpreterCheckerData
     private val constantPlans = mutableMapOf<IrExpression, FoldedExpression?>()
+
+    /**
+     * 바꿔도 늘 같은 값을 내는 산술 호출([ReplaceArithmetic.alwaysSame]). 안쪽 호출을 바꾸기 전 원래 IR에서 오른쪽을
+     * K2 상수 계산으로 구해 둠. `x / (3 - 2)`의 `3 - 2`는 바뀐 뒤에는 변이 갈래를 가진 식이라 `1`로 보이지 않음.
+     */
+    private val sameArithmetic = HashSet<IrCall>()
     private lateinit var originalCode: OriginalCodeFacts
     private lateinit var smartCasts: SmartCasts
     // `smart_cast_skipped`로 이미 남긴 비교. power-assert 등의 복사본도 한 줄만 남김.
@@ -255,6 +261,17 @@ class MutationTransformer(
         constantPlans.clear()
         suspendReturns.clear()
         originalCode = analyzeOriginalCode(declaration, context.irBuiltIns, ::constantValue)
+        sameArithmetic.clear()
+        if (ReplaceArithmetic in operators) declaration.acceptVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+
+            override fun visitCall(expression: IrCall) {
+                if (ReplaceArithmetic.targets(expression, context.irBuiltIns) &&
+                    ReplaceArithmetic.alwaysSame(expression, expression.arguments[1]?.let(::constantValue))
+                ) sameArithmetic += expression
+                super.visitCall(expression)
+            }
+        })
         smartCasts = SmartCasts(declaration)
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
@@ -1066,7 +1083,7 @@ class MutationTransformer(
                     val reachable = part !in unreachable
                     when {
                         part is IrCall && isMutationPoint(part) ->
-                            operators.filter { it.targets(part, context.irBuiltIns) }.map { operator ->
+                            operators.filter { it.targetsHere(part) }.map { operator ->
                                 val equivalent = operator == ConditionalBoundary && part in originalCode.equivalentBoundaries
                                 FoldedSite(part, operator, reachable && !equivalent)
                             }
@@ -1126,7 +1143,7 @@ class MutationTransformer(
         val owner = owners.lastOrNull() ?: return expression
         if (isCandidatePoint(expression) && expression !in skippedSites && readsSmartCast(expression)) recordSmartCast(expression)
         if (!isMutationPoint(expression)) return expression
-        val targeting = operators.filter { it.targets(expression, context.irBuiltIns) }
+        val targeting = operators.filter { it.targetsHere(expression) }
         if (expression in unreachable) {
             targeting.forEach { mutantIndex(expression, it.toString(), expression.symbol) }
             return expression
@@ -1438,7 +1455,11 @@ class MutationTransformer(
      */
     private fun isCandidatePoint(call: IrCall): Boolean =
         call.startOffset != UNDEFINED_OFFSET && call !in generatedComparisons &&
-            operators.any { it.targets(call, context.irBuiltIns) }
+            operators.any { it.targetsHere(call) }
+
+    /** 이 파일에서 [call]이 이 연산자의 대상인지. 늘 같은 값을 내는 산술([sameArithmetic])은 뺌. */
+    private fun MutationOperator.targetsHere(call: IrCall): Boolean =
+        targets(call, context.irBuiltIns) && !(this == ReplaceArithmetic && call in sameArithmetic)
 
     /** 변이할 호출인지. [isCandidatePoint]이고 크기 상한 때문에 건너뛰기로 하지 않은 것. */
     private fun isMutationPoint(call: IrCall): Boolean = isCandidatePoint(call) && call !in skippedSites && !readsSmartCast(call)

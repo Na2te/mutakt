@@ -19,6 +19,7 @@ import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.getClass
+import org.jetbrains.kotlin.ir.types.isBoolean
 import org.jetbrains.kotlin.ir.types.isPrimitiveType
 import org.jetbrains.kotlin.ir.util.isNullable
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
@@ -44,6 +45,8 @@ internal class SmartCasts(file: IrFile) {
 
     init {
         val tolerated = mutableSetOf<IrTypeOperatorCall>()
+        // `?.`·`?:`가 만든 임시 변수. `null`이 아닐 때 고르는 갈래에서만 이 변수를 캐스트함.
+        val temporaries = mutableSetOf<IrSymbol>()
         fun tolerate(value: IrExpression?) {
             if (value is IrTypeOperatorCall && value.operator == IrTypeOperator.IMPLICIT_CAST && value.type.isReference()) {
                 tolerated += value
@@ -54,8 +57,11 @@ internal class SmartCasts(file: IrFile) {
 
             override fun visitBlock(expression: IrBlock) {
                 // `?.`·`?:`는 `{ val tmp = 왼쪽; when { tmp == null -> ...; else -> ... } }`라 `null`이면 `tmp`를 쓰지 않음.
+                // 그 `else`의 `tmp` 캐스트도 `null`을 받지 않아 셈하지 않음. 세면 `b?.n`만 써도 `b`가 캐스트된 값이 됨.
                 if (expression.origin == IrStatementOrigin.SAFE_CALL || expression.origin == IrStatementOrigin.ELVIS) {
-                    tolerate((expression.statements.firstOrNull() as? IrVariable)?.initializer)
+                    val temporary = expression.statements.firstOrNull() as? IrVariable
+                    tolerate(temporary?.initializer)
+                    temporary?.let { temporaries += it.symbol }
                 }
                 super.visitBlock(expression)
             }
@@ -67,7 +73,8 @@ internal class SmartCasts(file: IrFile) {
 
             override fun visitTypeOperator(expression: IrTypeOperatorCall) {
                 if (expression.operator == IrTypeOperator.IMPLICIT_CAST && expression !in tolerated &&
-                    expression.argument.type.isNullable() && !expression.type.isNullable()
+                    expression.argument.type.isNullable() && !expression.type.isNullable() &&
+                    (expression.argument as? IrGetValue)?.symbol.let { it == null || it !in temporaries }
                 ) {
                     path(expression.argument)?.let { casted += it }
                 }
@@ -81,9 +88,30 @@ internal class SmartCasts(file: IrFile) {
      *
      * 타입이 이미 널이 아닌 값은 셈하지 않음. 비교를 뒤집어도 그 값이 `null`이 되지 않음. 캐스트한 값을 담은 별칭
      * (`when (ne)`의 주제가 `E`로 캐스트한 `ne`를 담은 것)은 경로가 같아도 이렇게 걸러 뒤집음.
+     *
+     * 다만 `Boolean`을 내는 호출은 널이 될 수 있는 인자 중 하나라도 캐스트되면 셈. `s.isNullOrEmpty() == false`처럼 계약
+     * (`contract`)이 인자를 캐스트하는데, 계약은 IR에 남지 않아 계약이 없는 호출도 함께 뺌.
      */
-    fun castedAt(value: IrExpression?): Boolean =
-        value != null && value.type.isNullable() && path(value)?.let { it in casted } == true
+    fun castedAt(value: IrExpression?): Boolean = when {
+        value == null -> false
+        value.type.isNullable() -> readsCasted(value, path(value))
+        value is IrCall && value.type.isBoolean() ->
+            value.arguments.any { it != null && it.type.isNullable() && readsCasted(it, path(it)) }
+        else -> false
+    }
+
+    /**
+     * [expression]이나, 그것이 `?.`이면 그 receiver 사슬 중 하나가 캐스트되는 값인지. [path]는 [expression]의 경로.
+     *
+     * `s?.length == 3`이 참이면 `s`도 `null`이 아니라 K2가 `s`를 캐스트함. 뒤집은 변이체는 `null`인 `s`를 그 코드로 보냄.
+     */
+    private fun readsCasted(expression: IrExpression, path: StablePath?): Boolean {
+        if (path != null && path in casted) return true
+        if (expression !is IrBlock || expression.origin != IrStatementOrigin.SAFE_CALL) return false
+        val receiver = (expression.statements.firstOrNull() as? IrVariable)?.initializer ?: return false
+        val bare = if (receiver is IrTypeOperatorCall && receiver.operator == IrTypeOperator.IMPLICIT_CAST) receiver.argument else receiver
+        return readsCasted(bare, receiverPath(receiver))
+    }
 
     /** 스마트 캐스트가 걸릴 수 있는 값의 경로. 변수, 그리고 그 위에서 읽은 프로퍼티·필드·`object`임. */
     private sealed interface StablePath
