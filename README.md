@@ -321,7 +321,8 @@ ranges, full settings snapshots and expanded failure-log retention remain future
 Every test run, including baseline, mutant and verification runs, starts fresh JVMs, so state in memory never leaks
 from one run into the next, but files and databases on disk do. By default, mutakt uses the JUnit Platform
 Launcher directly for simple suites. With `useJUnit()` (including Gradle's JUnit 4 default) it selects only
-Vintage. With `useTestNG()` it selects only the TestNG engine. `useJUnitPlatform()` keeps the task's engine
+Vintage and the classes Gradle's JUnit 4 detector runs, read from their class files like Gradle, so a helper class
+whose methods use a `testCompileOnly` type is skipped as in `test`. With `useTestNG()` it selects only the TestNG engine. `useJUnitPlatform()` keeps the task's engine
 and tag filters. When `test` has include/exclude method filters, JUnit 4 categories, TestNG groups, suite XML,
 listeners or ordering options, `forkEvery`,
 `maxParallelForks > 1`, extra task actions such as `doFirst`/`doLast` (Kover's own `doFirst` does not count),
