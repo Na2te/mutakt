@@ -76,8 +76,14 @@ internal class SmartCasts(file: IrFile) {
         })
     }
 
-    /** [value]가 이 파일 어딘가에서 널이 아닌 타입으로 스마트 캐스트되는 값인지. */
-    fun castedAt(value: IrExpression?): Boolean = value != null && path(value)?.let { it in casted } == true
+    /**
+     * [value]가 이 파일 어딘가에서 널이 아닌 타입으로 스마트 캐스트되는 값인지.
+     *
+     * 타입이 이미 널이 아닌 값은 셈하지 않음. 비교를 뒤집어도 그 값이 `null`이 되지 않음. 캐스트한 값을 담은 별칭
+     * (`when (ne)`의 주제가 `E`로 캐스트한 `ne`를 담은 것)은 경로가 같아도 이렇게 걸러 뒤집음.
+     */
+    fun castedAt(value: IrExpression?): Boolean =
+        value != null && value.type.isNullable() && path(value)?.let { it in casted } == true
 
     /** 스마트 캐스트가 걸릴 수 있는 값의 경로. 변수, 그리고 그 위에서 읽은 프로퍼티·필드·`object`임. */
     private sealed interface StablePath
