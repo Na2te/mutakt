@@ -72,6 +72,32 @@ class UpToDateTest {
         assertRan(strict, dir, strong)
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = ["no-cache", "configuration-cache", "build-cache"])
+    fun `a shell value the nested build reads before the test task overrides it`(option: String, @TempDir dir: File) {
+        // Gradle 실행 방식의 별도 빌드는 셸 환경을 그대로 받음. 그 빌드의 doFirst는 `test`가 덮어쓰는 변수도 셸 값으로 읽음.
+        val sample = project(dir, "System.getProperty(\"strict\") == \"1\"")
+        File(dir, "build.gradle.kts").appendText("\n" + """
+            tasks.test {
+                environment("STRICT", "worker")
+                doFirst { (this as Test).systemProperty("strict", System.getenv("STRICT") ?: "") }
+            }
+            tasks.named("mutate") { outputs.cacheIf { true } }
+        """.trimIndent())
+        File(dir, "settings.gradle.kts").appendText("\nbuildCache { local { directory = file(\"build-cache\") } }\n")
+        val args = mutate(option == "configuration-cache") + if (option == "build-cache") arrayOf("--build-cache") else emptyArray()
+        fun run(strict: String) = sample.gradle(*args).withEnvironment(System.getenv() + ("STRICT" to strict)).build()
+
+        val weakRun = run("0")
+        assertEquals(TaskOutcome.SUCCESS, weakRun.task(":mutate")?.outcome, weakRun.output)
+        assertEquals(weak, statuses(dir))
+        // 캐시에서 꺼내 오는지 보려고 지난 결과를 지움. 남겨 두면 UP-TO-DATE를 먼저 봄.
+        if (option == "build-cache") listOf("report.tsv", "run-metadata.tsv").forEach { File(dir, "build/mutakt/$it").delete() }
+        val strictRun = run("1")
+        assertEquals(strong, statuses(dir), strictRun.output)
+        assertEquals(TaskOutcome.SUCCESS, strictRun.task(":mutate")?.outcome, strictRun.output)
+    }
+
     @Test
     fun `an explicitly assigned shell value survives a parent environment change`(@TempDir dir: File) {
         val sample = project(dir, "System.getenv(\"FIXED\") == \"1\"")

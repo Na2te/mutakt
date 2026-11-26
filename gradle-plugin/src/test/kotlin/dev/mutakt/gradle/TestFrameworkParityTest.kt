@@ -142,6 +142,49 @@ class TestFrameworkParityTest {
         assertEquals("KILLED", report.readLines().single().split('\t')[4])
     }
 
+    @Test
+    fun `auto runs a TestNG class with only suite hooks through the Gradle test task`(@TempDir dir: File) {
+        // `test`는 테스트 없이 @BeforeSuite만 있는 클래스도 TestNG에 넘겨 그 훅이 돎. `testng` 엔진은 그 클래스를 고르지 않음.
+        val sample = SampleProject(dir, published = true)
+        val build = File(dir, "build.gradle.kts")
+        build.writeText(build.readText().removeSuffix("tasks.test { useJUnitPlatform() }") + """
+            dependencies {
+                testImplementation("org.testng:testng:7.10.2")
+                testRuntimeOnly("org.junit.support:testng-engine:1.0.6")
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            tasks.test { useTestNG() }
+            mutakt { failureRepeats.set(1) }
+        """)
+        sample.source("src/main/kotlin/Feature.kt", "fun feature() = true")
+        sample.source("src/test/java/FeatureTest.java", """
+            public class FeatureTest {
+                @org.testng.annotations.Test public void checksFeature() {
+                    if (!Boolean.getBoolean("review.relaxed")) org.testng.Assert.assertTrue(FeatureKt.feature());
+                }
+            }
+        """)
+        val profile = sample.source("src/test/java/SuiteProfile.java", """
+            public class SuiteProfile {
+                @org.testng.annotations.BeforeSuite public void useRelaxedChecks() { System.setProperty("review.relaxed", "true"); }
+            }
+        """)
+        val report = File(dir, "build/mutakt/report.tsv")
+        val metadata = File(dir, "build/mutakt/run-metadata.tsv")
+        fun mutate() = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+
+        val withHook = mutate()
+        assertEquals("SURVIVED", report.readLines().single().split('\t')[4], withHook.output)
+        assertTrue("execution_mode\tgradle" in metadata.readLines(), metadata.readText())
+        assertTrue("SuiteProfile" in withHook.output, withHook.output)
+
+        // 같은 구성 캐시에서 클래스만 바뀌어도 실행할 때 다시 고름.
+        profile.delete()
+        val withoutHook = mutate()
+        assertEquals("KILLED", report.readLines().single().split('\t')[4], withoutHook.output)
+        assertTrue("execution_mode\tjunit" in metadata.readLines(), metadata.readText())
+    }
+
     @ParameterizedTest
     @CsvSource("junit4,4.13.2,false", "junit4,4.11,true", "testng,7.10.2,false", "testng,6.14.2,true")
     fun `auto falls back when the native framework has no compatible adapter`(

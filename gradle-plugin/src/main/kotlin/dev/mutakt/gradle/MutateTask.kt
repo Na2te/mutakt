@@ -295,8 +295,27 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     abstract val logCharset: Property<String>
 
+    /** 구성 단계에 정한 실행 방식. 참이면 Gradle 실행 방식임. 거짓이어도 [runsGradleTest]가 테스트 클래스를 보고 바꿀 수 있음. */
     @get:Input
     abstract val useGradleTest: Property<Boolean>
+
+    /**
+     * `testExecution`이 `auto`이고 `test`가 `useTestNG()`인지. 그러면 실행할 때 테스트 클래스 파일을 보고 직접 실행이
+     * 빠뜨리는 클래스가 있으면 Gradle 실행 방식으로 돌림([testNGClassOutsideEngine]).
+     */
+    @get:Input
+    abstract val autoTestNG: Property<Boolean>
+
+    /**
+     * 이번 실행이 별도 Gradle 빌드로 `test`를 돌리는지. [useGradleTest]이거나, [autoTestNG]인데 `testng` 엔진이 고르지 않는
+     * 클래스(스위트 훅만 있는 클래스 등)가 있으면 참임.
+     *
+     * 테스트 클래스는 구성 단계 뒤에 컴파일되고 구성 캐시는 구성 단계의 값을 다시 씀. 그래서 이 값은 입력을 읽을 때(앞 태스크가
+     * 끝난 뒤) 구함.
+     */
+    @get:Input
+    val runsGradleTest: Provider<Boolean>
+        get() = useGradleTest.zip(autoTestNG) { gradle, auto -> gradle || (auto && findTestNGClassOutsideEngine() != null) }
 
     @get:Input
     @get:Optional
@@ -409,17 +428,21 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
      * 값을 그대로 입력으로 두면 토큰 같은 값이 Gradle 실행 기록(`.gradle`)에 평문으로 남음.
      * [SHELL_BOOKKEEPING], [SESSION_ENVIRONMENT_NAMES], [ignoredEnvironmentVariables]에 맞는 이름은 뺌.
      * 빌드가 `test`에 직접 정하거나([testEnvironment]) 뺀([removedTestEnvironment]) 이름은 패턴에 맞아도 늘 셈. 빌드가 고른 값이라 바뀌면 다시 돌아야 함.
+     *
+     * Gradle 실행 방식([runsGradleTest])이면 별도 빌드가 받는 환경 변수([processEnvironment] 그대로)도 셈. 그 빌드의 빌드
+     * 로직(`doFirst` 등)은 `test`가 덮어쓰기 전의 값을 읽을 수 있음. 이 값에서도 같은 패턴에 맞는 이름은 뺌.
      */
     @get:Input
     val testEnvironmentFingerprint: Provider<String>
-        get() = processEnvironment.map { process ->
+        get() = processEnvironment.zip(runsGradleTest) { process, gradleTest ->
             // 러너가 실행마다 덮어쓰는 변이체 선택 값은 판정 입력이 아님.
             val ignored = (SESSION_ENVIRONMENT_NAMES + ignoredEnvironmentVariables.get()).map(::nameGlob)
             val chosen = testEnvironment.get().keys + removedTestEnvironment.get()
-            val tested = testJvmEnvironment(process).filterKeys { name ->
-                name != "MUTAKT_MUTANT" && (name in chosen || (!SHELL_BOOKKEEPING.matches(name) && ignored.none { it.matches(name) }))
-            }
-            val text = tested.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" }
+            fun counted(name: String, chosenByBuild: Boolean) = name != "MUTAKT_MUTANT" &&
+                (chosenByBuild || (!SHELL_BOOKKEEPING.matches(name) && ignored.none { it.matches(name) }))
+            fun text(values: Map<String, String>) = values.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" }
+            var text = text(testJvmEnvironment(process).filterKeys { counted(it, it in chosen) })
+            if (gradleTest) text += "\u0001" + text(process.filterKeys { counted(it, false) })
             HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
         }
 
@@ -602,7 +625,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         if (requestedParallel < 1) throw GradleException("mutakt: maxParallelForks must be at least 1, but was $requestedParallel")
         val repeats = failureRepeats.get()
         if (repeats !in 1..5) throw GradleException("mutakt: failureRepeats must be between 1 and 5, but was $repeats")
-        val forksPerRun = if (useGradleTest.get()) testMaxParallelForks.get() else 1
+        // 스위트 훅만 있는 TestNG 클래스처럼 직접 실행이 빠뜨리는 클래스가 있으면 이 값이 구성 단계의 값과 다름.
+        val testNGOutside = if (useGradleTest.get() || !autoTestNG.get()) null else findTestNGClassOutsideEngine()
+        val gradleTest = useGradleTest.get() || testNGOutside != null
+        val forksPerRun = if (gradleTest) testMaxParallelForks.get() else 1
         val budget = maxConcurrentTestProcesses.orNull
         if (budget != null && budget < forksPerRun) throw GradleException(
             "mutakt: maxConcurrentTestProcesses must be at least $forksPerRun for one test run, but was $budget",
@@ -635,12 +661,12 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 // 실패나 0%로 남기지 않음. 다른 모듈의 테스트로 검증하는 코드일 수 있고, 멀티모듈 전체의 실행을 막게 됨.
                 notJudgedFile.writeText("no test classes found, so $mutantsAre not judged")
             }
-            writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, "not_judged")
+            writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, gradleTest, "not_judged")
             publishHeld(publication, taskLock)
             return
         }
         val frameworkProblem = directFrameworkProblem.orNull
-        if (!useGradleTest.get() && (frameworkProblem != null || testClasspath.none(::hasTestEngine))) {
+        if (!gradleTest && (frameworkProblem != null || testClasspath.none(::hasTestEngine))) {
             // 러너는 JUnit Platform으로 테스트를 돌림. JUnit 4와 TestNG 테스트도 그 엔진만 더하면 돎.
             // 붙여 넣으면 바로 받도록 버전까지 적음. 이런 모듈에는 버전을 정해 줄 JUnit BOM이 없고, testng-engine은 BOM에도 없음.
             // JUnit 6은 Java 17 이상에서만 돎. Gradle도 테스트 의존성을 17보다 낮은 Java용으로 고르면 JUnit 6을 받지 않음.
@@ -668,19 +694,20 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             )
         }
         val ignoredPatterns = ignoredTestFilterPatterns.get()
-        if (ignoredPatterns.isNotEmpty() && !useGradleTest.get()) {
+        if (ignoredPatterns.isNotEmpty() && !gradleTest) {
             logger.warn("mutakt: the test filter of the test task is not applied, so tests it leaves out run too: $ignoredPatterns")
             if (testTimeout.isPresent) {
                 logger.warn("mutakt: the run without mutants gets 10 times the test timeout because tests excluded by the filter run too")
             }
         }
-        if (testForkEvery.get() > 0 && !useGradleTest.get()) {
+        if (testForkEvery.get() > 0 && !gradleTest) {
             logger.warn("mutakt: forkEvery of the test task is not applied, so all test classes of a run share one JVM")
         }
-        val nativeOnly = testExecutionSettings.getOrElse(emptyList())
-        if (useGradleTest.get() && nativeOnly.isNotEmpty()) {
+        val nativeOnly = testExecutionSettings.getOrElse(emptyList()) +
+            listOfNotNull(testNGOutside?.let { "TestNG class $it that the testng engine does not run (configuration methods without tests)" })
+        if (gradleTest && nativeOnly.isNotEmpty()) {
             logger.lifecycle("mutakt: running the test task in a separate Gradle build for every run because of its ${nativeOnly.joinToString(", ")}")
-        } else if (!useGradleTest.get()) {
+        } else if (!gradleTest) {
             // forkEvery와 filter는 위에서 이미 알렸음.
             val unapplied = nativeOnly.filterNot { it == "forkEvery" || it == "filter" }
             if (unapplied.isNotEmpty()) logger.warn(
@@ -720,7 +747,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             }
         }
         val jvmArgsFile = File(temporaryDir, "test-jvm-args.txt").apply { writeText(isolatedJvmArgs.joinToString("\u0000")) }
-        val gradleConfiguration = if (useGradleTest.get()) File(temporaryDir, "gradle-test.properties").also { file ->
+        val gradleConfiguration = if (gradleTest) File(temporaryDir, "gradle-test.properties").also { file ->
             val properties = Properties().apply {
                 putAll(gradleTestSettings.get())
                 fun entries(name: String, values: List<String>) {
@@ -785,7 +812,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             timeoutFloorMillis.orNull?.let { floor -> it.args("--timeout-floor-millis", floor.toString()) }
             gradleConfiguration?.let { config -> it.args("--gradle-test-configuration", config.path) }
             it.isIgnoreExitValue = true
-            testTimeout.orNull?.takeUnless { useGradleTest.get() }?.let { limit ->
+            testTimeout.orNull?.takeUnless { gradleTest }?.let { limit ->
                 val millis = try { limit.toMillis() } catch (_: ArithmeticException) { Long.MAX_VALUE }
                 it.args("--test-timeout-millis", millis.toString())
                 it.args("--test-max-parallel-forks", testMaxParallelForks.get().toString())
@@ -804,7 +831,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         }
         // 러너가 판정할 수 없다고 알린 경우(테스트 클래스 없음, `test`의 `onlyIf`가 거짓)도 판정한 것이 없음.
         val status = if (judged == 0 && notJudgedFile.isFile) "not_judged" else "completed"
-        writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, status)
+        writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, gradleTest, status)
         publishHeld(publication, taskLock)
     }
 
@@ -823,6 +850,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         requestedParallel: Int,
         forksPerRun: Int,
         budget: Int?,
+        gradleTest: Boolean,
         status: String,
     ) {
         val base = projectDir.orNull
@@ -831,14 +859,14 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val reason = notJudgedFile.takeIf { it.isFile }?.readText()
         val sourceFiles = taskCatalog?.points?.values?.map { it.file }?.distinct()?.size?.toString() ?: METADATA_UNKNOWN
         val javaVersion = try { javaLauncher.get().metadata.languageVersion.asInt().toString() } catch (_: Exception) { METADATA_UNKNOWN }
-        val timeout = if (useGradleTest.get()) METADATA_UNKNOWN else testTimeout.orNull?.let { limit ->
+        val timeout = if (gradleTest) METADATA_UNKNOWN else testTimeout.orNull?.let { limit ->
             try { limit.toMillis().toString() } catch (_: ArithmeticException) { Long.MAX_VALUE.toString() }
         } ?: "none"
         val entries = listOf(
             "schema" to "1",
             "task" to path,
             "status" to status,
-            "execution_mode" to if (useGradleTest.get()) "gradle" else "junit",
+            "execution_mode" to if (gradleTest) "gradle" else "junit",
             "test_task_enabled" to testTaskEnabled.get().toString(),
             "test_dry_run" to testDryRun.get().toString(),
             "test_java_version" to javaVersion,
@@ -888,6 +916,26 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             }
         })
         return names
+    }
+
+    /**
+     * 돌릴 테스트 클래스 중 `useTestNG()`의 `test`는 돌리지만 `testng` 엔진은 빼는 첫 클래스의 이름. 없으면 null.
+     * 상위 클래스는 테스트 클래스패스에서 찾음(`test`의 탐지와 같음).
+     */
+    private fun findTestNGClassOutsideEngine(): String? {
+        val candidates = linkedMapOf<String, File>()
+        candidateClassFiles.asFileTree.visit(object : EmptyFileVisitor(), ReproducibleFileVisitor {
+            override fun isReproducibleFileOrder() = true
+
+            override fun visitFile(file: FileVisitDetails) {
+                val name = file.relativePath.pathString.removeSuffix(".class")
+                if (file.name.endsWith(".class") && file.name != "module-info.class" && !ANONYMOUS_CLASS.matches(name)) {
+                    candidates[name] = file.file
+                }
+            }
+        })
+        if (candidates.isEmpty()) return null
+        return ClassFileLookup(testClasspath.files.toList()).use { lookup -> testNGClassOutsideEngine(candidates, lookup::read) }
     }
 
     /** 테스트 JVM이 받는 환경 변수. Gradle 프로세스의 환경 변수 [process]에 빌드가 `test`에서 바꾼 것을 덧씌움. */

@@ -100,6 +100,12 @@ class ForkedTests(
 
     private val classes = ClassFingerprint(classpath, rootDir, copyRoot)
 
+    /**
+     * 테스트 JVM이 받는 [jvmArgs]에서 `@` 인자 파일(`jvmArgs("@jvm.args")`)을 펼친 목록. 테스트 JVM은 러너의 작업 디렉터리
+     * (`test` 태스크의 `workingDir`)에서 떠서 상대 경로도 그 기준임.
+     */
+    private val expandedJvmArgs = expandJavaArgumentFiles(jvmArgs, File("").absoluteFile)
+
     // 클래스패스와 JVM 인자는 인자 파일로 넘김. 명령줄로 넘기면 Windows의 명령줄 길이 제한에 걸릴 수 있음.
     private val classpathAndJvmArgs = writeArgFiles(listOf("-cp", classpath.joinToString(File.pathSeparator)) + jvmArgs, workDir)
     private val freeWorkers = LinkedBlockingQueue((1..maxParallelForks).toList())
@@ -114,11 +120,12 @@ class ForkedTests(
         interruptedTests[mutant].orEmpty() + listOfNotNull(crashLogs[mutant]?.let { "diagnostic log (last 64 KiB): $it" })
 
     // 실행마다 만드는 임시 디렉터리를 둘 곳. `test` 태스크의 JVM이 임시 파일을 두는 곳과 같음. JVM 인자의
-    // `java.io.tmpdir`이 가리키는 디렉터리(아직 없으면 만듦)이고, 그 인자가 없으면 시스템 임시 디렉터리임. 러너는
-    // `test` 태스크의 JDK와 환경 변수로 떠서 시스템 임시 디렉터리가 같음. 프로젝트 안에는 두지 않음. 경로가 길어져
+    // `java.io.tmpdir`이 가리키는 디렉터리(아직 없으면 만듦)이고, 그 인자가 없으면 시스템 임시 디렉터리임. `@` 인자
+    // 파일 안의 값도 `java`처럼 펼친 순서대로 보고 마지막 값을 씀([expandedJvmArgs]). 러너는 `test` 태스크의 JDK와
+    // 환경 변수로 떠서 시스템 임시 디렉터리가 같음. 프로젝트 안에는 두지 않음. 경로가 길어져
     // 유닉스 도메인 소켓을 만들지 못하고, Git처럼 상위 디렉터리로 올라가며 찾는 도구가 사용자 프로젝트를 찾음.
     private val tmpBase: Path = Path.of(
-        jvmArgs.lastOrNull { it.startsWith("-Djava.io.tmpdir=") }?.substringAfter('=')
+        expandedJvmArgs.lastOrNull { it.startsWith("-Djava.io.tmpdir=") }?.substringAfter('=')
             ?: System.getProperty("java.io.tmpdir"),
     ).toAbsolutePath().let { base ->
         // 여기 만드는 디렉터리의 경로는 테스트 JVM의 명령줄로 넘어감. 명령줄은 OS 기본 문자셋(Windows는 코드 페이지)을
@@ -166,10 +173,10 @@ class ForkedTests(
     val baselineLog = File(workDir, "baseline.log")
 
     /**
-     * 테스트 JVM의 기본 인코딩. Gradle이 `test` 태스크의 JVM 인자에 늘 넣는 `-Dfile.encoding`의 값임. 이 JDK에 없는
-     * 이름이면 테스트 JVM처럼 UTF-8로 보고, 값이 없어도 UTF-8로 봄.
+     * 테스트 JVM의 기본 인코딩. Gradle이 `test` 태스크의 JVM 인자에 늘 넣는 `-Dfile.encoding`의 값(인자 파일 안의 값
+     * 포함)임. 이 JDK에 없는 이름이면 테스트 JVM처럼 UTF-8로 보고, 값이 없어도 UTF-8로 봄.
      */
-    val testCharset: Charset = jvmArgs.lastOrNull { it.startsWith("-Dfile.encoding=") }
+    val testCharset: Charset = expandedJvmArgs.lastOrNull { it.startsWith("-Dfile.encoding=") }
         ?.let { runCatching { Charset.forName(it.substringAfter('=')) }.getOrNull() }
         ?: Charsets.UTF_8
 
