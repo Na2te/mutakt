@@ -168,6 +168,58 @@ class SwitchKeyMutationTest {
         }
     }
 
+    /**
+     * 접히는 키가 하나뿐인 `if`·`when`은 백엔드가 switch가 아니라 비교(`if_icmpne`)로 만듦. 그래서 키 안의 `K - 1`도
+     * 변이하고, 켜면 `K + 1`로 직접 고친 코드와 같아야 함. 키가 여럿인 진짜 switch의 키 안 산술은 그대로 둠.
+     */
+    @Test
+    fun `arithmetic in a lone folded key is mutated and a real switch keeps its keys`(@TempDir dir: File) {
+        val source = """
+            const val K = 12
+            fun ifKey(x: Int): String = if (x == K - 1) "first" else "other"
+            fun subjectKey(x: Int): String = when (x) { K - 1 -> "first"; else -> "other" }
+            fun switchKey(x: Int): String = when { x == K - 1 -> "first"; x == 14 -> "second"; x == 16 -> "third"; else -> "other" }
+            fun subjectSwitch(x: Int): String = when (x) { K - 1 -> "first"; 14 -> "second"; 16 -> "third"; else -> "other" }
+        """.trimIndent()
+        val manual = source + "\n" + """
+            fun ifKeyEdited(x: Int): String = if (x == K + 1) "first" else "other"
+            fun subjectKeyEdited(x: Int): String = when (x) { K + 1 -> "first"; else -> "other" }
+        """.trimIndent()
+        val regular = compile(manual, enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val instrumented = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        fun lineOf(name: String) = source.lines().indexOfFirst { it.startsWith("fun $name(") } + 1
+        val inputs = listOf(10, 11, 12, 13, 14, 16)
+
+        // 진짜 switch는 두 빌드 모두 그대로이고 키 안 산술의 변이체가 없음. 키가 하나면 두 빌드 모두 switch가 아님.
+        for (name in listOf("switchKey", "subjectSwitch")) {
+            assertTrue(hasSwitch(regular, name), name)
+            assertTrue(hasSwitch(instrumented, name), name)
+            assertEquals(emptyList<String>(), mutants.filter { it.line == lineOf(name) && it.operator == "ReplaceArithmetic" }.map { it.id }, name)
+        }
+        for (name in listOf("ifKey", "subjectKey")) {
+            assertEquals(false, hasSwitch(regular, name), name)
+            assertEquals(false, hasSwitch(instrumented, name), name)
+        }
+        for (id in listOf(NO_MUTANT, ":other#1")) {
+            activeMutant = id
+            for (name in listOf("ifKey", "subjectKey", "switchKey", "subjectSwitch")) {
+                assertEquals(inputs.map { regular.call(name, it) }, inputs.map { instrumented.call(name, it) }, "$name $id")
+            }
+        }
+
+        // 키 하나의 `K - 1`은 ReplaceArithmetic 하나를 받고, 켜면 `K + 1`로 고친 코드와 같음.
+        for (name in listOf("ifKey", "subjectKey")) {
+            val arithmetic = mutants.filter { it.line == lineOf(name) && it.operator == "ReplaceArithmetic" }
+            assertEquals(1, arithmetic.size, name)
+            activeMutant = arithmetic.single().id
+            assertEquals(inputs.map { regular.call("${name}Edited", it) }, inputs.map { instrumented.call(name, it) }, name)
+            assertEquals("first", instrumented.call(name, 13), name)
+            assertEquals("other", instrumented.call(name, 11), name)
+        }
+    }
+
     private fun observe(loader: ClassLoader, name: String, args: List<Any?>): Pair<Any?, Any?> {
         loader.call("resetTrace")
         val result = try { loader.call(name, *args.toTypedArray()) } catch (ex: InvocationTargetException) { ex.targetException.javaClass.name }
