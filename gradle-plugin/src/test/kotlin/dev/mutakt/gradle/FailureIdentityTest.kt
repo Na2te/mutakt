@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -73,6 +74,87 @@ class FailureIdentityTest {
         val row = report(dir)
         assertEquals("UNSTABLE", row[4], row.toString())
         assertTrue(row.any { "the isolated repeat did not reproduce the same test failures" in it }, row.toString())
+    }
+
+    /**
+     * 같은 클래스의 같은 테스트를 두 Suite가 다른 설정으로 부름. 변이체가 켜진 JVM마다 실패하는 Suite가 번갈아 바뀜
+     * ([alternate]가 거짓이면 늘 AlphaSuite). Gradle 실행 방식은 `클래스#이름`만 적어 서로 다른 실패를 같다고 봤음.
+     */
+    @ParameterizedTest
+    @CsvSource("gradle,true", "junit,true", "gradle,false")
+    fun `the same test under different suites is a different failure`(execution: String, alternate: Boolean, @TempDir dir: File) {
+        val sample = sample(dir, execution)
+        File(dir, "build.gradle.kts").appendText("""
+
+            dependencies { testImplementation("org.junit.platform:junit-platform-suite") }
+            tasks.test { include("**/*Suite.class") }
+        """.trimIndent())
+        val turns = File(dir, "turns.txt").absolutePath.replace('\\', '/')
+        val choice = if (alternate) "if (seen % 2 == 0) \"Alpha\" else \"Beta\"" else "\"Alpha\""
+        sample.source("src/test/kotlin/Suites.kt", """
+            import org.junit.platform.suite.api.ConfigurationParameter
+            import org.junit.platform.suite.api.SelectClasses
+            import org.junit.platform.suite.api.Suite
+            @Suite @SelectClasses(SharedTest::class) @ConfigurationParameter(key = "database", value = "Alpha") class AlphaSuite
+            @Suite @SelectClasses(SharedTest::class) @ConfigurationParameter(key = "database", value = "Beta") class BetaSuite
+        """)
+        sample.source("src/test/kotlin/SharedTest.kt", """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.DynamicTest
+            import org.junit.jupiter.api.TestFactory
+            import org.junit.jupiter.api.extension.ExtendWith
+            import org.junit.jupiter.api.extension.ExtensionContext
+            import org.junit.jupiter.api.extension.ParameterContext
+            import org.junit.jupiter.api.extension.ParameterResolver
+            import java.io.File
+            class Database : ParameterResolver {
+                override fun supportsParameter(p: ParameterContext, e: ExtensionContext) = p.parameter.type == String::class.java
+                override fun resolveParameter(p: ParameterContext, e: ExtensionContext): Any = e.getConfigurationParameter("database").get()
+            }
+            @ExtendWith(Database::class)
+            class SharedTest {
+                @TestFactory
+                fun identity(database: String) = DynamicTest.dynamicTest("round trip on " + database) {
+                    if (database == target) assertEquals(2, number(2))
+                }
+                companion object {
+                    val target = if (number(2) == 2) "" else {
+                        val file = File("$turns")
+                        val seen = if (file.exists()) file.readText().trim().toInt() else 0
+                        file.writeText((seen + 1).toString())
+                        $choice
+                    }
+                }
+            }
+        """)
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        val row = report(dir)
+        assertEquals(if (alternate) "UNSTABLE" else "KILLED", row[4], row.toString())
+        if (!alternate) assertTrue(row.drop(6).single().contains("AlphaSuite"), row.toString())
+    }
+
+    /** Kotest의 두 문맥 아래 같은 이름의 테스트. Gradle은 둘 다 `Models#round trip`으로 알림. */
+    @Test
+    fun `the same Kotest name under different contexts is a different failure`(@TempDir dir: File) {
+        val sample = sample(dir, "gradle")
+        File(dir, "build.gradle.kts").appendText("\ndependencies { testImplementation(\"io.kotest:kotest-runner-junit5:6.0.7\") }\n")
+        val turns = File(dir, "turns.txt").absolutePath.replace('\\', '/')
+        sample.source("src/test/kotlin/Models.kt", """
+            import io.kotest.core.spec.style.FunSpec
+            import java.io.File
+            val target = if (number(2) == 2) "" else {
+                val file = File("$turns")
+                val seen = if (file.exists()) file.readText().trim().toInt() else 0
+                file.writeText((seen + 1).toString())
+                if (seen % 2 == 0) "Alpha" else "Beta"
+            }
+            class Models : FunSpec({
+                for (name in listOf("Alpha", "Beta")) context(name) { test("round trip") { if (name == target) check(number(2) == 2) } }
+            })
+        """)
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        val row = report(dir)
+        assertEquals("UNSTABLE", row[4], row.toString())
     }
 
     @Test

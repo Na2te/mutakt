@@ -13,8 +13,13 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.MethodSource
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
+import org.junit.runners.Suite
+import org.testng.annotations.BeforeMethod
+import org.testng.annotations.DataProvider
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.function.IntSupplier
 
 /** 실패시킬 호출의 번호. [FailureIdentityTest]가 띄운 테스트 JVM에만 있음. */
@@ -57,10 +62,59 @@ class VolatileVintageNames(private val index: Int, @Suppress("unused") private v
     }
 }
 
+/** Suite 안의 JUnit 4 `Parameterized`. Vintage는 Suite 안의 클래스를 `runner`가 아니라 `test`로 둠. */
+@RunWith(Suite::class)
+@Suite.SuiteClasses(VolatileVintageNames::class)
+class VolatileVintageSuite
+
+/** 먼저 시작할 TestNG 행. */
+private const val FIRST_ROW_PROPERTY = "mutakt.test.firstRow"
+
+/** 실패시킬 TestNG 행. */
+private const val FAILING_ROW_PROPERTY = "mutakt.test.failingRow"
+
+/** 쉼표로 이은 TestNG 행의 값. */
+private const val ROWS_PROPERTY = "mutakt.test.rows"
+
+private fun testNgRows(): Array<Array<Any>> = System.getProperty(ROWS_PROPERTY).split(',').map { arrayOf<Any>(it) }.toTypedArray()
+
+/**
+ * 병렬 DataProvider. testng-engine은 호출을 시작한 순서로 `[invoc:N]`을 매김. [FIRST_ROW_PROPERTY]의 행이 먼저 시작하도록
+ * 다른 행은 `@BeforeMethod`에서 기다림(testng-engine은 `@BeforeMethod` 뒤에 호출의 시작을 알림).
+ */
+class ParallelTestNgRows {
+    @DataProvider(name = "rows", parallel = true)
+    fun rows() = testNgRows()
+
+    @BeforeMethod
+    fun order(row: Array<Any>) {
+        if (row[0] != System.getProperty(FIRST_ROW_PROPERTY)) check(started.await(30, TimeUnit.SECONDS)) { "the first row did not start" }
+    }
+
+    @org.testng.annotations.Test(dataProvider = "rows")
+    fun exercise(row: String) {
+        if (row == System.getProperty(FIRST_ROW_PROPERTY)) started.countDown()
+        check(row != System.getProperty(FAILING_ROW_PROPERTY)) { row }
+    }
+
+    companion object {
+        val started = CountDownLatch(1)
+    }
+}
+
+/** 한 스레드에서 차례로 도는 DataProvider. 시작 순서가 곧 행 순서라 `[invoc:N]`을 그대로 씀. */
+class SequentialTestNgRows {
+    @DataProvider(name = "rows")
+    fun rows() = testNgRows()
+
+    @org.testng.annotations.Test(dataProvider = "rows")
+    fun exercise(row: String) = check(row != System.getProperty(FAILING_ROW_PROPERTY)) { row }
+}
+
 class FailureIdentityTest {
     @Test
     fun `a failure keeps its identity when only its display name changes`(@TempDir dir: File) {
-        for (testClass in listOf(VolatileJupiterNames::class.java, VolatileVintageNames::class.java)) {
+        for (testClass in listOf(VolatileJupiterNames::class.java, VolatileVintageNames::class.java, VolatileVintageSuite::class.java)) {
             val first = failedTests(dir, testClass, failing = 0)
             val repeat = failedTests(dir, testClass, failing = 0)
             assertEquals(first, repeat, "the same failing invocation must compare equal across runs")
@@ -70,7 +124,7 @@ class FailureIdentityTest {
 
     @Test
     fun `a different failing invocation still has a different identity`(@TempDir dir: File) {
-        for (testClass in listOf(VolatileJupiterNames::class.java, VolatileVintageNames::class.java)) {
+        for (testClass in listOf(VolatileJupiterNames::class.java, VolatileVintageNames::class.java, VolatileVintageSuite::class.java)) {
             val first = failedTests(dir, testClass, failing = 0)
             val other = failedTests(dir, testClass, failing = 1)
             assertEquals(first.size, other.size)
@@ -86,13 +140,56 @@ class FailureIdentityTest {
         assertEquals(expected, failure)
     }
 
-    private fun failedTests(dir: File, testClass: Class<*>, failing: Int): List<String> {
+    @Test
+    fun `a JUnit 4 Parameterized class inside a suite also names the parameter set by its position`(@TempDir dir: File) {
+        val failure = failedTests(dir, VolatileVintageSuite::class.java, failing = 1).single()
+        val name = VolatileVintageNames::class.java.name
+        assertTrue(failure.startsWith("[engine:junit-vintage]/[runner:${VolatileVintageSuite::class.java.name}]/"), failure)
+        assertTrue(failure.endsWith("/[test:%5B#1%5D]/[test:verify%5B#1%5D($name)]"), failure)
+    }
+
+    @Test
+    fun `parallel TestNG rows are told apart by their values, not by the order they started`(@TempDir dir: File) {
+        fun failure(first: String, failing: String) =
+            failedTests(dir, ParallelTestNgRows::class.java, ROWS_PROPERTY to "Alpha,Beta", FIRST_ROW_PROPERTY to first, FAILING_ROW_PROPERTY to failing)
+        val alpha = failure(first = "Alpha", failing = "Alpha")
+        // 시작 순서로는 둘 다 `[invoc:0]`임.
+        val beta = failure(first = "Beta", failing = "Beta")
+        val alphaStartedSecond = failure(first = "Beta", failing = "Alpha")
+        assertTrue(alpha.single().endsWith("/[row:Alpha]"), alpha.toString())
+        assertNotEquals(alpha, beta)
+        assertEquals(alpha, alphaStartedSecond)
+    }
+
+    @Test
+    fun `parallel TestNG rows with the same values have no stable identity`(@TempDir dir: File) {
+        val failures = failedTests(dir, ParallelTestNgRows::class.java, ROWS_PROPERTY to "Same,Same", FIRST_ROW_PROPERTY to "Same", FAILING_ROW_PROPERTY to "Same")
+        assertEquals(2, failures.size, failures.toString())
+        assertTrue(failures.all { it.startsWith("no stable identity: ") && "[invoc:" in it }, failures.toString())
+    }
+
+    @Test
+    fun `sequential TestNG rows keep the invocation number`(@TempDir dir: File) {
+        val failure = failedTests(dir, SequentialTestNgRows::class.java, ROWS_PROPERTY to "Alpha,Beta", FAILING_ROW_PROPERTY to "Beta").single()
+        assertTrue(failure.startsWith("[engine:testng]/") && failure.endsWith("/[invoc:1]"), failure)
+    }
+
+    @Test
+    fun `the Gradle init script marks a failure without a stable identity like the runner`() {
+        val script = FailureIdentities::class.java.getResource("/mutakt-test.init.gradle")!!.readText()
+        assertTrue("def noStableIdentity = '$NO_STABLE_IDENTITY'" in script)
+    }
+
+    private fun failedTests(dir: File, testClass: Class<*>, failing: Int): List<String> =
+        failedTests(dir, testClass, FAILING_PROPERTY to failing.toString())
+
+    private fun failedTests(dir: File, testClass: Class<*>, vararg properties: Pair<String, String>): List<String> {
         val work = File(dir, UUID.randomUUID().toString()).apply { mkdirs() }
         val names = File(work, "names.txt").apply { writeText(testClass.name) }
         val tests = ForkedTests(
             java = File(ProcessHandle.current().info().command().get()),
             classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
-            jvmArgs = listOf("-D$FAILING_PROPERTY=$failing"),
+            jvmArgs = properties.map { (name, value) -> "-D$name=$value" },
             testRunArgs = listOf("--test-class-names-file", names.path),
             workDir = work, rootDir = work,
         )
