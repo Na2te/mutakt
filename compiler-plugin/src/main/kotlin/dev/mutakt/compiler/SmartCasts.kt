@@ -14,6 +14,7 @@ import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
+import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrType
@@ -94,6 +95,9 @@ internal class SmartCasts(file: IrFile) {
      *
      * 호출은 getter인지 먼저 보고 getter일 때만 receiver를 따라감. 일반 함수 인자까지 따라가면 앞 값을 두 번 넘기는
      * `val v2 = f(v1, v1)` 사슬에서 같은 초기화 식을 지수적으로 다시 봄.
+     *
+     * `b?.n`은 `null`이 아닐 때 고르는 갈래의 `tmp.n`으로 봄. `tmp`는 `b`의 별칭이라 `b?.n != null` 뒤에 캐스트한 `b.n`과
+     * 같은 경로가 됨.
      */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun path(expression: IrExpression): StablePath? = when (expression) {
@@ -117,20 +121,35 @@ internal class SmartCasts(file: IrFile) {
                 else MemberPath(expression.symbol, receivers)
             }
         }
+        is IrBlock ->
+            if (expression.origin != IrStatementOrigin.SAFE_CALL) null
+            else (expression.statements.lastOrNull() as? IrWhen)?.branches?.lastOrNull()?.result?.let(::path)
         else -> null
     }
 
-    /** `val` [variable]이 그대로 담은 값의 경로. `var`이거나 경로가 아닌 값을 담았으면 `null`. */
+    /**
+     * `val` [variable]이 그대로 담은 값의 경로. `var`이거나 경로가 아닌 값을 담았으면 `null`.
+     *
+     * 초기화 식의 스마트 캐스트와 `!!`는 벗김. `val c = b`(`b`는 캐스트됨)·`val c = b!!`의 `c`도 `b`와 같은 값임.
+     */
     private fun aliasPath(variable: IrVariable): StablePath? {
         if (variable in aliasPaths) return aliasPaths[variable]
         val alias = variable.initializer?.takeIf { !variable.isVar }
-        return alias?.let(::path).also { aliasPaths[variable] = it }
+        return alias?.let(::receiverPath).also { aliasPaths[variable] = it }
     }
 
-    /** receiver [expression]의 경로. 스마트 캐스트(`IMPLICIT_CAST`)는 벗김. */
-    private fun receiverPath(expression: IrExpression): StablePath? =
-        if (expression is IrTypeOperatorCall && expression.operator == IrTypeOperator.IMPLICIT_CAST) receiverPath(expression.argument)
-        else path(expression)
+    /**
+     * receiver [expression]의 경로. 스마트 캐스트(`IMPLICIT_CAST`)와 `!!`는 벗김.
+     *
+     * `b!!.n`은 `b.n`과 같은 값을 읽음. 비교하는 값 자체의 `!!`(`x!! != null`)는 벗기지 않음. 그 값은 `null`일 수 없어
+     * 뒤집어도 캐스트한 코드로 `null`을 보내지 않음.
+     */
+    private fun receiverPath(expression: IrExpression): StablePath? = when {
+        expression is IrTypeOperatorCall && expression.operator == IrTypeOperator.IMPLICIT_CAST -> receiverPath(expression.argument)
+        expression is IrCall && expression.origin == IrStatementOrigin.EXCLEXCL ->
+            expression.arguments.singleOrNull()?.let(::receiverPath)
+        else -> path(expression)
+    }
 
     /** JVM에서 `null`을 그대로 담는 참조 타입인지. 기본형과 값 클래스는 언박싱함. */
     @OptIn(UnsafeDuringIrConstructionAPI::class)

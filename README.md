@@ -800,8 +800,9 @@ Kotlin compiles code after `if (count != null)` or `if (code == 404)` for a non-
 `Int`, reads an enum's ordinal or calls a member directly. Inverting such an equality would send `null` into that code
 and throw `NullPointerException`, while the same edit made by hand compiles without the smart cast and returns, for
 example, `"count=null"`. Mutakt therefore leaves an `==`/`!=` unmutated when either operand is a variable, a property
-read on one (also through a receiver that is itself smart-cast, such as `b.n` after `b == null` returned), or a `val`
-alias of one (including a `when (x)` subject) that the same file smart-casts from a nullable to a non-null type. Two uses handle `null` like the edited source and do not count: a reference-typed value used as the
+read on one (also through a receiver that is itself smart-cast or `!!`, such as `b.n` after `b == null` returned or
+`b!!.n`, and through a safe call such as `b?.n`), or a `val` alias of one (including a `when (x)` subject and an alias
+initialized from a smart-cast value or `x!!`) that the same file smart-casts from a nullable to a non-null type. Two uses handle `null` like the edited source and do not count: a reference-typed value used as the
 receiver of `?.` or `?:` (`s?.length`) and one placed in a string template (`"in:$s"`). The IR does not record which
 check enabled a smart cast, so any such cast of that value counts, also one caused by a different check. Each skipped
 comparison is recorded in `scope.tsv` as `smart_cast_skipped` with its file, line and column.
