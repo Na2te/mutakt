@@ -143,9 +143,10 @@ class MutationRunnerTest {
             listOf(Status.SURVIVED, Status.TIMED_OUT, Status.CRASHED, Status.SURVIVED),
             MutationReport.read(report).map { it.status },
         )
-        // 끝까지 돌지 못한 실행 바로 뒤에만 변이체 없이 다시 돌림. 시간 초과한 변이체는 대조 실행 사이에서 두 라운드 확인함.
+        // 끝까지 돌지 못한 실행 바로 뒤에만 변이체 없이 다시 돌림. 시간 초과한 변이체는 대조 실행 사이에서 두 라운드 확인하고,
+        // 마지막 라운드는 반복을 연달아 두 번 돌림.
         assertEquals(
-            listOf(NO_MUTANT, "#0", "#1", NO_MUTANT, "#1", NO_MUTANT, "#1", NO_MUTANT, "#2", NO_MUTANT, "#3"),
+            listOf(NO_MUTANT, "#0", "#1", NO_MUTANT, "#1", NO_MUTANT, "#1", "#1", NO_MUTANT, "#2", NO_MUTANT, "#3"),
             calls.map { it.first },
         )
         // 처음 기준 실행에만 시간 제한이 없음. 다시 돌리는 실행은 남은 상태에 걸려 멈출 수 있어 제한이 있음.
