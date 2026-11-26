@@ -16,9 +16,9 @@ class UpToDateTest {
     private val weak = listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED")
     private val strong = listOf("KILLED", "KILLED", "SURVIVED", "KILLED")
 
-    /** [strict]가 참일 때만 경계값까지 확인하는 테스트를 가진 프로젝트. */
-    private fun project(dir: File, strict: String): SampleProject {
-        val sample = SampleProject(dir)
+    /** [strict]가 참일 때만 경계값까지 확인하는 테스트를 가진 프로젝트. 별도 빌드로 `test`를 돌리면 [published]여야 함. */
+    private fun project(dir: File, strict: String, published: Boolean = false): SampleProject {
+        val sample = SampleProject(dir, published = published)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
             "src/test/kotlin/AgeTest.kt",
@@ -76,7 +76,7 @@ class UpToDateTest {
     @ValueSource(strings = ["no-cache", "configuration-cache", "build-cache"])
     fun `a shell value the nested build reads before the test task overrides it`(option: String, @TempDir dir: File) {
         // Gradle 실행 방식의 별도 빌드는 셸 환경을 그대로 받음. 그 빌드의 doFirst는 `test`가 덮어쓰는 변수도 셸 값으로 읽음.
-        val sample = project(dir, "System.getProperty(\"strict\") == \"1\"")
+        val sample = project(dir, "System.getProperty(\"strict\") == \"1\"", published = true)
         File(dir, "build.gradle.kts").appendText("\n" + """
             tasks.test {
                 environment("STRICT", "worker")
