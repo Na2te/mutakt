@@ -43,7 +43,8 @@ class FoldedReturnTest {
         assertEquals(listOf("ReplaceArithmetic"), operators("zero"))
         assertEquals(listOf("FalseReturn", "NegateComparison"), operators("less"))
         assertEquals(listOf("NegateComparison", "TrueReturn"), operators("greater"))
-        assertEquals(listOf("ReplaceArithmetic", "ZeroReturn"), operators("negativeZero"))
+        // `* -1.0`↔`/ -1.0`은 늘 같은 값이라 ReplaceArithmetic이 없음. 접힌 `-0.0`은 0.0과 달라 ZeroReturn은 남음.
+        assertEquals(listOf("ZeroReturn"), operators("negativeZero"))
         assertEquals(listOf("ReplaceArithmetic"), operators("positiveZero"))
         // 같은 안정 Int를 두 번 읽은 `x - x`는 늘 0이라 0을 돌려주는 변이체만 뺌.
         assertEquals(listOf("ReplaceArithmetic"), operators("cancelled"))
