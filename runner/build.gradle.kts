@@ -20,10 +20,13 @@ dependencies {
     // 테스트 JVM을 따로 띄워 JUnit 4 `Parameterized`의 실패 식별자를 시험할 때만 씀(FailureIdentityTest).
     testImplementation("junit:junit:4.13.2")
     testRuntimeOnly("org.junit.vintage:junit-vintage-engine")
+    // 병렬 DataProvider의 실패 식별자도 따로 띄운 테스트 JVM에서만 시험함(FailureIdentityTest).
+    testImplementation("org.testng:testng:7.10.2")
+    testRuntimeOnly("org.junit.support:testng-engine:1.0.6")
 }
 
 tasks.test {
-    // JUnit 4 테스트는 따로 띄운 테스트 JVM에서만 돎.
-    useJUnitPlatform { excludeEngines("junit-vintage") }
+    // JUnit 4·TestNG 테스트는 따로 띄운 테스트 JVM에서만 돎.
+    useJUnitPlatform { excludeEngines("junit-vintage", "testng") }
     systemProperty("junit.jupiter.execution.timeout.default", "10m")
 }

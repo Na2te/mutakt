@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 import java.util.Collections
@@ -156,6 +157,41 @@ class VerdictVerificationTest {
             assertEquals(1, counts[repeats[1] + 1].second)
         }
         assertEquals(listOf(Status.KILLED, Status.KILLED), MutationReport.read(File(dir, "report.tsv")).map { it.status })
+    }
+
+    /**
+     * 대조 실행의 결과 파일이 두 번 연달아 틀리면 판정 없이 멈춤. 실패 확인도 시간 초과 확인처럼 이미 받은 대조 결과로
+     * 판단해, 세 번째 대조 실행이 통과했다고 `UNSTABLE`을 적지 않음. [invalidControl]은 틀린 첫 대조 실행의 순번(0은 기준 실행)임.
+     * 1은 반복 앞, 2는 반복 뒤의 대조 실행임.
+     */
+    @ParameterizedTest
+    @CsvSource("1,true", "1,false", "2,true", "2,false")
+    fun `two invalid control results stop failure and timeout verification alike`(invalidControl: Int, failing: Boolean, @TempDir dir: File) {
+        var controls = 0
+        val report = File(dir, "report.tsv")
+        val stop = assertThrows(IllegalStateException::class.java) {
+            MutationRunner({ id, _ ->
+                when {
+                    id != NO_MUTANT -> if (failing) failure else RunResult.TimedOut
+                    controls++ in invalidControl..invalidControl + 1 -> RunResult.InvalidResult("partial")
+                    else -> pass
+                }
+            }, timeoutFloorMillis = 1_000).run(listOf(mutant), report)
+        }
+        assertTrue("invalid control result" in stop.message.orEmpty(), stop.message)
+        assertTrue(MutationReport.read(report).isEmpty())
+    }
+
+    @Test
+    fun `a failure without a stable identity is not confirmed and not repeated`(@TempDir dir: File) {
+        val order = mutableListOf<String>()
+        val report = File(dir, "report.tsv")
+        val ambiguous = RunResult.Finished(0, 1, listOf("no stable identity: SharedTest#identity(String)[1]"))
+        MutationRunner({ id, _ -> order += id; if (id == NO_MUTANT) pass else ambiguous }).run(listOf(mutant), report)
+        val result = MutationReport.read(report).single()
+        assertEquals(Status.UNSTABLE, result.status)
+        assertTrue(result.killedBy.any { "no identity that stays the same between runs" in it }, result.killedBy.toString())
+        assertEquals(listOf(NO_MUTANT, "#0"), order)
     }
 
     @ParameterizedTest

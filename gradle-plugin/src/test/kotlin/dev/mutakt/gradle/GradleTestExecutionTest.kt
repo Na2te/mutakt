@@ -11,6 +11,25 @@ import org.gradle.testkit.runner.TaskOutcome
 import java.io.File
 
 class GradleTestExecutionTest {
+    /** 중첩 빌드의 init script는 buildSrc에도 적용됨. buildSrc에서 `:app:test`를 찾으면 기준 실행이 멈췄음. */
+    @Test
+    fun `Gradle execution of a subproject test works with buildSrc`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        sample.module("app")
+        File(dir, "app/build.gradle.kts").appendText("\nmutakt { testExecution.set(\"gradle\") }\n")
+        sample.source("buildSrc/build.gradle.kts", "plugins { java }")
+        sample.source("buildSrc/src/main/java/Marker.java", "public class Marker {}")
+        sample.source("app/src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source("app/src/test/kotlin/AgeTest.kt", """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            class AgeTest { @Test fun adult() = assertTrue(isAdult(30)) }
+        """)
+        sample.gradle(":app:mutate", "-Pmutakt=true").build()
+        val rows = File(dir, "app/build/mutakt/report.tsv").readLines().map { it.split('\t') }
+        assertTrue(rows.isNotEmpty() && rows.any { it[4] == "KILLED" && "AgeTest#adult" in it.drop(6).joinToString() }, rows.toString())
+    }
+
     @ParameterizedTest
     @ValueSource(strings = ["junit-include", "testng-exclude"])
     fun `auto execution preserves native category and group selection`(selection: String, @TempDir dir: File) {
