@@ -15,10 +15,15 @@ dependencies {
 
     testImplementation(platform(libs.junit5.bom))
     testImplementation(libs.junit.jupiter)
-    testRuntimeOnly(libs.junit.launcher)
+    // RunningTestsTest가 TestIdentifier를 직접 만듦.
+    testImplementation(libs.junit.launcher)
+    // 테스트 JVM을 따로 띄워 JUnit 4 `Parameterized`의 실패 식별자를 시험할 때만 씀(FailureIdentityTest).
+    testImplementation("junit:junit:4.13.2")
+    testRuntimeOnly("org.junit.vintage:junit-vintage-engine")
 }
 
 tasks.test {
-    useJUnitPlatform()
+    // JUnit 4 테스트는 따로 띄운 테스트 JVM에서만 돎.
+    useJUnitPlatform { excludeEngines("junit-vintage") }
     systemProperty("junit.jupiter.execution.timeout.default", "10m")
 }
