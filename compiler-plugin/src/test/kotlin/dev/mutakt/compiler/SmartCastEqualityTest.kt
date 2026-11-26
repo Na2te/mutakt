@@ -130,6 +130,37 @@ class SmartCastEqualityTest {
     }
 
     @Test
+    fun `a comparison whose truth makes its safe-call receiver or contract argument non-null gets no NegateEquality`(@TempDir dir: File) {
+        // `s?.length == 3`·`p?.n != null`이 참이면 `s`·`p`도 `null`이 아니라 K2가 캐스트하고, `isNullOrEmpty`는 계약으로
+        // `s`를 캐스트함. 이 비교를 뒤집던 때는 `null`에서 NPE가 났고, 손으로 고친 소스는 `Any?.hashCode()`로 `"0"`을 냄.
+        val source = """
+            data class Pkg(val n: Int?)
+            fun lengthHash(s: String?): String = if (s?.length == 3) s.hashCode().toString() else "0"
+            fun safeValue(s: String?): String = s?.let { Pkg(it.toIntOrNull()) }.let { p -> if (p?.n != null) p.hashCode().toString() else "0" }
+            fun safeRead(s: String?): String = Pkg(s?.toIntOrNull()).let { p -> if (p.n?.inc() != null) p.n.hashCode().toString() else "0" }
+            fun contract(s: String?): String = if (s.isNullOrEmpty() == false) s.hashCode().toString() else "0"
+            fun lengthOnly(s: String?): String = if (s?.length == 3) "three" else "other"
+            fun blank(s: String?): String = if (s.isNullOrEmpty() == false) "some" else "none"
+        """.trimIndent()
+        // 캐스트한 값을 읽지 않는 `lengthOnly`·`blank`는 뒤집음. `?.`가 안에서 하는 `tmp` 캐스트는 receiver 캐스트로 세지 않음.
+        val edits = mapOf(
+            ("lengthOnly" to "NegateEquality") to
+                """fun lengthOnly_NegateEquality(s: String?): String = if (s?.length != 3) "three" else "other"""",
+            ("blank" to "NegateEquality") to
+                """fun blank_NegateEquality(s: String?): String = if (s.isNullOrEmpty() != false) "some" else "none"""",
+        )
+        val strings = listOf(null, "", "abc", "ab", "3")
+        assertMatchesHandEdits(
+            dir, source, edits,
+            listOf("lengthHash", "safeValue", "safeRead", "contract", "lengthOnly", "blank").associateWith { strings },
+        )
+
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().drop(1).map { it.split('\t') }
+            .filter { it[0] == "smart_cast_skipped" }.map { it[2].toInt() }
+        assertEquals(listOf(2, 3, 4, 5), skipped.sorted())
+    }
+
+    @Test
     fun `a chain of values each passed twice to a call compiles in linear time`(@TempDir dir: File) {
         // 일반 함수의 인자까지 경로를 따라가던 때는 `v29`의 비교 하나에 같은 초기화 식을 2^29번 봐서 55초를 넘겼음.
         val links = 40

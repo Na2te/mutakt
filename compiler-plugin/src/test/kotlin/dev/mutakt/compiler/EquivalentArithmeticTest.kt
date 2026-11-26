@@ -127,6 +127,31 @@ class EquivalentArithmeticTest {
     }
 
     @Test
+    fun `a right operand K2 folds to one is left out and a user unaryMinus is not a constant`(@TempDir dir: File) {
+        // `3 - 2`는 안쪽 변이로 바뀐 뒤에는 상수로 보이지 않아 `x / (3 - 2)`↔`x * (3 - 2)`를 남겼음. 모든 `Byte`에서 같은 값임.
+        // 이름만 보고 `unaryMinus(1)`을 `-1`로 셌던 때는 2를 돌려주는 사용자 함수의 `x * unaryMinus(1)`이 빠졌음(8에서 16과 4).
+        val source = """
+            fun folded(x: Byte): String = "" + x / (3 - 2)
+            @Suppress("mutakt") fun unaryMinus(n: Int): Int = 3 - n
+            fun scale(x: Int): String = "" + x * unaryMinus(1)
+            fun negated(x: Long): String = "" + x / -1L
+        """.trimIndent()
+        // `folded`에는 안쪽 `3 - 2`↔`3 + 2`만 남음. `-1L`은 `1L.unaryMinus()`이지만 K2가 계산하는 내장 연산이라 상수임.
+        val edits = mapOf(
+            ("folded" to "ReplaceArithmetic") to "fun folded_ReplaceArithmetic(x: Byte): String = \"\" + x / (3 + 2)",
+            ("scale" to "ReplaceArithmetic") to "fun scale_ReplaceArithmetic(x: Int): String = \"\" + x / unaryMinus(1)",
+        )
+        assertMatchesHandEdits(
+            dir, source, edits,
+            mapOf(
+                "folded" to (Byte.MIN_VALUE..Byte.MAX_VALUE).map { it.toByte() },
+                "scale" to listOf(8, 0, -3),
+                "negated" to listOf(Long.MIN_VALUE, -1L, 5L),
+            ),
+        )
+    }
+
+    @Test
     fun `fractional constants keep ReplaceArithmetic and it matches the hand edit`(@TempDir dir: File) {
         // 소수 상수를 정수로 잘라 0·±1로 보던 때는 `price * 1.1`·`n + 0.5`·`n * -1.5f`의 변이체가 빠졌음.
         // 반환 변이체가 섞이지 않게 String으로 돌려줌. `ratio`·`flip`은 같은 값이라 변이체가 없고 `shift`는 `-0.0`에서 다름.
