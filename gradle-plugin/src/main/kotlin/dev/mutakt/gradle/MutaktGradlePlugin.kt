@@ -669,7 +669,9 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             // 테스트 클래스를 놓침.
             task.candidateClassFiles.from(testTask.flatMap { test -> project.provider { test.candidateClassFiles } })
             task.ignoredTestFilterPatterns.set(
-                testTask.flatMap { test -> project.provider { test.filter.includePatterns + test.filter.excludePatterns } },
+                testTask.flatMap { test ->
+                    project.provider { test.filter.includePatterns + test.filter.excludePatterns + commandLineTestPatterns(test) }
+                },
             )
             task.testForkEvery.set(testTask.flatMap { test -> project.provider { test.forkEvery } })
             task.testTaskEnabled.set(testTask.flatMap { test -> project.provider { test.enabled } })

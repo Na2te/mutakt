@@ -15,7 +15,6 @@ import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.provider.SetProperty
 import org.gradle.api.tasks.Classpath
-import org.gradle.api.tasks.IgnoreEmptyDirectories
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
@@ -39,6 +38,20 @@ import javax.inject.Inject
 
 /** mutate가 중첩 빌드에 더하는 init script. 플러그인 리소스에 있고 실행할 때 작업 디렉터리에 꺼냄. */
 private const val NESTED_INIT_SCRIPT = "mutakt-nested.init.gradle"
+
+/** 바깥 빌드의 명령줄 `--tests`를 중첩 빌드의 `test`에 넣는 init script. [NESTED_INIT_SCRIPT]처럼 꺼냄. */
+private const val NESTED_SELECTION_SCRIPT = "mutakt-selection.init.gradle"
+
+/** 파일 내용의 SHA-256. 없거나 읽지 못하면 그 사실을 적은 글. 읽지 못하던 파일을 읽게 되어도 값이 바뀜. */
+private fun contentHash(file: File): String = when {
+    !file.exists() -> "absent"
+    !file.isFile -> "not a file"
+    else -> try {
+        HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(file.readBytes()))
+    } catch (e: IOException) {
+        "unreadable"
+    }
+}
 
 /** 익명 클래스의 이름(`Outer$1`). */
 private val ANONYMOUS_CLASS = Regex(""".*\$\d+""")
@@ -212,11 +225,25 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Internal
     abstract val gradleTestSettings: MapProperty<String, String>
 
-    /** 이 빌드와 빌드 로직의 스크립트·설정 파일. 고치면 `test`의 설정이 바뀔 수 있어 다시 돎. */
-    @get:InputFiles
-    @get:IgnoreEmptyDirectories
-    @get:PathSensitive(PathSensitivity.RELATIVE)
+    /** 이 빌드와 빌드 로직의 스크립트·설정 파일. 입력은 [gradleBuildFileContents]임. */
+    @get:Internal
     abstract val gradleBuildFiles: ConfigurableFileCollection
+
+    /**
+     * [gradleBuildFiles]마다 [rootDir] 기준 경로와 내용의 해시. 고치면 `test`의 설정이 바뀔 수 있어 다시 돎.
+     *
+     * 파일 모음의 `RELATIVE` 입력은 따로 넘긴 파일마다 이름만 봄. 그러면 `gradle/a/policy.gradle`과 `gradle/b/policy.gradle`의
+     * 내용을 맞바꿔도 같은 입력이라 경로와 내용을 짝지어 둠. 루트 기준이라 다른 위치로 옮긴 같은 빌드에서도 값이 같음. 다른
+     * 드라이브처럼 상대 경로로 바꿀 수 없는 파일은 절대 경로로 둠.
+     *
+     * 파일 모음을 입력 파일로 선언하지 않음. 그러면 Gradle이 다른 태스크의 출력 안에 든 스크립트를 선언하지 않은 의존으로 보고 멈춤.
+     */
+    @get:Input
+    val gradleBuildFileContents: List<String>
+        get() = gradleBuildFiles.files.map { file ->
+            val path = runCatching { file.relativeTo(rootDir.get()).invariantSeparatorsPath }.getOrElse { file.absolutePath }
+            "$path\t${contentHash(file)}"
+        }.sorted()
 
     /** `-I`로 넘긴 init script와 Gradle이 스스로 읽는 init script(`init.gradle`, `init.d`). 중첩 빌드도 같은 파일을 읽음. */
     @get:InputFiles
@@ -232,6 +259,21 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     /** `test` 태스크의 JVM 인자. JaCoCo만 별도의 출력 없는 에이전트로 바꾸고 나머지는 그대로 넘김. */
     @get:Input
     abstract val testJvmArgs: ListProperty<String>
+
+    /**
+     * [testJvmArgs]의 `@` 인자 파일(`jvmArgs("@jvm.args")`)마다 인자 그대로의 글과 내용의 해시. 파일 안의 인자를 바꾸면 다시 돎.
+     *
+     * 테스트 JVM의 `java`가 [testWorkingDir] 기준으로 파일을 읽어 그 기준으로 찾음. `java`처럼 `@@`로 시작하는 인자는 `@` 하나로
+     * 시작하는 보통 인자이고, `--disable-@files` 뒤의 인자는 파일로 읽지 않음.
+     */
+    @get:Input
+    val testJvmArgumentFiles: Provider<List<String>>
+        get() = testJvmArgs.zip(testWorkingDir) { args, workingDir ->
+            args.takeWhile { it != "--disable-@files" }.filter { it.startsWith("@") && !it.startsWith("@@") }.map { arg ->
+                val file = File(arg.removePrefix("@")).let { if (it.isAbsolute) it else File(workingDir, it.path) }
+                "$arg\t${contentHash(file)}"
+            }
+        }
 
     /**
      * `test`의 Kover 에이전트 인자 파일에서 보고서 위치를 뺀 내용. 키는 원래 인자 파일의 경로임.
@@ -592,8 +634,11 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 val nestedInit = File(temporaryDir, NESTED_INIT_SCRIPT).apply {
                     writeBytes(MutateTask::class.java.getResourceAsStream("/$NESTED_INIT_SCRIPT")!!.use { it.readBytes() })
                 }
+                val selection = File(temporaryDir, NESTED_SELECTION_SCRIPT).apply {
+                    writeBytes(MutateTask::class.java.getResourceAsStream("/$NESTED_SELECTION_SCRIPT")!!.use { it.readBytes() })
+                }
                 val userInitScripts = (0 until gradleTestSettings.get()["initScript.count"]!!.toInt()).map { gradleTestSettings.get()["initScript.$it"]!! }
-                entries("initScript", userInitScripts + nestedInit.path)
+                entries("initScript", userInitScripts + nestedInit.path + selection.path)
                 entries("runnerClasspath", runnerClasspath.files.map { it.path })
                 entries("testClasspath", testClasspath.files.map { it.path })
                 entries("testClassesDir", testClassesDirs.files.map { it.path })
