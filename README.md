@@ -311,7 +311,8 @@ ranges, full settings snapshots and expanded failure-log retention remain future
   and version, so it changes on agent updates), `CODEX_*`, `PASEO_*`, `VSCODE_*`, `SESSIONNAME` and `EFC_*` (Windows 11
   names it `EFC_<explorer PID>_<hash>`, which changes on every logon). Other variables count, so switching between an
   IDE and a terminal can judge everything again. Variables the build sets or removes on `test` are always tracked,
-  even if a name above matches.
+  even if a name above matches. When `mutate` runs the `test` task in a separate build, that build gets your shell
+  environment as it is, so the shell value of a variable that `test` overrides also counts (a `doFirst` can read it).
   To ignore more, list names (`*` matches any characters) in `ignoredEnvironmentVariables`; the test JVM still
   receives them:
   `mutakt { ignoredEnvironmentVariables.add("MY_SESSION_*") }`
@@ -325,7 +326,9 @@ Every test run, including baseline, mutant and verification runs, starts fresh J
 from one run into the next, but files and databases on disk do. By default, mutakt uses the JUnit Platform
 Launcher directly for simple suites. With `useJUnit()` (including Gradle's JUnit 4 default) it selects only
 Vintage and the classes Gradle's JUnit 4 detector runs, read from their class files like Gradle, so a helper class
-whose methods use a `testCompileOnly` type is skipped as in `test`. With `useTestNG()` it selects only the TestNG engine. `useJUnitPlatform()` keeps the task's engine
+whose methods use a `testCompileOnly` type is skipped as in `test`. With `useTestNG()` it selects only the TestNG engine. That engine skips
+classes without `@Test` that Gradle still hands to TestNG, such as a class with only `@BeforeSuite`; when the compiled
+test classes have one, `"auto"` runs the `test` task in a separate build instead and names the class. `useJUnitPlatform()` keeps the task's engine
 and tag filters. When `test` has include/exclude method filters, JUnit 4 categories, TestNG groups, suite XML,
 listeners or ordering options, `forkEvery`,
 `maxParallelForks > 1`, extra task actions such as `doFirst`/`doLast` (Kover's own `doFirst` does not count),
@@ -380,6 +383,7 @@ Limitations of direct JUnit execution (use `testExecution.set("gradle")` when th
 | `finalizedBy` | `"auto"` selects Gradle execution (except for JaCoCo and Kover reports and verification); forced `"junit"` warns that it is not applied |
 | `onlyIf { }` | `"auto"` selects Gradle execution; forced `"junit"` warns that it is not applied and runs the tests anyway |
 | JUnit 4 categories, TestNG groups, suite XML, listeners and ordering | `"auto"` applies the native settings with Gradle. Forced `"junit"` reports which setting requires Gradle |
+| A TestNG class with only suite, test, group hooks or `@Factory` (no `@Test`) | `"auto"` selects Gradle execution; forced `"junit"` does not run that class, so its hooks do not run |
 
 With either mode, JaCoCo runtime APIs remain available with `output=none`, also when Kover uses JaCoCo. Kover's own
 agent still instruments the tests and writes to `build/tmp/mutate/kover` instead. Mutation runs do not write or
@@ -408,7 +412,7 @@ mutakt adds to every test JVM (its `-D` values come after yours and win):
   Child processes inherit the environment variable. Gradle test forks within one attempt share the UUID;
   combine it with `org.gradle.test.worker` when each fork needs its own resource
 - a new, empty `java.io.tmpdir`, deleted after the run: a folder with a 4-character name in the one your `test` task
-  sets (or the system temp directory), so paths there are 5 characters longer than under `test` (mind Unix socket paths,
+  sets, also inside a JVM argument file (the last value wins as in `java`), or the system temp directory, so paths there are 5 characters longer than under `test` (mind Unix socket paths,
   at most about 100). The property ends in a directory separator. If that parent has characters outside the Windows
   code page, the folder goes in `build/tmp/mutate`
 - UTF-8 standard output and error. Standard input is closed, as under `test`

@@ -353,6 +353,30 @@ class ForkedTestsTest {
     }
 
     @Test
+    fun `a temp directory given inside a JVM argument file is the parent of run temp directories`(@TempDir dir: File) {
+        // `jvmArgs("@jvm.args")`의 파일 안에 둔 값도 `test` 태스크의 JVM이 받는 값임. 같은 프로퍼티는 펼친 순서의 마지막
+        // 값이 이김.
+        val inFile = File(dir, "in file")
+        val argFile = File(dir, "jvm.args").apply { writeText("-Dother=x\n\"-Djava.io.tmpdir=${inFile.path.replace("\\", "\\\\")}\"\n") }
+        assertEquals(inFile, runTmpDir(dir, "@${argFile.path}").parentFile)
+        assertEquals(inFile, runTmpDir(dir, "-Djava.io.tmpdir=${File(dir, "before")}", "@${argFile.path}").parentFile)
+        val after = File(dir, "after")
+        assertEquals(after, runTmpDir(dir, "@${argFile.path}", "-Djava.io.tmpdir=$after").parentFile)
+    }
+
+    @Test
+    fun `argument files expand in order the way java reads them`(@TempDir dir: File) {
+        val file = File(dir, "a.args").apply { writeText("-Da=1 # comment\n'-Db=two words'\n@nested") }
+        assertEquals(
+            listOf("-Dz=0", "-Da=1", "-Db=two words", "@nested", "@literal", "@", "--disable-@files", "@${file.path}"),
+            expandJavaArgumentFiles(
+                listOf("-Dz=0", "@${file.name}", "@@literal", "@", "--disable-@files", "@${file.path}"), dir,
+            ),
+        )
+        assertEquals(listOf("-Dz=0"), expandJavaArgumentFiles(listOf("-Dz=0", "@missing.args"), dir))
+    }
+
+    @Test
     fun `the temp directory property ends with a separator for code that appends a filename`(@TempDir dir: File) {
         runTmpDir(dir)
         val path = File(dir, "seen-tmpdir.txt").readText()

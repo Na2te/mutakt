@@ -34,6 +34,10 @@ internal fun configureGradleTestExecution(
         })
         task.directFrameworkProblem.finalizeValueOnRead()
         task.testExecutionSettings.set(project.provider { nativeOnlySettings(project, testTask.get(), task.directFrameworkProblem.orNull) })
+        // TestNG의 `auto`는 실행할 때 테스트 클래스 파일을 보고 Gradle 실행 방식으로 바꿀 수 있음(MutateTask.runsGradleTest).
+        task.autoTestNG.set(project.provider {
+            extension.testExecution.get() == "auto" && testTask.get().options is org.gradle.api.tasks.testing.testng.TestNGOptions
+        })
         task.useGradleTest.set(project.provider {
             when (val mode = extension.testExecution.get()) {
                 "gradle" -> true
@@ -72,7 +76,8 @@ internal fun configureGradleTestExecution(
             // Kover의 보고서·검증 태스크는 일반 `test`의 커버리지 파일을 읽음. 변이 실행의 커버리지는 다른 파일에 쌓여
             // 중첩 빌드에서 돌면 빈 커버리지로 검증이 실패함. JaCoCo 보고서처럼 중첩 빌드에서 뺌.
             test.finalizedBy.getDependencies(test).filter { isKoverTask(it) && it.project.rootDir == project.rootDir }.mapTo(exclusions) { it.path }
-            exclusions.addAll(nestedInvocation(project, test, task.useGradleTest.get(), settings))
+            // 실행할 때 Gradle 실행 방식으로 바뀔 수 있으면 그 방식의 설정도 미리 넣음. 직접 실행은 이 값을 쓰지 않음.
+            exclusions.addAll(nestedInvocation(project, test, task.useGradleTest.get() || task.autoTestNG.get(), settings))
             entries("excludedTask", exclusions.toList())
             settings
         })
