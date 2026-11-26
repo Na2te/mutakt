@@ -60,6 +60,8 @@ internal fun configureGradleTestExecution(
                 .filterKeys { it != "org.gradle.daemon.registry.base" && it != "mutakt.test.configuration" }
                 .map { (key, value) -> "$key=$value" })
             entries("initScript", project.gradle.startParameter.initScripts.map { it.path })
+            // `test --tests Weak mutate`처럼 명령줄로 고른 테스트. 중첩 빌드의 `test`에 같은 선택을 넣음(`mutakt-selection.init.gradle`).
+            entries("commandLineTestPattern", commandLineTestPatterns(test))
             val prepared = linkedSetOf<Task>()
             fun collect(task: Task) {
                 if (prepared.add(task)) task.taskDependencies.getDependencies(task).forEach(::collect)
@@ -67,6 +69,9 @@ internal fun configureGradleTestExecution(
             test.classpath.buildDependencies.getDependencies(test).forEach(::collect)
             test.testClassesDirs.buildDependencies.getDependencies(test).forEach(::collect)
             val exclusions = prepared.filter { it.project.rootDir == project.rootDir }.mapTo(sortedSetOf()) { it.path }
+            // Kover의 보고서·검증 태스크는 일반 `test`의 커버리지 파일을 읽음. 변이 실행의 커버리지는 다른 파일에 쌓여
+            // 중첩 빌드에서 돌면 빈 커버리지로 검증이 실패함. JaCoCo 보고서처럼 중첩 빌드에서 뺌.
+            test.finalizedBy.getDependencies(test).filter { isKoverTask(it) && it.project.rootDir == project.rootDir }.mapTo(exclusions) { it.path }
             exclusions.addAll(nestedInvocation(project, test, task.useGradleTest.get(), settings))
             entries("excludedTask", exclusions.toList())
             settings
@@ -149,14 +154,30 @@ private fun nativeOnlySettings(project: Project, test: Test, frameworkProblem: S
         if (test.forkEvery > 0) add("forkEvery")
         if (test.maxParallelForks > 1) add("maxParallelForks")
         if (test.actions.count { !isKoverAction(it) } > knownActions) add("doFirst/doLast actions")
-        if (test.filter.includePatterns.isNotEmpty() || test.filter.excludePatterns.isNotEmpty()) add("filter")
-        // JaCoCo 리포트는 중첩 빌드가 이미 꺼서(init script) 직접 실행에서 빠져도 같음.
+        if (test.filter.includePatterns.isNotEmpty() || test.filter.excludePatterns.isNotEmpty() ||
+            commandLineTestPatterns(test).isNotEmpty()) add("filter")
+        // JaCoCo 리포트는 중첩 빌드가 이미 꺼서(init script) 직접 실행에서 빠져도 같음. Kover 보고서·검증도 중첩 빌드에서 뺌.
         val finalizers = test.finalizedBy.getDependencies(test)
-            .filterNot { it is org.gradle.testing.jacoco.tasks.JacocoReportBase }.map { it.path }.sorted()
+            .filterNot { it is org.gradle.testing.jacoco.tasks.JacocoReportBase || isKoverTask(it) }.map { it.path }.sorted()
         if (finalizers.isNotEmpty()) add("finalizedBy (${finalizers.joinToString(", ")})")
         if (hasOnlyIfConditions(test) != false) add("onlyIf")
     }
 }
+
+/**
+ * 명령줄 `--tests`로 [test]에 넣은 패턴. 정렬해 둠. Gradle 내부 API(`DefaultTestFilter.getCommandLineIncludePatterns`)라
+ * 반사로 읽고, 읽지 못하면 없는 것으로 봄.
+ *
+ * 빌드 스크립트의 `filter` 패턴과 따로 저장되고 둘 다에 맞는 테스트만 돎. 명령줄에는 제외 패턴이 없음.
+ */
+internal fun commandLineTestPatterns(test: Test): List<String> = runCatching {
+    val patterns = test.filter.javaClass.getMethod("getCommandLineIncludePatterns").invoke(test.filter) as Collection<*>
+    patterns.map { it.toString() }.sorted()
+}.getOrDefault(emptyList())
+
+/** Kover 플러그인의 태스크(`koverVerify`, `koverHtmlReport` 등)인지. Gradle이 만든 하위 클래스도 Kover 패키지의 클래스를 상속함. */
+internal fun isKoverTask(task: Task): Boolean =
+    generateSequence<Class<*>>(task.javaClass) { it.superclass }.any { it.name.startsWith("kotlinx.kover.") }
 
 /**
  * [task]에 사용자가 더한 `onlyIf` 조건이 있는지. Gradle 내부 API인 `getOnlyIf`를 반사로 읽어서 읽지 못하면 `null`(모름)임.
@@ -185,23 +206,28 @@ private val INIT_SCRIPT = Regex(""".*\.gradle(\.kts)?""")
 /**
  * `mutate`의 입력인 이 빌드의 스크립트·설정 파일. 모두 파일 하나하나로 넘김.
  *
- * - 각 프로젝트의 빌드 파일과 그 디렉터리 바로 아래의 스크립트·`gradle.properties`. 루트에서는 settings 파일도 여기 듦.
- *   프로젝트 디렉터리에 두고 `apply(from = ...)`로 읽는 스크립트도 들어감.
- * - 루트의 `gradle/` 아래 버전 카탈로그와 스크립트.
+ * - 각 프로젝트의 빌드 파일과 프로젝트 디렉터리 아래 어디에 있든 스크립트·`gradle.properties`·버전 카탈로그. 루트에서는
+ *   settings 파일과 `gradle/` 아래 파일도 여기 듦. `apply(from = "config/optional/defaults.gradle")`처럼 하위 폴더에 두고
+ *   읽는 스크립트도 들어감. 어디서 읽는지는 알 수 없어 그 자리의 스크립트를 모두 넣음.
  * - buildSrc와 이 빌드에 묶인 다른 빌드(`includeBuild`, build-logic)의 스크립트와 `src` 아래 파일.
  *
  * 루트 디렉터리 전체를 파일 트리로 넘기면 안 됨. 빌드 디렉터리를 옮긴 다른 모듈의 출력이 트리 안에 들어 Gradle이 선언하지
- * 않은 의존으로 멈추고, 읽을 수 없는 디렉터리(root 소유 볼륨 등)에서 `AccessDeniedException`으로 멈춤. `node_modules`
- * 같은 큰 디렉터리도 매번 훑음.
+ * 않은 의존으로 멈추고, 읽을 수 없는 디렉터리(root 소유 볼륨 등)에서 `AccessDeniedException`으로 멈춤. 그래서 직접 훑어
+ * 모든 프로젝트의 실제 빌드 디렉터리(`layout.buildDirectory`를 옮겼으면 옮긴 곳)와 `build`라는 디렉터리, `.`으로 시작하는
+ * 디렉터리, `node_modules`, 읽을 수 없는 디렉터리를 건너뜀([buildLogicFiles]).
  *
- * 다른 곳에 두고 읽는 스크립트는 알 수 없어 빠짐.
+ * 프로젝트 밖에 두고 읽는 스크립트는 알 수 없어 빠짐.
  */
 private fun gradleBuildFiles(project: Project): Provider<List<File>> = project.providers.of(BuildFileList::class.java) { spec ->
     spec.parameters.explicit.set(project.provider { project.rootProject.allprojects.map { it.buildFile.path } })
-    spec.parameters.shallowDirs.set(project.provider { project.rootProject.allprojects.map { it.projectDir.path } })
+    spec.parameters.shallowDirs.set(emptyList())
     spec.parameters.shallowPattern.set(BUILD_SCRIPT.pattern)
+    spec.parameters.scriptDirs.set(project.provider { project.rootProject.allprojects.map { it.projectDir.path } })
+    spec.parameters.skippedDirs.set(project.provider {
+        project.rootProject.allprojects.map { it.layout.buildDirectory.get().asFile.path }
+    })
     spec.parameters.deepDirs.set(project.provider {
-        val dirs = linkedSetOf(File(project.rootDir, "gradle"), File(project.rootDir, "buildSrc"))
+        val dirs = linkedSetOf(File(project.rootDir, "buildSrc"))
         // 플러그인을 대는 빌드(pluginManagement의 includeBuild)는 `Gradle.includedBuilds`에 없을 수 있어 빌드 트리의 목록을 씀.
         // 내부 API라 읽지 못하면 buildSrc만 봄.
         runCatching {
@@ -229,6 +255,8 @@ private fun gradleInitScripts(project: Project): Provider<List<File>> = project.
         listOfNotNull(File(userHome, "init.d"), project.gradle.gradleHomeDir?.let { File(it, "init.d") }).map { it.path },
     )
     spec.parameters.shallowPattern.set(INIT_SCRIPT.pattern)
+    spec.parameters.scriptDirs.set(emptyList())
+    spec.parameters.skippedDirs.set(emptyList())
     spec.parameters.deepDirs.set(emptyList())
 }.map { paths -> paths.map(::File) }
 
@@ -248,7 +276,11 @@ internal abstract class BuildFileList : ValueSource<List<String>, BuildFileList.
         val shallowDirs: ListProperty<String>
         val shallowPattern: Property<String>
 
-        /** [buildLogicFiles]로 훑을 디렉터리. */
+        /** 아래 모든 깊이에서 빌드 스크립트·설정 파일만 넣을 디렉터리. [skippedDirs]는 건너뜀. */
+        val scriptDirs: ListProperty<String>
+        val skippedDirs: ListProperty<String>
+
+        /** [buildLogicFiles]로 `src` 아래 모든 파일까지 훑을 디렉터리. */
         val deepDirs: ListProperty<String>
     }
 
@@ -259,20 +291,21 @@ internal abstract class BuildFileList : ValueSource<List<String>, BuildFileList.
         for (dir in parameters.shallowDirs.get()) {
             files += File(dir).listFiles().orEmpty().filter { it.isFile && pattern.matches(it.name) }.sortedBy { it.name }
         }
-        for (dir in parameters.deepDirs.get()) files += buildLogicFiles(File(dir))
+        files += buildLogicFiles(parameters.scriptDirs.get().map(::File), sources = false, skipped = parameters.skippedDirs.get().map(::File))
+        for (dir in parameters.deepDirs.get()) files += buildLogicFiles(listOf(File(dir)))
         return files.map { it.path }
     }
 }
 
 /**
- * 빌드 로직 디렉터리 [dir] 아래의 스크립트·설정 파일과 `src` 아래의 모든 파일.
+ * [dirs] 아래의 스크립트·설정 파일. [sources]가 참이면 `src` 아래의 모든 파일도 넣음(빌드 로직).
  *
- * `src` 밖의 `build`, `.`으로 시작하는 디렉터리(`.gradle`, `.git` 등), `node_modules`는 들어가지 않음. 읽을 수 없는
- * 디렉터리와 심볼릭 링크는 건너뜀. Windows 정션처럼 링크로 보이지 않는 고리는 한 번 본 디렉터리로 끊음.
+ * `src` 밖의 `build`, `.`으로 시작하는 디렉터리(`.gradle`, `.git` 등), `node_modules`, [skipped]는 들어가지 않음. 읽을 수
+ * 없는 디렉터리와 심볼릭 링크는 건너뜀. Windows 정션처럼 링크로 보이지 않는 고리와 [dirs]끼리 겹친 곳은 한 번 본 디렉터리로 끊음.
  */
-internal fun buildLogicFiles(dir: File): List<File> {
+internal fun buildLogicFiles(dirs: List<File>, sources: Boolean = true, skipped: List<File> = emptyList()): List<File> {
     val found = mutableListOf<File>()
-    val visited = hashSetOf<String>()
+    val visited = skipped.mapNotNullTo(hashSetOf<String>()) { runCatching { it.canonicalPath }.getOrNull() }
     fun visit(current: File, inSources: Boolean) {
         val real = runCatching { current.canonicalPath }.getOrNull() ?: return
         if (!visited.add(real)) return
@@ -280,13 +313,13 @@ internal fun buildLogicFiles(dir: File): List<File> {
         for (child in children.sortedBy { it.name }) {
             if (Files.isSymbolicLink(child.toPath())) continue
             if (child.isDirectory) {
-                val skipped = child.name.startsWith(".") || child.name == "node_modules" || (!inSources && child.name == "build")
-                if (!skipped) visit(child, inSources || child.name == "src")
+                val ignored = child.name.startsWith(".") || child.name == "node_modules" || (!inSources && child.name == "build")
+                if (!ignored) visit(child, inSources || (sources && child.name == "src"))
             } else if (child.isFile && (inSources || BUILD_SCRIPT.matches(child.name))) {
                 found += child
             }
         }
     }
-    visit(dir, false)
+    for (dir in dirs) visit(dir, false)
     return found
 }

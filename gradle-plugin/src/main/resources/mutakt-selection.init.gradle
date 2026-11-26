@@ -1,0 +1,17 @@
+// mutate가 `test`를 실제로 돌리는 중첩 빌드에 더하는 init script. 바깥 빌드의 명령줄 `--tests`(`test --tests Weak mutate`)를
+// 중첩 빌드의 `test`에도 넣어 바깥 `test`와 같은 테스트만 돌게 함.
+// 값은 러너가 쓴 설정 파일(Properties)에서만 읽음.
+// init script는 buildSrc와 묶인 빌드에도 적용됨. 그 빌드에는 대상 `test`가 없어 부모가 없는 대상 빌드에서만 움직임.
+if (gradle.parent == null) {
+    def config = new Properties()
+    new File(System.getProperty('mutakt.test.configuration')).withInputStream { config.load(it) }
+    def patterns = (0..<config.getProperty('commandLineTestPattern.count', '0').toInteger()).collect {
+        config.getProperty('commandLineTestPattern.' + it)
+    }
+    if (!patterns.isEmpty()) {
+        gradle.projectsEvaluated {
+            // 빌드 스크립트의 `filter` 패턴과 따로 저장되는 명령줄 패턴 자리에 넣음. 바깥 `test`처럼 둘 다에 맞는 테스트만 돎.
+            gradle.rootProject.tasks.getByPath(config.getProperty('testTask')).filter.setCommandLineIncludePatterns(patterns)
+        }
+    }
+}

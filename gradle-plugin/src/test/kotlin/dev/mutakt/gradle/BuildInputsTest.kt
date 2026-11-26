@@ -119,6 +119,62 @@ class BuildInputsTest {
         assertEquals(weak, statuses(File(dir, "build")))
     }
 
+    @Test
+    fun `swapping the contents of two scripts with the same name makes mutate run again`(@TempDir dir: File) {
+        // 스크립트의 doFirst가 `test`를 바꾸므로 mutate는 실제 `test`를 중첩 빌드로 돌림.
+        val sample = SampleProject(dir, published = true)
+        ageSources(sample, strict = "System.getProperty(\"strict\") == \"true\"")
+        File(dir, "build.gradle.kts").appendText("\napply(from = \"gradle/a/policy.gradle\")\n")
+        fun policies(a: String, b: String) {
+            sample.source("gradle/a/policy.gradle", "tasks.named('test') { doFirst { systemProperty 'strict', '$a' } }")
+            sample.source("gradle/b/policy.gradle", "tasks.named('test') { doFirst { systemProperty 'strict', '$b' } }")
+        }
+        val mutate = arrayOf("mutate", "-Pmutakt=true", "--configuration-cache")
+
+        policies(a = "false", b = "true")
+        assertOutcome(TaskOutcome.SUCCESS, sample.gradle(*mutate).build(), ":mutate")
+        assertEquals(weak, statuses(File(dir, "build")))
+
+        // 이름이 같은 두 파일의 내용만 맞바뀜. 이름만 보면 같은 입력이라 지난 약한 점수가 남음.
+        policies(a = "true", b = "false")
+        assertOutcome(TaskOutcome.SUCCESS, sample.gradle(*mutate).build(), ":mutate")
+        assertEquals(strong, statuses(File(dir, "build")))
+    }
+
+    @Test
+    fun `a script in a subfolder of the project is an input`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        ageSources(sample)
+        File(dir, "build.gradle.kts").appendText("\napply(from = \"config/optional/defaults.gradle\")\n")
+        sample.source("config/optional/defaults.gradle", "// 1")
+        val mutate = arrayOf("mutate", "-Pmutakt=true")
+
+        sample.gradle(*mutate).build()
+        assertOutcome(TaskOutcome.UP_TO_DATE, sample.gradle(*mutate).build(), ":mutate")
+
+        File(dir, "config/optional/defaults.gradle").appendText("\n// edited\n")
+        assertOutcome(TaskOutcome.SUCCESS, sample.gradle(*mutate).build(), ":mutate")
+    }
+
+    @Test
+    fun `the contents of a JVM argument file are an input`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        ageSources(sample, strict = "System.getProperty(\"strict\") == \"true\"")
+        // `java`는 `@` 인자 파일을 테스트의 작업 디렉터리(프로젝트 디렉터리) 기준으로 읽음.
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { jvmArgs(\"@jvm.args\") }\n")
+        val args = File(dir, "jvm.args")
+        val mutate = arrayOf("mutate", "-Pmutakt=true", "--configuration-cache")
+
+        args.writeText("-Dstrict=true")
+        assertOutcome(TaskOutcome.SUCCESS, sample.gradle(*mutate).build(), ":mutate")
+        assertEquals(strong, statuses(File(dir, "build")))
+
+        // 인자 파일의 내용만 바뀜. 지난 판정을 다시 쓰면 경계값을 더는 확인하지 않는 테스트에 강한 점수가 남음.
+        args.writeText("-Dstrict=false")
+        assertOutcome(TaskOutcome.SUCCESS, sample.gradle(*mutate).build(), ":mutate")
+        assertEquals(weak, statuses(File(dir, "build")))
+    }
+
     /** [dir]의 목록을 읽지 못하게 막고 되돌리는 함수를 돌려줌. POSIX는 권한을 비우고 Windows는 소유자 거부 ACL을 앞에 넣음. */
     private fun denyListing(dir: File): () -> Unit {
         val path = dir.toPath()

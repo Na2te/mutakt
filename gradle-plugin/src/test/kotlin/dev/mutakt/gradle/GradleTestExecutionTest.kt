@@ -117,6 +117,39 @@ class GradleTestExecutionTest {
         assertEquals(original, ordinaryReport.readText())
     }
 
+    @Test
+    fun `tests selected with --tests on the command line are the tests mutate runs`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        File(dir, "build.gradle.kts").appendText("\ndependencies { testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\") }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source("src/test/kotlin/WeakTest.kt", """
+            import org.junit.jupiter.api.Test
+            import org.junit.jupiter.api.Assertions.assertTrue
+            class WeakTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+        """)
+        sample.source("src/test/kotlin/StrongTest.kt", """
+            import org.junit.jupiter.api.Test
+            import org.junit.jupiter.api.Assertions.assertTrue
+            class StrongTest {
+                @Test fun boundary() = assertTrue(isAdult(18))
+            }
+        """)
+        val report = File(dir, "build/mutakt/report.tsv")
+        fun verdicts() = report.readLines().map { it.split('\t')[4] }
+
+        // `test`만 WeakTest를 돌림. mutate도 같은 테스트만 돌려야 함. StrongTest까지 돌리면 점수가 부풀어 오름.
+        val selected = sample.gradle("test", "--tests", "WeakTest", "mutate", "-Pmutakt=true", "--configuration-cache").build()
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), verdicts(), selected.output)
+        assertTrue("because of its filter" in selected.output, selected.output)
+
+        // 선택이 없어지면 다시 판정함.
+        val all = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+        assertEquals(TaskOutcome.SUCCESS, all.task(":mutate")?.outcome, all.output)
+        assertEquals(listOf("KILLED", "KILLED", "SURVIVED", "KILLED"), verdicts(), all.output)
+    }
+
     @ParameterizedTest
     @ValueSource(strings = ["8.3", "current"])
     fun `auto execution keeps native JUnit 4 and method filters without a Platform engine`(version: String, @TempDir dir: File) {

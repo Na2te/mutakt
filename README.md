@@ -289,11 +289,17 @@ ranges, full settings snapshots and expanded failure-log retention remain future
 - When nothing changed, `mutate` is `UP-TO-DATE` and `mutateSummary` prints the last summary again, or why the
   mutants were not judged. If `mutate` is skipped (`enabled = false`, `onlyIf`), `mutateSummary` prints nothing.
   `./gradlew mutate --rerun -Pmutakt=true` judges everything again.
-- Editing a build file also makes `mutate` judge everything again: the settings file, each project's build file and
-  the scripts and `gradle.properties` directly in each project directory, version catalogs and scripts under
-  `gradle/`, buildSrc and included builds (`includeBuild`, build-logic: their scripts and everything under `src`),
-  init scripts passed with `-I` and those Gradle reads by itself (`init.gradle`, `init.d` in the Gradle user home and
-  installation). A script applied from anywhere else is not tracked; use `--rerun` after changing one.
+- Editing a build file also makes `mutate` judge everything again: the settings file, each project's build file,
+  every script (`*.gradle`, `*.gradle.kts`), `gradle.properties` and version catalog (`*.toml`) anywhere under a
+  project directory (including `gradle/` and subfolders such as `config/`), buildSrc and included builds
+  (`includeBuild`, build-logic: their scripts and everything under `src`), init scripts passed with `-I` and those
+  Gradle reads by itself (`init.gradle`, `init.d` in the Gradle user home and installation). Each build file counts
+  with its path from the root directory, so swapping the contents of `gradle/a/policy.gradle` and
+  `gradle/b/policy.gradle` counts as a change. Project build directories (also moved ones), folders named `build`,
+  folders starting with `.`, `node_modules` and folders that cannot be read are not searched. A script applied from
+  outside the project directories is not tracked; use `--rerun` after changing one.
+- Changing a JVM argument file of `test` (`jvmArgs("@jvm.args")`, read from the test working directory) also makes
+  `mutate` judge everything again.
 - A changed environment variable that the tests see, also one from your shell, makes `mutate` judge everything again.
   Variables that shells and terminals set per folder, session or command do not count: `PWD`, `OLDPWD`, `SHLVL`, `_`,
   `WT_SESSION`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `TMUX_PANE` and names starting with `=` (cmd.exe's `=C:`,
@@ -319,7 +325,8 @@ Vintage. With `useTestNG()` it selects only the TestNG engine. `useJUnitPlatform
 and tag filters. When `test` has include/exclude method filters, JUnit 4 categories, TestNG groups, suite XML,
 listeners or ordering options, `forkEvery`,
 `maxParallelForks > 1`, extra task actions such as `doFirst`/`doLast` (Kover's own `doFirst` does not count),
-`finalizedBy` (except JaCoCo reports) or
+`finalizedBy` (except JaCoCo and Kover reports and verification), tests selected on the command line
+(`./gradlew test --tests Weak mutate -Pmutakt=true`) or
 `onlyIf`, it runs the actual Gradle `test` task in a separate build for each run and logs which setting made it
 choose that. This preserves class splitting, per-worker heaps, hooks, task dependencies and finalizers, at the cost
 of Gradle startup time. A test task with `dryRun` enabled, including `./gradlew test --test-dry-run mutate -Pmutakt=true`,
@@ -334,9 +341,10 @@ Set `mutakt { testExecution.set("gradle") }` to always use the actual task, incl
 JUnit 4 categories, TestNG groups and `onlyIf`. `"junit"` uses the direct Launcher and reports native framework
 settings it cannot reproduce or an incompatible adapter. `"auto"` is the default and uses Gradle for those cases.
 The nested build reuses prepared classes, the original Gradle installation and project properties. Its task
-history and test reports are isolated; JaCoCo report finalizers are skipped and Kover's `doFirst` that deletes the
-binary coverage report is removed, to preserve ordinary coverage. Kover report tasks you attach with `finalizedBy` still
-run there.
+history and test reports are isolated; JaCoCo and Kover report and verification finalizers (`koverVerify`,
+`koverHtmlReport`, ...) are skipped and Kover's `doFirst` that deletes the binary coverage report is removed, to
+preserve ordinary coverage. Mutation runs write their Kover coverage elsewhere, so a Kover verification there would
+read no coverage and fail. Command-line `--tests` patterns of the outer `test` apply to the nested `test` as well.
 It also honors `--offline` and user task exclusions (`-x`) in the calling project's scope. For example,
 `build mutate -x test` skips the ordinary test invocation and still uses the backing test task for mutation
 testing. Other tasks matched by the same exclusion stay excluded. The outer build's `--dependency-verification`,
@@ -362,10 +370,10 @@ Limitations of direct JUnit execution (use `testExecution.set("gradle")` when th
 
 | Setting | Effect, and what to do |
 |---|---|
-| `filter { includeTestsMatching(...) }` | The tests it leaves out run too. mutakt warns and multiplies the first run's configured time limit by 10 |
+| `filter { includeTestsMatching(...) }`, `test --tests ...` | The tests it leaves out run too. mutakt warns and multiplies the first run's configured time limit by 10 |
 | `forkEvery`, `maxParallelForks` | All test classes of a run share one JVM and its heap ([more heap](#troubleshooting)). mutakt warns about both |
 | `doFirst`, `doLast` | Never run for `mutate`, so settings made inside `doFirst { }` do not reach the tests. Forced `"junit"` warns about them. Set them at configuration time |
-| `finalizedBy` | `"auto"` selects Gradle execution (except for JaCoCo reports); forced `"junit"` warns that it is not applied |
+| `finalizedBy` | `"auto"` selects Gradle execution (except for JaCoCo and Kover reports and verification); forced `"junit"` warns that it is not applied |
 | `onlyIf { }` | `"auto"` selects Gradle execution; forced `"junit"` warns that it is not applied and runs the tests anyway |
 | JUnit 4 categories, TestNG groups, suite XML, listeners and ordering | `"auto"` applies the native settings with Gradle. Forced `"junit"` reports which setting requires Gradle |
 
@@ -865,7 +873,7 @@ source comparison then share the same mutant ID. This order is independent of th
 
 | Limit | What to do |
 |---|---|
-| Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters, categories, groups, hooks, finalizers (except JaCoCo reports), `onlyIf` and class splitting select it automatically; forced `"junit"` warns |
+| Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters (also `--tests`), categories, groups, hooks, finalizers (except JaCoCo and Kover reports), `onlyIf` and class splitting select it automatically; forced `"junit"` warns |
 | On macOS, a process that left the test's process group with `setsid`, and on every OS a process started through another service (Docker, `systemd-run`, ssh, Windows task scheduler or WMI) | Stop it in the test; descendants are terminated automatically on Windows (Job Object) and Linux (subreaper) |
 | A build that finishes writing some class files before mutakt copies them and others after can leave a copy that mixes two builds when each file was stable while it was checked; later changes no longer matter ([more](#how-mutate-runs-your-tests)) | Start `mutate` when no other build of the project runs |
 | Files the tests read by path, absolute paths in classpath configuration other than the project files AGP's test config names, `-javaagent` jars with a manifest `Class-Path` or `Boot-Class-Path`, and `-javaagent`s that `@` argument files, `JAVA_TOOL_OPTIONS` or `doFirst` add are not copied and are read live ([more](#how-mutate-runs-your-tests)) | Do not build the project while `mutate` runs |
