@@ -200,11 +200,12 @@ class RunMetadataTest {
         val some = entries()
         assertEquals("2", some["suspend_return"])
         assertEquals("1", some["dispatch_skipped"])
-        assertEquals("size_limit=0,bytecode_fallback=0,suspend_return=2,dispatch_skipped=1", some["compiler_skipped_code"])
+        assertEquals("1", some["smart_cast_skipped"])
+        assertEquals("size_limit=0,bytecode_fallback=0,suspend_return=2,dispatch_skipped=1,smart_cast_skipped=1", some["compiler_skipped_code"])
 
         scope.appendText("tampered\n")
         val unverified = entries()
-        for (key in listOf("suspend_return", "dispatch_skipped", "compiler_skipped_code")) {
+        for (key in listOf("suspend_return", "dispatch_skipped", "smart_cast_skipped", "compiler_skipped_code")) {
             assertTrue(unverified.getValue(key).startsWith("unknown"), "$key ${unverified[key]}")
         }
     }

@@ -46,7 +46,7 @@ internal class CompilerScope private constructor(
 
     companion object {
         /** Rows by which the compiler records code it deliberately did not mutate: one row per skipped place. */
-        private val EXPLICIT_SKIP_KINDS = listOf("suspend_return", "dispatch_skipped")
+        private val EXPLICIT_SKIP_KINDS = listOf("suspend_return", "dispatch_skipped", "smart_cast_skipped")
 
         fun unavailable(reason: String) = CompilerScope(reason, emptyList())
 

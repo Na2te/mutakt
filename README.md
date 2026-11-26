@@ -224,7 +224,7 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
 - `operators_in_catalog` counts mutants by operator. `operator_contract` lists every active compiler operator.
   The summary shows included, excluded and file-suppressed source counts, separately suppressed declarations (counting
   suppressed expressions), size-limited declarations, restored JVM methods and partial mutants with their verdicts. `compiler_skipped_code`
-  lists `size_limit` and `bytecode_fallback`, plus `suspend_return` and `dispatch_skipped` when the compiler recorded
+  lists `size_limit` and `bytecode_fallback`, plus `suspend_return`, `dispatch_skipped` and `smart_cast_skipped` when the compiler recorded
   at least one row of that kind; each of those also has its own entry with the count. Without such rows the value is
   unchanged, and an unverified scope reports all of them as `unknown`. The compiler counts a
   suppressed file once. `source_coverage` stays `unknown` because the runner does not measure executed source lines.
