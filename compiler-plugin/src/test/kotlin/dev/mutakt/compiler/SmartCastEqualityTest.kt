@@ -109,6 +109,6 @@ class SmartCastEqualityTest {
 
         // 비교는 스마트 캐스트와 무관해 그대로 뒤집음.
         val equality = MutantCatalog.read(catalog).filter { it.operator == "NegateEquality" }.map { it.line }
-        assertEquals(listOf(links + 2), equality)
+        assertEquals(listOf(links + 3), equality)
     }
 }
