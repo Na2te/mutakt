@@ -38,6 +38,9 @@ import org.jetbrains.kotlin.ir.visitors.acceptVoid
 internal class SmartCasts(file: IrFile) {
     private val casted = mutableSetOf<StablePath>()
 
+    /** `val` 별칭마다 한 번 구한 [path]. 앞 값을 여러 번 담는 별칭 사슬도 변수마다 한 번만 따라감. */
+    private val aliasPaths = HashMap<IrVariable, StablePath?>()
+
     init {
         val tolerated = mutableSetOf<IrTypeOperatorCall>()
         fun tolerate(value: IrExpression?) {
@@ -85,29 +88,49 @@ internal class SmartCasts(file: IrFile) {
      *
      * `val y = x`처럼 다른 값을 그대로 담은 `val`(`when (x)`의 주제 변수 포함)은 담은 값의 경로로 봄. K2는 이런 별칭에도
      * 스마트 캐스트를 옮겨서, 한쪽을 비교하고 다른 쪽을 캐스트할 수 있음.
+     *
+     * 프로퍼티·필드를 읽는 쪽(receiver)에 걸린 스마트 캐스트는 벗겨서 봄. `b == null`을 거른 뒤의 `b.n`은 receiver가
+     * `b`를 `Box`로 캐스트한 식이라, 벗기지 않으면 비교의 `b.n`과 캐스트한 `b.n`이 같은 값인지 알 수 없음.
+     *
+     * 호출은 getter인지 먼저 보고 getter일 때만 receiver를 따라감. 일반 함수 인자까지 따라가면 앞 값을 두 번 넘기는
+     * `val v2 = f(v1, v1)` 사슬에서 같은 초기화 식을 지수적으로 다시 봄.
      */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun path(expression: IrExpression): StablePath? = when (expression) {
         is IrGetValue -> {
             val variable = expression.symbol.owner as? IrVariable
-            val alias = variable?.initializer?.takeIf { !variable.isVar }
-            alias?.let(::path) ?: ValuePath(expression.symbol)
+            variable?.let(::aliasPath) ?: ValuePath(expression.symbol)
         }
         is IrGetObjectValue -> ValuePath(expression.symbol)
         is IrGetField -> {
             val receiver = expression.receiver
-            val receiverPath = receiver?.let(::path)
+            val receiverPath = receiver?.let(::receiverPath)
             if (receiver != null && receiverPath == null) null else MemberPath(expression.symbol, listOf(receiverPath))
         }
         is IrCall -> {
-            val receivers = expression.arguments.map { it?.let(::path) }
-            val getter = expression.symbol.owner.correspondingPropertySymbol != null &&
-                expression.symbol.owner.parameters.none { it.kind == IrParameterKind.Regular }
-            if (!getter || expression.arguments.indices.any { expression.arguments[it] != null && receivers[it] == null }) null
-            else MemberPath(expression.symbol, receivers)
+            val function = expression.symbol.owner
+            val getter = function.correspondingPropertySymbol != null && function.parameters.none { it.kind == IrParameterKind.Regular }
+            if (!getter) null
+            else {
+                val receivers = expression.arguments.map { it?.let(::receiverPath) }
+                if (expression.arguments.indices.any { expression.arguments[it] != null && receivers[it] == null }) null
+                else MemberPath(expression.symbol, receivers)
+            }
         }
         else -> null
     }
+
+    /** `val` [variable]이 그대로 담은 값의 경로. `var`이거나 경로가 아닌 값을 담았으면 `null`. */
+    private fun aliasPath(variable: IrVariable): StablePath? {
+        if (variable in aliasPaths) return aliasPaths[variable]
+        val alias = variable.initializer?.takeIf { !variable.isVar }
+        return alias?.let(::path).also { aliasPaths[variable] = it }
+    }
+
+    /** receiver [expression]의 경로. 스마트 캐스트(`IMPLICIT_CAST`)는 벗김. */
+    private fun receiverPath(expression: IrExpression): StablePath? =
+        if (expression is IrTypeOperatorCall && expression.operator == IrTypeOperator.IMPLICIT_CAST) receiverPath(expression.argument)
+        else path(expression)
 
     /** JVM에서 `null`을 그대로 담는 참조 타입인지. 기본형과 값 클래스는 언박싱함. */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
