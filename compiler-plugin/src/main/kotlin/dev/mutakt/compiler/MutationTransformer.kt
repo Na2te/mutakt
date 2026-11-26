@@ -951,12 +951,20 @@ class MutationTransformer(
      * 대상 타입이 [type]이고 분기 값이 [operands]인 `when`을 백엔드가 switch로 만드는지.
      *
      * 값은 모두 상수여야 함. 값이 하나뿐이거나 String의 해시가 둘 이하면 if가 더 작아서 switch를 만들지 않음. 다만 Java가
-     * `@NotNull`이라고 한 String은 널에서 NPE가 나게 하려고 하나여도 만듦. `BASE + 1`처럼 아직 접히지 않은 상수는 값을
-     * 몰라 switch가 된다고 봄.
+     * `@NotNull`이라고 한 String은 널에서 NPE가 나게 하려고 하나여도 만듦.
+     *
+     * `BASE + 1`처럼 아직 접히지 않은 상수는 백엔드처럼 접은 값으로 셈. 그래서 `if (x == K - 1)`은 값이 하나라 비교가 되고
+     * 키 안의 산술도 변이함. 접지 못한 값은 switch가 된다고 봄.
      */
     private fun becomesSwitch(type: IrType, operands: List<IrExpression>): Boolean {
         if (!operands.all { it.isConstant() }) return false
-        val values = operands.map { if (it is IrConst) it.value else it.enumEntryName() ?: return true }.distinct()
+        val values = operands.map { operand ->
+            when {
+                operand is IrConst -> operand.value
+                operand.enumEntryName() != null -> operand.enumEntryName()
+                else -> (constantValue(operand) ?: return true).value
+            }
+        }.distinct()
         if (!type.isString() && !type.isNullableString()) return values.size > 1
         val hashes = values.filterNotNull().map { it.hashCode() }.distinct().size
         return hashes > 2 || (hashes > 0 && type.hasAnnotation(JvmAnnotationNames.ENHANCED_NULLABILITY_ANNOTATION))
