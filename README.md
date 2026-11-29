@@ -330,7 +330,9 @@ Every test run, including baseline, mutant and verification runs, starts fresh J
 from one run into the next, but files and databases on disk do. By default, mutakt uses the JUnit Platform
 Launcher directly for simple suites. With `useJUnit()` (including Gradle's JUnit 4 default) it selects only
 Vintage and the classes Gradle's JUnit 4 detector runs, read from their class files like Gradle, so a helper class
-whose methods use a `testCompileOnly` type is skipped as in `test`. With `useTestNG()` it selects only the TestNG engine. That engine skips
+whose methods use a `testCompileOnly` type is skipped as in `test`. With `useTestNG()` it passes Gradle's selected
+classes to the TestNG engine. A child that only inherits an `@Test` method from an abstract parent is skipped. A
+class-level `@Test` on that parent makes Gradle select the child. The engine skips
 classes without `@Test` that Gradle still hands to TestNG, such as a class with only `@BeforeSuite`; when the compiled
 test classes have one, `"auto"` runs the `test` task in a separate build instead and names the class. `useJUnitPlatform()` keeps the task's engine
 and tag filters. When `test` has include/exclude method filters, JUnit 4 categories, TestNG groups, suite XML,

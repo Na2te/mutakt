@@ -7,8 +7,10 @@ import java.io.File
 import java.io.IOException
 import java.util.zip.ZipFile
 
+internal class TestNGSelection(val classes: List<String>, val outsideEngine: String?)
+
 /**
- * `useTestNG()`의 `test`는 돌리지만 직접 실행(JUnit Platform의 `testng` 엔진)은 빼는 클래스 중 첫째. 없으면 null.
+ * Gradle의 `useTestNG()`가 고른 클래스와, 그중 직접 실행(JUnit Platform의 `testng` 엔진)이 빠뜨리는 첫 클래스.
  *
  * Gradle의 TestNG 탐지(`TestNGTestClassDetector`)는 `@Test`뿐 아니라 `@BeforeSuite`·`@AfterSuite`·`@BeforeTest`·
  * `@AfterTest`·`@BeforeGroups`·`@AfterGroups`·`@Factory`가 붙은 메서드가 있는 클래스도 TestNG에 넘김. TestNG는 그 클래스의
@@ -18,33 +20,40 @@ import java.util.zip.ZipFile
  * - Gradle처럼 상위 클래스를 따라감. 추상 클래스의 메서드는 보지 않음(Gradle도 보지 않음).
  * - 엔진이 고르는지는 상위 클래스까지의 `@Test`로 봄. 인터페이스나 찾지 못한 상위 클래스의 `@Test`는 보지 않아, 의심스러우면
  *   이 클래스를 돌려줌. 그러면 Gradle 실행 방식으로 돌아 느릴 뿐 판정은 `test`와 같음.
- * - 읽지 못하는 후보 클래스 파일은 건너뜀.
+ * - Gradle은 클래스에 붙은 `@Test`는 추상 클래스에서도 보지만 인터페이스를 따라가지는 않음.
+ * - 읽지 못하는 클래스 파일은 Gradle처럼 후보에 남김.
  *
  * @param candidates 돌릴 테스트 클래스의 내부 이름(`a/b/C`)과 그 클래스 파일.
  * @param classFile 상위 클래스를 찾는 곳. 내부 이름의 클래스 파일 내용을 돌려주고, 없으면 null.
  */
-internal fun testNGClassOutsideEngine(candidates: Map<String, File>, classFile: (String) -> ByteArray?): String? {
+internal fun gradleTestNGSelection(candidates: Map<String, File>, classFile: (String) -> ByteArray?): TestNGSelection {
     val cache = HashMap<String, TestNGFacts?>()
     fun facts(name: String): TestNGFacts? = cache.getOrPut(name) {
         val bytes = candidates[name]?.let { file -> runCatching { file.readBytes() }.getOrNull() } ?: classFile(name)
-        bytes?.let { readTestNGFacts(it) }
+        bytes?.let { readTestNGFacts(it) ?: unreadableClass }
     }
+    val selected = mutableListOf<String>()
+    var outsideEngine: String? = null
     for (name in candidates.keys) {
-        val candidate = facts(name) ?: continue
+        val candidate = facts(name) ?: unreadableClass
         if (candidate.isAbstract) continue
-        var hooks = false
-        var tests = false
+        var gradleSelects = false
+        var engineHasTest = false
         val visited = hashSetOf<String>()
         var current: String? = name
         while (current != null && current != "java/lang/Object" && visited.add(current)) {
-            val step = facts(current) ?: break
-            tests = tests || step.hasTest
-            if (!step.isAbstract) hooks = hooks || step.hasHook
+            val step = if (current == name) candidate else facts(current) ?: break
+            gradleSelects = gradleSelects || step.classTest || (!step.isAbstract && (step.methodTest || step.hasHook))
+            engineHasTest = engineHasTest || step.classTest || step.methodTest
             current = step.superName
         }
-        if (hooks && !tests) return name.replace('/', '.')
+        if (gradleSelects) {
+            val binaryName = name.replace('/', '.')
+            selected += binaryName
+            if (!engineHasTest && outsideEngine == null) outsideEngine = binaryName
+        }
     }
-    return null
+    return TestNGSelection(selected, outsideEngine)
 }
 
 /**
@@ -80,11 +89,13 @@ internal class ClassFileLookup(private val files: List<File>) : AutoCloseable {
 /**
  * TestNG 탐지에 쓰는 클래스 파일의 사실.
  *
- * @property hasTest 클래스나 메서드에 `@Test`가 붙음.
  * @property hasHook 메서드에 [TESTNG_HOOKS] 중 하나가 붙음.
  * @property isAbstract `ACC_ABSTRACT`(인터페이스 포함).
  */
-private class TestNGFacts(val hasTest: Boolean, val hasHook: Boolean, val isAbstract: Boolean, val superName: String?)
+private class TestNGFacts(val classTest: Boolean, val methodTest: Boolean, val hasHook: Boolean, val isAbstract: Boolean, val superName: String?)
+
+// Gradle treats an unreadable class file as a test and lets the framework report the actual error.
+private val unreadableClass = TestNGFacts(classTest = true, methodTest = false, hasHook = false, isAbstract = false, superName = null)
 
 private const val TESTNG_TEST = "Lorg/testng/annotations/Test;"
 
@@ -131,7 +142,8 @@ private fun readTestNGFacts(input: DataInputStream): TestNGFacts? {
     input.skipFully(2)
     val superName = className(input.readUnsignedShort())
     input.skipFully(2 * input.readUnsignedShort())
-    var hasTest = false
+    var methodTest = false
+    var classTest = false
     var hasHook = false
     fun attributes(onAnnotations: (List<String?>) -> Unit) = repeat(input.readUnsignedShort()) {
         val name = utf8[input.readUnsignedShort()]
@@ -150,12 +162,12 @@ private fun readTestNGFacts(input: DataInputStream): TestNGFacts? {
     repeat(input.readUnsignedShort()) {
         input.skipFully(6)
         attributes { types ->
-            hasTest = hasTest || TESTNG_TEST in types
+            methodTest = methodTest || TESTNG_TEST in types
             hasHook = hasHook || types.any { it in TESTNG_HOOKS }
         }
     }
-    attributes { types -> hasTest = hasTest || TESTNG_TEST in types }
-    return TestNGFacts(hasTest, hasHook, (access and ACC_ABSTRACT) != 0, superName)
+    attributes { types -> classTest = classTest || TESTNG_TEST in types }
+    return TestNGFacts(classTest, methodTest, hasHook, (access and ACC_ABSTRACT) != 0, superName)
 }
 
 /** 주석 하나를 읽고 그 타입 서술자를 돌려줌. 값은 읽고 버림. */

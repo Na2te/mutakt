@@ -301,7 +301,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
 
     /**
      * `testExecution`이 `auto`이고 `test`가 `useTestNG()`인지. 그러면 실행할 때 테스트 클래스 파일을 보고 직접 실행이
-     * 빠뜨리는 클래스가 있으면 Gradle 실행 방식으로 돌림([testNGClassOutsideEngine]).
+     * 빠뜨리는 클래스가 있으면 Gradle 실행 방식으로 돌림([gradleTestNGSelection]).
      */
     @get:Input
     abstract val autoTestNG: Property<Boolean>
@@ -315,7 +315,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
      */
     @get:Input
     val runsGradleTest: Provider<Boolean>
-        get() = useGradleTest.zip(autoTestNG) { gradle, auto -> gradle || (auto && findTestNGClassOutsideEngine() != null) }
+        get() = useGradleTest.zip(autoTestNG) { gradle, auto -> gradle || (auto && testNGSelection().outsideEngine != null) }
 
     @get:Input
     @get:Optional
@@ -632,8 +632,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val repeats = failureRepeats.get()
         if (repeats !in 1..5) throw GradleException("mutakt: failureRepeats must be between 1 and 5, but was $repeats")
         // 스위트 훅만 있는 TestNG 클래스처럼 직접 실행이 빠뜨리는 클래스가 있으면 이 값이 구성 단계의 값과 다름.
-        val testNGOutside = if (useGradleTest.get() || !autoTestNG.get()) null else findTestNGClassOutsideEngine()
-        val gradleTest = useGradleTest.get() || testNGOutside != null
+        val directTestNG = !useGradleTest.get() && testFilterArgs.get().chunked(2).contains(listOf("--test-framework", "testng"))
+        val testNG = if (directTestNG) testNGSelection() else null
+        val testNGOutside = testNG?.outsideEngine
+        val gradleTest = useGradleTest.get() || (autoTestNG.get() && testNGOutside != null)
         val forksPerRun = if (gradleTest) testMaxParallelForks.get() else 1
         val budget = maxConcurrentTestProcesses.orNull
         if (budget != null && budget < forksPerRun) throw GradleException(
@@ -650,7 +652,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val reportFile = publication.workingReport
         val notJudgedFile = publication.workingReason
         val metadataFile = publication.workingMetadata
-        val classNames = testClassNames()
+        val classNames = if (!gradleTest && testNG != null && !directFrameworkProblem.isPresent) testNG.classes else testClassNames()
         if (mutantCount == 0 || classNames.isEmpty() || !testTaskEnabled.get() || testDryRun.get()) {
             // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
             reportFile.parentFile.mkdirs()
@@ -926,10 +928,10 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     }
 
     /**
-     * 돌릴 테스트 클래스 중 `useTestNG()`의 `test`는 돌리지만 `testng` 엔진은 빼는 첫 클래스의 이름. 없으면 null.
+     * `useTestNG()`의 `test`가 고른 클래스와 `testng` 엔진이 빠뜨리는 클래스.
      * 상위 클래스는 테스트 클래스패스에서 찾음(`test`의 탐지와 같음).
      */
-    private fun findTestNGClassOutsideEngine(): String? {
+    private fun testNGSelection(): TestNGSelection {
         val candidates = linkedMapOf<String, File>()
         candidateClassFiles.asFileTree.visit(object : EmptyFileVisitor(), ReproducibleFileVisitor {
             override fun isReproducibleFileOrder() = true
@@ -941,8 +943,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 }
             }
         })
-        if (candidates.isEmpty()) return null
-        return ClassFileLookup(testClasspath.files.toList()).use { lookup -> testNGClassOutsideEngine(candidates, lookup::read) }
+        return ClassFileLookup(testClasspath.files.toList()).use { lookup -> gradleTestNGSelection(candidates, lookup::read) }
     }
 
     /** 테스트 JVM이 받는 환경 변수. Gradle 프로세스의 환경 변수 [process]에 빌드가 `test`에서 바꾼 것을 덧씌움. */

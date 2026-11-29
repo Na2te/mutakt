@@ -143,6 +143,49 @@ class TestFrameworkParityTest {
     }
 
     @Test
+    fun `TestNG inheritance judges only the classes selected by ordinary Gradle`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        File(dir, "build.gradle.kts").appendText("\n" + """
+            dependencies {
+                testImplementation("org.testng:testng:7.10.2")
+                testRuntimeOnly("org.junit.support:testng-engine:1.0.6")
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            tasks.test { useTestNG() }
+            mutakt { testExecution.set(providers.gradleProperty("mode").orElse("auto")); failureRepeats.set(1) }
+        """.trimIndent())
+        sample.source("src/main/kotlin/Feature.kt", "fun feature() = true")
+        sample.source("src/test/java/Smoke.java", "public class Smoke { @org.testng.annotations.Test public void ordinary() {} }")
+        sample.source("src/test/java/AbstractChecks.java", """
+            public abstract class AbstractChecks {
+                @org.testng.annotations.Test public void inheritedCheck() { org.testng.Assert.assertTrue(FeatureKt.feature()); }
+            }
+        """)
+        sample.source("src/test/java/Child.java", "public class Child extends AbstractChecks {}")
+        sample.source("src/test/java/Contract.java", """
+            public interface Contract {
+                @org.testng.annotations.Test default void inheritedCheck() { org.testng.Assert.assertTrue(FeatureKt.feature()); }
+            }
+        """)
+        sample.source("src/test/java/FromInterface.java", "public class FromInterface implements Contract {}")
+        fun ordinary() = sample.gradle("test").build().let {
+            File(dir, "build/test-results/test").listFiles()!!.filter { file -> file.extension == "xml" }.map { file -> file.name }.toSet()
+        }
+        fun verdict(mode: String): String {
+            sample.gradle("mutate", "-Pmutakt=true", "-Pmode=$mode", "--configuration-cache").build()
+            return File(dir, "build/mutakt/report.tsv").readLines().single().split('\t')[4]
+        }
+        assertEquals(setOf("TEST-Smoke.xml"), ordinary())
+        for (mode in listOf("auto", "junit", "gradle")) assertEquals("SURVIVED", verdict(mode), mode)
+
+        // A class-level annotation on the very same abstract parent makes Gradle select the child.
+        val parent = File(dir, "src/test/java/AbstractChecks.java")
+        parent.writeText("@org.testng.annotations.Test\n" + parent.readText())
+        assertEquals(setOf("TEST-Smoke.xml", "TEST-Child.xml"), ordinary())
+        assertEquals("KILLED", verdict("auto"))
+    }
+
+    @Test
     fun `auto runs a TestNG class with only suite hooks through the Gradle test task`(@TempDir dir: File) {
         // `test`는 테스트 없이 @BeforeSuite만 있는 클래스도 TestNG에 넘겨 그 훅이 돎. `testng` 엔진은 그 클래스를 고르지 않음.
         val sample = SampleProject(dir, published = true)
@@ -216,7 +259,7 @@ class TestFrameworkParityTest {
             "-d", output.path, *sources.walkTopDown().filter { it.extension == "java" }.map { it.path }.toList().toTypedArray())
         assertEquals(0, compiled)
         fun outside(vararg names: String) = ClassFileLookup(listOf(output)).use { lookup ->
-            testNGClassOutsideEngine(names.associateWith { File(output, "$it.class") }, lookup::read)
+            gradleTestNGSelection(names.associateWith { File(output, "$it.class") }, lookup::read).outsideEngine
         }
         for (name in listOf("HookOnly", "GroupHookOnly", "FactoryOnly")) assertEquals(name, outside("Plain", name))
         // 상위 클래스의 훅도 Gradle이 따라가서 셈. 추상 클래스의 메서드는 Gradle이 보지 않음.
