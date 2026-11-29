@@ -66,6 +66,9 @@ subprojects {
     val javaTarget = if (path == ":runner") 11 else 17
     plugins.withId("org.jetbrains.kotlin.jvm") {
         extensions.configure<KotlinJvmProjectExtension> {
+            if (project.path in setOf(":gradle-plugin", ":runner")) {
+                sourceSets.getByName("main").kotlin.srcDir(rootProject.file("shared/src/main/kotlin"))
+            }
             compilerOptions {
                 jvmTarget.set(JvmTarget.fromTarget("$javaTarget"))
                 freeCompilerArgs.add("-Xjdk-release=$javaTarget")

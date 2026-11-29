@@ -1,5 +1,6 @@
 package dev.mutakt.gradle
 
+import dev.mutakt.jvm.javaArgumentFileTokens
 import org.gradle.testkit.runner.BuildResult
 import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -303,7 +304,7 @@ class BuildInputsTest {
         val text = "# 주석\n\"-javaagent:C:\\\\a b\\\\agent.jar=x\" -Da=1 # 끝 주석\n-Db=\" c\" -javaagent:C:\\x\\y.jar\n'-Dc=\\\n    d'\n"
         assertEquals(
             listOf("-javaagent:C:\\a b\\agent.jar=x", "-Da=1", "-Db= c", "-javaagent:C:\\x\\y.jar", "-Dc=d"),
-            javaArgumentFileTokens(text),
+            javaArgumentFileTokens(text.toByteArray(), Charsets.UTF_8),
         )
     }
 

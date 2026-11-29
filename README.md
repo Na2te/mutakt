@@ -304,6 +304,8 @@ ranges, full settings snapshots and expanded failure-log retention remain future
   `mutate` judge everything again. So does replacing a `-javaagent` jar or `-agentpath` library at the same path, also
   one named in such a file (relative paths are read from the test working directory). The agents of JaCoCo and Kover
   follow the plugin version in the build script and are not hashed.
+  Quote paths containing `#` in a JVM argument file. For example, `"-Djava.io.tmpdir=scratch#cache"` passes the
+  full path to Java. An unquoted `#` starts a launcher comment and can discard part or all of that argument.
   When running the Gradle `test` task, `mutate` also tracks `@` files added by its `doFirst` actions. Declare the file
   with `inputs.file("runtime.args")` on `test` so that ordinary `test` also reruns when the options change.
   If a hook reads another file to decide which options to use, declare that file as a test input too.

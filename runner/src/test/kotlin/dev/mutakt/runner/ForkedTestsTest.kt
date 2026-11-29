@@ -365,6 +365,34 @@ class ForkedTestsTest {
     }
 
     @Test
+    fun `argument file comments and quotes agree with the actual Java launcher`(@TempDir dir: File) {
+        File(dir, "ArgProbe.java").writeText("""
+            import java.util.Base64;
+            import java.nio.charset.StandardCharsets;
+            class ArgProbe {
+                public static void main(String[] args) {
+                    for (String arg : args) System.out.println(Base64.getEncoder().encodeToString(arg.getBytes(StandardCharsets.UTF_8)));
+                }
+            }
+        """.trimIndent())
+        val content = buildString {
+            append("ArgProbe.java\n-Djava.io.tmpdir=scratch#cache\r\n")
+            append("\"-Dquoted=scratch#cache\" standalone # comment\n")
+            append("prefix'KEPT'unquoted#comment\nNEXT\n\"\" next\n")
+            append(" ".repeat(4092 - length))
+            append("longToken#comment across the read boundary\nnextToken\n")
+            append("\"a\\\n   b\" trailing#comment")
+        }
+        val file = File(dir, "probe.args").apply { writeText(content, nativeCharset) }
+        val process = ProcessBuilder(File(System.getProperty("java.home"), "bin/java").path, "@${file.name}")
+            .directory(dir).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().readLines()
+        assertEquals(0, process.waitFor(), output.toString())
+        val actual = output.map { String(java.util.Base64.getDecoder().decode(it), Charsets.UTF_8) }
+        assertEquals(actual, expandJavaArgumentFiles(listOf("@${file.name}"), dir).drop(1))
+    }
+
+    @Test
     fun `argument files expand in order the way java reads them`(@TempDir dir: File) {
         val file = File(dir, "a.args").apply { writeText("-Da=1 # comment\n'-Db=two words'\n@nested") }
         assertEquals(
