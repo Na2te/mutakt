@@ -672,8 +672,8 @@ testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
 |---|---|
 | `NegateComparison` | `a < b` ↔ `a >= b`, `a <= b` ↔ `a > b` |
 | `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
-| `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`). Skips an equality on a value that Kotlin smart-casts to a non-null type in the same file (see below) |
-| `RemoveBooleanNegation` | Explicit built-in Boolean `!a` or `a.not()` → `a`; excludes custom operators and generated negations (`!=`, `!in`, `!is`, null guards). Equivalent mutants can occur. |
+| `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`). Skips comparisons guarding a smart cast as described below. |
+| `RemoveBooleanNegation` | Explicit built-in Boolean `!a` or `a.not()` → `a`. Excludes custom operators, generated negations (`!=`, `!in`, `!is`, null guards), and negations guarding a smart cast. Equivalent mutants can occur. |
 | `RemoveUnitCall` | Remove ordinary calls returning exactly `Unit` (including Java `void` and ordinary functions named `invoke`), while evaluating the receiver and supplied arguments once in order. A null Java receiver still fails at the call, after the arguments, and the removed call does not fail. A `@JvmStatic` function of an `object` initializes the object only when called, so its removed call leaves the object uninitialized. Excludes nullable/value returns, inline, suspend, generic, accessor, function-value, `operator fun invoke`, omitted-default, inherited fake override, nonordinary-origin and `kotlin.*` runtime/helper calls. |
 | `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types. Skips `x + 0`, `x - 0`, `x * 1`, `x / 1`, `x * -1` and `x / -1` with a constant of exactly that value on the right, whose replacement always gives the same value. The right operand counts as a constant when Kotlin evaluates it as one in the original source (`-1L`, `3 - 2`), not a call of a user function such as one named `unaryMinus`. When either operand is `Float` or `Double`, `* ±1` and `/ ±1` are skipped (both give exactly `x` or `-x`, also for `-0.0`, infinities and `NaN`). `± 0` and `± 0.0` are also skipped when the left operand is an integer type (`b + 0.0` for a `Byte b`), since a converted integer is never `-0.0`; they stay when the left operand is `Float` or `Double`, since `-0.0 + 0.0` is `0.0`. Fractional constants such as `price * 1.1`, `n + 0.5` and `n * -1.5f` are always mutated |
 | `ReplaceLogical` | `a && b` ↔ `a \|\| b`, keeping short-circuit evaluation. Excludes the `,` and guard joins of `when (x)` branches and expressions inside calls rewritten by power-assert. |
@@ -821,8 +821,11 @@ argument of a `Boolean` call such as `s.isNullOrEmpty()` (a contract can smart-c
 contracts, so this holds for any such call), or a `val` alias of one (including a `when (x)` subject and an alias
 initialized from a smart-cast value or `x!!`) that the same file smart-casts from a nullable to a non-null type. Two uses handle `null` like the edited source and do not count: a reference-typed value used as the
 receiver of `?.` or `?:` (`s?.length`) and one placed in a string template (`"in:$s"`). The IR does not record which
-check enabled a smart cast, so any such cast of that value counts, also one caused by a different check. Each skipped
-comparison is recorded in `scope.tsv` as `smart_cast_skipped` with its file, line and column.
+check enabled a smart cast, so any such cast of that value counts, also one caused by a different check.
+The check follows immutable aliases of safe calls and Boolean conditions, including a negated contract. A successful
+safe cast such as `(x as? String) != null` can also narrow the type used to choose an overload, even if `x` was already
+non-null. Mutakt records each skipped equality or Boolean negation in `scope.tsv` as `smart_cast_skipped` with its
+operator, file, line and column.
 
 Some top-level conditions create a class or expand an inline call where Kotlin still needs the original
 condition to choose its dispatch. Mutakt records the affected comparisons in `scope.tsv` as
@@ -841,7 +844,7 @@ not turn this into an error. The compiler also writes `scope.tsv` next to the mu
 `kind  file  line  name  detail` table with rows of kind `operator` (enabled operators), `kotlin`, `source`,
 `suppressed`, `size_limit` (code cut by a size limit), `suspend_return` (a return that requires its original context),
 `dispatch_skipped` (an enum `when` comparison left as written),
-`smart_cast_skipped` (an equality on a smart-cast value left as written),
+`smart_cast_skipped` (a comparison or negation guarding a smart cast),
 `eliminated` (an ID absent from all emitted classes),
 `bytecode_fallback` (restored methods) and `partial` (surviving
 copies of an inline mutation). The scope includes its format version, module and catalog digest. The compiler writes

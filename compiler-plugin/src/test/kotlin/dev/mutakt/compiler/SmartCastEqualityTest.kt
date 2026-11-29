@@ -161,6 +161,49 @@ class SmartCastEqualityTest {
     }
 
     @Test
+    fun `aliases safe casts and negated contracts retain the hand-edited behavior`(@TempDir dir: File) {
+        val source = """
+            fun kind(x: String): String = "text"
+            fun kind(x: Any?): String = "other-type"
+            fun alias(s: String?): String { val n = s?.length; return if (n == 3) s.hashCode().toString() else "out" }
+            fun narrowed(x: Any?): String = if ((x as? String) != null) kind(x) else "out"
+            fun narrowedNonNull(x: Any): String = if ((x as? String) != null) kind(x) else "out"
+            fun boolAlias(s: String?): String { val empty = s.isNullOrEmpty(); return if (empty == false) s.hashCode().toString() else "out" }
+            fun negated(s: String?): String = if ((!s.isNullOrEmpty()) == true) s.hashCode().toString() else "out"
+            fun control(s: String?): String { val n = s?.length; return if (n == 3) "three" else "other" }
+            fun typeControl(x: Any?): String = if ((x as? String) != null) "text" else "other"
+            fun negationControl(s: String?): String = if (!s.isNullOrEmpty()) "text" else "other"
+        """.trimIndent()
+        val edited = compile(source.replace("== 3", "!= 3").replace("!= null", "== null")
+            .replace("== false", "!= false").replace("== true", "!= true")
+            .replace("if (!s.isNullOrEmpty())", "if (s.isNullOrEmpty())"), enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val instrumented = compile(source, catalog)
+        val probes = mapOf(3 to ("alias" to null), 4 to ("narrowed" to 42), 5 to ("narrowedNonNull" to 42),
+            6 to ("boolAlias" to null), 7 to ("negated" to null), 8 to ("control" to null), 9 to ("typeControl" to 42),
+            10 to ("negationControl" to null))
+        val differences = mutableListOf<String>()
+        val mutants = MutantCatalog.read(catalog).filter { it.operator in setOf("NegateEquality", "RemoveBooleanNegation") }
+        try {
+            for (mutant in mutants) {
+                val (name, input) = probes.getValue(mutant.line)
+                activeMutant = mutant.id
+                val expected = edited.outcome(name, input)
+                val actual = instrumented.outcome(name, input)
+                if (actual != expected) differences += "$name ${mutant.operator}: expected $expected, got $actual"
+            }
+        } finally {
+            activeMutant = dev.mutakt.runtime.MutantSwitch.NO_MUTANT
+        }
+        assertEquals(emptyList<String>(), differences)
+        assertEquals(listOf(8, 9), mutants.filter { it.operator == "NegateEquality" }.map { it.line }.sorted())
+        assertEquals(listOf(10), mutants.filter { it.operator == "RemoveBooleanNegation" }.map { it.line })
+        val skips = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it[0] == "smart_cast_skipped" }
+        assertEquals((3..7).toSet(), skips.filter { it[3] == "NegateEquality" }.map { it[2].toInt() }.toSet())
+        assertEquals(listOf(7), skips.filter { it[3] == "RemoveBooleanNegation" }.map { it[2].toInt() })
+    }
+
+    @Test
     fun `a chain of values each passed twice to a call compiles in linear time`(@TempDir dir: File) {
         // 일반 함수의 인자까지 경로를 따라가던 때는 `v29`의 비교 하나에 같은 초기화 식을 2^29번 봐서 55초를 넘겼음.
         val links = 40

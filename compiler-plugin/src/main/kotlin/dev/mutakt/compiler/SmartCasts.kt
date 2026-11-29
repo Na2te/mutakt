@@ -1,6 +1,7 @@
 package dev.mutakt.compiler
 
 import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrVariable
@@ -18,10 +19,12 @@ import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.types.classOrNull
 import org.jetbrains.kotlin.ir.types.getClass
 import org.jetbrains.kotlin.ir.types.isBoolean
 import org.jetbrains.kotlin.ir.types.isPrimitiveType
 import org.jetbrains.kotlin.ir.util.isNullable
+import org.jetbrains.kotlin.ir.util.isSubtypeOfClass
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
@@ -37,8 +40,10 @@ import org.jetbrains.kotlin.ir.visitors.acceptVoid
  * 다만 `null`도 그대로 다루는 두 쓰임은 셈하지 않음. 참조 타입으로 캐스트한 값을 `?.`·`?:`의 임시 변수에 담는 것
  * (`s?.length`)과 문자열 템플릿에 넣는 것(`"in:$s"`)임. 기본형·값 클래스로의 캐스트는 언박싱이라 늘 셈.
  */
-internal class SmartCasts(file: IrFile) {
+internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
     private val casted = mutableSetOf<StablePath>()
+    private val typeNarrowed = mutableSetOf<StablePath>()
+    private val castDependencies = HashMap<IrVariable, Boolean>()
 
     /** `val` 별칭마다 한 번 구한 [path]. 앞 값을 여러 번 담는 별칭 사슬도 변수마다 한 번만 따라감. */
     private val aliasPaths = HashMap<IrVariable, StablePath?>()
@@ -72,11 +77,17 @@ internal class SmartCasts(file: IrFile) {
             }
 
             override fun visitTypeOperator(expression: IrTypeOperatorCall) {
-                if (expression.operator == IrTypeOperator.IMPLICIT_CAST && expression !in tolerated &&
-                    expression.argument.type.isNullable() && !expression.type.isNullable() &&
+                if (expression.operator == IrTypeOperator.IMPLICIT_CAST &&
                     (expression.argument as? IrGetValue)?.symbol.let { it == null || it !in temporaries }
                 ) {
-                    path(expression.argument)?.let { casted += it }
+                    val input = expression.argument.type
+                    val target = expression.type.classOrNull
+                    val nullCheck = expression !in tolerated && input.isNullable() && !expression.type.isNullable()
+                    val typeCheck = target != null && target != input.classOrNull && !input.isSubtypeOfClass(target)
+                    if (nullCheck || typeCheck) path(expression.argument)?.let { path ->
+                        if (nullCheck) casted += path
+                        if (typeCheck) typeNarrowed += path
+                    }
                 }
                 super.visitTypeOperator(expression)
             }
@@ -92,12 +103,22 @@ internal class SmartCasts(file: IrFile) {
      * 다만 `Boolean`을 내는 호출은 널이 될 수 있는 인자 중 하나라도 캐스트되면 셈. `s.isNullOrEmpty() == false`처럼 계약
      * (`contract`)이 인자를 캐스트하는데, 계약은 IR에 남지 않아 계약이 없는 호출도 함께 뺌.
      */
-    fun castedAt(value: IrExpression?): Boolean = when {
-        value == null -> false
-        value.type.isNullable() -> readsCasted(value, path(value))
-        value is IrCall && value.type.isBoolean() ->
-            value.arguments.any { it != null && it.type.isNullable() && readsCasted(it, path(it)) }
-        else -> false
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    fun castedAt(value: IrExpression?): Boolean {
+        if (value == null || (!value.type.isNullable() && !value.type.isBoolean())) return false
+        if (value.type.isNullable() && readsCasted(value, path(value))) return true
+        return when {
+            value is IrGetValue -> {
+                val variable = value.symbol.owner as? IrVariable ?: return false
+                !variable.isVar && castDependencies.getOrPut(variable) { castedAt(variable.initializer) }
+            }
+            // A successful safe cast establishes both the receiver's type and its non-nullness.
+            value is IrTypeOperatorCall && value.operator == IrTypeOperator.SAFE_CAST ->
+                receiverPath(value.argument) in typeNarrowed || castedAt(value.argument)
+            value is IrCall && value.symbol == builtIns.booleanNotSymbol -> castedAt(value.arguments[0])
+            value is IrCall && value.type.isBoolean() -> value.arguments.any { it != null && it.type.isNullable() && castedAt(it) }
+            else -> false
+        }
     }
 
     /**

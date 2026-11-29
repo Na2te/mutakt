@@ -272,7 +272,7 @@ class MutationTransformer(
                 super.visitCall(expression)
             }
         })
-        smartCasts = SmartCasts(declaration)
+        smartCasts = SmartCasts(declaration, context.irBuiltIns)
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
         val runtime = context.finderForSource(declaration).findClass(MUTANT_SWITCH)
@@ -1469,12 +1469,14 @@ class MutationTransformer(
      * 소스와 다르게 동작할 수 있어 NegateEquality를 만들지 않고 [recordSmartCast]로 남김.
      */
     private fun readsSmartCast(call: IrCall): Boolean =
-        NegateEquality in operators && NegateEquality.targets(call, context.irBuiltIns) && call.arguments.any { smartCasts.castedAt(it) }
+        ((NegateEquality in operators && NegateEquality.targets(call, context.irBuiltIns)) ||
+            (RemoveBooleanNegation in operators && RemoveBooleanNegation.targets(call, context.irBuiltIns))) &&
+            call.arguments.any { smartCasts.castedAt(it) }
 
     /** [readsSmartCast]로 뺀 비교를 [scope]에 `smart_cast_skipped`로 남김. 같은 소스 자리는 한 번만. */
     private fun recordSmartCast(call: IrCall) {
         if (call.startOffset == UNDEFINED_OFFSET) return
-        val name = NegateEquality.toString()
+        val name = if (RemoveBooleanNegation.targets(call, context.irBuiltIns)) RemoveBooleanNegation.toString() else NegateEquality.toString()
         if (!smartCastRecords.add(SourceMutation(file.fileEntry.name, call.startOffset, call.endOffset, name, call.symbol))) return
         val position = pointPosition(call, name)
         val column = file.fileEntry.getColumnNumber(position) + 1
