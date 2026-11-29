@@ -88,8 +88,8 @@ internal fun configureGradleTestExecution(
         val configurationCache = project.gradle.startParameter.isConfigurationCacheRequested
         task.dependsOn(java.util.concurrent.Callable { task.testValueInputs.bind(testTask.get(), configurationCache) })
         task.outputs.upToDateWhen { current -> (current as MutateTask).canReuseTestResult() }
-        task.outputs.doNotCacheIf("test execution conditions or values must be evaluated again") { current ->
-            !(current as MutateTask).canReuseTestResult()
+        task.outputs.doNotCacheIf("nested Test inputs are discovered during execution, or test conditions require reevaluation") { current ->
+            (current as MutateTask).runsGradleTest.get() || !current.canReuseTestResult()
         }
     }
 }
@@ -143,7 +143,8 @@ private fun nestedInvocation(project: Project, test: Test, native: Boolean, sett
 }
 
 private fun MutateTask.canReuseTestResult(): Boolean =
-    !(useGradleTest.get() && "onlyIf" in testExecutionSettings.get()) && UNTRACKED_VALUE !in testValueHashes.values
+    !(useGradleTest.get() && "onlyIf" in testExecutionSettings.get()) &&
+        UNTRACKED_VALUE !in testValueHashes.values && (!runsGradleTest.get() || nestedInputsUnchanged())
 
 /**
  * 직접 JUnit 실행이 따르지 못하고 `test` 태스크를 돌려야 지켜지는 설정의 이름. 비어 있으면 직접 실행으로 충분함.

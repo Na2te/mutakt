@@ -10,6 +10,38 @@ def entries = { name ->
 
 def resultFile = new File(config.getProperty('result'))
 def runDir = new File(config.getProperty('run'))
+// The outer configuration cannot see an applied script's private classpath or files added by a Test action.
+// Record what this invocation actually reads, even when the outer build has reused its configuration cache.
+def inputRecord = config.getProperty('nestedInputRecord')
+def observedInputs = new Properties()
+def observeFile = { File file ->
+    def hash = 'untracked'
+    if (file.isFile()) {
+        try {
+            def digest = java.security.MessageDigest.getInstance('SHA-256')
+            file.withInputStream { stream ->
+                new java.security.DigestInputStream(stream, digest).transferTo(OutputStream.nullOutputStream())
+            }
+            hash = java.util.HexFormat.of().formatHex(digest.digest())
+        } catch (IOException ignored) {}
+    }
+    synchronized (observedInputs) {
+        def previous = observedInputs.getProperty(file.absolutePath)
+        observedInputs.setProperty(file.absolutePath, previous == null || previous == hash ? hash : 'untracked')
+    }
+}
+if (inputRecord != null) {
+    gradle.addListener([
+        beforeResolve: { dependencies ->
+            if (dependencies.name == org.gradle.api.initialization.dsl.ScriptHandler.CLASSPATH_CONFIGURATION) {
+                dependencies.dependencies.withType(org.gradle.api.artifacts.FileCollectionDependency).each { dependency ->
+                    dependency.files.each(observeFile)
+                }
+            }
+        },
+        afterResolve: { dependencies -> }
+    ] as org.gradle.api.artifacts.DependencyResolutionListener)
+}
 def successes = new java.util.concurrent.atomic.AtomicLong()
 def failures = new java.util.concurrent.atomic.AtomicLong()
 def failedTests = java.util.Collections.synchronizedList([])
@@ -39,6 +71,18 @@ def writeAtomically = { String name, String text ->
 // Registered here, not after projectsEvaluated, so a lock wait during configuration is recorded too.
 gradle.buildFinished { build ->
     if (build.failure == null && completed.get()) {
+        if (inputRecord != null) {
+            def target = new File(inputRecord)
+            def partial = new File(target.path + '.part')
+            observedInputs.setProperty('', '1')
+            try {
+                partial.withOutputStream { observedInputs.store(it, null) }
+                java.nio.file.Files.move(partial.toPath(), target.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } catch (IOException failure) {
+                gradle.rootProject.logger.info('mutakt: could not record nested test inputs for up-to-date checks', failure)
+            }
+        }
         // Write then rename, so a runner reading it at a timeout never sees a half-written result.
         def partial = new File(resultFile.path + '.part')
         def ids = ran.get() && failures.get() > 0 ? failedTests.unique(false).collect { id ->
@@ -177,6 +221,15 @@ gradle.projectsEvaluated {
     task.addTestListener(new org.gradle.api.tasks.testing.TestListener() {
         void beforeSuite(org.gradle.api.tasks.testing.TestDescriptor descriptor) {
             ran.set(true)
+            if (inputRecord != null && descriptor.parent == null) {
+                for (def arg in task.allJvmArgs) {
+                    if (arg == '--disable-@files') break
+                    if (arg.startsWith('@') && arg != '@' && !arg.startsWith('@@')) {
+                        def file = new File(arg.substring(1))
+                        observeFile(file.isAbsolute() ? file : new File(task.workingDir, file.path))
+                    }
+                }
+            }
             // Tests start only after every doFirst action ran, so these are the values the test JVM got.
             // A hook that put the live classpath back would make this run read classes another build may change.
             if (frozen && descriptor.parent == null) {

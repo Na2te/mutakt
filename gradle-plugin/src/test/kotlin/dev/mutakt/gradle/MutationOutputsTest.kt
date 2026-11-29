@@ -10,8 +10,33 @@ import java.io.File
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
 import java.io.IOException
+import java.util.Properties
 
 class MutationOutputsTest {
+    @Test
+    fun `all nested forks must finish and agree before a verdict can be reused`(@TempDir dir: File) {
+        val input = File(dir, "policy.jar").absolutePath
+        val firstHash = "a".repeat(64)
+        NestedInputRecords(dir).use { records ->
+            fun record(name: String, hash: String) {
+                val values = Properties().apply { setProperty("", "1"); setProperty(input, hash) }
+                File(records.directory, name).outputStream().use { values.store(it, null) }
+            }
+
+            assertNull(records.merge())
+            record("baseline", firstHash)
+            File(records.directory, "mutant").createNewFile()
+            assertNull(records.merge())
+            record("mutant", firstHash)
+            assertEquals(mapOf(input to firstHash), records.merge())
+            record("mutant", "b".repeat(64))
+            assertNull(records.merge())
+            record("mutant", "untracked")
+            assertNull(records.merge())
+        }
+        assertTrue(dir.listFiles()!!.isEmpty())
+    }
+
     @Test
     fun `invalid options and a missing catalog withdraw the last completion and permit a retry`(@TempDir dir: File) {
         val sample = SampleProject(dir)

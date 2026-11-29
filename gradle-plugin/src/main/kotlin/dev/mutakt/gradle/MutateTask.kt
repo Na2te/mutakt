@@ -544,7 +544,11 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val current = currentReports.get()
         val target = report.get().asFile
         current.remove(target)
-        buildTreeLock().use { withMutationLock(::mutateLocked) }
+        buildTreeLock().use {
+            withMutationLock { runnerLock, taskLock ->
+                NestedInputRecords(temporaryDir).use { records -> mutateLocked(runnerLock, taskLock, records) }
+            }
+        }
         current.add(target)
     }
 
@@ -589,8 +593,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     }
 
     /** 태스크 잠금을 쥔 동안만 결과를 내놓음. 내놓는 사이 잃었으면 내놓은 것을 거두고 실패함([MutationOutputs.publishWhile]). */
-    private fun publishHeld(publication: MutationOutputs, taskLock: MutateFileLock) {
-        if (!publication.publishWhile(taskLock::stillHeld)) throw lockLost(taskLock.file)
+    private fun publishHeld(publication: MutationOutputs, taskLock: MutateFileLock, nestedInputs: Map<String, String>?) {
+        if (!publication.publishWhile(nestedInputs, taskLock::stillHeld)) throw lockLost(taskLock.file)
     }
 
     /** 잠금을 잃은 실행의 실패. [file]은 잃은 잠금 파일이고, 러너가 자기 잠금을 잃고 알린 뒤 멈췄으면 null. */
@@ -602,6 +606,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
 
     private fun publication() = MutationOutputs(path, projectDir.orNull, defaultOutputDirectory.get().asFile, temporaryDir,
         report.get().asFile, notJudged.get().asFile, runMetadata.get().asFile, MutateLockFiles(rootDir.get(), temporaryDir).outputReceipt)
+
+    internal fun nestedInputsUnchanged(): Boolean = publication().nestedInputsUnchanged()
 
     private fun protectedCatalogs() = reservedCatalogs.files + listOfNotNull(catalog.orNull?.asFile)
 
@@ -617,7 +623,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         return true
     }
 
-    private fun mutateLocked(runnerLock: File, taskLock: MutateFileLock) {
+    private fun mutateLocked(runnerLock: File, taskLock: MutateFileLock, records: NestedInputRecords) {
         val publication = publication()
         publication.withdraw(protectedCatalogs())
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
@@ -662,7 +668,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 notJudgedFile.writeText("no test classes found, so $mutantsAre not judged")
             }
             writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, gradleTest, "not_judged")
-            publishHeld(publication, taskLock)
+            publishHeld(publication, taskLock, emptyMap())
             return
         }
         val frameworkProblem = directFrameworkProblem.orNull
@@ -750,6 +756,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val gradleConfiguration = if (gradleTest) File(temporaryDir, "gradle-test.properties").also { file ->
             val properties = Properties().apply {
                 putAll(gradleTestSettings.get())
+                setProperty("nestedInputDirectory", records.directory.path)
                 fun entries(name: String, values: List<String>) {
                     setProperty("$name.count", values.size.toString())
                     values.forEachIndexed { index, value -> setProperty("$name.$index", value) }
@@ -832,7 +839,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         // 러너가 판정할 수 없다고 알린 경우(테스트 클래스 없음, `test`의 `onlyIf`가 거짓)도 판정한 것이 없음.
         val status = if (judged == 0 && notJudgedFile.isFile) "not_judged" else "completed"
         writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, gradleTest, status)
-        publishHeld(publication, taskLock)
+        publishHeld(publication, taskLock, if (gradleTest) records.merge() else null)
     }
 
     /**

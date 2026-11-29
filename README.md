@@ -298,11 +298,15 @@ ranges, full settings snapshots and expanded failure-log retention remain future
   with its path from the root directory, so swapping the contents of `gradle/a/policy.gradle` and
   `gradle/b/policy.gradle` counts as a change. Project build directories (also moved ones), folders named `build`,
   folders starting with `.`, `node_modules` and folders that cannot be read are not searched. A script applied from
-  outside the project directories is not tracked; use `--rerun` after changing one.
-- Changing a JVM argument file of `test` (`jvmArgs("@jvm.args")`, read from the test working directory) also makes
+  outside the project directories is not tracked; use `--rerun` after changing one. When `mutate` runs the Gradle `test` task,
+  it also tracks local files on a resolved `buildscript` classpath, including those of an applied script.
+- Changing a JVM argument file configured on `test` (`jvmArgs("@jvm.args")`, read from the test working directory) also makes
   `mutate` judge everything again. So does replacing a `-javaagent` jar or `-agentpath` library at the same path, also
   one named in such a file (relative paths are read from the test working directory). The agents of JaCoCo and Kover
   follow the plugin version in the build script and are not hashed.
+  When running the Gradle `test` task, `mutate` also tracks `@` files added by its `doFirst` actions. Declare the file
+  with `inputs.file("runtime.args")` on `test` so that ordinary `test` also reruns when the options change.
+  If a hook reads another file to decide which options to use, declare that file as a test input too.
 - A changed environment variable that the tests see, also one from your shell, makes `mutate` judge everything again.
   Variables that shells and terminals set per folder, session or command do not count: `PWD`, `OLDPWD`, `SHLVL`, `_`,
   `WT_SESSION`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `TMUX_PANE` and names starting with `=` (cmd.exe's `=C:`,
@@ -343,6 +347,10 @@ With `auto` or `gradle`, a user-supplied `onlyIf` (or an unreadable condition li
 real test task again, including after a previous successful run. With forced `junit`, mutakt warns and runs directly.
 Changes to registered scalar test inputs also invalidate the previous verdict. Mutakt fingerprints supported values
 with SHA-256 and reruns when a value cannot be tracked. A suite with stable inputs and no custom condition can stay up to date.
+For Gradle test execution, `mutate` saves the paths and SHA-256 hashes observed by the nested builds in its local receipt.
+It reruns if a file changed, a fork left an incomplete record, or the forks observed different contents for the same path.
+Gradle can reuse the local up-to-date result and configuration cache. Build-cache storage and retrieval of this task's
+result are disabled in this mode because the complete list of inputs is first known during execution.
 
 Set `mutakt { testExecution.set("gradle") }` to always use the actual task, including Gradle method filters,
 JUnit 4 categories, TestNG groups and `onlyIf`. `"junit"` uses the direct Launcher and reports native framework

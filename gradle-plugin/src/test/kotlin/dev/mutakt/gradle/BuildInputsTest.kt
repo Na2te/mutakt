@@ -178,6 +178,50 @@ class BuildInputsTest {
         assertEquals(weak, statuses(File(dir, "build")))
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = ["script classpath", "execution-time argument file"])
+    fun `nested test inputs invalidate only changed verdicts`(input: String, @TempDir dir: File, @TempDir compilerDir: File) {
+        val sample = SampleProject(dir, published = true)
+        sample.source("src/main/kotlin/Feature.kt", "fun feature() = true")
+        sample.source("src/test/kotlin/FeatureTest.kt", """
+            import org.junit.jupiter.api.Test
+            import org.junit.jupiter.api.Assertions.assertTrue
+            class FeatureTest {
+                @Test fun featureIsEnabled() { if (java.lang.Boolean.getBoolean("strict")) assertTrue(feature()) }
+            }
+        """)
+        File(dir, "build.gradle.kts").appendText("\napply(from = \"policy.gradle\")\nmutakt { failureRepeats.set(1) }\n")
+        val usesJar = input == "script classpath"
+        sample.source("policy.gradle", if (usesJar) """
+            buildscript { dependencies { classpath files('policy.jar') } }
+            test { doFirst { systemProperty 'strict', policy.TestPolicy.strict() } }
+        """ else """test { doFirst { jvmArgs('@runtime.args') } }""")
+
+        fun replacePolicy(strict: Boolean) {
+            if (!usesJar) {
+                sample.source("runtime.args", "-Dstrict=$strict")
+                return
+            }
+            val source = File(compilerDir, "TestPolicy.java")
+            source.writeText("package policy; public class TestPolicy { public static boolean strict() { return $strict; } }")
+            val compiler = javax.tools.ToolProvider.getSystemJavaCompiler()
+            assertEquals(0, compiler.run(null, null, null, "--release", "11", "-d", compilerDir.path, source.path))
+            java.util.jar.JarOutputStream(File(dir, "policy.jar").outputStream()).use { jar ->
+                jar.putNextEntry(java.util.jar.JarEntry("policy/TestPolicy.class"))
+                File(compilerDir, "policy/TestPolicy.class").inputStream().use { it.copyTo(jar) }
+            }
+        }
+        fun mutate() = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+
+        replacePolicy(!usesJar)
+        assertOutcome(TaskOutcome.SUCCESS, mutate(), ":mutate")
+        assertEquals(listOf(if (usesJar) "SURVIVED" else "KILLED"), statuses(File(dir, "build")))
+        assertOutcome(TaskOutcome.UP_TO_DATE, mutate(), ":mutate")
+        replacePolicy(usesJar)
+        assertOutcome(TaskOutcome.SUCCESS, mutate(), ":mutate")
+        assertEquals(listOf(if (usesJar) "KILLED" else "SURVIVED"), statuses(File(dir, "build")))
+    }
+
     @Test
     fun `the gradle properties of the Gradle user home are an input`(
         @TempDir dir: File,
