@@ -10,6 +10,20 @@ def entries = { name ->
 
 def resultFile = new File(config.getProperty('result'))
 def runDir = new File(config.getProperty('run'))
+def tempLoader = null
+def testTemp = null
+// A doFirst registered before project configuration runs after the user's doFirst actions and before the Test action.
+gradle.beforeProject { project ->
+    project.tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { task ->
+        if (task.path == config.getProperty('testTask')) task.doFirst {
+            def urls = entries('runnerClasspath').collect { new File(it).toURI().toURL() } as URL[]
+            tempLoader = new URLClassLoader(urls, ClassLoader.platformClassLoader)
+            def selector = tempLoader.loadClass('dev.mutakt.runner.NestedRunTempDirectory')
+            testTemp = selector.open(task.allJvmArgs, task.workingDir, new File(config.getProperty('tmp')))
+            task.systemProperty('java.io.tmpdir', testTemp.directory.absolutePath + File.separator)
+        }
+    }
+}
 // The outer configuration cannot see an applied script's private classpath or files added by a Test action.
 // Record what this invocation actually reads, even when the outer build has reused its configuration cache.
 def inputRecord = config.getProperty('nestedInputRecord')
@@ -70,6 +84,7 @@ def writeAtomically = { String name, String text ->
 
 // Registered here, not after projectsEvaluated, so a lock wait during configuration is recorded too.
 gradle.buildFinished { build ->
+    try { testTemp?.close() } finally { tempLoader?.close() }
     if (build.failure == null && completed.get()) {
         if (inputRecord != null) {
             def target = new File(inputRecord)
@@ -206,7 +221,6 @@ gradle.projectsEvaluated {
     task.systemProperty('mutakt.mutant', config.getProperty('mutant'))
     task.systemProperty('mutakt.worker', config.getProperty('worker'))
     task.systemProperty('mutakt.runId', config.getProperty('runId'))
-    task.systemProperty('java.io.tmpdir', config.getProperty('tmp'))
     ['stdout.encoding', 'stderr.encoding', 'sun.stdout.encoding', 'sun.stderr.encoding'].each {
         task.systemProperty(it, 'UTF-8')
     }
@@ -221,8 +235,12 @@ gradle.projectsEvaluated {
     task.addTestListener(new org.gradle.api.tasks.testing.TestListener() {
         void beforeSuite(org.gradle.api.tasks.testing.TestDescriptor descriptor) {
             ran.set(true)
-            if (inputRecord != null && descriptor.parent == null) {
-                for (def arg in task.allJvmArgs) {
+            if (descriptor.parent == null) {
+                def args = task.allJvmArgs
+                if (testTemp == null || !testTemp.matches(args, task.workingDir)) {
+                    throw new GradleException('mutakt: the Gradle test task replaced the isolated java.io.tmpdir before starting its workers')
+                }
+                if (inputRecord != null) for (def arg in args) {
                     if (arg == '--disable-@files') break
                     if (arg.startsWith('@') && arg != '@' && !arg.startsWith('@@')) {
                         def file = new File(arg.substring(1))

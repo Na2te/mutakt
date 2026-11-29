@@ -11,6 +11,44 @@ import org.gradle.testkit.runner.TaskOutcome
 import java.io.File
 
 class GradleTestExecutionTest {
+    @ParameterizedTest
+    @ValueSource(strings = ["property", "argument file"])
+    fun `each nested run isolates the temp directory chosen by a test action`(method: String, @TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        val base = File(dir, "scratch area").apply { mkdir() }
+        val keep = File(base, "keep.txt").apply { writeText("existing") }
+        sample.source("options.args", "\"-Djava.io.tmpdir=${base.invariantSeparatorsPath}\"")
+        File(dir, "build.gradle.kts").appendText("\n" + """
+            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            val scratch = file("scratch area")
+            tasks.test { doFirst { ${if (method == "property") "systemProperty(\"java.io.tmpdir\", scratch.absolutePath)" else "jvmArgs(\"@options.args\")"} } }
+            mutakt { failureRepeats.set(1) }
+        """.trimIndent())
+        sample.source("src/main/kotlin/Feature.kt", "fun feature() = true")
+        sample.source("src/test/java/TempTest.java", """
+            import java.nio.file.*;
+            public class TempTest {
+                @org.junit.jupiter.api.Test void record() throws Exception {
+                    Path temp = Files.createTempFile("probe", ".tmp");
+                    try {
+                        Path setting = Path.of(System.getProperty("java.io.tmpdir"));
+                        org.junit.jupiter.api.Assertions.assertTrue(Files.isSameFile(setting, temp.getParent()));
+                        Files.writeString(Path.of("seen.txt"), setting.toRealPath() + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                    } finally { Files.delete(temp); }
+                }
+            }
+        """)
+        val observations = File(dir, "seen.txt")
+        sample.gradle("test").build()
+        assertEquals(base.canonicalFile, File(observations.readLines().single()).canonicalFile)
+        sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+        val paths = observations.readLines().drop(1).map { File(it).canonicalFile }
+        assertTrue(paths.size >= 2, paths.toString())
+        assertEquals(paths.size, paths.distinct().size, paths.toString())
+        assertTrue(paths.all { it.parentFile == base.canonicalFile && !it.exists() }, paths.toString())
+        assertEquals("existing", keep.readText())
+    }
+
     /** 중첩 빌드의 init script는 buildSrc에도 적용됨. buildSrc에서 `:app:test`를 찾으면 기준 실행이 멈췄음. */
     @Test
     fun `Gradle execution of a subproject test works with buildSrc`(@TempDir dir: File) {

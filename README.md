@@ -424,8 +424,9 @@ mutakt adds to every test JVM (its `-D` values come after yours and win):
 - a fresh UUID in `-Dmutakt.runId` and `MUTAKT_RUN_ID` for every attempt, including controls and retries.
   Child processes inherit the environment variable. Gradle test forks within one attempt share the UUID;
   combine it with `org.gradle.test.worker` when each fork needs its own resource
-- a new, empty `java.io.tmpdir`, deleted after the run: a folder with a 4-character name in the one your `test` task
-  sets, also inside a JVM argument file (the last value wins as in `java`), or the system temp directory, so paths there are 5 characters longer than under `test` (mind Unix socket paths,
+- a new, empty `java.io.tmpdir`, deleted after the run. Mutakt creates a folder with a 4-character name under the
+  directory your `test` task chooses, including through a JVM argument file or a `doFirst` action on the Gradle task.
+  The default parent is the system temp directory. Paths are 5 characters longer than under `test` (mind Unix socket paths,
   at most about 100). The property ends in a directory separator. If that parent has characters outside the Windows
   code page, the folder goes in `build/tmp/mutate`
 - UTF-8 standard output and error. Standard input is closed, as under `test`
