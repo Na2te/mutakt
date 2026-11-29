@@ -197,6 +197,14 @@ private fun nameGlob(pattern: String): Regex =
  */
 @DisableCachingByDefault(because = "Runs the whole test suite once per mutant; caching the report is rarely a win")
 abstract class MutateTask @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
+    @get:Inject
+    protected abstract val workerLeases: org.gradle.internal.work.WorkerLeaseService
+
+    // Gradle can reuse the same configuration after --max-workers changes. Read the live build service as a task input.
+    @get:Input
+    @get:Optional
+    val nestedMaxWorkers: Int? get() = if (runsGradleTest.get()) workerLeases.maxWorkerCount else null
+
     @get:Internal
     internal val testValueInputs = TestValueInputs()
 
@@ -759,6 +767,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             val properties = Properties().apply {
                 putAll(gradleTestSettings.get())
                 setProperty("nestedInputDirectory", records.directory.path)
+                setProperty("maxWorkers", workerLeases.maxWorkerCount.toString())
                 fun entries(name: String, values: List<String>) {
                     setProperty("$name.count", values.size.toString())
                     values.forEachIndexed { index, value -> setProperty("$name.$index", value) }

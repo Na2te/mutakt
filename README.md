@@ -362,7 +362,8 @@ history and test reports are isolated; JaCoCo and Kover report and verification 
 `koverHtmlReport`, ...) are skipped and Kover's `doFirst` that deletes the binary coverage report is removed, to
 preserve ordinary coverage. Mutation runs write their Kover coverage elsewhere, so a Kover verification there would
 read no coverage and fail. Command-line `--tests` patterns of the outer `test` apply to the nested `test` as well.
-It also honors `--offline` and user task exclusions (`-x`) in the calling project's scope. For example,
+Each nested build uses the calling Gradle invocation's worker limit, including `--max-workers`. It also honors
+`--offline` and user task exclusions (`-x`) in the calling project's scope. For example,
 `build mutate -x test` skips the ordinary test invocation and still uses the backing test task for mutation
 testing. Other tasks matched by the same exclusion stay excluded. The outer build's `--dependency-verification`,
 command-line `--include-build` and `--refresh-dependencies` options do not carry over to the nested build.
