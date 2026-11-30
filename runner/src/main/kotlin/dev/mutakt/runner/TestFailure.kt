@@ -98,7 +98,7 @@ internal const val NO_STABLE_IDENTITY = "no stable identity: "
 internal class FailureIdentities : TestExecutionListener {
     @Volatile private var plan: TestPlan? = null
     // Failure IDs are resolved after execution, when the plan contains all dynamically registered children.
-    private val vintagePositions = HashMap<TestIdentifier, Map<TestIdentifier, Int>>()
+    private val vintagePositions = HashMap<TestIdentifier, VintageRowPositions>()
 
     /** TestNG 메서드(호출의 부모 unique ID)마다 호출을 시작한 스레드와 행 값의 개수. */
     private val testNgInvocations = ConcurrentHashMap<String, TestNgInvocations>()
@@ -165,11 +165,28 @@ private val invocationName = Regex("""^\[\d+] (.+)$""", RegexOption.DOT_MATCHES_
 private fun rowValues(displayName: String): String? =
     invocationName.find(displayName)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
 
+/** Only visit siblings through the furthest failure. Later or out-of-order failures reuse that prefix. */
+private class VintageRowPositions(siblings: Set<TestIdentifier>) {
+    private val remaining = siblings.iterator()
+    private val seen = HashMap<TestIdentifier, Int>()
+
+    fun indexOf(row: TestIdentifier): Int? {
+        seen[row]?.let { return it }
+        while (remaining.hasNext()) {
+            val sibling = remaining.next()
+            val index = seen.size
+            seen[sibling] = index
+            if (sibling == row) return index
+        }
+        return null
+    }
+}
+
 /** [test]가 Vintage의 `Parameterized` 묶음 안에 있으면 묶음 이름을 순서로 바꾼 unique ID. 아니면 null. */
 private fun stableVintageId(
     test: TestIdentifier,
     plan: TestPlan,
-    positions: MutableMap<TestIdentifier, Map<TestIdentifier, Int>>,
+    positions: MutableMap<TestIdentifier, VintageRowPositions>,
 ): String? {
     val segments = UniqueId.parse(test.uniqueId).segments
     if (segments.first().type != "engine" || segments.first().value != "junit-vintage") return null
@@ -188,9 +205,8 @@ private fun stableVintageId(
         if (name.length < 2 || !name.startsWith('[') || !name.endsWith(']')) continue
         // Vintage exposes the row order as a set of siblings. Index a parameterized runner once per plan.
         val parent = chain[k - 1]
-        val index = positions.getOrPut(parent) {
-            buildMap { plan.getChildren(parent).forEachIndexed { i, child -> put(child, i) } }
-        }[chain[k]] ?: return null
+        val rows = positions.getOrPut(parent) { VintageRowPositions(plan.getChildren(parent)) }
+        val index = rows.indexOf(chain[k]) ?: return null
         val stable = "[#$index]"
         values[k] = stable
         for (j in k + 1 until values.size) values[j] = values[j].replace(name, stable)
