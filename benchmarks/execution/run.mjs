@@ -40,6 +40,7 @@ const wrapper = path.join(root, 'gradle/wrapper/gradle-wrapper.jar');
 const java = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', 'java') : 'java';
 const read = file => fs.readFileSync(file, 'utf8').trimEnd();
 const median = xs => {
+  if (xs.includes(null)) return null;
   const sorted = [...xs].sort((a, b) => a - b);
   return (sorted[Math.floor((xs.length - 1) / 2)] + sorted[Math.floor(xs.length / 2)]) / 2;
 };
@@ -52,13 +53,18 @@ function witnesses(folder, report) {
     const [mutant, count] = fs.readFileSync(record, 'utf8').split('\n');
     const run = runs.get(id) ?? { mutant, suites: {}, end: 0 };
     assert.equal(run.mutant, mutant);
-    run.suites[suite] = Number(count);
-    run.end = Math.max(run.end, fs.statSync(record).mtimeMs);
+    if (suite === 'cpu') {
+      run.cpu = Number(count);
+    } else {
+      run.suites[suite] = Number(count);
+      run.end = Math.max(run.end, fs.statSync(record).mtimeMs);
+    }
     runs.set(id, run);
   }
   const counts = new Map();
   for (const run of runs.values()) {
     assert.deepEqual(run.suites, { matrix: rows, ordered: 3 });
+    assert(Number.isSafeInteger(run.cpu) && run.cpu >= -1, 'missing test JVM CPU witness');
     counts.set(run.mutant, (counts.get(run.mutant) ?? 0) + 1);
   }
   // One initial baseline, two bracketing controls and two isolated repeats for each initially failing mutant.
@@ -67,10 +73,14 @@ function witnesses(folder, report) {
   assert.deepEqual(counts, expected);
   const initial = [...runs.values()].sort((a, b) => a.end - b.end)[0];
   assert.equal(initial.mutant, '');
-  return { firstBaselineEnd: initial.end, attempts: runs.size };
+  const later = [...runs.values()].filter(run => run !== initial);
+  const cpuPerMutant = later.some(run => run.cpu < 0) ? null :
+    Math.round(later.reduce((sum, run) => sum + run.cpu, 0) / report.length);
+  return { firstBaselineEnd: initial.end, attempts: runs.size, cpuPerMutant };
 }
 
 const measurements = { baseline: [], candidate: [] };
+const cpuMeasurements = { baseline: [], candidate: [] };
 let fullExecution;
 console.log('Consumer and Gradle logs:', dir);
 function run(build, round) {
@@ -105,7 +115,7 @@ function run(build, round) {
     assert.equal(row.length - 6, row[4] === 'KILLED' ? rows : 0, 'expected one distinct failure ID per failing age row');
     assert.equal(new Set(row.slice(6)).size, row.length - 6);
   }
-  const { attempts, firstBaselineEnd } = witnesses(witness, report);
+  const { attempts, firstBaselineEnd, cpuPerMutant } = witnesses(witness, report);
   const result = { report, metadata: Object.fromEntries(['test_classes', 'test_class_count', 'score', 'verdicts',
     'catalog_mutants', 'unjudged_mutants', 'unresolved', 'effective_parallel_runs'].map(key => [key, metadata[key]])) };
   fullExecution ??= result;
@@ -116,17 +126,22 @@ function run(build, round) {
   const [start, end] = read(path.join(project, 'build/benchmark-timing.txt')).split(/\r?\n/).map(Number);
   const perMutant = Math.round((end - firstBaselineEnd) / report.length);
   assert(perMutant > 0 && firstBaselineEnd >= start);
-  console.log(`${label}: task ${end - start} ms, ${perMutant} ms/judged mutant after baseline, ${attempts} full-suite attempts`);
-  if (round !== 0) measurements[build.name].push(perMutant);
+  console.log(`${label}: task ${end - start} ms, ${perMutant} ms/judged mutant after baseline, ` +
+    `test JVM CPU ${cpuPerMutant ?? 'unavailable'} ms/judged mutant, ${attempts} full-suite attempts`);
+  if (round !== 0) {
+    measurements[build.name].push(perMutant);
+    cpuMeasurements[build.name].push(cpuPerMutant);
+  }
 }
 // Round zero warms each published build. Alternate measured order to spread host load and cache effects.
 for (let round = 0; round <= samples; round++) {
   for (const build of round % 2 === 0 ? builds : [...builds].reverse()) run(build, round);
 }
+const medians = times => Object.fromEntries(Object.entries(times).map(([k, xs]) => [k, median(xs)]));
 const summary = {
-  mode: values.mode, rows, labelLength, samples, msPerMutant: measurements,
+  mode: values.mode, rows, labelLength, samples, msPerMutant: measurements, testJvmCpuMsPerMutant: cpuMeasurements,
   versions: Object.fromEntries(builds.map(build => [build.name, build.version])),
-  medianMsPerMutant: Object.fromEntries(Object.entries(measurements).map(([k, times]) => [k, median(times)])),
+  medianMsPerMutant: medians(measurements), medianTestJvmCpuMsPerMutant: medians(cpuMeasurements),
 };
 const json = JSON.stringify(summary, null, 2);
 fs.writeFileSync(path.join(dir, 'measurements.json'), json + '\n');

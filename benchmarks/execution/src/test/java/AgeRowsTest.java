@@ -2,11 +2,13 @@ import static org.junit.Assert.assertTrue;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.BitSet;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.AfterClass;
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -18,6 +20,17 @@ public class AgeRowsTest {
     private final int row;
 
     public AgeRowsTest(int row, String label) { this.row = row; }
+
+    @BeforeClass public static void measureTestJvmCpu() {
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            try {
+                long millis = ProcessHandle.current().info().totalCpuDuration().map(Duration::toMillis).orElse(-1L);
+                record("cpu", millis);
+            } catch (Exception failure) {
+                throw new IllegalStateException(failure);
+            }
+        }));
+    }
 
     @Parameterized.Parameters(name = "{1}")
     public static List<Object[]> rows() {
@@ -37,7 +50,7 @@ public class AgeRowsTest {
         record("matrix", visited.cardinality());
     }
 
-    static void record(String suite, int count) throws Exception {
+    static void record(String suite, long count) throws Exception {
         Path dir = Path.of(System.getProperty("bench.witness"));
         String run = System.getProperty("mutakt.runId");
         Files.writeString(dir.resolve(run + "." + suite), System.getProperty("mutakt.mutant") + "\n" + count,
