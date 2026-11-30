@@ -42,6 +42,7 @@ Values are medians in milliseconds, shown as reference → candidate. The whole 
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Integrated JUnit, 256 rows | 2 | 37,105.5 → 32,131 | 8,375.5 → 7,125 | — | — |
 | Integrated JUnit, 8,000 rows | 3 | 85,044 → 78,093 | 19,964 → 18,072 | 44,249 → 43,487 | 3,102 → 953 |
+| Integrated Gradle, 128 rows | 2 | 513,904 → 542,748 | 125,115.5 → 131,912.5 | 10,549.5 → 10,778 | 41 → 40 |
 | Runner-only JUnit, 2,000 rows, first label +4,096 chars | 3 | 48,530 → 47,216 | 11,268 → 10,789 | 24,030 → 22,944 | 543 → 414 |
 | Runner-only JUnit, 8,000 rows | 2 | 90,921.5 → 84,668.5 | 21,244 → 19,595 | 44,453.5 → 44,300 | 2,622.5 → 914.5 |
 | Runner-only Gradle, 1,000 rows, first label +2,048 chars | 2 | 858,389.5 → 785,435.5 | 209,895.5 → 190,999 | — | — |
@@ -49,6 +50,8 @@ Values are medians in milliseconds, shown as reference → candidate. The whole 
 Every measured pair in the table completed the same 13 full-suite attempts on each build. Both killed mutants named every failing row, both surviving mutants had no failing rows, and the score was 50%. All three ordered Jupiter steps ran in every attempt. On the integrated 8,000-row fixture the post-test interval fell by 69%, wall time per mutant by 9.5% and test JVM CPU by 1.7%. Individual whole-task times were 74,271 → 72,004, 85,044 → 78,093 and 110,154 → 88,863 ms. The 256-row run used an earlier revision of the driver that recorded only wall time.
 
 The runner-only 2,000-row fixture had a long first label followed by short labels. The post-test median fell from 543 to 414 ms per mutant. Elapsed task times varied across pairs, including a second round of 48,530 ms for the reference and 70,038 ms for the candidate.
+
+On the integrated 128-row Gradle fixture, both measured candidate runs took longer. Whole-task times were 469,464 → 479,303 and 558,344 → 606,193 ms. The candidate used 5.4% more elapsed time per mutant at the median. Both builds ran 13 nested Gradle invocations each time with identical verdicts, test IDs and selection. The average interval between successive test JVM shutdown markers grew by 2.17 seconds after failing attempts and 1.99 seconds after passing or control attempts. Those intervals include Gradle cleanup, the next build and test execution. The measurements do not isolate a single cause.
 
 The Gradle fixture ran the consumer's native `Test` task in a separate Gradle invocation for every attempt. Its two pairs had whole-task times of 879,956 → 956,162 and 836,823 → 614,709 ms. This series reused one consumer directory and used the wall-only observer. Its candidate contained `b827bd9`. The subsequent `bb00cef` runner change affects direct JUnit parameter identities.
 
