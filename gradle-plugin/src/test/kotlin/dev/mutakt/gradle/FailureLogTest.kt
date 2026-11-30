@@ -2,15 +2,15 @@ package dev.mutakt.gradle
 
 import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 
 class FailureLogTest {
-    @ParameterizedTest
-    @ValueSource(strings = ["junit", "gradle"])
-    fun `verified assertion failures link to bounded private diagnostics in both modes`(execution: String, @TempDir dir: File) {
+    @Test fun `JUnit retains verified evidence through skips and cache restores`(@TempDir dir: File) = verify("junit", dir)
+    @Test fun `nested Gradle retains verified evidence`(@TempDir dir: File) = verify("gradle", dir)
+
+    private fun verify(execution: String, dir: File) {
         val sample = SampleProject(dir, published = true)
         File(dir, "build.gradle.kts").appendText("""
 
@@ -54,6 +54,9 @@ class FailureLogTest {
         assertTrue("failure_log\tbuild/custom/assertions.tsv" in File(results, "run-metadata.tsv").readLines())
         val aggregate = File(results, "aggregate/report.tsv")
         assertEquals(report, aggregate.readLines().single().split('\t'))
+        assertTrue(listOf(log, aggregate, File(results, "report.tsv"), File(results, "run-metadata.tsv")).all {
+            "private assertion message" !in it.readText() && "private standard output" !in it.readText()
+        })
         if (execution == "junit") {
             val prior = log.readBytes()
             val reused = sample.gradle(*args).build()
@@ -63,9 +66,6 @@ class FailureLogTest {
             val restored = sample.gradle(*args).build()
             assertEquals(TaskOutcome.FROM_CACHE, restored.task(":mutate")?.outcome, restored.output)
             assertArrayEquals(prior, log.readBytes())
-            val overlap = sample.gradle(*args, "-Poverlap").buildAndFail()
-            assertTrue("aggregate outputs must not overwrite" in overlap.output, overlap.output)
-            assertArrayEquals(prior, log.readBytes())
             val skipped = sample.gradle(*args, "-PskipMutation").build()
             assertEquals(TaskOutcome.SKIPPED, skipped.task(":mutate")?.outcome)
             assertTrue(File(results, "aggregate/tasks.tsv").readLines().last().startsWith(":mutate\tfalse\t"))
@@ -73,6 +73,20 @@ class FailureLogTest {
             sample.gradle(*args, "-PskipTests").build()
             assertFalse(log.exists())
             assertTrue("failure_log\tnone" in File(results, "run-metadata.tsv").readLines())
+            val cachedFailure = sample.gradle(*args).build()
+            assertEquals(TaskOutcome.FROM_CACHE, cachedFailure.task(":mutate")?.outcome, cachedFailure.output)
+            assertArrayEquals(prior, log.readBytes())
+            val afterRestore = sample.gradle(*args).build()
+            assertEquals(TaskOutcome.UP_TO_DATE, afterRestore.task(":mutate")?.outcome, afterRestore.output)
+            // The normal summary also reads this file. Exclude it here to exercise mutakt's own guard
+            // independently of Gradle's overlapping producer/consumer validation.
+            val overlap = sample.gradle(*args, "-Poverlap", "-x", "mutateSummary").buildAndFail()
+            assertTrue("aggregate outputs must not overwrite" in overlap.output, overlap.output)
+            assertArrayEquals(prior, log.readBytes())
+            log.writeText("replacement owned by the user")
+            val replaced = sample.gradle(*args).buildAndFail()
+            assertTrue("cannot establish ownership of failure log" in replaced.output, replaced.output)
+            assertEquals("replacement owned by the user", log.readText())
         }
     }
 }

@@ -724,7 +724,11 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             // Gradle only checks reuse for an enabled task whose conditions passed. An executing task
             // withdraws this entry and restores it after successfully publishing its completion marker.
             task.usesService(currentReports)
-            task.outputs.upToDateWhen { executed -> currentReports.get().add((executed as MutateTask).report.get().asFile); true }
+            task.outputs.upToDateWhen { executed ->
+                val mutation = executed as MutateTask
+                currentReports.get().add(mutation.report.get().asFile)
+                mutation.usesPreviousOutputPaths()
+            }
         }
         configureGradleTestExecution(project, mutate, testTask, extension, androidVariant != null)
         project.gradle.projectsEvaluated {

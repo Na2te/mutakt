@@ -14,6 +14,54 @@ import java.util.Properties
 
 class MutationOutputsTest {
     @Test
+    fun `cached ownership binds the complete generation to task roles locations and contents`(@TempDir dir: File) {
+        val project = File(dir, "project")
+        val work = File(project, "work").apply { mkdirs() }
+        val outside = File(dir, "private-directory")
+        val marker = File(outside, "custom-data.tsv")
+        val report = File(outside, "report.tsv")
+        val reason = File(outside, "reason.txt")
+        val log = File(outside, "log.tsv")
+        val receipt = File(project, ".gradle/receipt")
+        fun outputs(task: String = ":mutate", target: File = log, movement: File = marker) =
+            MutationOutputs(task, project, project, work, report, reason, movement, receipt, target)
+        fun publish(withFailures: Boolean) {
+            val output = outputs()
+            output.withdraw(emptyList())
+            output.workingReport.writeText(if (withFailures) "report A" else "report B")
+            if (withFailures) output.workingFailures.writeText("structured A") else output.workingReason.writeText("disabled")
+            output.workingMetadata.writeText(renderRunMetadata(listOf("schema" to "1", "task" to ":mutate",
+                "status" to if (withFailures) "completed" else "not_judged")))
+            output.publish()
+        }
+        publish(true)
+        val original = listOf(marker, report, log).associateWith { it.readBytes() }
+        val metadata = marker.readText()
+        assertFalse("private-directory" in metadata)
+        assertTrue(metadata.lineSequence().single { it.startsWith("output_fingerprints\t") }.substringAfter('\t').length <= METADATA_VALUE_LIMIT)
+        publish(false)
+        assertTrue(reason.delete())
+        original.forEach { (file, bytes) -> file.writeBytes(bytes) }
+        outputs().checkDestinations(emptyList())
+        log.writeText("foreign")
+        assertThrows(GradleException::class.java) { outputs().withdraw(emptyList()) }
+        assertEquals("foreign", log.readText())
+        log.writeBytes(original.getValue(log))
+        assertThrows(GradleException::class.java) { outputs(task = ":other").withdraw(emptyList()) }
+        val elsewhere = File(outside, "elsewhere").apply { writeBytes(original.getValue(log)) }
+        assertThrows(GradleException::class.java) { outputs(target = elsewhere).withdraw(emptyList()) }
+        assertArrayEquals(original.getValue(log), elsewhere.readBytes())
+        val movedMarker = File(outside, "marker-copy").apply { writeBytes(original.getValue(marker)) }
+        assertThrows(GradleException::class.java) { outputs(movement = movedMarker).withdraw(emptyList()) }
+        assertArrayEquals(original.getValue(marker), movedMarker.readBytes())
+        // A's checksum verifies the old file at its owned path even though the private receipt is still B's.
+        assertTrue(elsewhere.delete())
+        assertFalse(outputs(target = elsewhere).usesPreviousPaths())
+        outputs(target = elsewhere).withdraw(emptyList())
+        assertFalse(marker.exists() || report.exists() || log.exists() || elsewhere.exists())
+    }
+
+    @Test
     fun `failure logs preserve foreign files and cannot collide with inputs or working files`(@TempDir dir: File) {
         val work = File(dir, "work").apply { mkdirs() }
         val report = File(dir, "report.tsv")

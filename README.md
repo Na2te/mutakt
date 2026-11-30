@@ -301,6 +301,11 @@ and aggregation marks that task's reports as stale. Aggregation keeps a referenc
 metadata without copying the logs. Mutakt does not upload these files. If you explicitly enable remote Gradle
 build caching for the mutation task, its declared outputs include the structured log.
 
+The completion marker's `output_fingerprints` row binds the task, output roles, destinations and file contents
+using SHA-256. After a Gradle build-cache restore, mutakt checks the restored generation even if the host's private
+receipt describes a different run. The fingerprints contain no path text. Changing an output destination executes
+the task so it can withdraw files at the old locations.
+
 ### Aggregate reports
 
 Run `./gradlew mutateAggregate -Pmutakt=true` at the root to run registered mutation tasks in the same build,

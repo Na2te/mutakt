@@ -14,6 +14,9 @@ import java.security.DigestInputStream
 import java.util.HexFormat
 import java.util.Properties
 
+private val ARTIFACT_ROLES = listOf("report", "not-judged", "failure log")
+private const val FINGERPRINT_FIELD = "output_fingerprints"
+
 /** The metadata is the commit marker. The private receipt also proves ownership after an interrupted publication. */
 internal class MutationOutputs(
     private val taskPath: String,
@@ -32,6 +35,31 @@ internal class MutationOutputs(
     val workingFailures = File(work, "failures.tsv")
     private val destinations = linkedMapOf("report" to report, "not-judged" to reason, "failure log" to failures, "run metadata" to metadata)
 
+    /** The output paths also shape the published metadata. Hash them so settings outside the project stay private. */
+    fun layoutFingerprints(): List<String> = destinations.map { (role, file) -> fingerprint(role, file, "") }
+
+    /** Changing destinations must execute the withdrawal even if another build cached the new layout. */
+    fun usesPreviousPaths(): Boolean {
+        val previous = readReceipt()
+        return destinations.all { (role, file) -> previous.getProperty("$role.path")?.let { it == file.canonicalPath } != false }
+    }
+
+    private fun readReceipt() = Properties().apply {
+        if (receipt.isFile) receipt.inputStream().use(::load)
+        getProperty("task")?.let { if (it != taskPath) throw GradleException("mutakt: another mutation task owns the receipt at $receipt") }
+    }
+
+    /** A first cache hit has no task action. Remember which local paths its outputs will occupy for later relocation. */
+    fun rememberCheckedLayout() {
+        if (receipt.exists()) return
+        val ownership = Properties()
+        for ((role, file) in destinations) {
+            ownership.setProperty("$role.path", file.canonicalPath)
+            if (Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)) ownership.setProperty("$role.sha256", digest(file))
+        }
+        saveReceipt(ownership)
+    }
+
     fun withdraw(catalogs: Collection<File>) {
         val outputs = checkDestinations(catalogs)
         // Consumers stop seeing a completed run before a report or reason can disappear.
@@ -42,8 +70,7 @@ internal class MutationOutputs(
     }
 
     fun checkDestinations(catalogs: Collection<File>): List<File> {
-        val previous = Properties()
-        if (receipt.isFile) receipt.inputStream().use(previous::load)
+        val previous = readReceipt()
         val outputs = destinations.toList() + retiredOutputs(previous)
         val compiler = catalogs.distinct().flatMap { listOf("catalog" to it) + scopeFiles(it).map { file -> file.name to file } }
         val protected = compiler + listOf(workingReport, workingReason, workingMetadata, workingFailures, receipt).map { "working file" to it }
@@ -59,8 +86,10 @@ internal class MutationOutputs(
             if (clash != null) throw GradleException("mutakt: ${clash.first} and $role must use different files: $file")
             seen += role to file
         }
-        val legacy = if (previous.isEmpty() && metadata.isFile && metadata.length() <= 1_048_576) {
-            val lines = metadata.readLines()
+        val text = markerText(metadata)
+        val fingerprints = restoredFingerprints(metadata, text)
+        val legacy = if (previous.isEmpty() && fingerprints == null && "\n$FINGERPRINT_FIELD\t" !in text) {
+            val lines = text.lineSequence().toList()
             if (lines.firstOrNull() == "key\tvalue") lines.drop(1).associate { it.substringBefore('\t') to it.substringAfter('\t') }
             else emptyMap()
         } else emptyMap()
@@ -74,11 +103,48 @@ internal class MutationOutputs(
             val legacyOutput = legacyOwner && (file == conventional[role] ||
                 (role in setOf("report", "failure log") && legacyPath !in setOf(METADATA_EXTERNAL, METADATA_UNKNOWN, "none") &&
                     legacy[if (role == "report") "report" else "failure_log"] == legacyPath))
-            if (Files.isSymbolicLink(file.toPath()) || !file.isFile || !(owns(previous, role, file) || legacyOutput)) {
+            val owned = if (fingerprints != null) matches(fingerprints, role, file)
+            else Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) && (owns(previous, role, file) || legacyOutput)
+            if (!owned) {
                 throw GradleException("mutakt: cannot establish ownership of $role at $file; choose a separate output path")
             }
         }
         return outputs.sortedBy { (role, _) -> role != "run metadata" }.map { it.second }
+    }
+
+    /** A cache restore can replace all public files while the local receipt still describes another generation. */
+    private fun markerText(file: File) =
+        if (Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) && file.length() <= 1_048_576) file.readText() else ""
+
+    private fun matches(fingerprints: Map<String, String>, role: String, file: File): Boolean =
+        Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) &&
+            (role == "run metadata" || fingerprints[role] == fingerprint(role, file, digest(file)))
+
+    private fun restoredFingerprints(file: File, text: String): Map<String, String>? {
+        if (!text.endsWith('\n')) return null
+        val last = text.dropLast(1).substringAfterLast('\n')
+        if (!last.startsWith("$FINGERPRINT_FIELD\t")) return null
+        val values = last.substringAfter('\t').split(' ')
+        if (values.size != ARTIFACT_ROLES.size + 1 || values.last().length != 64) return null
+        if (values.last() != fingerprint("run metadata", file, text.dropLast(65))) return null
+        return ARTIFACT_ROLES.zip(values).toMap()
+    }
+
+    /** Bind the task, role, canonical destination and bytes without putting absolute paths in the marker. */
+    private fun fingerprint(role: String, file: File, content: String): String {
+        val value = "$taskPath\u0000$role\u0000${file.canonicalPath}\u0000$content"
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.toByteArray()))
+    }
+
+    private fun sealMetadata(partial: File, digests: Map<File, String>) {
+        val text = partial.readText()
+        if (!text.startsWith("key\tvalue\n") || !text.endsWith('\n')) return
+        val values = ARTIFACT_ROLES.map { role ->
+            val target = destinations.getValue(role)
+            digests[target]?.let { fingerprint(role, target, it) } ?: "-"
+        }
+        val prefix = "$FINGERPRINT_FIELD\t" + values.joinToString(" ", postfix = " ")
+        partial.appendText(prefix + fingerprint("run metadata", metadata, text + prefix) + "\n")
     }
 
     /** A relocated output can leave an externally visible completion marker at its old path. */
@@ -89,6 +155,10 @@ internal class MutationOutputs(
         }
         if (moved.isEmpty()) return emptyList()
         val oldMarker = previous.getProperty("run metadata.path")?.let(::File)
+        if (oldMarker != null) {
+            val restored = restoredFingerprints(oldMarker, markerText(oldMarker))
+            if (restored != null) return moved.filter { (role, file) -> matches(restored, role, file) }
+        }
         if (oldMarker != null && Files.exists(oldMarker.toPath(), NOFOLLOW_LINKS) && !owns(previous, "run metadata", oldMarker)) return emptyList()
         return moved.filter { (role, file) -> owns(previous, role, file) }
     }
@@ -126,23 +196,17 @@ internal class MutationOutputs(
             }
             for ((role, source) in sources) {
                 val target = destinations.getValue(role)
+                ownership["$role.path"] = target.canonicalPath
                 if (Files.exists(target.toPath(), NOFOLLOW_LINKS)) throw GradleException("mutakt: output appeared during mutation testing: $target")
                 if ((role == "not-judged" || role == "failure log") && !source.exists()) continue
                 Files.createDirectories(target.parentFile.toPath())
                 val partial = Files.createTempFile(target.parentFile.toPath(), ".mutakt-", ".part").toFile()
                 staged[target] = partial
                 Files.copy(source.toPath(), partial.toPath(), REPLACE_EXISTING)
-                ownership["$role.path"] = target.canonicalPath
+                if (role == "run metadata") sealMetadata(partial, digests)
                 ownership["$role.sha256"] = digest(partial).also { digests[target] = it }
             }
-            Files.createDirectories(receipt.parentFile.toPath())
-            val nextReceipt = Files.createTempFile(receipt.parentFile.toPath(), ".ownership-", ".part")
-            try {
-                Files.newOutputStream(nextReceipt).use { ownership.store(it, null) }
-                Files.move(nextReceipt, receipt.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
-            } finally {
-                Files.deleteIfExists(nextReceipt)
-            }
+            saveReceipt(ownership)
             for ((target, partial) in staged) {
                 Files.move(partial.toPath(), target.toPath(), ATOMIC_MOVE)
                 published += target
@@ -156,6 +220,16 @@ internal class MutationOutputs(
         } finally {
             staged.values.forEach { Files.deleteIfExists(it.toPath()) }
         }
+    }
+
+    private fun saveReceipt(ownership: Properties) {
+        ownership.setProperty("task", taskPath)
+        Files.createDirectories(receipt.parentFile.toPath())
+        val next = Files.createTempFile(receipt.parentFile.toPath(), ".ownership-", ".part")
+        try {
+            Files.newOutputStream(next).use { ownership.store(it, null) }
+            Files.move(next, receipt.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        } finally { Files.deleteIfExists(next) }
     }
 
     fun nestedInputsUnchanged(): Boolean = try {

@@ -200,6 +200,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     /** Structured diagnostics for ordinary failed mutant executions, published before the completion marker. */
     @get:OutputFile abstract val failureLog: RegularFileProperty
 
+    @get:Input val outputLayout: List<String> get() = publication().layoutFingerprints()
+
     @get:Internal abstract val defaultOutputDirectory: DirectoryProperty
     @get:Internal abstract val reservedCatalogs: ConfigurableFileCollection
     @get:Internal internal abstract val currentReports: Property<CurrentReports>
@@ -586,13 +588,18 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         failureLog.get().asFile)
 
     internal fun nestedInputsUnchanged(): Boolean = publication().nestedInputsUnchanged()
+    internal fun usesPreviousOutputPaths(): Boolean = publication().usesPreviousPaths()
 
     private fun protectedCatalogs() = reservedCatalogs.files + listOfNotNull(catalog.orNull?.asFile)
 
     /** Gradle may delete a newly declared output before the first task action. */
     internal fun verifyOutputOwnership(): Boolean {
         try {
-            withMutationLock { _, _ -> publication().checkDestinations(protectedCatalogs()) }
+            withMutationLock { _, _ ->
+                val outputs = publication()
+                outputs.checkDestinations(protectedCatalogs())
+                outputs.rememberCheckedLayout()
+            }
         } catch (failure: Exception) {
             // Gradle's normal console wraps exceptions from onlyIf without showing their cause.
             logger.error("mutakt: cannot prepare outputs for $path: ${failure.message}")
