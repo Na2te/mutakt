@@ -28,8 +28,11 @@ Gradle `test` task. Android local unit tests are supported with AGP 9 built-in K
 Multiplatform mutation execution are not supported.
 
 The [release procedure](RELEASING.md) publishes all artifacts and the plugin marker to Maven Central.
-The installation example uses the published `0.1.0`. To check a development build, use the local candidate procedure.
-See the [published releases](https://github.com/Na2te/mutakt/releases).
+The installation example uses the published `0.1.0`. For that version, use the
+[0.1.0 usage guide](https://github.com/Na2te/mutakt/blob/v0.1.0/README.md).
+This README describes the current checkout. Cross-project testing with `targetProject`, `mutateAggregate` and
+per-task run metadata were added after 0.1.0. To try them, follow the
+[local candidate procedure](RELEASING.md#local-candidate-verification). See the [published releases](https://github.com/Na2te/mutakt/releases).
 
 ## Usage
 
