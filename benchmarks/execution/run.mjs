@@ -86,6 +86,7 @@ function witnesses(folder, report) {
   return { firstBaselineEnd: initial.end, attempts: runs.size, cpuPerMutant, postTestPerMutant };
 }
 
+const taskTimes = { baseline: [], candidate: [] };
 const measurements = { baseline: [], candidate: [] };
 const cpuMeasurements = { baseline: [], candidate: [] };
 const postTestMeasurements = { baseline: [], candidate: [] };
@@ -138,6 +139,7 @@ function run(build, round) {
     `test JVM CPU ${cpuPerMutant ?? 'unavailable'} ms/judged mutant, ` +
     `after last test in each JVM ${postTestPerMutant ?? 'unavailable'} ms/judged mutant, ${attempts} full-suite attempts`);
   if (round !== 0) {
+    taskTimes[build.name].push(end - start);
     measurements[build.name].push(perMutant);
     cpuMeasurements[build.name].push(cpuPerMutant);
     postTestMeasurements[build.name].push(postTestPerMutant);
@@ -151,6 +153,7 @@ for (let round = 0; round <= samples; round++) {
   if (round === 0) continue;
   const summary = {
     mode: values.mode, rows, labelLength, samples: round, requestedSamples: samples,
+    taskMs: taskTimes, medianTaskMs: medians(taskTimes),
     msPerMutant: measurements, testJvmCpuMsPerMutant: cpuMeasurements, testJvmPostTestMsPerMutant: postTestMeasurements,
     versions: Object.fromEntries(builds.map(build => [build.name, build.version])),
     medianMsPerMutant: medians(measurements), medianTestJvmCpuMsPerMutant: medians(cpuMeasurements),
