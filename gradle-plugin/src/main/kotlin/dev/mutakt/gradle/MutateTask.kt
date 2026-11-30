@@ -958,7 +958,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
  */
 @DisableCachingByDefault(because = "Only prints the report of mutate")
 abstract class MutateSummaryTask : DefaultTask() {
-    @get:InputFiles @get:PathSensitive(PathSensitivity.NONE)
+    @get:Optional @get:InputFiles @get:PathSensitive(PathSensitivity.NONE)
     abstract val failureLog: RegularFileProperty
 
     @get:Optional @get:InputFiles @get:PathSensitive(PathSensitivity.NONE)
