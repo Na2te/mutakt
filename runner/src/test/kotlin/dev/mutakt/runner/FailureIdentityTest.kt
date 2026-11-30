@@ -13,8 +13,13 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.MethodSource
 import org.junit.platform.engine.TestDescriptor
 import org.junit.platform.engine.UniqueId
+import org.junit.platform.engine.discovery.DiscoverySelectors.selectClass
 import org.junit.platform.engine.support.descriptor.AbstractTestDescriptor
+import org.junit.platform.launcher.EngineFilter
 import org.junit.platform.launcher.TestIdentifier
+import org.junit.platform.launcher.TestPlan
+import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder
+import org.junit.platform.launcher.core.LauncherFactory
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
 import org.junit.runners.Suite
@@ -155,6 +160,30 @@ class FailureIdentityTest {
         val name = VolatileVintageNames::class.java.name
         assertTrue(failure.startsWith("[engine:junit-vintage]/[runner:${VolatileVintageSuite::class.java.name}]/"), failure)
         assertTrue(failure.endsWith("/[test:%5B#1%5D]/[test:verify%5B#1%5D($name)]"), failure)
+    }
+
+    @Test
+    fun `all failing Vintage rows share one sibling lookup per parameterized runner and plan`() {
+        val request = LauncherDiscoveryRequestBuilder.request().selectors(selectClass(VolatileVintageNames::class.java))
+            .filters(EngineFilter.includeEngines("junit-vintage")).build()
+        val discovered = LauncherFactory.create().discover(request)
+        val tests = discovered.getDescendants(discovered.roots.single()).filter { it.isTest }
+        assertEquals(2, tests.size)
+        var lookups = 0
+        val plan = object : TestPlan(true, discovered.configurationParameters, discovered.outputDirectoryCreator) {
+            override fun getParent(test: TestIdentifier) = discovered.getParent(test)
+            override fun getChildren(parent: TestIdentifier): Set<TestIdentifier> {
+                lookups++
+                return discovered.getChildren(parent)
+            }
+        }
+        val identities = FailureIdentities()
+        repeat(2) { run ->
+            identities.testPlanExecutionStarted(plan)
+            val ids = tests.map(identities::of)
+            assertEquals(2, ids.distinct().size)
+            assertEquals(run + 1, lookups)
+        }
     }
 
     @Test
