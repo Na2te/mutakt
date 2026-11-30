@@ -55,6 +55,7 @@ function witnesses(folder, report) {
     assert.equal(run.mutant, mutant);
     if (suite === 'cpu') {
       run.cpu = Number(count);
+      run.shutdown = fs.statSync(record).mtimeMs;
     } else {
       run.suites[suite] = Number(count);
       run.end = Math.max(run.end, fs.statSync(record).mtimeMs);
@@ -65,6 +66,7 @@ function witnesses(folder, report) {
   for (const run of runs.values()) {
     assert.deepEqual(run.suites, { matrix: rows, ordered: 3 });
     assert(Number.isSafeInteger(run.cpu) && run.cpu >= -1, 'missing test JVM CPU witness');
+    assert(run.shutdown >= run.end, 'shutdown witness predates the final test witness');
     counts.set(run.mutant, (counts.get(run.mutant) ?? 0) + 1);
   }
   // One initial baseline, two bracketing controls and two isolated repeats for each initially failing mutant.
@@ -76,11 +78,13 @@ function witnesses(folder, report) {
   const later = [...runs.values()].filter(run => run !== initial);
   const cpuPerMutant = later.some(run => run.cpu < 0) ? null :
     Math.round(later.reduce((sum, run) => sum + run.cpu, 0) / report.length);
-  return { firstBaselineEnd: initial.end, attempts: runs.size, cpuPerMutant };
+  const postTestPerMutant = Math.round(later.reduce((sum, run) => sum + (run.shutdown - run.end), 0) / report.length);
+  return { firstBaselineEnd: initial.end, attempts: runs.size, cpuPerMutant, postTestPerMutant };
 }
 
 const measurements = { baseline: [], candidate: [] };
 const cpuMeasurements = { baseline: [], candidate: [] };
+const postTestMeasurements = { baseline: [], candidate: [] };
 let fullExecution;
 console.log('Consumer and Gradle logs:', dir);
 function run(build, round) {
@@ -115,7 +119,7 @@ function run(build, round) {
     assert.equal(row.length - 6, row[4] === 'KILLED' ? rows : 0, 'expected one distinct failure ID per failing age row');
     assert.equal(new Set(row.slice(6)).size, row.length - 6);
   }
-  const { attempts, firstBaselineEnd, cpuPerMutant } = witnesses(witness, report);
+  const { attempts, firstBaselineEnd, cpuPerMutant, postTestPerMutant } = witnesses(witness, report);
   const result = { report, metadata: Object.fromEntries(['test_classes', 'test_class_count', 'score', 'verdicts',
     'catalog_mutants', 'unjudged_mutants', 'unresolved', 'effective_parallel_runs'].map(key => [key, metadata[key]])) };
   fullExecution ??= result;
@@ -127,10 +131,12 @@ function run(build, round) {
   const perMutant = Math.round((end - firstBaselineEnd) / report.length);
   assert(perMutant > 0 && firstBaselineEnd >= start);
   console.log(`${label}: task ${end - start} ms, ${perMutant} ms/judged mutant after baseline, ` +
-    `test JVM CPU ${cpuPerMutant ?? 'unavailable'} ms/judged mutant, ${attempts} full-suite attempts`);
+    `test JVM CPU ${cpuPerMutant ?? 'unavailable'} ms/judged mutant, ` +
+    `after last test in each JVM ${postTestPerMutant} ms/judged mutant, ${attempts} full-suite attempts`);
   if (round !== 0) {
     measurements[build.name].push(perMutant);
     cpuMeasurements[build.name].push(cpuPerMutant);
+    postTestMeasurements[build.name].push(postTestPerMutant);
   }
 }
 // Round zero warms each published build. Alternate measured order to spread host load and cache effects.
@@ -140,8 +146,10 @@ for (let round = 0; round <= samples; round++) {
 const medians = times => Object.fromEntries(Object.entries(times).map(([k, xs]) => [k, median(xs)]));
 const summary = {
   mode: values.mode, rows, labelLength, samples, msPerMutant: measurements, testJvmCpuMsPerMutant: cpuMeasurements,
+  testJvmPostTestMsPerMutant: postTestMeasurements,
   versions: Object.fromEntries(builds.map(build => [build.name, build.version])),
   medianMsPerMutant: medians(measurements), medianTestJvmCpuMsPerMutant: medians(cpuMeasurements),
+  medianTestJvmPostTestMsPerMutant: medians(postTestMeasurements),
 };
 const json = JSON.stringify(summary, null, 2);
 fs.writeFileSync(path.join(dir, 'measurements.json'), json + '\n');

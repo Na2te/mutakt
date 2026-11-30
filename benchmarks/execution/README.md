@@ -2,7 +2,7 @@
 
 This benchmark runs the published plugin's `mutate` task using the repository's Kotlin/JVM example source, JDK 17 and Gradle wrapper. The reference and candidate use identical consumer sources in separate project and build directories. Each gets a warm-up. Subsequent rounds alternate their order. Each invocation has one mutation worker and uses the default two failure repeats.
 
-Publish the reference checkout to its own build directory.
+Publish the reference checkout to its own build directory. Commit `a83701f` supplies the reference artifact for the execution-cost changes and the fixture's four expected mutants.
 
 ```sh
 ./gradlew publishAllPublicationsToLocalRepository -PreleaseVersion=0.1.0-bench-base -PunsignedRelease=true
@@ -25,3 +25,5 @@ The comparison checks every report row including mutant ID, source path relative
 The output shows total `mutate` task time and milliseconds per judged mutant from the last test witness in the first baseline to task completion, divided by four. The per-mutant measure includes the initial mutant attempts, controls, verification, JVM lifecycle and reporting. `measurements.json` records each measured value and the per-build medians. Compare runs on the same host and JDK using the same row count and label length. Suites with few failures, short names or expensive application tests can show a different speedup.
 
 A shutdown hook also reads the test JVM's CPU duration from `ProcessHandle` when the host provides it. The CPU metric sums all test JVMs after the original baseline and divides by four. Process CPU accumulates across threads and can exceed elapsed wall time. Gradle, the supervising runner and other processes contribute to wall time. In Gradle mode, the Gradle daemon handles test events outside the measured test JVM.
+
+The suite markers and shutdown-hook marker also measure elapsed time within each test JVM from the end of the last test class to the shutdown hook. Direct JUnit execution produces the failure summary, normalizes failure IDs and writes the result during that interval. Its sum over the attempts after the baseline, divided by four, shows this part of per-mutant cost alongside the entire task.
