@@ -14,6 +14,31 @@ import java.util.Properties
 
 class MutationOutputsTest {
     @Test
+    fun `failure logs preserve foreign files and cannot collide with inputs or working files`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val report = File(dir, "report.tsv")
+        val marker = File(dir, "metadata.tsv")
+        val failureLog = File(dir, "failures.tsv")
+        fun outputs(log: File) = MutationOutputs(":mutate", dir, dir, work, report, File(dir, "reason"), marker, File(dir, "receipt"), log)
+        marker.writeText("key\tvalue\nschema\t1\ntask\t:mutate\nstatus\tcompleted\n")
+        failureLog.writeText("foreign file")
+        assertThrows(GradleException::class.java) { outputs(failureLog).withdraw(emptyList()) }
+        assertEquals("foreign file", failureLog.readText())
+        assertTrue(marker.delete())
+        assertTrue(failureLog.delete())
+        val catalog = File(work, "crashes/" + "a".repeat(64) + ".log").apply {
+            parentFile.mkdirs()
+            writeText("selected catalog")
+        }
+        assertThrows(GradleException::class.java) { outputs(failureLog).withdraw(listOf(catalog)) }
+        assertEquals("selected catalog", catalog.readText())
+        for (alias in listOf(report, marker, File(work, "failures.tsv"), catalog)) {
+            assertThrows(GradleException::class.java) { outputs(alias).withdraw(emptyList()) }
+        }
+        assertEquals("selected catalog", catalog.readText())
+    }
+
+    @Test
     fun `all nested forks must finish and agree before a verdict can be reused`(@TempDir dir: File) {
         val input = File(dir, "policy.jar").absolutePath
         val firstHash = "a".repeat(64)
@@ -133,13 +158,15 @@ class MutationOutputsTest {
         val reason = File(dir, "out/reason.txt")
         val marker = File(dir, "out/run-metadata.tsv")
         val outputs = MutationOutputs(":mutate", dir, File(dir, "out"), work, report, reason, marker, File(dir, ".gradle/receipt"))
+        val failures = File(dir, "out/failures.tsv")
         outputs.workingReport.writeText(":#0\tGT\tA.kt\t1\tKILLED\t1\n")
+        outputs.workingFailures.writeText("diagnostics")
         outputs.workingReason.writeText("reason")
         outputs.workingMetadata.writeText("status\tcompleted")
 
         // 내놓기 전에 잃음: 아무것도 내놓지 않음.
         assertFalse(outputs.publishWhile { false })
-        assertFalse(report.exists() || reason.exists() || marker.exists())
+        assertFalse(report.exists() || reason.exists() || marker.exists() || failures.exists())
 
         // 내놓는 사이 잃음: 내놓은 것을 거둠. 그사이 다른 실행이 바꾼 파일은 남김.
         var checks = 0
@@ -147,13 +174,13 @@ class MutationOutputsTest {
             if (++checks == 2) reason.writeText("another run's reason")
             checks == 1
         })
-        assertFalse(report.exists() || marker.exists())
+        assertFalse(report.exists() || marker.exists() || failures.exists())
         assertEquals("another run's reason", reason.readText())
         assertEquals("reason", outputs.workingReason.readText(), "a working file was removed")
         reason.delete()
 
         assertTrue(outputs.publishWhile { true })
-        assertTrue(report.isFile && reason.isFile && marker.isFile)
+        assertTrue(report.isFile && reason.isFile && marker.isFile && failures.isFile)
     }
 
     @Test @EnabledOnOs(OS.WINDOWS)

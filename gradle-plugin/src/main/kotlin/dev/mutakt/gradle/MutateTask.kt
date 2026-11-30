@@ -1,5 +1,8 @@
 package dev.mutakt.gradle
 
+import dev.mutakt.jvm.CRASH_LOG_LIMIT
+import dev.mutakt.jvm.DIAGNOSTIC_ATTEMPT_BYTES
+import dev.mutakt.jvm.FAILURE_LOG_BYTES
 import dev.mutakt.jvm.javaArgumentFileTokens
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
@@ -193,6 +196,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     /** 실행 메타데이터(`key<TAB>value`)를 적는 파일. 결과 파일 옆에 두고, 결과 파일처럼 실행 전에 지우며 실패한 실행은 남기지 않음. */
     @get:OutputFile
     abstract val runMetadata: RegularFileProperty
+
+    /** Structured diagnostics for ordinary failed mutant executions, published before the completion marker. */
+    @get:OutputFile abstract val failureLog: RegularFileProperty
 
     @get:Internal abstract val defaultOutputDirectory: DirectoryProperty
     @get:Internal abstract val reservedCatalogs: ConfigurableFileCollection
@@ -576,7 +582,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     )
 
     private fun publication() = MutationOutputs(path, projectDir.orNull, defaultOutputDirectory.get().asFile, temporaryDir,
-        report.get().asFile, notJudged.get().asFile, runMetadata.get().asFile, MutateLockFiles(rootDir.get(), temporaryDir).outputReceipt)
+        report.get().asFile, notJudged.get().asFile, runMetadata.get().asFile, MutateLockFiles(rootDir.get(), temporaryDir).outputReceipt,
+        failureLog.get().asFile)
 
     internal fun nestedInputsUnchanged(): Boolean = publication().nestedInputsUnchanged()
 
@@ -771,6 +778,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             it.args(
                 "--catalog", catalogFile.path,
                 "--report", reportFile.path,
+                "--failure-log", publication.workingFailures.path,
                 "--not-judged", notJudgedFile.path,
                 "--test-class-names-file", classNamesFile.path,
                 "--classpath-file", classpathFile.path,
@@ -860,6 +868,11 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             "test_timeout_millis" to if (gradleTest) METADATA_UNKNOWN else settings.getValue("configured_test_timeout_millis"),
             "timeout_rule" to TIMEOUT_RULE,
             "failure_repeats" to failureRepeats.get().toString(),
+            "failure_log" to if (publication().workingFailures.isFile) shown(failureLog.get().asFile) else "none",
+            "failure_log_policy" to "structured-v1",
+            "diagnostic_bytes_per_attempt" to DIAGNOSTIC_ATTEMPT_BYTES.toString(),
+            "failure_log_max_bytes" to FAILURE_LOG_BYTES.toString(),
+            "crash_log_max_files" to CRASH_LOG_LIMIT.toString(),
             "test_filter_args" to testFilterArgs.get().joinToString(" "),
             "ignored_test_filter_patterns" to if (gradleTest) "0" else settings.getValue("configured_test_filter_patterns"),
             "unapplied_test_settings" to unappliedTestSettings.joinToString(", ") {
@@ -938,6 +951,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
  */
 @DisableCachingByDefault(because = "Only prints the report of mutate")
 abstract class MutateSummaryTask : DefaultTask() {
+    @get:InputFiles @get:PathSensitive(PathSensitivity.NONE)
+    abstract val failureLog: RegularFileProperty
+
     @get:Optional @get:InputFiles @get:PathSensitive(PathSensitivity.NONE)
     abstract val catalog: RegularFileProperty
 
@@ -983,6 +999,9 @@ abstract class MutateSummaryTask : DefaultTask() {
             showVerdicts(rows, assessment.entries.toMap(), metadata)
         }
         logger.lifecycle("mutakt: report at ${reportFile.toURI()}")
+        if (metadata["failure_log"]?.let { it != "none" } == true) {
+            failureLog.orNull?.asFile?.takeIf { it.isFile }?.let { logger.lifecycle("mutakt: assertion failure log at ${it.toURI()}") }
+        }
         showScope(metadata)
     }
 

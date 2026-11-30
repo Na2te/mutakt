@@ -709,6 +709,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.report.set(reportFile)
             task.notJudged.set(project.layout.buildDirectory.file("$outputDir/not-judged.txt"))
             task.runMetadata.set(project.layout.buildDirectory.file("$outputDir/run-metadata.tsv"))
+            task.failureLog.set(project.layout.buildDirectory.file("$outputDir/failures.tsv"))
             task.defaultOutputDirectory.set(project.layout.buildDirectory.dir(outputDir))
             task.reservedCatalogs.from(project.layout.buildDirectory.file("$outputDir/catalog/mutants.tsv"))
             task.reservedCatalogs.from(extension.targetProject.map { target ->
@@ -755,6 +756,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.report.set(mutate.flatMap { it.report })
             task.notJudged.set(mutate.flatMap { it.notJudged })
             task.runMetadata.set(mutate.flatMap { it.runMetadata })
+            task.failureLog.set(mutate.flatMap { it.failureLog })
             task.catalog.set(mutate.flatMap { it.catalog })
             task.scopeModule.set(mutate.flatMap { it.scopeModule })
             task.projectDir.set(project.projectDir)
@@ -787,6 +789,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             values<String>("reportPaths").put(path, configuredReport.map { it.asFile.path })
             values<String>("catalogPaths").put(path, mutate.flatMap { it.catalog }.map { it.asFile.path }.orElse(""))
             values<String>("metadataPaths").put(path, mutate.flatMap { it.runMetadata }.map { it.asFile.path })
+            if (task.hasProperty("failureLogPaths")) values<String>("failureLogPaths").put(path, mutate.flatMap { it.failureLog }.map { it.asFile.path })
             values<String>("reasonPaths").put(path, mutate.flatMap { it.notJudged }.map { it.asFile.path })
             values<Boolean>("current").put(path, currentReports.map { reports -> configuredReport.get().asFile in reports })
             task.usesService(currentReports)

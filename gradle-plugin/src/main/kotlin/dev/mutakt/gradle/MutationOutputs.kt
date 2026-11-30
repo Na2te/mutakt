@@ -1,5 +1,7 @@
 package dev.mutakt.gradle
 
+import dev.mutakt.jvm.clearCrashLogs
+import dev.mutakt.jvm.crashLogCollision
 import org.gradle.api.GradleException
 import java.io.File
 import java.io.OutputStream
@@ -22,18 +24,21 @@ internal class MutationOutputs(
     private val reason: File,
     private val metadata: File,
     private val receipt: File,
+    private val failures: File = File(defaults, "failures.tsv"),
 ) {
     val workingReport = File(work, "report.tsv")
     val workingReason = File(work, "not-judged.txt")
     val workingMetadata = File(work, "pending-metadata.tsv")
-    private val destinations = linkedMapOf("report" to report, "not-judged" to reason, "run metadata" to metadata)
+    val workingFailures = File(work, "failures.tsv")
+    private val destinations = linkedMapOf("report" to report, "not-judged" to reason, "failure log" to failures, "run metadata" to metadata)
 
     fun withdraw(catalogs: Collection<File>) {
         val outputs = checkDestinations(catalogs)
         // Consumers stop seeing a completed run before a report or reason can disappear.
-        for (file in outputs + listOf(workingReport, workingReason, workingMetadata)) {
+        for (file in outputs + listOf(workingReport, workingReason, workingMetadata, workingFailures)) {
             Files.deleteIfExists(file.toPath())
         }
+        clearCrashLogs(work)
     }
 
     fun checkDestinations(catalogs: Collection<File>): List<File> {
@@ -41,7 +46,10 @@ internal class MutationOutputs(
         if (receipt.isFile) receipt.inputStream().use(previous::load)
         val outputs = destinations.toList() + retiredOutputs(previous)
         val compiler = catalogs.distinct().flatMap { listOf("catalog" to it) + scopeFiles(it).map { file -> file.name to file } }
-        val protected = compiler + listOf(workingReport, workingReason, workingMetadata, receipt).map { "working file" to it }
+        val protected = compiler + listOf(workingReport, workingReason, workingMetadata, workingFailures, receipt).map { "working file" to it }
+        crashLogCollision(work, (outputs + compiler).map { it.second })?.let {
+            throw GradleException("mutakt: mutation inputs and outputs must use files outside the crash log directory: $it")
+        }
         val seen = mutableListOf<Pair<String, File>>()
         for ((role, file) in outputs + protected) {
             val clash = seen.firstOrNull { (other, prior) ->
@@ -64,7 +72,8 @@ internal class MutationOutputs(
             if (!Files.exists(file.toPath(), NOFOLLOW_LINKS)) continue
             val legacyPath = projectRelativePath(file, base)
             val legacyOutput = legacyOwner && (file == conventional[role] ||
-                (role == "report" && legacyPath !in setOf(METADATA_EXTERNAL, METADATA_UNKNOWN) && legacy["report"] == legacyPath))
+                (role in setOf("report", "failure log") && legacyPath !in setOf(METADATA_EXTERNAL, METADATA_UNKNOWN, "none") &&
+                    legacy[if (role == "report") "report" else "failure_log"] == legacyPath))
             if (Files.isSymbolicLink(file.toPath()) || !file.isFile || !(owns(previous, role, file) || legacyOutput)) {
                 throw GradleException("mutakt: cannot establish ownership of $role at $file; choose a separate output path")
             }
@@ -104,7 +113,8 @@ internal class MutationOutputs(
 
     /** 결과를 내놓고, 내놓은 파일과 그 SHA-256을 돌려줌. 메타데이터를 마지막에 옮김. */
     fun publish(nestedInputs: Map<String, String>? = null): Map<File, String> {
-        val sources = listOf("report" to workingReport, "not-judged" to workingReason, "run metadata" to workingMetadata)
+        val sources = listOf("report" to workingReport, "not-judged" to workingReason, "failure log" to workingFailures,
+            "run metadata" to workingMetadata)
         val staged = linkedMapOf<File, File>()
         val digests = linkedMapOf<File, String>()
         val published = mutableListOf<File>()
@@ -117,7 +127,7 @@ internal class MutationOutputs(
             for ((role, source) in sources) {
                 val target = destinations.getValue(role)
                 if (Files.exists(target.toPath(), NOFOLLOW_LINKS)) throw GradleException("mutakt: output appeared during mutation testing: $target")
-                if (role == "not-judged" && !source.exists()) continue
+                if ((role == "not-judged" || role == "failure log") && !source.exists()) continue
                 Files.createDirectories(target.parentFile.toPath())
                 val partial = Files.createTempFile(target.parentFile.toPath(), ".mutakt-", ".part").toFile()
                 staged[target] = partial

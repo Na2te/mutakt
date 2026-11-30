@@ -47,6 +47,25 @@ object FakeGradleDaemon {
 
 class MainTest {
     @Test
+    fun `standalone runner protects a catalog that looks like a previous crash log`(@TempDir dir: File) {
+        val args = runnerArgs(dir, File(dir, "started")).toMutableList()
+        val catalog = File(dir, "crashes/" + "a".repeat(64) + ".log").apply {
+            parentFile.mkdirs()
+            writeText("authorized input")
+        }
+        args[args.indexOf("--catalog") + 1] = catalog.path
+        val output = File(dir, "console")
+        val runner = ProcessBuilder(listOf(java, "-cp", classpath, "dev.mutakt.runner.MainKt") + args)
+            .redirectErrorStream(true).redirectOutput(output).start()
+        try {
+            assertTrue(runner.waitFor(30, TimeUnit.SECONDS))
+            assertEquals(1, runner.exitValue())
+            assertTrue("outside the crash log directory" in output.readText())
+            assertEquals("authorized input", catalog.readText())
+        } finally { if (runner.isAlive) runner.destroyForcibly().waitFor() }
+    }
+
+    @Test
     fun `an architecture violation naming MutantSwitch is recognized`(@TempDir dir: File) {
         val rule = "Architecture Violation [Priority: MEDIUM] - Rule 'classes should only depend on ...' was violated (1 times):"
         val call = "Method <app.AgeKt.isAdult(int)> calls method <dev.mutakt.runtime.MutantSwitch.isMutantActive(int)>"

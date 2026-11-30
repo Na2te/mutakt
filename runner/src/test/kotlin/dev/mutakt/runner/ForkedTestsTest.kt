@@ -1,5 +1,6 @@
 package dev.mutakt.runner
 
+import dev.mutakt.jvm.CRASH_LOG_LIMIT
 import dev.mutakt.runtime.MutantSwitch.MUTANT_PROPERTY
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -32,6 +33,11 @@ object FakeTestRun {
     @JvmStatic
     fun main(args: Array<String>) {
         val result = File(args.toList().chunked(2).associate { (name, value) -> name to value }.getValue("--result"))
+        val mutant = System.getProperty(MUTANT_PROPERTY)
+        if (mutant.startsWith("capped-crash-") && !File(result.parentFile.parentFile, "finish").isFile) {
+            println("x".repeat(100_000) + mutant)
+            exitProcess(19)
+        }
         when (System.getProperty(MUTANT_PROPERTY)) {
             "heap-exhaustion" -> println(ByteArray(64 * 1024 * 1024).size)
             "noisy-crash" -> {
@@ -72,6 +78,7 @@ object FakeTestRun {
             }
             "3" -> writeTestResult(result, 1, 1, listOf("failed"))
             "partial-failure" -> {
+                File(result.parentFile, "assertions.tsv").writeText("unconfirmed\tAssertionError\tunknown\n")
                 result.writeText("0 128 128 2059947\npartial")
                 Thread.sleep(Long.MAX_VALUE)
             }
@@ -262,6 +269,41 @@ fun createDirectoryLink(link: File, target: File): Boolean =
     }
 
 class ForkedTestsTest {
+    @Test
+    fun `parallel crashes share a bounded local budget and newer attempts retire stale tails`(@TempDir dir: File) {
+        val tests = forkedTests(dir, maxParallelForks = 2)
+        val ids = (0 until CRASH_LOG_LIMIT + 2).map { "capped-crash-$it" }
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            ids.map { id -> pool.submit<RunResult> { tests.run(id, 30_000) } }.forEach {
+                assertEquals(RunResult.Crashed(19), it.get())
+            }
+        } finally { pool.shutdownNow() }
+        val folder = File(dir, "crashes")
+        val tails = folder.listFiles().orEmpty()
+        assertEquals(CRASH_LOG_LIMIT, tails.size)
+        assertEquals(1_048_576L, tails.sumOf { it.length() })
+        val id = ids.first { tests.testsRunningWhenInterrupted(it).isNotEmpty() }
+        val referenced = tails.single { file -> tests.testsRunningWhenInterrupted(id).any { file.absolutePath in it } }
+        assertTrue(referenced.readText().trimEnd().endsWith(id))
+        File(dir, "finish").createNewFile()
+        assertEquals(RunResult.Finished(2, 0), tests.run(id, 30_000))
+        assertFalse(referenced.exists())
+        assertTrue(tests.testsRunningWhenInterrupted(id).isEmpty())
+        val keep = File(folder, "my.log").apply { writeText("keep") }
+        forkedTests(dir)
+        assertEquals(listOf(keep), folder.listFiles().orEmpty().toList())
+    }
+
+    @Test
+    fun `interrupted or incomplete results never publish assertion evidence`(@TempDir dir: File) {
+        val tests = forkedTests(dir)
+        assertTrue(tests.run("partial-failure", 2_000) is RunResult.InvalidResult)
+        val file = File(dir, "failures.tsv")
+        tests.writeFailureLog(file)
+        assertFalse(file.exists())
+    }
+
     @ParameterizedTest
     @ValueSource(strings = ["startup", "heap"])
     fun `JVM startup and heap failures preserve their diagnostic evidence`(kind: String, @TempDir dir: File) {

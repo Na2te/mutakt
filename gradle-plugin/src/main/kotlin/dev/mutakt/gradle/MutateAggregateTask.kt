@@ -25,6 +25,7 @@ abstract class MutateAggregateTask : DefaultTask() {
     @get:Internal abstract val reasonPaths: MapProperty<String, String>
     /** Per-task run metadata files, listed in tasks.tsv. Absent when an older plugin class registered the task. */
     @get:Internal abstract val metadataPaths: MapProperty<String, String>
+    @get:Internal abstract val failureLogPaths: MapProperty<String, String>
     @get:Internal abstract val current: MapProperty<String, Boolean>
     @get:OutputFile abstract val report: RegularFileProperty
     @get:OutputFile abstract val taskReport: RegularFileProperty
@@ -35,13 +36,19 @@ abstract class MutateAggregateTask : DefaultTask() {
         val metadata = taskReport.get().asFile
         val runMetadataFiles = metadataPaths.get().values.map { File(it).canonicalFile }
         val compilerFiles = catalogFiles.files + catalogFiles.files.flatMap(::scopeFiles)
-        val inputs = (reportFiles.files + compilerFiles + reasonFiles.files).map { it.canonicalFile }.toSet() + runMetadataFiles
-        if (target.canonicalFile in inputs || metadata.canonicalFile in inputs || target.canonicalFile == metadata.canonicalFile) {
+        val failureLogs = failureLogPaths.orNull.orEmpty().values.map(::File)
+        val inputs = (reportFiles.files + compilerFiles + reasonFiles.files + failureLogs).map { it.canonicalFile }.toSet() + runMetadataFiles
+        fun same(left: File, right: File) = left.canonicalFile == right.canonicalFile ||
+            (left.isFile && right.isFile && java.nio.file.Files.isSameFile(left.toPath(), right.toPath()))
+        if (inputs.any { same(target, it) || same(metadata, it) } || same(target, metadata)) {
             throw GradleException("mutakt: aggregate outputs must not overwrite input reports, catalogs or each other")
         }
         val metadataFiles = metadataPaths.get()
         if (runMetadataFiles.distinct().size != runMetadataFiles.size) {
             throw GradleException("mutakt: mutation tasks must use distinct run metadata files before aggregation")
+        }
+        if (failureLogs.distinctBy { it.canonicalFile }.size != failureLogs.size) {
+            throw GradleException("mutakt: mutation tasks must use distinct failure logs before aggregation")
         }
         val reports = reportPaths.get().toSortedMap()
         if (reports.values.map { File(it).canonicalFile }.distinct().size != reports.size) {

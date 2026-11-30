@@ -1,0 +1,80 @@
+package dev.mutakt.runner
+
+import dev.mutakt.jvm.DIAGNOSTIC_ATTEMPT_BYTES
+import dev.mutakt.jvm.FAILURE_LOG_BYTES
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+import java.util.concurrent.Executors
+
+class FailureLogTest {
+    @Test
+    fun `only accepted identities get details with escaped fields and ambiguous nested labels`(@TempDir dir: File) {
+        val escaped = "Test#two\\trows"
+        val failure = AssertionError("raw secret").also {
+            it.stackTrace = arrayOf(StackTraceElement("Test", "supplied name", "/secret/path.kt", 24))
+        }
+        FailureDetails().apply {
+            record(escaped, "java.lang.AssertionError", failure, "Test")
+            record("ignored", "unverified/exception", failure, "Test")
+            write(dir) { it == escaped }
+        }
+        val id = NO_STABLE_IDENTITY + "Test#two\trows"
+        val log = FailureLog()
+        log.record(":module#7", 2, listOf(id, "Missing"), dir)
+        val output = File(dir, "out")
+        log.write(output)
+        assertEquals(listOf(
+            listOf("failure", ":module#7", "2", escapeField(id), "java.lang.AssertionError", "Test:24"),
+            listOf("failure", ":module#7", "2", "Missing", "unknown", "unknown"),
+        ), output.readLines().drop(1).map { it.split('\t') })
+        assertFalse("secret" in output.readText())
+    }
+
+    @Test
+    fun `per-attempt and per-task byte limits hold with parallel retries and multibyte IDs`(@TempDir dir: File) {
+        val ids = (1..80).map { "검".repeat(650) + it }
+        FailureDetails().apply {
+            ids.forEach { record(escapeField(it), "java.lang.AssertionError", null, null) }
+            write(dir)
+        }
+        assertTrue(File(dir, "assertions.tsv").length() in 60_000..DIAGNOSTIC_ATTEMPT_BYTES.toLong())
+        val log = FailureLog()
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            (0..19).map { mutant ->
+                pool.submit { (1..2).forEach { attempt -> log.record(":#$mutant", attempt, ids, dir) } }
+            }.forEach { it.get() }
+        } finally {
+            pool.shutdownNow()
+        }
+        val file = File(dir, "out")
+        log.write(file)
+        val lines = file.readLines()
+        val data = lines.drop(1).dropLast(1)
+        assertEquals("truncated\t\t\t\t\t", lines.last())
+        assertEquals(1, lines.count { it.startsWith("truncated\t") })
+        assertTrue(data.all { it.split('\t')[3] in ids })
+        assertTrue(file.length() in (FAILURE_LOG_BYTES - 3_000).toLong()..FAILURE_LOG_BYTES.toLong(), "bytes=${file.length()}")
+        val attempts = data.groupBy { it.split('\t').take(3) }
+        assertTrue(attempts.values.all { rows -> rows.sumOf { it.toByteArray().size + 1 } <= DIAGNOSTIC_ATTEMPT_BYTES })
+        assertEquals(data.size, data.distinct().size)
+    }
+
+    @Test
+    fun `oversized and foreign details cannot invent evidence`(@TempDir dir: File) {
+        val bytes = File(dir, "assertions.tsv")
+        bytes.writeText("id\tjava.lang.AssertionError\tunknown\n" + "x".repeat(DIAGNOSTIC_ATTEMPT_BYTES))
+        val log = FailureLog()
+        log.record(":#1", 1, listOf("id"), dir)
+        bytes.writeText("id\tExample contains private data\tsecret:5\nid\tValid\tsome/secret/path:30\n")
+        log.record(":#1", 2, listOf("id"), dir)
+        val file = File(dir, "out")
+        log.write(file)
+        assertEquals(listOf(1, 2).map { "failure\t:#1\t$it\tid\tunknown\tunknown" }, file.readLines().drop(1))
+        val unused = File(dir, "clean")
+        FailureLog().write(unused)
+        assertFalse(unused.exists())
+    }
+}

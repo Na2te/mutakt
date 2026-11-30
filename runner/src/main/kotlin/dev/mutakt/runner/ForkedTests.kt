@@ -1,15 +1,21 @@
 package dev.mutakt.runner
 
+import dev.mutakt.jvm.CRASH_LOG_LIMIT
+import dev.mutakt.jvm.clearCrashLogs
+import dev.mutakt.jvm.crashLogDirectory
+import dev.mutakt.jvm.isCrashLogDirectory
 import dev.mutakt.runtime.MutantSwitch.MUTANT_ENV
 import dev.mutakt.runtime.MutantSwitch.MUTANT_PROPERTY
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import java.io.File
+import java.io.IOException
 import java.lang.ProcessBuilder.Redirect
 import java.nio.charset.Charset
 import java.nio.file.AccessDeniedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.DosFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
@@ -111,6 +117,10 @@ class ForkedTests(
     private val freeWorkers = LinkedBlockingQueue((1..maxParallelForks).toList())
     private val interruptedTests = ConcurrentHashMap<String, List<String>>()
     private val crashLogs = ConcurrentHashMap<String, String>()
+    private var crashLimitWarned = false
+    private val attempts = ConcurrentHashMap<String, Int>()
+    private val failureLog = FailureLog()
+    internal fun writeFailureLog(file: File) = failureLog.write(file)
 
     /** 별도 빌드가 `test` 태스크의 `timeout`을 지우지 못했다고 이미 알렸는지. 실행마다 같은 이유라 한 번만 알림. */
     private val timeoutNotClearedWarned = AtomicBoolean(false)
@@ -140,6 +150,7 @@ class ForkedTests(
     private val tmpDirs = RunTempDirectories(tmpBase, cleanupWaitMillis)
 
     init {
+        clearCrashLogs(workDir)
         // 강제로 끝난 러너는 실행 디렉터리와 임시 디렉터리를 지우지 못함. 다음 실행에 보이지는 않지만 쌓이지 않게 지움.
         // 임시 디렉터리의 기록은 그 옆에 있어 `clean`으로 실행 디렉터리가 사라진 뒤에도 찾음.
         // 이전 버전은 임시 디렉터리의 경로를 실행 디렉터리의 [LEGACY_TMP_DIR_RECORD]에 적었음. 그 경로는 같은 디렉터리인지
@@ -193,11 +204,15 @@ class ForkedTests(
         // 결과 파일을 둘 디렉터리와 임시 디렉터리 모두 이번에 새로 만든 것만 씀. 이름이 같은 디렉터리가 이미 있으면
         // 다른 이름으로 만듦. 그래서 중단된 러너가 남긴 파일을 지우지 못했어도 이번 실행에는 보이지 않음.
         val runDir = Files.createTempDirectory(workDir.toPath(), "run-")
+        val attempt = if (mutant == NO_MUTANT) 0 else attempts.merge(mutant, 1, Int::plus)!!
         var tmpDir: Path? = null
         try {
             // 러너가 강제로 끝나 finally가 돌지 못하면 다음 러너가 기록을 보고 임시 디렉터리를 지움.
             tmpDir = tmpDirs.create()
             return runIn(runDir, tmpDir, worker, mutant, timeoutMillis).also { result ->
+                if (attempt > 0 && result is RunResult.Finished && result.failed > 0) {
+                    failureLog.record(mutant, attempt, result.failedTests, runDir.toFile())
+                }
                 val running = runDir.resolve("running-tests.txt").toFile()
                 interruptedTests[mutant] = if (result is RunResult.Finished || !running.exists()) emptyList()
                 else running.readLines().filter { it.isNotBlank() }.map { "running at last checkpoint: ${unescapeField(it)}" }
@@ -267,7 +282,7 @@ class ForkedTests(
             // 테스트가 띄운 하위 프로세스는 시스템 프로퍼티를 물려받지 못해 환경 변수로도 넘김. 기준 실행에도 빈 값을 넣어
             // 러너가 물려받은 번호로 변이체가 켜지지 않게 함.
         val selectedCommand = commandFactory?.invoke(result, tmpDir, worker, mutant, timeoutMillis != null) ?: command
-        crashLogs.remove(mutant)
+        synchronized(crashLogs) { crashLogs.remove(mutant)?.let { Files.deleteIfExists(Path.of(it)) } }
         val tree = ProcessTree.start(java, selectedCommand, runDir,
             if (mutant == NO_MUTANT) Redirect.to(baselineLog) else Redirect.PIPE,
             mapOf(MUTANT_ENV to mutant, "MUTAKT_RUN_ID" to runId))
@@ -307,15 +322,36 @@ class ForkedTests(
             } finally {
                 output?.close()
                 if (crashed && output != null) {
-                    val name = MessageDigest.getInstance("SHA-256").digest(mutant.toByteArray())
-                        .joinToString("") { "%02x".format(it) }
-                    val log = File(workDir, "crashes/$name.log")
-                    log.parentFile.mkdirs()
-                    log.writeBytes(output.bytes())
-                    crashLogs[mutant] = log.absolutePath
+                    try {
+                        retainCrash(mutant, output.bytes())
+                    } catch (e: IOException) {
+                        warn("mutakt: could not retain crash output for $mutant: ${e.message}")
+                    }
                 }
             }
         }
+    }
+
+    private fun retainCrash(mutant: String, tail: ByteArray) = synchronized(crashLogs) {
+        if (crashLogs.size >= CRASH_LOG_LIMIT) {
+            if (!crashLimitWarned) warn("mutakt: retained $CRASH_LOG_LIMIT crash logs; further crash output is omitted")
+            crashLimitWarned = true
+            return@synchronized
+        }
+        val dir = crashLogDirectory(workDir)
+        if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(dir)
+        if (!isCrashLogDirectory(dir)) {
+            warn("mutakt: cannot retain crash output in $dir because it is not a local directory")
+            return@synchronized
+        }
+        // A restored or old report must never point to new output with different contents.
+        val hash = MessageDigest.getInstance("SHA-256")
+        hash.update(mutant.toByteArray())
+        hash.update(0.toByte())
+        val name = hash.digest(tail).joinToString("") { "%02x".format(it) }
+        val path = dir.resolve("$name.log")
+        Files.newOutputStream(path, CREATE_NEW).use { it.write(tail) }
+        crashLogs[mutant] = path.toAbsolutePath().toString()
     }
 
     /**

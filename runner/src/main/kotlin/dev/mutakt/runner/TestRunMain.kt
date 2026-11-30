@@ -2,8 +2,11 @@
 
 package dev.mutakt.runner
 
+import dev.mutakt.runtime.MutantSwitch.MUTANT_PROPERTY
 import org.junit.platform.engine.Filter
 import org.junit.platform.engine.discovery.DiscoverySelectors.selectClass
+import org.junit.platform.engine.support.descriptor.ClassSource
+import org.junit.platform.engine.support.descriptor.MethodSource
 import org.junit.platform.launcher.EngineFilter
 import org.junit.platform.launcher.TagFilter
 import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder
@@ -29,6 +32,7 @@ internal val TEST_SELECTION_OPTIONS =
 fun main(args: Array<String>) {
     // 테스트가 System.out을 바꿔도 러너의 진단은 시작할 때 연결된 로그에 남김.
     val diagnosticOutput = System.out
+    val mutantRun = !System.getProperty(MUTANT_PROPERTY).isNullOrEmpty()
     // 러너가 먼저 끝나면(빌드 취소 등) 이 JVM도 끝냄. 아니면 주인 없는 테스트 JVM이 남아 계속 돎.
     ProcessHandle.current().parent().ifPresent {
         it.onExit().thenRun {
@@ -77,8 +81,23 @@ fun main(args: Array<String>) {
     // 실패 수에는 테스트 클래스 초기화(@BeforeAll 등) 실패도 들어감.
     val summary = listener.summary
     // 반복 실행과 비교하는 값이라 실행마다 바뀔 수 있는 표시 이름은 뺌([FailureIdentities]). 표시 이름은 위 요약에 있음.
-    val failures = summary.failures.map { escapeField(identities.of(it.testIdentifier)) }.distinct()
-    writeTestResult(File(options.getValue("--result")), summary.testsSucceededCount, summary.totalFailureCount, failures)
+    val resultFile = File(options.getValue("--result"))
+    val details = if (mutantRun && summary.totalFailureCount > 0) FailureDetails() else null
+    val failures = summary.failures.map { failure ->
+        val test = failure.testIdentifier
+        val id = escapeField(identities.of(test))
+        if (details != null) runCatching {
+            val owner = when (val source = test.source.orElse(null)) {
+                is MethodSource -> source.className
+                is ClassSource -> source.className
+                else -> null
+            }
+            details.record(id, failure.exception.javaClass.name, failure.exception, owner)
+        }
+        id
+    }.distinct()
+    if (details != null) runCatching { details.write(resultFile.absoluteFile.parentFile) }
+    writeTestResult(resultFile, summary.testsSucceededCount, summary.totalFailureCount, failures)
     // 판정은 이미 결과 파일에 있음. 테스트가 등록한 hook이 끝나지 않으면 강제로 끝냄. 아니면 시간 초과로 잘못 판정됨.
     Thread {
         Thread.sleep(SHUTDOWN_LIMIT_MILLIS)

@@ -225,6 +225,9 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
   exclusion patterns are counted without recording their names or values.
 - `timeout_rule` (`relative-1`: the timeout verification described under [time limits](#time-limits)) and
   `failure_repeats` (see [flaky tests](#flaky-tests)).
+- `failure_log` gives the project-relative location of the [assertion failure log](#assertion-failure-log),
+  `external` for a custom path outside the project, or `none` when the run produced no assertion records.
+  `failure_log_policy`, `diagnostic_bytes_per_attempt`, `failure_log_max_bytes` and `crash_log_max_files` record its retention policy.
 - Scope: `test_class_count` with at most 20 `test_classes`, and `source_files_with_mutants` from the catalog.
 - Report/catalog relationship: project-relative `catalog` and `report` paths, `catalog_mutants`, `report_rows`,
   `unjudged_mutants`, `verdicts`, `unresolved`, `score` and `score_unavailable_reason`.
@@ -265,6 +268,33 @@ carriage return or line feed cannot be recorded. The compiler then reports one e
 catalog or scope file; rename the file or exclude its directory. Other paths, including spaces, backslashes and non-ASCII
 characters, are written and read exactly as before, and the catalog header and format are unchanged.
 The metadata stays in the build directory until `clean` removes it. Mutakt keeps it local.
+
+### Assertion failure log
+
+When a mutant execution reports failed tests, `mutate` publishes `build/mutakt/failures.tsv` (under
+`build/mutakt/<variant>/` for Android). The summary prints a link. To find it after `mutateAggregate`,
+take a `current=true` row in `aggregate/tasks.tsv` and look up `failure_log` in the referenced run metadata.
+Set `failureLog` on the mutation task to change the destination.
+
+The UTF-8 TSV header is `record`, `mutant`, `attempt`, `test_id`, `exception`, `test_frame`. Look up the
+mutant ID from `report.tsv`. Each `failure` row describes a failed test from an execution that returned a
+valid result. Attempt 1 is the first execution of that mutant. Later numbers include retries and verification
+runs. Passing attempts and controls produce no rows. The test ID uses the execution mode's verdict identifier
+and the same escaping as the report. A repeat can name a different failed test when the mutant is `UNSTABLE`.
+The frame gives the declaring test class and a positive line number when that class appears on the reported
+exception's stack. Missing exception types and frames are `unknown`.
+
+The `structured-v1` policy keeps the first reported exception type per test ID. It excludes assertion messages,
+expected and actual values, full traces, file paths, and process output. As in the verdict report, a framework's
+test ID can itself contain parameter values. Rows use at most 64 KiB per mutant attempt and the complete file
+uses at most 1 MiB per mutation task. A final `truncated` row marks omitted rows. The existing verdict report
+retains all its original identifiers regardless of diagnostic limits.
+
+The task publishes this file with the report, before the completion marker. A fresh execution withdraws the last
+log, including when no tests run. A skipped mutation task can leave its previous build files on disk,
+and aggregation marks that task's reports as stale. Aggregation keeps a reference to each participating task's
+metadata without copying the logs. Mutakt does not upload these files. If you explicitly enable remote Gradle
+build caching for the mutation task, its declared outputs include the structured log.
 
 ### Aggregate reports
 
@@ -975,8 +1005,12 @@ Two kinds of flakiness can still make a kill wrong, and `failureRepeats` address
 
 Finite repeats cannot prove that a suite is free of flakiness: a test that fails with a period longer than the
 repeats, or coincidentally in every repeat, can still produce a wrong `KILLED`. The report names failing tests.
-For JVM exits without results, the last 64 KiB of output is retained under `build/tmp/mutate/crashes` and referenced
-by the report; exit codes do not prove a mutation kill. Re-check a suspicious mutant with `MUTAKT_MUTANT`
+For JVM exits without results, the runner keeps the last 64 KiB of combined output under the task's temporary
+`crashes` directory (normally `build/tmp/mutate/crashes`). A task keeps at most 16 such files (1 MiB total).
+This raw output can include sensitive data. The report references each retained local file. A retry retires
+that mutant's previous tail, and a fresh execution clears prior tails. These temporary files stay on the machine
+where the tests ran. The working `baseline.log` keeps the full output of the most recent run without mutants.
+Re-check a suspicious mutant with `MUTAKT_MUTANT`
 ([reading the results](#reading-the-results)). A flaky failure in the first run without mutants stops `mutate`. A
 recovered control failure during failure verification makes that mutant `UNSTABLE`; recovery checks after interrupted
 runs follow the policy under [time limits](#time-limits). Each repeat has the time limit of
