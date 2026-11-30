@@ -1,0 +1,25 @@
+# Full-suite mutation execution benchmark
+
+This benchmark runs the published plugin's `mutate` task on a separate consumer using the repository's Kotlin/JVM example source, JDK 17 and Gradle wrapper. The reference and candidate each get a warm-up. Subsequent rounds alternate their order. Each invocation has one mutation worker and uses the default two failure repeats.
+
+Publish the reference checkout to its own build directory.
+
+```sh
+./gradlew publishAllPublicationsToLocalRepository -PreleaseVersion=0.1.0-bench-base -PunsignedRelease=true
+```
+
+In the candidate checkout, publish a distinct local version and run the comparison. Replace the first repository path with the reference checkout's local repository.
+
+```sh
+./gradlew publishAllPublicationsToLocalRepository -PreleaseVersion=0.1.0-bench-final -PunsignedRelease=true
+node benchmarks/execution/run.mjs ../mutakt-base/build/repo 0.1.0-bench-base build/repo 0.1.0-bench-final --mode junit
+node benchmarks/execution/run.mjs ../mutakt-base/build/repo 0.1.0-bench-base build/repo 0.1.0-bench-final --mode gradle
+```
+
+`--samples N` sets the number of measured rounds per build (default 3). `--rows N` sets the number of JUnit 4 parameterized age cases (default 2,000). `--label-length N` adds N ASCII characters to the first row's display name (default 0). A long first name exercises the cost of clearing the on-disk checkpoint as shorter tests finish. `--offline` uses locally cached Gradle dependencies. On Windows, use `gradlew.bat` and quote each `-PreleaseVersion=...` argument.
+
+The fixture also runs an ordered Jupiter method followed by two dynamically generated tests that depend on its state. One always-failing test carries an excluded tag. Each test JVM records which parameter rows and ordered steps completed under its run ID. The benchmark checks all 13 attempts, including the original baseline and both controls around the repeats for each killed mutant. Each attempt must complete every selected case. In Gradle mode the default three rounds and warm-ups launch 104 nested builds across the two artifacts.
+
+The comparison checks every report row including mutant ID, source position, operator, verdict and every distinct failing ID. The four mutants must have the example's expected two kills and two survivors, a score of 50%, and the same test selection. Each killed mutant must name every failing parameter row. The fixture and individual Gradle logs, reports and metadata live under `build/benchmarks/execution/`.
+
+The output shows total `mutate` task time and milliseconds per judged mutant from the last test witness in the first baseline to task completion, divided by four. The per-mutant measure includes the initial mutant attempts, controls, verification, JVM lifecycle and reporting. `measurements.json` records each measured value and both medians. Compare runs on the same host and JDK using the same row count and label length. Suites with few failures, short names or expensive application tests can show a different speedup.
