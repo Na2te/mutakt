@@ -14,19 +14,26 @@ class CrossModuleMutationTest {
         val sample = SampleProject(dir, published = true)
         sample.module("core")
         sample.module("app", ":core")
+        val consumerBuild = File(dir, "app/build.gradle.kts")
+        consumerBuild.writeText(consumerBuild.readText().replace("plugins {", "plugins {\n    `java-test-fixtures`"))
         sample.source("core/src/main/kotlin/Age.kt", "inline fun adult(age: Int) = age >= 18")
         sample.source("app/src/main/kotlin/Consumer.kt", "fun consumer(age: Int) = adult(age)")
+        sample.source("app/src/testFixtures/kotlin/Fixture.kt", "inline fun throughFixture(age: Int) = adult(age)")
         sample.source("app/src/test/kotlin/AgeTest.kt", """
             import org.junit.jupiter.api.Test
             import org.junit.jupiter.api.Assertions.assertTrue
             class AgeTest {
                 @Test fun directInline() = assertTrue(adult(30))
                 @Test fun throughMain() = assertTrue(consumer(30))
+                @Test fun throughInlineFixture() = assertTrue(throughFixture(30))
             }
         """)
-        File(dir, "app/build.gradle.kts").appendText("""
+        consumerBuild.appendText("""
 
-            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            dependencies {
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+                testFixturesImplementation(project(":core"))
+            }
             mutakt { targetProject.set(":core"); testExecution.set("$execution") }
         """)
         val first = sample.gradle(":app:mutate", ":core:jar", ":app:jar", "-Pmutakt=true", "--configuration-cache").build()
@@ -37,8 +44,9 @@ class CrossModuleMutationTest {
         assertTrue(rows.all { it[0].startsWith(":core#") }, rows.toString())
         assertTrue(rows[0].drop(6).any { "directInline" in it }, rows.toString())
         assertTrue(rows[0].drop(6).any { "throughMain" in it }, rows.toString())
+        assertTrue(rows[0].drop(6).any { "throughInlineFixture" in it }, rows.toString())
         for (module in listOf("core", "app")) {
-            val jar = File(dir, "$module/build/libs").listFiles()!!.single { it.extension == "jar" }
+            val jar = File(dir, "$module/build/libs").listFiles()!!.single { it.extension == "jar" && !it.name.endsWith("-test-fixtures.jar") }
             JarFile(jar).use { archive ->
                 archive.entries().asSequence().filter { it.name.endsWith(".class") }.forEach { entry ->
                     val bytes = archive.getInputStream(entry).use { it.readBytes() }

@@ -917,6 +917,9 @@ source comparison then share the same mutant ID. This order is independent of th
 
 - Production classes in `build/classes/kotlin/main`, ordinary JARs, `distZip` and `installDist` use unmutated code.
   The separate `mutakt` compilation is used by test compilation and execution, including copied inline bodies.
+  When the test classpath includes another local Kotlin source set or the project's `java-test-fixtures` JAR,
+  tests use a separately compiled copy of its Kotlin classes. Inline calls in those classes see the mutations.
+  Gradle packages the fixture's original compilation into the test-fixtures JAR.
 - `io.github.na2te:mutakt-runtime` (Java 8, no dependencies) is added only to the mutation compilation and tests.
   It is absent from the production POM. Your pinned kotlin-stdlib stays as it is.
 - Maven and Ivy publish tasks of modules that apply mutakt fail with `mutakt: refusing to publish because this

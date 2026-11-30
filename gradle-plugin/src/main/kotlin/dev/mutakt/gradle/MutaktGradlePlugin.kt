@@ -7,6 +7,7 @@ import org.gradle.api.artifacts.Configuration
 import org.gradle.api.Task
 import org.gradle.api.artifacts.ResolveException
 import org.gradle.api.attributes.java.TargetJvmVersion
+import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.FileCollection
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
@@ -379,8 +380,8 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             // 변이를 넣은 코드가 `isMutantActive`를 부르므로 런타임이 필요함.
             if (target.mutantsEnabled) {
                 checkKotlinVersion((kotlinPlugin as KotlinBasePlugin).pluginVersion)
-                createMutantCompilation(target)
-                configureMutationTarget(target, extension)
+                val targetClasses = createMutantCompilation(target)
+                configureMutationTarget(target, extension, targetClasses)
             }
             registerMutateTask(target, extension)
         }
@@ -408,7 +409,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
     }
 
     /** 테스트를 가진 소비 프로젝트가 직접 의존 모듈의 변이 목록과 테스트 전용 클래스를 선택함. */
-    private fun configureMutationTarget(project: Project, extension: MutaktExtension) {
+    private fun configureMutationTarget(project: Project, extension: MutaktExtension, targetClasses: ConfigurableFileCollection) {
         project.afterEvaluate {
             val path = extension.targetProject.orNull ?: return@afterEvaluate
             require(path.startsWith(":")) { "mutakt: targetProject must be an absolute project path, but was $path" }
@@ -431,6 +432,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             val sourceCompilation = source.extensions.getByType(KotlinJvmExtension::class.java)
                 .target.compilations.getByName("mutakt")
             val classes = sourceCompilation.output.classesDirs
+            targetClasses.from(classes)
             val kotlin = project.extensions.getByType(KotlinJvmExtension::class.java)
             // Both test code and the consumer's test-only main compilation may inline dependency code.
             for (name in listOf("test", "mutakt")) {
@@ -451,10 +453,11 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
     }
 
     /** 일반 classes/jar/distribution은 원본을 쓰고, 테스트에만 별도 컴파일한 변이 클래스를 앞세움. */
-    private fun createMutantCompilation(project: Project) {
+    private fun createMutantCompilation(project: Project): ConfigurableFileCollection {
         val kotlin = project.extensions.getByType(KotlinJvmExtension::class.java)
         val main = kotlin.target.compilations.getByName("main")
         val mutants = kotlin.target.compilations.create("mutakt")
+        val targetClasses = project.files()
         mutants.defaultSourceSet.kotlin.setSrcDirs(emptyList<Any>())
         mutants.associateWith(main)
         // 사용자 구성(잠금 대상)에 넣지 않는 전용 구성. 변이 컴파일 라이브러리와 테스트 클래스패스에만 직접 붙임.
@@ -516,7 +519,9 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             tests.associateWith(mutants)
             // inline 함수는 테스트 컴파일 때 복사되므로 런타임 클래스패스만 바꾸면 변이가 빠짐.
             tests.compileDependencyFiles = mutants.output.classesDirs + tests.compileDependencyFiles
+            configureTestCompilationCopies(project, kotlin, targetClasses + mutants.output.classesDirs, runtimeConfig)
         }
+        return targetClasses
     }
 
     /**
