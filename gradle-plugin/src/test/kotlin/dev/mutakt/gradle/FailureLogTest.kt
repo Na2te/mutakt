@@ -12,8 +12,12 @@ class FailureLogTest {
 
     @Test
     fun `nested Gradle retains a failing control after a passing recovery`(@TempDir dir: File) {
-        val sample = SampleProject(dir)
-        File(dir, "build.gradle.kts").appendText("\nmutakt { testExecution.set(\"gradle\") }\n")
+        val sample = SampleProject(dir, published = true)
+        File(dir, "build.gradle.kts").appendText("""
+
+            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            mutakt { testExecution.set("gradle") }
+        """)
         sample.source("src/main/kotlin/A.kt", "fun number(n: Int): Int = n")
         val controlError = """throw IllegalStateException("private control message")"""
         val source = sample.source("src/test/kotlin/ATest.kt", """
