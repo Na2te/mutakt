@@ -86,15 +86,15 @@ fun main(args: Array<String>) {
     val gradle = options["--gradle-test-configuration"]?.let { GradleTestCommand(File(it)) }
     val classpath = File(options.getValue("--classpath-file")).readLines().filter { it.isNotBlank() }.map(::File)
     val jvmArgs = File(options.getValue("--jvm-args-file")).readText().split('\u0000').filter { it.isNotEmpty() }
-    val runFiles = listOf("--catalog", "--report", "--not-judged", "--failure-log", "--classpath-file", "--jvm-args-file",
+    val runFiles = listOf("--catalog", "--report", "--not-judged", "--failure-log", "--failure-log-checksum", "--classpath-file", "--jvm-args-file",
         "--test-class-names-file", "--gradle-test-configuration", "--lock-file", "--task-lock-file").mapNotNull { options[it]?.let(::File) }
     val collision = crashLogCollision(workDir, runFiles + classpath + gradle?.snapshotInputs.orEmpty() + javaAgentJars(jvmArgs) + gradle?.javaAgents.orEmpty())
     if (collision != null) {
         System.err.println("mutakt: mutation inputs and outputs must use files outside the crash log directory: $collision")
         exitProcess(1)
     }
-    options["--failure-log"]?.let(::File)?.let { log ->
-        if (log.exists() || runFiles.count { it.canonicalFile == log.canonicalFile } > 1) {
+    for (log in listOfNotNull(options["--failure-log"], options["--failure-log-checksum"]).map(::File)) {
+        if (java.nio.file.Files.exists(log.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) || runFiles.count { it.canonicalFile == log.canonicalFile } > 1) {
             System.err.println("mutakt: the assertion failure log requires a separate unused file: $log")
             exitProcess(1)
         }
@@ -210,8 +210,6 @@ private fun runMutants(
             testsRunningWhenInterrupted = tests::testsRunningWhenInterrupted,
             beforeReport = checkLocks,
         ).run(mutants, File(options.getValue("--report")))
-        checkLocks()
-        options["--failure-log"]?.let { tests.writeFailureLog(File(it)) }
     } catch (_: NoTestClassesException) {
         notJudged("no test classes found, so ${mutantCount(mutants.size)} not judged")
     } catch (_: TestTaskSkippedException) {
@@ -239,6 +237,8 @@ private fun runMutants(
         }
         return 1
     }
+    checkLocks()
+    options["--failure-log"]?.let { tests.writeFailureLog(File(it), options["--failure-log-checksum"]?.let(::File)) }
     return 0
 }
 

@@ -4,9 +4,12 @@ import dev.mutakt.jvm.DIAGNOSTIC_ATTEMPT_BYTES
 import dev.mutakt.jvm.FAILURE_LOG_BYTES
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.security.DigestOutputStream
+import java.security.MessageDigest
 import java.util.function.Predicate
 
 private const val UNKNOWN = "unknown"
@@ -60,7 +63,7 @@ internal class FailureLog {
     @Synchronized
     fun record(mutant: String, attempt: Int, failedTests: List<String>, runDir: File, control: Boolean = false) {
         if (contents.size() == 0) contents.write("record\tmutant\tattempt\ttest_id\texception\ttest_frame\n".toByteArray())
-        val details = try { readDetails(runDir) } catch (_: java.io.IOException) { emptyMap() }
+        val details = try { readDetails(runDir) } catch (_: IOException) { emptyMap() }
         val record = if (control) "control_failure" else "failure"
         var attemptBytes = 0
         for (id in failedTests) {
@@ -80,12 +83,19 @@ internal class FailureLog {
     }
 
     /** The task stages this file before publishing the run metadata. Missing means no assertion records. */
-    fun write(file: File) {
-        if (contents.size() == 0) return
-        Files.newOutputStream(file.toPath(), CREATE_NEW).use { out ->
+    fun write(file: File, checksum: File? = null) {
+        if (contents.size() == 0) {
+            if (listOfNotNull(file, checksum).any { Files.exists(it.toPath(), NOFOLLOW_LINKS) }) {
+                throw IOException("mutakt: unexpected staged assertion diagnostics with no recorded failures: $file")
+            }
+            return
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        DigestOutputStream(Files.newOutputStream(file.toPath(), CREATE_NEW), digest).use { out ->
             contents.writeTo(out)
             if (truncated) out.write(TRUNCATED)
         }
+        checksum?.let { Files.write(it.toPath(), digest.digest(), CREATE_NEW) }
     }
 
     private fun readDetails(runDir: File): Map<String, String> {

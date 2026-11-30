@@ -13,6 +13,36 @@ import java.io.IOException
 import java.util.Properties
 
 class MutationOutputsTest {
+    private fun stageFailures(outputs: MutationOutputs, text: String) {
+        val bytes = text.toByteArray()
+        outputs.workingFailures.writeBytes(bytes)
+        outputs.workingFailureChecksum.writeBytes(java.security.MessageDigest.getInstance("SHA-256").digest(bytes))
+    }
+
+    @Test
+    fun `an oversized staged failure log never reaches published outputs`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val defaults = File(dir, "out")
+        val report = File(defaults, "report.tsv")
+        val marker = File(defaults, "run-metadata.tsv")
+        val outputs = MutationOutputs(":mutate", dir, defaults, work, report, File(defaults, "reason"), marker, File(dir, "receipt"))
+        outputs.workingReport.writeText("report")
+        outputs.workingFailures.writeBytes(ByteArray(1_048_577))
+        outputs.workingMetadata.writeText("marker")
+        val failure = assertThrows(GradleException::class.java) { outputs.publish() }
+        assertTrue("exceeds 1048576 bytes" in failure.message.orEmpty())
+        assertTrue(defaults.listFiles().orEmpty().isEmpty())
+        outputs.workingFailures.writeText("small but foreign")
+        assertThrows(GradleException::class.java) { outputs.publish() }
+        stageFailures(outputs, "recorded")
+        outputs.workingFailures.writeText("replaced")
+        assertThrows(GradleException::class.java) { outputs.publish() }
+        assertEquals("replaced", outputs.workingFailures.readText())
+        assertTrue(outputs.workingFailures.delete())
+        assertThrows(GradleException::class.java) { outputs.publish() }
+        assertTrue(defaults.listFiles().orEmpty().isEmpty())
+    }
+
     @Test
     fun `cached ownership binds the complete generation to task roles locations and contents`(@TempDir dir: File) {
         val project = File(dir, "project")
@@ -29,7 +59,7 @@ class MutationOutputsTest {
             val output = outputs()
             output.withdraw(emptyList())
             output.workingReport.writeText(if (withFailures) "report A" else "report B")
-            if (withFailures) output.workingFailures.writeText("structured A") else output.workingReason.writeText("disabled")
+            if (withFailures) stageFailures(output, "structured A") else output.workingReason.writeText("disabled")
             output.workingMetadata.writeText(renderRunMetadata(listOf("schema" to "1", "task" to ":mutate",
                 "status" to if (withFailures) "completed" else "not_judged")))
             output.publish()
@@ -80,6 +110,11 @@ class MutationOutputsTest {
         }
         assertThrows(GradleException::class.java) { outputs(failureLog).withdraw(listOf(catalog)) }
         assertEquals("selected catalog", catalog.readText())
+        for (input in listOf(File(work, "failures.tsv"), File(work, "failures.sha256"))) {
+            input.writeText("selected input")
+            assertThrows(GradleException::class.java) { outputs(failureLog).withdraw(listOf(input)) }
+            assertEquals("selected input", input.readText())
+        }
         for (alias in listOf(report, marker, File(work, "failures.tsv"), catalog)) {
             assertThrows(GradleException::class.java) { outputs(alias).withdraw(emptyList()) }
         }
@@ -208,7 +243,7 @@ class MutationOutputsTest {
         val outputs = MutationOutputs(":mutate", dir, File(dir, "out"), work, report, reason, marker, File(dir, ".gradle/receipt"))
         val failures = File(dir, "out/failures.tsv")
         outputs.workingReport.writeText(":#0\tGT\tA.kt\t1\tKILLED\t1\n")
-        outputs.workingFailures.writeText("diagnostics")
+        stageFailures(outputs, "diagnostics")
         outputs.workingReason.writeText("reason")
         outputs.workingMetadata.writeText("status\tcompleted")
 

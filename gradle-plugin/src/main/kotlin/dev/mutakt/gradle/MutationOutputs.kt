@@ -1,5 +1,6 @@
 package dev.mutakt.gradle
 
+import dev.mutakt.jvm.FAILURE_LOG_BYTES
 import dev.mutakt.jvm.clearCrashLogs
 import dev.mutakt.jvm.crashLogCollision
 import org.gradle.api.GradleException
@@ -33,6 +34,7 @@ internal class MutationOutputs(
     val workingReason = File(work, "not-judged.txt")
     val workingMetadata = File(work, "pending-metadata.tsv")
     val workingFailures = File(work, "failures.tsv")
+    val workingFailureChecksum = File(work, "failures.sha256")
     private val destinations = linkedMapOf("report" to report, "not-judged" to reason, "failure log" to failures, "run metadata" to metadata)
 
     /** The output paths also shape the published metadata. Hash them so settings outside the project stay private. */
@@ -63,7 +65,7 @@ internal class MutationOutputs(
     fun withdraw(catalogs: Collection<File>) {
         val outputs = checkDestinations(catalogs)
         // Consumers stop seeing a completed run before a report or reason can disappear.
-        for (file in outputs + listOf(workingReport, workingReason, workingMetadata, workingFailures)) {
+        for (file in outputs + listOf(workingReport, workingReason, workingMetadata, workingFailures, workingFailureChecksum)) {
             Files.deleteIfExists(file.toPath())
         }
         clearCrashLogs(work)
@@ -73,14 +75,15 @@ internal class MutationOutputs(
         val previous = readReceipt()
         val outputs = destinations.toList() + retiredOutputs(previous)
         val compiler = catalogs.distinct().flatMap { listOf("catalog" to it) + scopeFiles(it).map { file -> file.name to file } }
-        val protected = compiler + listOf(workingReport, workingReason, workingMetadata, workingFailures, receipt).map { "working file" to it }
+        val protected = compiler + listOf(workingReport, workingReason, workingMetadata, workingFailures, workingFailureChecksum, receipt)
+            .map { "working file" to it }
         crashLogCollision(work, (outputs + compiler).map { it.second })?.let {
             throw GradleException("mutakt: mutation inputs and outputs must use files outside the crash log directory: $it")
         }
         val seen = mutableListOf<Pair<String, File>>()
         for ((role, file) in outputs + protected) {
             val clash = seen.firstOrNull { (other, prior) ->
-                other in destinations && (file.canonicalFile == prior.canonicalFile ||
+                (other in destinations || role == "working file") && (file.canonicalFile == prior.canonicalFile ||
                     (file.exists() && prior.exists() && Files.isSameFile(file.toPath(), prior.toPath())))
             }
             if (clash != null) throw GradleException("mutakt: ${clash.first} and $role must use different files: $file")
@@ -198,11 +201,17 @@ internal class MutationOutputs(
                 val target = destinations.getValue(role)
                 ownership["$role.path"] = target.canonicalPath
                 if (Files.exists(target.toPath(), NOFOLLOW_LINKS)) throw GradleException("mutakt: output appeared during mutation testing: $target")
-                if ((role == "not-judged" || role == "failure log") && !source.exists()) continue
+                if ((role == "not-judged" || role == "failure log") && !Files.exists(source.toPath(), NOFOLLOW_LINKS)) {
+                    if (role == "failure log" && Files.exists(workingFailureChecksum.toPath(), NOFOLLOW_LINKS)) {
+                        throw GradleException("mutakt: the runner's staged assertion log is missing")
+                    }
+                    continue
+                }
                 Files.createDirectories(target.parentFile.toPath())
                 val partial = Files.createTempFile(target.parentFile.toPath(), ".mutakt-", ".part").toFile()
                 staged[target] = partial
-                Files.copy(source.toPath(), partial.toPath(), REPLACE_EXISTING)
+                if (role == "failure log") copyFailureLog(source, partial)
+                else Files.copy(source.toPath(), partial.toPath(), REPLACE_EXISTING)
                 if (role == "run metadata") sealMetadata(partial, digests)
                 ownership["$role.sha256"] = digest(partial).also { digests[target] = it }
             }
@@ -220,6 +229,17 @@ internal class MutationOutputs(
         } finally {
             staged.values.forEach { Files.deleteIfExists(it.toPath()) }
         }
+    }
+
+    private fun copyFailureLog(source: File, partial: File) {
+        val bytes = Files.newInputStream(source.toPath(), NOFOLLOW_LINKS).use { it.readNBytes(FAILURE_LOG_BYTES + 1) }
+        if (bytes.size > FAILURE_LOG_BYTES) throw GradleException("mutakt: the staged assertion log exceeds $FAILURE_LOG_BYTES bytes")
+        val proof = workingFailureChecksum.toPath()
+        val expected = if (Files.isRegularFile(proof, NOFOLLOW_LINKS)) Files.newInputStream(proof, NOFOLLOW_LINKS).use { it.readNBytes(33) } else null
+        if (expected == null || !MessageDigest.isEqual(expected, MessageDigest.getInstance("SHA-256").digest(bytes))) {
+            throw GradleException("mutakt: the staged assertion log does not match the runner's checksum")
+        }
+        partial.writeBytes(bytes)
     }
 
     private fun saveReceipt(ownership: Properties) {

@@ -299,7 +299,8 @@ uses at most 1 MiB per mutation task. A final `truncated` row marks omitted rows
 retains all its original identifiers regardless of diagnostic limits.
 
 The task publishes this file with the report, before the completion marker. A fresh execution withdraws the last
-log, including when no tests run. A skipped mutation task can leave its previous build files on disk,
+log, including when no tests run. Before publication it checks the size and compares the staged bytes with the
+runner's SHA-256 digest. An unexpected staging file stops publication. A skipped mutation task can leave its previous build files on disk,
 and aggregation marks that task's reports as stale. Aggregation keeps a reference to each participating task's
 metadata without copying the logs. Mutakt does not upload these files. If you explicitly enable remote Gradle
 build caching for the mutation task, its declared outputs include the structured log.

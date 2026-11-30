@@ -77,5 +77,8 @@ class FailureLogTest {
         val unused = File(dir, "clean")
         FailureLog().write(unused)
         assertFalse(unused.exists())
+        unused.writeText("private test output at the staging path")
+        assertThrows(java.io.IOException::class.java) { FailureLog().write(unused) }
+        assertEquals("private test output at the staging path", unused.readText())
     }
 }

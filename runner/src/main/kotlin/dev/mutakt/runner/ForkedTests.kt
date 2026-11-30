@@ -121,7 +121,7 @@ class ForkedTests(
     private val attempts = ConcurrentHashMap<String, Int>()
     private val controlAttempts = ConcurrentHashMap<String, Int>()
     private val failureLog = FailureLog()
-    internal fun writeFailureLog(file: File) = failureLog.write(file)
+    internal fun writeFailureLog(file: File, checksum: File? = null) = failureLog.write(file, checksum)
 
     /** 별도 빌드가 `test` 태스크의 `timeout`을 지우지 못했다고 이미 알렸는지. 실행마다 같은 이유라 한 번만 알림. */
     private val timeoutNotClearedWarned = AtomicBoolean(false)

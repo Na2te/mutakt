@@ -786,6 +786,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--catalog", catalogFile.path,
                 "--report", reportFile.path,
                 "--failure-log", publication.workingFailures.path,
+                "--failure-log-checksum", publication.workingFailureChecksum.path,
                 "--not-judged", notJudgedFile.path,
                 "--test-class-names-file", classNamesFile.path,
                 "--classpath-file", classpathFile.path,
