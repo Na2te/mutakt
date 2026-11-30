@@ -5,6 +5,7 @@ import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.MapProperty
+import org.gradle.api.provider.SetProperty
 import org.gradle.api.tasks.*
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
@@ -12,6 +13,7 @@ import java.io.File
 /** Aggregate only reports executed or verified up-to-date in this build. */
 @DisableCachingByDefault(because = "Selection depends on mutation tasks executed in this invocation")
 abstract class MutateAggregateTask : DefaultTask() {
+    @get:Input abstract val unsupportedProjects: SetProperty<String>
     @get:InputFiles @get:PathSensitive(PathSensitivity.NONE)
     abstract val reportFiles: ConfigurableFileCollection
     @get:InputFiles @get:PathSensitive(PathSensitivity.NONE)
@@ -88,6 +90,9 @@ abstract class MutateAggregateTask : DefaultTask() {
             else -> "score ${caught.toLong() * 100 / rows.size}%"
         }
         logger.lifecycle("mutakt: aggregate ${rows.size} unique mutants, $missing unjudged, $unresolved unresolved, $skipped skipped tasks, $score")
+        for (path in unsupportedProjects.get().sorted()) {
+            logger.lifecycle("mutakt: aggregate scope excludes unsupported project $path")
+        }
         logger.lifecycle("mutakt: aggregate report at ${target.toURI()}")
     }
 

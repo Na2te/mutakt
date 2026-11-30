@@ -261,6 +261,8 @@ The metadata stays in the build directory until `clean` removes it. Mutakt keeps
 
 Run `./gradlew mutateAggregate -Pmutakt=true` at the root to run registered mutation tasks in the same build,
 including registered Android variant tasks, and merge their reports. Configuration cache is supported.
+The summary names each project that applied mutakt to an unsupported module, including on configuration cache reuse.
+These projects have no mutation task and contribute no mutants to the percentage.
 The root build directory receives:
 
 - `build/mutakt/aggregate/report.tsv`: the same report columns described above, with one row per unique mutant.

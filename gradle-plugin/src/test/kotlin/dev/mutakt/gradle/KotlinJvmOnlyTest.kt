@@ -2,6 +2,7 @@ package dev.mutakt.gradle
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -69,6 +70,36 @@ class KotlinJvmOnlyTest {
 
         assertEquals(emptyList<String>(), warnings(sample.gradle("help").build().output))
         assertEquals(listOf(notMutated(":lib")), warnings(sample.gradle("help", "-Pmutakt=true").build().output))
+    }
+
+    @Test
+    fun `aggregate shows unsupported modules after configuration cache reuse`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        sample.module("lib")
+        sample.source("lib/build.gradle.kts", """
+            plugins {
+                `java-library`
+                id("io.github.na2te.mutakt")
+            }
+        """)
+        sample.source("src/main/kotlin/Feature.kt", "fun feature() = true")
+        sample.source("src/test/kotlin/FeatureTest.kt", """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            class FeatureTest { @Test fun enabled() = assertTrue(feature()) }
+        """)
+
+        val args = arrayOf("mutateAggregate", "-Pmutakt=true", "--configuration-cache")
+        val first = sample.gradle(*args).build()
+        val reused = sample.gradle(*args).build()
+        assertTrue("Configuration cache entry reused" in reused.output, reused.output)
+        for (run in listOf(first, reused)) {
+            val scope = run.output.lineSequence().filter { "aggregate scope" in it }.toList()
+            assertEquals(listOf("mutakt: aggregate scope excludes unsupported project :lib"), scope)
+            assertTrue("aggregate 1 unique mutants, 0 unjudged, 0 unresolved, 0 skipped tasks, score 100%" in run.output, run.output)
+        }
+        val tasks = File(dir, "build/mutakt/aggregate/tasks.tsv").readLines().drop(1)
+        assertEquals(listOf(":mutate"), tasks.map { it.substringBefore('\t') })
     }
 
     @Test

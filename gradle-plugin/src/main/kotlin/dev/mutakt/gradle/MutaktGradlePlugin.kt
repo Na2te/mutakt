@@ -10,6 +10,7 @@ import org.gradle.api.attributes.java.TargetJvmVersion
 import org.gradle.api.file.FileCollection
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
+import org.gradle.api.provider.SetProperty
 import org.gradle.api.publish.ivy.tasks.PublishToIvyRepository
 import org.gradle.api.publish.maven.tasks.AbstractPublishToMaven
 import org.gradle.api.publish.maven.tasks.PublishToMavenRepository
@@ -401,6 +402,14 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
                         "mutakt: ${target.displayName} is not mutated " +
                             "because this module is neither Kotlin/JVM nor a supported Android application/library",
                     )
+                    val path = target.path
+                    target.rootProject.tasks.matching { it.name == "mutateAggregate" }.configureEach { aggregate ->
+                        // A supported project may register the aggregate later, in another plugin classloader.
+                        if (aggregate.hasProperty("unsupportedProjects")) {
+                            @Suppress("UNCHECKED_CAST")
+                            (aggregate.property("unsupportedProjects") as SetProperty<String>).add(path)
+                        }
+                    }
                 }
             }
         }
@@ -758,6 +767,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             rootTasks.register("mutateAggregate", MutateAggregateTask::class.java) { task ->
                 task.group = "verification"
                 task.description = "Runs configured mutation tasks and aggregates unique source mutants"
+                task.unsupportedProjects.convention(emptySet())
                 task.report.set(project.rootProject.layout.buildDirectory.file("mutakt/aggregate/report.tsv"))
                 task.taskReport.set(project.rootProject.layout.buildDirectory.file("mutakt/aggregate/tasks.tsv"))
                 task.outputs.upToDateWhen { false }
