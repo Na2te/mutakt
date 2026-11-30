@@ -100,6 +100,11 @@ Before retries, a serial run takes about
 Each initially failing mutant is repeated `failureRepeats` times (default 2) between two control runs without
 mutations ([flaky tests](#flaky-tests)).
 
+Two benchmarks in the source checkout measure different parts of this cost. `./gradlew :compiler-plugin:benchmarkInstrumentation`
+times the first call and warmed Kotlin comparisons in fresh JVMs. `benchmarks/execution/run.mjs` times complete
+mutation runs against two local builds and checks their report rows, test IDs and invocation counts. The fixtures
+and reproduction commands are under `benchmarks/instrumentation` and `benchmarks/execution`.
+
 Only builds with `-Pmutakt=true` compile mutants in. `compileMutaktKotlin` writes separate test-only classes;
 ordinary `compileKotlin`, JARs and distributions keep the original code. See [artifact isolation](#artifact-isolation).
 
