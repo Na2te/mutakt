@@ -927,7 +927,7 @@ abstract class MutateSummaryTask : DefaultTask() {
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val notJudged: RegularFileProperty
 
-    /** 실행 메타데이터 [MutateTask.runMetadata]. 범위 줄을 찍는 데 읽음. 없으면 범위 줄을 찍지 않음. */
+    /** 실행 메타데이터 [MutateTask.runMetadata]. 기록한 분석 범위와 실행 환경을 출력하는 데 씀. */
     @get:InputFiles
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val runMetadata: RegularFileProperty
@@ -1016,12 +1016,14 @@ internal fun checkTestJavaVersion(version: Int, javaHome: String) {
     }
 }
 
-/** 요약에 찍을 범위 줄. 메타데이터에 없는 값은 `unknown`으로 둠. */
+/** 요약에 찍을 분석 범위와 실행 환경. 메타데이터에 없는 값은 `unknown`으로 둠. */
 internal fun scopeSummaryLines(values: Map<String, String>): List<String> {
     fun value(key: String) = values[key] ?: METADATA_UNKNOWN
     return listOf(
         "mutakt: scope: operators with mutants ${value("operators_in_catalog")}; excluded (intentional) ${value("excluded_roots")}",
         "mutakt: scope: catalog coverage only; source coverage ${value("source_coverage")}",
+        "mutakt: environment: test Java ${value("test_java_version")}, host OS ${value("os_name")}, " +
+            "execution ${value("execution_mode")}, native encoding ${value("native_encoding")}, log charset setting ${value("log_charset")}",
     ) + if (values["compiler_scope"] == "verified") listOf(
         "mutakt: scope: ${value("active_operators")} active operators: ${value("operator_contract")}",
         "mutakt: scope: files included=${value("source_files_included")}, excluded=${value("source_files_excluded")}, suppressed=${value("source_files_suppressed")}; suppressed declarations=${value("suppressed_declarations")}",
