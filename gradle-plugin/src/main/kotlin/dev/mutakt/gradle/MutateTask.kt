@@ -819,6 +819,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val rows = if (reportFile.isFile) reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
         val reason = notJudgedFile.takeIf { it.isFile }?.readText()
         val sourceFiles = taskCatalog?.points?.values?.map { it.file }?.distinct()?.size?.toString() ?: METADATA_UNKNOWN
+        val sourceBase = sourceProjectDir.orNull ?: base
+        val scopeFile = catalogFile.resolveSibling("scope.tsv")
         val javaVersion = try { javaLauncher.get().metadata.languageVersion.asInt().toString() } catch (_: Exception) { METADATA_UNKNOWN }
         val timeout = if (gradleTest) METADATA_UNKNOWN else testTimeout.orNull?.let { limit ->
             try { limit.toMillis().toString() } catch (_: ArithmeticException) { Long.MAX_VALUE.toString() }
@@ -844,11 +846,12 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             "test_classes" to classNames.take(METADATA_CLASS_NAME_LIMIT).joinToString(",") +
                 if (classNames.size > METADATA_CLASS_NAME_LIMIT) ",..." else "",
             "source_files_with_mutants" to sourceFiles,
+            "scope_file" to if (scopeFile.isFile) projectRelativePath(scopeFile, sourceBase) else "none",
             "catalog" to if (catalogFile.isFile) shown(catalogFile) else "none",
             "report" to shown(report.get().asFile),
             "not_judged_reason" to reason.orEmpty(),
         ) + reportRelationship(taskCatalog, rows, reason).entries + scopeEntries(
-            taskCatalog?.points?.values.orEmpty().map { it.operator }, excludedSourceRoots.get().map(::File), sourceProjectDir.orNull ?: base,
+            taskCatalog?.points?.values.orEmpty().map { it.operator }, excludedSourceRoots.get().map(::File), sourceBase,
             variant.orNull, targetProjectPath.orNull, System.getProperty("os.name"), System.getProperty("native.encoding"), logCharset.get(),
             CompilerScope.read(catalogFile, scopeModule.orNull), rows.filter { it.size >= 6 }.associate { it[0] to it[4] },
         )
@@ -1019,14 +1022,22 @@ internal fun checkTestJavaVersion(version: Int, javaHome: String) {
 /** 요약에 찍을 분석 범위와 실행 환경. 메타데이터에 없는 값은 `unknown`으로 둠. */
 internal fun scopeSummaryLines(values: Map<String, String>): List<String> {
     fun value(key: String) = values[key] ?: METADATA_UNKNOWN
+    val task = value("task")
+    val target = when (val configured = value("target_project")) {
+        "none" -> if (task.startsWith(':')) task.substringBeforeLast(':').ifEmpty { ":" } else METADATA_UNKNOWN
+        else -> configured
+    }
     return listOf(
         "mutakt: scope: operators with mutants ${value("operators_in_catalog")}; excluded (intentional) ${value("excluded_roots")}",
         "mutakt: scope: catalog coverage only; source coverage ${value("source_coverage")}",
+        "mutakt: scope: task $task, source project $target, variant ${value("variant")}",
         "mutakt: environment: test Java ${value("test_java_version")}, host OS ${value("os_name")}, " +
             "execution ${value("execution_mode")}, native encoding ${value("native_encoding")}, log charset setting ${value("log_charset")}",
-    ) + if (values["compiler_scope"] == "verified") listOf(
+    ) + if (values["compiler_scope"] == "verified") listOfNotNull(
         "mutakt: scope: ${value("active_operators")} active operators: ${value("operator_contract")}",
         "mutakt: scope: files included=${value("source_files_included")}, excluded=${value("source_files_excluded")}, suppressed=${value("source_files_suppressed")}; suppressed declarations=${value("suppressed_declarations")}",
         "mutakt: scope: ${value("compiler_skipped_code")}, partial=${value("partial_mutants")} (${value("partial_verdicts")})",
+        values["scope_file"]?.takeUnless { it in setOf("none", METADATA_EXTERNAL, METADATA_UNKNOWN) }
+            ?.let { "mutakt: scope: source details in $it (relative to source project $target)" },
     ) else listOf("mutakt: compiler scope: ${value("compiler_scope")}")
 }

@@ -51,6 +51,7 @@ class AndroidMutationTest {
         fun summaries(output: String) = output.lineSequence().filter { it.startsWith("mutakt: scope:") }.toList()
         val compiled = hashes()
         val summary = summaries(result.output)
+        assertTrue("mutakt: scope: task :mutateDebug, source project :, variant debug" in summary, result.output)
         assertTrue(summary.any { "11 active operators" in it }, result.output)
         val repeat = gradle(*args)
         assertTrue(repeat.output.contains("Configuration cache entry reused"), repeat.output)

@@ -236,7 +236,9 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
 - `compiler_scope` records whether the compiler files match the selected module and variant. Missing, legacy or
   inconsistent scope files produce `unknown` with a reason for the affected facts. The judged report still determines
   the score. Metadata also records `excluded_roots`, `variant`, `target_project`, `os_name`, `native_encoding` and `log_charset`.
-  The console summary prints the recorded test Java version, host OS, execution mode, native encoding and log charset setting.
+  The console summary names the test task, the project whose sources it mutated and the Android variant (`none` for JVM).
+  For a verified compiler scope, `scope_file` gives the source-project-relative path to the file-by-file evidence.
+  The summary also prints the recorded test Java version, host OS, execution mode, native encoding and log charset setting.
   An older record with a missing field shows `unknown` for that field.
 
 `score` is `unavailable` with a reason when nothing was judged (`not judged: …`), the catalog has no mutation

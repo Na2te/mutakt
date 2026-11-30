@@ -136,6 +136,9 @@ class RunMetadataTest {
         val lines = scopeSummaryLines(mapOf("operators_in_catalog" to "A=2", "os_name" to "recorded host"))
         assertTrue("operators with mutants A=2" in lines[0] && "excluded (intentional) unknown" in lines[0], lines.toString())
         assertTrue("catalog coverage only" in lines[1])
+        assertTrue("mutakt: scope: task unknown, source project unknown, variant unknown" in lines)
+        val previous = mapOf("task" to ":lib:mutate", "target_project" to "none", "variant" to "none")
+        assertTrue("mutakt: scope: task :lib:mutate, source project :lib, variant none" in scopeSummaryLines(previous))
         assertEquals(
             "mutakt: environment: test Java unknown, host OS recorded host, execution unknown, " +
                 "native encoding unknown, log charset setting unknown",
@@ -421,6 +424,8 @@ class RunMetadataTest {
         assertEquals("size_limit=0,bytecode_fallback=0", values["compiler_skipped_code"])
         assertEquals("none", values["variant"])
         assertEquals("none", values["target_project"])
+        assertEquals("build/mutakt/catalog/scope.tsv", values["scope_file"])
+        assertTrue("mutakt: scope: task :mutate, source project :, variant none" in built.output, built.output)
         assertTrue("mutakt: scope: catalog coverage only; source coverage" in built.output, built.output)
         assertTrue("excluded (intentional) build" in built.output, built.output)
         assertTrue("11 active operators" in built.output && "suppressed=1" in built.output, built.output)
@@ -496,10 +501,13 @@ class RunMetadataTest {
             class AgeTest { @Test fun adult() = assertTrue(adult(30)) }
         """)
         File(dir, "app/build.gradle.kts").appendText("\nmutakt { targetProject.set(\":core\"); testExecution.set(\"junit\") }\n")
-        sample.gradle(":app:mutate", "-Pmutakt=true").build()
+        val result = sample.gradle(":app:mutate", "-Pmutakt=true").build()
         val values = values(File(dir, "app/build/mutakt/run-metadata.tsv"))
         assertEquals(":core", values["target_project"])
         assertEquals("verified", values["compiler_scope"])
+        assertEquals("out/mutakt/catalog/scope.tsv", values["scope_file"])
+        assertTrue("mutakt: scope: task :app:mutate, source project :core, variant none" in result.output, result.output)
+        assertTrue("source details in out/mutakt/catalog/scope.tsv" in result.output, result.output)
         // Relative to the source project, whose build directory is the one the compiler excluded, not app/build.
         assertEquals("out", values["excluded_roots"])
     }
@@ -511,6 +519,7 @@ class RunMetadataTest {
         val result = sample.gradle("mutate", "-Pmutakt=true").build()
         val values = values(File(dir, "build/mutakt/run-metadata.tsv"))
         assertEquals("not_judged", values["status"])
+        assertTrue("mutakt: scope: task :mutate, source project :, variant none" in result.output, result.output)
         assertEquals("unavailable", values["score"])
         assertTrue("not 100% coverage" in values.getValue("score_unavailable_reason"), values.toString())
         assertTrue("mutakt: environment: test Java ${values.getValue("test_java_version")}" in result.output, result.output)
