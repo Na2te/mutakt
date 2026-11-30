@@ -191,7 +191,16 @@ class MutationTransformer(
     private val constantInterpreter by lazy { IrInterpreter(context.irBuiltIns) }
     private lateinit var constantData: IrInterpreterCheckerData
     private val constantPlans = mutableMapOf<IrExpression, FoldedExpression?>()
+
+    /**
+     * 바꿔도 늘 같은 값을 내는 산술 호출([ReplaceArithmetic.alwaysSame]). 안쪽 호출을 바꾸기 전 원래 IR에서 오른쪽을
+     * K2 상수 계산으로 구해 둠. `x / (3 - 2)`의 `3 - 2`는 바뀐 뒤에는 변이 갈래를 가진 식이라 `1`로 보이지 않음.
+     */
+    private val sameArithmetic = HashSet<IrCall>()
     private lateinit var originalCode: OriginalCodeFacts
+    private lateinit var smartCasts: SmartCasts
+    // `smart_cast_skipped`로 이미 남긴 비교. power-assert 등의 복사본도 한 줄만 남김.
+    private val smartCastRecords = mutableSetOf<SourceMutation>()
     private val unreachable get() = originalCode.unreachable
     private lateinit var isMutantActive: IrSimpleFunctionSymbol
     private val suspendReturns = mutableMapOf<IrReturn, SuspendReturn>()
@@ -252,6 +261,18 @@ class MutationTransformer(
         constantPlans.clear()
         suspendReturns.clear()
         originalCode = analyzeOriginalCode(declaration, context.irBuiltIns, ::constantValue)
+        sameArithmetic.clear()
+        if (ReplaceArithmetic in operators) declaration.acceptVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+
+            override fun visitCall(expression: IrCall) {
+                if (ReplaceArithmetic.targets(expression, context.irBuiltIns) &&
+                    ReplaceArithmetic.alwaysSame(expression, expression.arguments[1]?.let(::constantValue))
+                ) sameArithmetic += expression
+                super.visitCall(expression)
+            }
+        })
+        smartCasts = SmartCasts(declaration, context.irBuiltIns)
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
         val runtime = context.finderForSource(declaration).findClass(MUTANT_SWITCH)
@@ -603,7 +624,7 @@ class MutationTransformer(
             }
 
             override fun visitCall(expression: IrCall) {
-                if (expression in literalCases && expression.startOffset != UNDEFINED_OFFSET) {
+                if (expression in literalCases && expression.startOffset != UNDEFINED_OFFSET && !readsSmartCast(expression)) {
                     countSite(expression, 'c')
                 }
                 if (countFolded(expression)) return
@@ -707,6 +728,7 @@ class MutationTransformer(
         for ((index, branch) in choice.branches.withIndex()) {
             for (case in literal.casesByBranch.getOrNull(index).orEmpty()) {
                 val id = if (case in skippedSites || case.startOffset == UNDEFINED_OFFSET) null
+                    else if (readsSmartCast(case)) null.also { recordSmartCast(case) }
                     else mutantIndex(case, NegateEquality.toString(), case.symbol).takeUnless { case in unreachable }
                 ids += id
             }
@@ -951,12 +973,20 @@ class MutationTransformer(
      * 대상 타입이 [type]이고 분기 값이 [operands]인 `when`을 백엔드가 switch로 만드는지.
      *
      * 값은 모두 상수여야 함. 값이 하나뿐이거나 String의 해시가 둘 이하면 if가 더 작아서 switch를 만들지 않음. 다만 Java가
-     * `@NotNull`이라고 한 String은 널에서 NPE가 나게 하려고 하나여도 만듦. `BASE + 1`처럼 아직 접히지 않은 상수는 값을
-     * 몰라 switch가 된다고 봄.
+     * `@NotNull`이라고 한 String은 널에서 NPE가 나게 하려고 하나여도 만듦.
+     *
+     * `BASE + 1`처럼 아직 접히지 않은 상수는 백엔드처럼 접은 값으로 셈. 그래서 `if (x == K - 1)`은 값이 하나라 비교가 되고
+     * 키 안의 산술도 변이함. 접지 못한 값은 switch가 된다고 봄.
      */
     private fun becomesSwitch(type: IrType, operands: List<IrExpression>): Boolean {
         if (!operands.all { it.isConstant() }) return false
-        val values = operands.map { if (it is IrConst) it.value else it.enumEntryName() ?: return true }.distinct()
+        val values = operands.map { operand ->
+            when {
+                operand is IrConst -> operand.value
+                operand.enumEntryName() != null -> operand.enumEntryName()
+                else -> (constantValue(operand) ?: return true).value
+            }
+        }.distinct()
         if (!type.isString() && !type.isNullableString()) return values.size > 1
         val hashes = values.filterNotNull().map { it.hashCode() }.distinct().size
         return hashes > 2 || (hashes > 0 && type.hasAnnotation(JvmAnnotationNames.ENHANCED_NULLABILITY_ANNOTATION))
@@ -1053,7 +1083,7 @@ class MutationTransformer(
                     val reachable = part !in unreachable
                     when {
                         part is IrCall && isMutationPoint(part) ->
-                            operators.filter { it.targets(part, context.irBuiltIns) }.map { operator ->
+                            operators.filter { it.targetsHere(part) }.map { operator ->
                                 val equivalent = operator == ConditionalBoundary && part in originalCode.equivalentBoundaries
                                 FoldedSite(part, operator, reachable && !equivalent)
                             }
@@ -1111,8 +1141,9 @@ class MutationTransformer(
         // 안쪽 호출부터 바꿈. `f(a < b)`라면 `a < b`가 먼저 바뀌고, 그 결과가 `f` 호출의 인자가 됨.
         expression.transformChildrenVoid()
         val owner = owners.lastOrNull() ?: return expression
+        if (isCandidatePoint(expression) && expression !in skippedSites && readsSmartCast(expression)) recordSmartCast(expression)
         if (!isMutationPoint(expression)) return expression
-        val targeting = operators.filter { it.targets(expression, context.irBuiltIns) }
+        val targeting = operators.filter { it.targetsHere(expression) }
         if (expression in unreachable) {
             targeting.forEach { mutantIndex(expression, it.toString(), expression.symbol) }
             return expression
@@ -1343,10 +1374,12 @@ class MutationTransformer(
         // 있어도 깊은 재귀가 StackOverflowError로 끝남.
         if (target.isTailrec) return emptyList()
         // `return 1 - 1`처럼 백엔드가 상수 하나로 접는 식은 접힌 값을 기준으로 같은 상수 변이체를 뺌. 접히는 식의 피연산자 변이체는 그대로임.
-        val value = constantValue(expression.value) ?: expression.value
+        // 갈래마다 따로 봐서 `if (x > 0) true else error("neg")`처럼 정상으로 끝나면 늘 그 상수인 반환도 뺌.
         // `return x - x` on a stable integer is always zero, so a ZeroReturn there is equivalent. Its ReplaceArithmetic is not.
-        val operators = RETURN_OPERATORS.filter {
-            it.targets(target.returnType) && !it.alwaysEquals(value) && !(it === ZeroReturn && expression in originalCode.zeroReturns)
+        val operators = RETURN_OPERATORS.filter { operator ->
+            val same = { value: IrExpression -> operator.alwaysEquals(constantValue(value) ?: value) }
+            operator.targets(target.returnType) && !same(expression.value) && !completesOnlyWith(expression.value, same) &&
+                !(operator === ZeroReturn && expression in originalCode.zeroReturns)
         }
         if (target.isSuspend && operators.isNotEmpty()) {
             val plan = suspendReturns.getOrPut(expression) { SuspendReturn.plan(expression.value, target) }
@@ -1422,10 +1455,33 @@ class MutationTransformer(
      */
     private fun isCandidatePoint(call: IrCall): Boolean =
         call.startOffset != UNDEFINED_OFFSET && call !in generatedComparisons &&
-            operators.any { it.targets(call, context.irBuiltIns) }
+            operators.any { it.targetsHere(call) }
+
+    /** 이 파일에서 [call]이 이 연산자의 대상인지. 늘 같은 값을 내는 산술([sameArithmetic])은 뺌. */
+    private fun MutationOperator.targetsHere(call: IrCall): Boolean =
+        targets(call, context.irBuiltIns) && !(this == ReplaceArithmetic && call in sameArithmetic)
 
     /** 변이할 호출인지. [isCandidatePoint]이고 크기 상한 때문에 건너뛰기로 하지 않은 것. */
-    private fun isMutationPoint(call: IrCall): Boolean = isCandidatePoint(call) && call !in skippedSites
+    private fun isMutationPoint(call: IrCall): Boolean = isCandidatePoint(call) && call !in skippedSites && !readsSmartCast(call)
+
+    /**
+     * [call]이 [SmartCasts]가 찾은 값을 읽는 `==`인지. 뒤집으면 널이 아니라고 컴파일한 코드에 `null`이 들어가 손으로 고친
+     * 소스와 다르게 동작할 수 있어 NegateEquality를 만들지 않고 [recordSmartCast]로 남김.
+     */
+    private fun readsSmartCast(call: IrCall): Boolean =
+        ((NegateEquality in operators && NegateEquality.targets(call, context.irBuiltIns)) ||
+            (RemoveBooleanNegation in operators && RemoveBooleanNegation.targets(call, context.irBuiltIns))) &&
+            call.arguments.any { smartCasts.castedAt(it) }
+
+    /** [readsSmartCast]로 뺀 비교를 [scope]에 `smart_cast_skipped`로 남김. 같은 소스 자리는 한 번만. */
+    private fun recordSmartCast(call: IrCall) {
+        if (call.startOffset == UNDEFINED_OFFSET) return
+        val name = if (RemoveBooleanNegation.targets(call, context.irBuiltIns)) RemoveBooleanNegation.toString() else NegateEquality.toString()
+        if (!smartCastRecords.add(SourceMutation(file.fileEntry.name, call.startOffset, call.endOffset, name, call.symbol))) return
+        val position = pointPosition(call, name)
+        val column = file.fileEntry.getColumnNumber(position) + 1
+        scope.add("smart_cast_skipped", file.fileEntry.name, lineOf(position), name, "column=$column")
+    }
 
     /** 반환 변이체의 줄·열로 적을 자리. 식 본문(`fun f() = a`)의 반환은 식 끝에 놓여서 식이 시작하는 자리로 적음. */
     private fun returnPosition(expression: IrReturn): Int {

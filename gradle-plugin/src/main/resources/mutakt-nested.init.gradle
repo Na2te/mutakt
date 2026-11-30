@@ -1,0 +1,33 @@
+// mutate가 `test`를 실제로 돌리는 중첩 빌드에 사용자 init script 뒤에 더하는 init script.
+// 값은 러너가 쓴 설정 파일(Properties)에서만 읽음.
+// init script는 buildSrc·included build에도 적용됨. `test`는 중첩 빌드의 루트 빌드에 있으므로 다른 빌드에서는 아무것도
+// 하지 않음. 아니면 buildSrc에서 `:app:test`를 찾다가 기준 실행이 멈춤.
+if (gradle.parent != null) return
+def config = new Properties()
+new File(System.getProperty('mutakt.test.configuration')).withInputStream { config.load(it) }
+
+// Gradle이 doFirst에 넘긴 동작을 감싸 둔 객체(AbstractTask.TaskActionWrapper)에서 원래 동작을 꺼냄. 읽지 못하면 null.
+def unwrap = { action ->
+    try {
+        for (def type = action.getClass(); type != null; type = type.superclass) {
+            def field = type.declaredFields.find { it.name == 'action' }
+            if (field != null) {
+                field.accessible = true
+                return field.get(action)
+            }
+        }
+    } catch (Exception ignored) {
+    }
+    null
+}
+
+gradle.projectsEvaluated {
+    def task = gradle.rootProject.tasks.getByPath(config.getProperty('testTask'))
+    // Kover는 doFirst로 일반 `test`의 커버리지 파일(build/kover/bin-reports)을 지움. 변이 실행의 Kover 에이전트는 mutate가
+    // 따로 정한 파일에 쓰므로 이 동작을 빼서 일반 커버리지 파일을 그대로 둠.
+    def kover = task.actions.findAll { action ->
+        def original = unwrap(action)
+        original != null && original.getClass().name.startsWith('kotlinx.kover.')
+    }
+    if (!kover.isEmpty()) task.actions.removeAll(kover)
+}

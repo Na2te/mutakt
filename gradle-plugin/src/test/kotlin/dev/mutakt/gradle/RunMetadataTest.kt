@@ -133,9 +133,14 @@ class RunMetadataTest {
             assertTrue(entries.getValue(key).startsWith("unknown"), key)
         }
         assertEquals("none", scopeEntries(emptyList(), emptyList(), dir, null, null, null, null, "UTF-8").toMap()["operators_in_catalog"])
-        val lines = scopeSummaryLines(mapOf("operators_in_catalog" to "A=2"))
+        val lines = scopeSummaryLines(mapOf("operators_in_catalog" to "A=2", "os_name" to "recorded host"))
         assertTrue("operators with mutants A=2" in lines[0] && "excluded (intentional) unknown" in lines[0], lines.toString())
         assertTrue("catalog coverage only" in lines[1])
+        assertEquals(
+            "mutakt: environment: test Java unknown, host OS recorded host, execution unknown, " +
+                "native encoding unknown, log charset setting unknown",
+            lines.single { it.startsWith("mutakt: environment:") },
+        )
     }
 
     @Test
@@ -196,15 +201,17 @@ class RunMetadataTest {
         write(
             "suspend_return\tA.kt\t5\tcolumn=9\tcallback", "suspend_return\tA.kt\t8\tcolumn=9\tcallback",
             "dispatch_skipped\tA.kt\t12\tNegateEquality\tcolumn=7;reason=declaration in dispatch",
+            "smart_cast_skipped\tA.kt\t14\tcolumn=5\t-",
         )
         val some = entries()
         assertEquals("2", some["suspend_return"])
         assertEquals("1", some["dispatch_skipped"])
-        assertEquals("size_limit=0,bytecode_fallback=0,suspend_return=2,dispatch_skipped=1", some["compiler_skipped_code"])
+        assertEquals("1", some["smart_cast_skipped"])
+        assertEquals("size_limit=0,bytecode_fallback=0,suspend_return=2,dispatch_skipped=1,smart_cast_skipped=1", some["compiler_skipped_code"])
 
         scope.appendText("tampered\n")
         val unverified = entries()
-        for (key in listOf("suspend_return", "dispatch_skipped", "compiler_skipped_code")) {
+        for (key in listOf("suspend_return", "dispatch_skipped", "smart_cast_skipped", "compiler_skipped_code")) {
             assertTrue(unverified.getValue(key).startsWith("unknown"), "$key ${unverified[key]}")
         }
     }
@@ -417,6 +424,10 @@ class RunMetadataTest {
         assertTrue("mutakt: scope: catalog coverage only; source coverage" in built.output, built.output)
         assertTrue("excluded (intentional) build" in built.output, built.output)
         assertTrue("11 active operators" in built.output && "suppressed=1" in built.output, built.output)
+        val environment = "mutakt: environment: test Java ${values.getValue("test_java_version")}, host OS ${values.getValue("os_name")}, " +
+            "execution junit, native encoding ${values.getValue("native_encoding")}, log charset setting auto"
+        assertTrue(environment in built.output, built.output)
+        assertFalse("s3cr3t-value" in built.output || "MUTAKT_SECRET_PROBE" in built.output)
         assertFalse("s3cr3t-value" in text || "MUTAKT_SECRET_PROBE" in text, "environment must not be recorded")
         assertFalse(dir.path in text, "absolute project paths must not be recorded")
         assertTrue(text.length < 4096, "metadata must stay small")
@@ -497,10 +508,11 @@ class RunMetadataTest {
     fun `a module with no mutation points records why nothing was judged`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Plain.kt", "fun plain() = \"plain\"")
-        sample.gradle("mutate", "-Pmutakt=true").build()
+        val result = sample.gradle("mutate", "-Pmutakt=true").build()
         val values = values(File(dir, "build/mutakt/run-metadata.tsv"))
         assertEquals("not_judged", values["status"])
         assertEquals("unavailable", values["score"])
         assertTrue("not 100% coverage" in values.getValue("score_unavailable_reason"), values.toString())
+        assertTrue("mutakt: environment: test Java ${values.getValue("test_java_version")}" in result.output, result.output)
     }
 }

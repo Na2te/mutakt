@@ -92,9 +92,9 @@ internal class MutationOutputs(
      * [stillHeld]가 참일 때만 내놓고 참을 돌려줌. 내놓기 전에 거짓이면 아무것도 내놓지 않음. 내놓은 뒤 거짓이면 내놓은 것을
      * 완료 표시(메타데이터)부터 거둬 완료된 실행을 남기지 않음. 그사이 내용이 바뀐 파일은 다른 실행이 내놓은 것이라 남김.
      */
-    fun publishWhile(stillHeld: () -> Boolean): Boolean {
+    fun publishWhile(nestedInputs: Map<String, String>? = null, stillHeld: () -> Boolean): Boolean {
         if (!stillHeld()) return false
-        val published = publish()
+        val published = publish(nestedInputs)
         if (stillHeld()) return true
         for ((file, sha256) in published.entries.sortedBy { it.key != metadata }) {
             if (Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) && digest(file) == sha256) Files.deleteIfExists(file.toPath())
@@ -103,13 +103,17 @@ internal class MutationOutputs(
     }
 
     /** 결과를 내놓고, 내놓은 파일과 그 SHA-256을 돌려줌. 메타데이터를 마지막에 옮김. */
-    fun publish(): Map<File, String> {
+    fun publish(nestedInputs: Map<String, String>? = null): Map<File, String> {
         val sources = listOf("report" to workingReport, "not-judged" to workingReason, "run metadata" to workingMetadata)
         val staged = linkedMapOf<File, File>()
         val digests = linkedMapOf<File, String>()
         val published = mutableListOf<File>()
         try {
             val ownership = Properties()
+            if (nestedInputs != null) {
+                ownership.setProperty("nestedInputs", "1")
+                nestedInputs.forEach { (path, hash) -> ownership.setProperty("input:$path", hash) }
+            }
             for ((role, source) in sources) {
                 val target = destinations.getValue(role)
                 if (Files.exists(target.toPath(), NOFOLLOW_LINKS)) throw GradleException("mutakt: output appeared during mutation testing: $target")
@@ -142,6 +146,18 @@ internal class MutationOutputs(
         } finally {
             staged.values.forEach { Files.deleteIfExists(it.toPath()) }
         }
+    }
+
+    fun nestedInputsUnchanged(): Boolean = try {
+        val previous = Properties().apply { receipt.inputStream().use(::load) }
+        previous.getProperty("nestedInputs") == "1" && previous.stringPropertyNames().filter { it.startsWith("input:") }.all { name ->
+            val file = File(name.removePrefix("input:"))
+            file.isAbsolute && file.isFile && digest(file) == previous.getProperty(name)
+        }
+    } catch (_: java.io.IOException) {
+        false
+    } catch (_: IllegalArgumentException) {
+        false
     }
 
     private fun digest(file: File): String {

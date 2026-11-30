@@ -1,6 +1,7 @@
 package dev.mutakt.runner
 
 import java.io.File
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Properties
 
@@ -52,6 +53,11 @@ internal class GradleTestCommand(configuration: File) {
         val config = File(run, "test.properties")
         val properties = Properties().apply {
             putAll(settings)
+            settings.getProperty("nestedInputDirectory")?.let { directory ->
+                // An empty record survives when the build stops before reporting its inputs.
+                val record = Files.createTempFile(File(directory).toPath(), "fork-", ".properties")
+                setProperty("nestedInputRecord", record.toString())
+            }
             setProperty("result", result.path)
             setProperty("tmp", tmp.toString() + File.separator)
             setProperty("worker", worker.toString())
@@ -80,7 +86,8 @@ internal class GradleTestCommand(configuration: File) {
             "--gradle-user-home", settings.getProperty("gradleUserHome"),
             "--project-cache-dir", File(run, "project-cache").path,
             "--init-script", init.path,
-        ) + (if (settings.getProperty("offline").toBoolean()) listOf("--offline") else emptyList()) +
+        ) + listOfNotNull(settings.getProperty("maxWorkers")?.let { "--max-workers=$it" }) +
+            (if (settings.getProperty("offline").toBoolean()) listOf("--offline") else emptyList()) +
             entries("initScript").flatMap { listOf("--init-script", it) } +
             entries("projectProperty").map { "-P$it" } + entries("systemProperty").map { "-D$it" } +
             entries("excludedTask").flatMap { listOf("--exclude-task", it) } +

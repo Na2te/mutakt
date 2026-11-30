@@ -25,10 +25,9 @@ class NestedResultEncodingTest {
         sample.source("src/main/kotlin/A.kt", "fun number(n: Int): Int = n")
         sample.source("src/test/kotlin/ATest.kt", """
             import org.junit.jupiter.api.Assertions.assertEquals
-            import org.junit.jupiter.api.DisplayName
             import org.junit.jupiter.api.Test
             class ATest {
-                @Test @DisplayName("한글 결과") fun numberIsPreserved() {
+                @Test fun `한글 결과`() {
                     assertEquals("windows-1252", System.getProperty("outer.charset"))
                     assertEquals(2, number(2))
                 }

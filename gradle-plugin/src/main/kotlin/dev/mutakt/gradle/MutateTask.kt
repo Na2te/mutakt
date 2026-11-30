@@ -1,5 +1,6 @@
 package dev.mutakt.gradle
 
+import dev.mutakt.jvm.javaArgumentFileTokens
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
@@ -15,7 +16,6 @@ import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.provider.SetProperty
 import org.gradle.api.tasks.Classpath
-import org.gradle.api.tasks.IgnoreEmptyDirectories
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
@@ -30,12 +30,55 @@ import org.gradle.process.ExecOperations
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
 import java.io.IOException
+import java.nio.charset.Charset
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.HexFormat
 import java.util.Properties
 import java.util.zip.ZipFile
 import javax.inject.Inject
+
+/** mutate가 중첩 빌드에 더하는 init script. 플러그인 리소스에 있고 실행할 때 작업 디렉터리에 꺼냄. */
+private const val NESTED_INIT_SCRIPT = "mutakt-nested.init.gradle"
+
+/** 바깥 빌드의 명령줄 `--tests`를 중첩 빌드의 `test`에 넣는 init script. [NESTED_INIT_SCRIPT]처럼 꺼냄. */
+private const val NESTED_SELECTION_SCRIPT = "mutakt-selection.init.gradle"
+
+/** 파일 내용의 SHA-256. 없거나 읽지 못하면 그 사실을 적은 글. 읽지 못하던 파일을 읽게 되어도 값이 바뀜. */
+private fun contentHash(file: File): String = when {
+    !file.exists() -> "absent"
+    !file.isFile -> "not a file"
+    else -> try {
+        HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(file.readBytes()))
+    } catch (e: IOException) {
+        "unreadable"
+    }
+}
+
+/**
+ * [args] 중 `java`가 인자 파일로 읽는 `@` 인자와 그 파일. 상대 경로는 [workingDir] 기준임. `@@`로 시작하는 인자는 `@` 하나로
+ * 시작하는 보통 인자이고, `--disable-@files` 뒤의 인자는 파일로 읽지 않음.
+ */
+private fun jvmArgumentFiles(args: List<String>, workingDir: File): List<Pair<String, File>> =
+    args.takeWhile { it != "--disable-@files" }.filter { it.startsWith("@") && it != "@" && !it.startsWith("@@") }.map { arg ->
+        arg to File(arg.removePrefix("@")).let { if (it.isAbsolute) it else File(workingDir, it.path) }
+    }
+
+/** 인자 파일 [file]의 인자. `java`처럼 OS 기본 인코딩으로 읽음. 없거나 읽지 못하면 빈 목록. */
+private fun readJvmArgumentFile(file: File): List<String> = try {
+    val charset = System.getProperty("native.encoding")?.let { runCatching { Charset.forName(it) }.getOrNull() } ?: Charset.defaultCharset()
+    javaArgumentFileTokens(file.readBytes(), charset)
+} catch (e: IOException) {
+    emptyList()
+}
+
+
+/** 테스트 JVM이 코드로 읽는 파일을 가리키는 인자(`-javaagent:<jar>[=옵션]`, `-agentpath:<라이브러리>[=옵션]`)의 그 파일. 아니면 `null`. */
+internal fun jvmCodeFile(jvmArg: String): File? = when {
+    jvmArg.startsWith("-javaagent:") -> javaAgentJar(jvmArg)
+    jvmArg.startsWith("-agentpath:") -> File(jvmArg.removePrefix("-agentpath:").substringBefore('='))
+    else -> null
+}
 
 /** 익명 클래스의 이름(`Outer$1`). */
 private val ANONYMOUS_CLASS = Regex(""".*\$\d+""")
@@ -97,6 +140,14 @@ private fun nameGlob(pattern: String): Regex =
  */
 @DisableCachingByDefault(because = "Runs the whole test suite once per mutant; caching the report is rarely a win")
 abstract class MutateTask @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
+    @get:Inject
+    protected abstract val workerLeases: org.gradle.internal.work.WorkerLeaseService
+
+    // Gradle can reuse the same configuration after --max-workers changes. Read the live build service as a task input.
+    @get:Input
+    @get:Optional
+    val nestedMaxWorkers: Int? get() = if (runsGradleTest.get()) workerLeases.maxWorkerCount else null
+
     @get:Internal
     internal val testValueInputs = TestValueInputs()
 
@@ -195,8 +246,27 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     abstract val logCharset: Property<String>
 
+    /** 구성 단계에 정한 실행 방식. 참이면 Gradle 실행 방식임. 거짓이어도 [runsGradleTest]가 테스트 클래스를 보고 바꿀 수 있음. */
     @get:Input
     abstract val useGradleTest: Property<Boolean>
+
+    /**
+     * `testExecution`이 `auto`이고 `test`가 `useTestNG()`인지. 그러면 실행할 때 테스트 클래스 파일을 보고 직접 실행이
+     * 빠뜨리는 클래스가 있으면 Gradle 실행 방식으로 돌림([gradleTestNGSelection]).
+     */
+    @get:Input
+    abstract val autoTestNG: Property<Boolean>
+
+    /**
+     * 이번 실행이 별도 Gradle 빌드로 `test`를 돌리는지. [useGradleTest]이거나, [autoTestNG]인데 `testng` 엔진이 고르지 않는
+     * 클래스(스위트 훅만 있는 클래스 등)가 있으면 참임.
+     *
+     * 테스트 클래스는 구성 단계 뒤에 컴파일되고 구성 캐시는 구성 단계의 값을 다시 씀. 그래서 이 값은 입력을 읽을 때(앞 태스크가
+     * 끝난 뒤) 구함.
+     */
+    @get:Input
+    val runsGradleTest: Provider<Boolean>
+        get() = useGradleTest.zip(autoTestNG) { gradle, auto -> gradle || (auto && testNGSelection().outsideEngine != null) }
 
     @get:Input
     @get:Optional
@@ -209,10 +279,30 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Internal
     abstract val gradleTestSettings: MapProperty<String, String>
 
-    @get:InputFiles
-    @get:IgnoreEmptyDirectories
-    @get:PathSensitive(PathSensitivity.RELATIVE)
+    /** 이 빌드와 빌드 로직의 스크립트·설정 파일. 입력은 [gradleBuildFileContents]임. */
+    @get:Internal
     abstract val gradleBuildFiles: ConfigurableFileCollection
+
+    /**
+     * [gradleBuildFiles]마다 [rootDir] 기준 경로와 내용의 해시. 고치면 `test`의 설정이 바뀔 수 있어 다시 돎.
+     *
+     * 파일 모음의 `RELATIVE` 입력은 따로 넘긴 파일마다 이름만 봄. 그러면 `gradle/a/policy.gradle`과 `gradle/b/policy.gradle`의
+     * 내용을 맞바꿔도 같은 입력이라 경로와 내용을 짝지어 둠. 루트 기준이라 다른 위치로 옮긴 같은 빌드에서도 값이 같음. 다른
+     * 드라이브처럼 상대 경로로 바꿀 수 없는 파일은 절대 경로로 둠.
+     *
+     * 파일 모음을 입력 파일로 선언하지 않음. 그러면 Gradle이 다른 태스크의 출력 안에 든 스크립트를 선언하지 않은 의존으로 보고 멈춤.
+     */
+    @get:Input
+    val gradleBuildFileContents: List<String>
+        get() = gradleBuildFiles.files.map { file ->
+            val path = runCatching { file.relativeTo(rootDir.get()).invariantSeparatorsPath }.getOrElse { file.absolutePath }
+            "$path\t${contentHash(file)}"
+        }.sorted()
+
+    /** `-I`로 넘긴 init script와 Gradle이 스스로 읽는 init script(`init.gradle`, `init.d`). 중첩 빌드도 같은 파일을 읽음. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val gradleInitScripts: ConfigurableFileCollection
 
     @get:Input
     val gradleTestSettingsFingerprint: String
@@ -223,6 +313,44 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     /** `test` 태스크의 JVM 인자. JaCoCo만 별도의 출력 없는 에이전트로 바꾸고 나머지는 그대로 넘김. */
     @get:Input
     abstract val testJvmArgs: ListProperty<String>
+
+    /**
+     * [testJvmArgs]의 `@` 인자 파일(`jvmArgs("@jvm.args")`)마다 인자 그대로의 글과 내용의 해시. 파일 안의 인자를 바꾸면 다시 돎.
+     *
+     * 테스트 JVM의 `java`가 [testWorkingDir] 기준으로 파일을 읽어 그 기준으로 찾음. `java`처럼 `@@`로 시작하는 인자는 `@` 하나로
+     * 시작하는 보통 인자이고, `--disable-@files` 뒤의 인자는 파일로 읽지 않음.
+     */
+    @get:Input
+    val testJvmArgumentFiles: Provider<List<String>>
+        get() = testJvmArgs.zip(testWorkingDir) { args, workingDir ->
+            jvmArgumentFiles(args, workingDir).map { (arg, file) -> "$arg\t${contentHash(file)}" }
+        }
+
+    /**
+     * 테스트 JVM이 코드로 읽는 `-javaagent` jar와 `-agentpath` 라이브러리마다 인자 그대로의 글과 내용의 해시. 같은 자리의
+     * 파일을 바꿔 끼우면 다시 돎.
+     *
+     * 테스트 클래스패스 밖의 파일은 [testClasspath]가 보지 않아 따로 둠. [testJvmArgs]와 그 `@` 인자 파일 안의 인자를 모두 보고,
+     * 상대 경로는 `java`처럼 [testWorkingDir] 기준으로 찾음. [testJvmArgs]의 JaCoCo·Kover 에이전트는 뺌. 그 jar는 빌드
+     * 스크립트의 플러그인 버전을 따르고, JaCoCo 플러그인의 것은 [jacocoAgent]로 바꿔 씀.
+     */
+    @get:Input
+    val testJvmAgentFiles: Provider<List<String>>
+        get() = testJvmArgs.zip(testWorkingDir) { args, workingDir ->
+            val fromFiles = jvmArgumentFiles(args, workingDir).flatMap { (_, file) -> readJvmArgumentFile(file) }
+            (args.filterNot(::isCoverageAgent) + fromFiles).mapNotNull { arg ->
+                jvmCodeFile(arg)?.let { file -> "$arg\t${contentHash(if (file.isAbsolute) file else File(workingDir, file.path))}" }
+            }
+        }
+
+    /**
+     * `test`의 Kover 에이전트 인자 파일에서 보고서 위치를 뺀 내용. 키는 원래 인자 파일의 경로임.
+     *
+     * Kover는 JVM 인자를 만들 때 이 파일을 써서 `clean` 뒤 구성 캐시를 다시 쓰는 빌드에는 파일이 없음. 그래서 내용을 구성
+     * 단계에 읽어 둠.
+     */
+    @get:Input
+    abstract val koverAgentOptions: MapProperty<String, String>
 
     /** 일반 test의 커버리지 출력과 분리한 JaCoCo 에이전트. */
     @get:Optional
@@ -251,17 +379,21 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
      * 값을 그대로 입력으로 두면 토큰 같은 값이 Gradle 실행 기록(`.gradle`)에 평문으로 남음.
      * [SHELL_BOOKKEEPING], [SESSION_ENVIRONMENT_NAMES], [ignoredEnvironmentVariables]에 맞는 이름은 뺌.
      * 빌드가 `test`에 직접 정하거나([testEnvironment]) 뺀([removedTestEnvironment]) 이름은 패턴에 맞아도 늘 셈. 빌드가 고른 값이라 바뀌면 다시 돌아야 함.
+     *
+     * Gradle 실행 방식([runsGradleTest])이면 별도 빌드가 받는 환경 변수([processEnvironment] 그대로)도 셈. 그 빌드의 빌드
+     * 로직(`doFirst` 등)은 `test`가 덮어쓰기 전의 값을 읽을 수 있음. 이 값에서도 같은 패턴에 맞는 이름은 뺌.
      */
     @get:Input
     val testEnvironmentFingerprint: Provider<String>
-        get() = processEnvironment.map { process ->
+        get() = processEnvironment.zip(runsGradleTest) { process, gradleTest ->
             // 러너가 실행마다 덮어쓰는 변이체 선택 값은 판정 입력이 아님.
             val ignored = (SESSION_ENVIRONMENT_NAMES + ignoredEnvironmentVariables.get()).map(::nameGlob)
             val chosen = testEnvironment.get().keys + removedTestEnvironment.get()
-            val tested = testJvmEnvironment(process).filterKeys { name ->
-                name != "MUTAKT_MUTANT" && (name in chosen || (!SHELL_BOOKKEEPING.matches(name) && ignored.none { it.matches(name) }))
-            }
-            val text = tested.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" }
+            fun counted(name: String, chosenByBuild: Boolean) = name != "MUTAKT_MUTANT" &&
+                (chosenByBuild || (!SHELL_BOOKKEEPING.matches(name) && ignored.none { it.matches(name) }))
+            fun text(values: Map<String, String>) = values.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" }
+            var text = text(testJvmEnvironment(process).filterKeys { counted(it, it in chosen) })
+            if (gradleTest) text += "\u0001" + text(process.filterKeys { counted(it, false) })
             HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
         }
 
@@ -363,7 +495,11 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val current = currentReports.get()
         val target = report.get().asFile
         current.remove(target)
-        buildTreeLock().use { withMutationLock(::mutateLocked) }
+        buildTreeLock().use {
+            withMutationLock { runnerLock, taskLock ->
+                NestedInputRecords(temporaryDir).use { records -> mutateLocked(runnerLock, taskLock, records) }
+            }
+        }
         current.add(target)
     }
 
@@ -408,8 +544,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     }
 
     /** 태스크 잠금을 쥔 동안만 결과를 내놓음. 내놓는 사이 잃었으면 내놓은 것을 거두고 실패함([MutationOutputs.publishWhile]). */
-    private fun publishHeld(publication: MutationOutputs, taskLock: MutateFileLock) {
-        if (!publication.publishWhile(taskLock::stillHeld)) throw lockLost(taskLock.file)
+    private fun publishHeld(publication: MutationOutputs, taskLock: MutateFileLock, nestedInputs: Map<String, String>?) {
+        if (!publication.publishWhile(nestedInputs, taskLock::stillHeld)) throw lockLost(taskLock.file)
     }
 
     /** 잠금을 잃은 실행의 실패. [file]은 잃은 잠금 파일이고, 러너가 자기 잠금을 잃고 알린 뒤 멈췄으면 null. */
@@ -421,6 +557,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
 
     private fun publication() = MutationOutputs(path, projectDir.orNull, defaultOutputDirectory.get().asFile, temporaryDir,
         report.get().asFile, notJudged.get().asFile, runMetadata.get().asFile, MutateLockFiles(rootDir.get(), temporaryDir).outputReceipt)
+
+    internal fun nestedInputsUnchanged(): Boolean = publication().nestedInputsUnchanged()
 
     private fun protectedCatalogs() = reservedCatalogs.files + listOfNotNull(catalog.orNull?.asFile)
 
@@ -436,7 +574,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         return true
     }
 
-    private fun mutateLocked(runnerLock: File, taskLock: MutateFileLock) {
+    private fun mutateLocked(runnerLock: File, taskLock: MutateFileLock, records: NestedInputRecords) {
         val publication = publication()
         publication.withdraw(protectedCatalogs())
         if (!catalog.isPresent) throw GradleException("mutakt: run with -Pmutakt=true so the code is compiled with mutants")
@@ -444,7 +582,12 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         if (requestedParallel < 1) throw GradleException("mutakt: maxParallelForks must be at least 1, but was $requestedParallel")
         val repeats = failureRepeats.get()
         if (repeats !in 1..5) throw GradleException("mutakt: failureRepeats must be between 1 and 5, but was $repeats")
-        val forksPerRun = if (useGradleTest.get()) testMaxParallelForks.get() else 1
+        // 스위트 훅만 있는 TestNG 클래스처럼 직접 실행이 빠뜨리는 클래스가 있으면 이 값이 구성 단계의 값과 다름.
+        val directTestNG = !useGradleTest.get() && testFilterArgs.get().chunked(2).contains(listOf("--test-framework", "testng"))
+        val testNG = if (directTestNG) testNGSelection() else null
+        val testNGOutside = testNG?.outsideEngine
+        val gradleTest = useGradleTest.get() || (autoTestNG.get() && testNGOutside != null)
+        val forksPerRun = if (gradleTest) testMaxParallelForks.get() else 1
         val budget = maxConcurrentTestProcesses.orNull
         if (budget != null && budget < forksPerRun) throw GradleException(
             "mutakt: maxConcurrentTestProcesses must be at least $forksPerRun for one test run, but was $budget",
@@ -460,7 +603,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val reportFile = publication.workingReport
         val notJudgedFile = publication.workingReason
         val metadataFile = publication.workingMetadata
-        val classNames = testClassNames()
+        val classNames = if (!gradleTest && testNG != null && !directFrameworkProblem.isPresent) testNG.classes else testClassNames()
         if (mutantCount == 0 || classNames.isEmpty() || !testTaskEnabled.get() || testDryRun.get()) {
             // 판정한 변이체가 0개라는 뜻으로 빈 결과 파일을 남김.
             reportFile.parentFile.mkdirs()
@@ -477,12 +620,12 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 // 실패나 0%로 남기지 않음. 다른 모듈의 테스트로 검증하는 코드일 수 있고, 멀티모듈 전체의 실행을 막게 됨.
                 notJudgedFile.writeText("no test classes found, so $mutantsAre not judged")
             }
-            writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, "not_judged")
-            publishHeld(publication, taskLock)
+            writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, gradleTest, "not_judged")
+            publishHeld(publication, taskLock, emptyMap())
             return
         }
         val frameworkProblem = directFrameworkProblem.orNull
-        if (!useGradleTest.get() && (frameworkProblem != null || testClasspath.none(::hasTestEngine))) {
+        if (!gradleTest && (frameworkProblem != null || testClasspath.none(::hasTestEngine))) {
             // 러너는 JUnit Platform으로 테스트를 돌림. JUnit 4와 TestNG 테스트도 그 엔진만 더하면 돎.
             // 붙여 넣으면 바로 받도록 버전까지 적음. 이런 모듈에는 버전을 정해 줄 JUnit BOM이 없고, testng-engine은 BOM에도 없음.
             // JUnit 6은 Java 17 이상에서만 돎. Gradle도 테스트 의존성을 17보다 낮은 Java용으로 고르면 JUnit 6을 받지 않음.
@@ -510,19 +653,20 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             )
         }
         val ignoredPatterns = ignoredTestFilterPatterns.get()
-        if (ignoredPatterns.isNotEmpty() && !useGradleTest.get()) {
+        if (ignoredPatterns.isNotEmpty() && !gradleTest) {
             logger.warn("mutakt: the test filter of the test task is not applied, so tests it leaves out run too: $ignoredPatterns")
             if (testTimeout.isPresent) {
                 logger.warn("mutakt: the run without mutants gets 10 times the test timeout because tests excluded by the filter run too")
             }
         }
-        if (testForkEvery.get() > 0 && !useGradleTest.get()) {
+        if (testForkEvery.get() > 0 && !gradleTest) {
             logger.warn("mutakt: forkEvery of the test task is not applied, so all test classes of a run share one JVM")
         }
-        val nativeOnly = testExecutionSettings.getOrElse(emptyList())
-        if (useGradleTest.get() && nativeOnly.isNotEmpty()) {
+        val nativeOnly = testExecutionSettings.getOrElse(emptyList()) +
+            listOfNotNull(testNGOutside?.let { "TestNG class $it that the testng engine does not run (configuration methods without tests)" })
+        if (gradleTest && nativeOnly.isNotEmpty()) {
             logger.lifecycle("mutakt: running the test task in a separate Gradle build for every run because of its ${nativeOnly.joinToString(", ")}")
-        } else if (!useGradleTest.get()) {
+        } else if (!gradleTest) {
             // forkEvery와 filter는 위에서 이미 알렸음.
             val unapplied = nativeOnly.filterNot { it == "forkEvery" || it == "filter" }
             if (unapplied.isNotEmpty()) logger.warn(
@@ -536,24 +680,51 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             writeText((testClasspath.files + runnerClasspath.files).joinToString("\n"))
         }
         // 인자에는 줄바꿈이 들어갈 수 있어, 인자에 절대 들어갈 수 없는 NUL로 구분함.
+        // 변이 실행의 Kover 커버리지는 여기 쌓고 실행마다 비움. 일반 `test`의 파일은 건드리지 않음.
+        val koverReports = File(temporaryDir, "kover").apply { deleteRecursively(); mkdirs() }
+        var koverAgents = 0
         val isolatedJvmArgs = testJvmArgs.get().map { arg ->
-            if (!isJacocoAgent(arg)) arg else {
-                val path = jacocoAgent.orNull?.asFile?.path ?: arg.removePrefix("-javaagent:").substringBefore('=')
-                val options = arg.substringAfter('=', "").split(',').filter { option ->
-                    option.isNotEmpty() && option.substringBefore('=') !in setOf("destfile", "output", "dumponexit", "classdumpdir")
+            val koverArgs = koverAgentArgsFile(arg)
+            when {
+                isJacocoAgent(arg) -> {
+                    val original = javaAgentJar(arg).path
+                    val path = if (javaAgentJar(arg).name == JACOCO_PLUGIN_AGENT) jacocoAgent.orNull?.asFile?.path ?: original else original
+                    val options = arg.substringAfter('=', "").split(',').filter { option ->
+                        option.isNotEmpty() && option.substringBefore('=') !in setOf("destfile", "output", "dumponexit", "classdumpdir")
+                    }
+                    "-javaagent:$path=" + (options + listOf("output=none", "dumponexit=false")).joinToString(",")
                 }
-                "-javaagent:$path=" + (options + listOf("output=none", "dumponexit=false")).joinToString(",")
+                koverArgs != null -> {
+                    // 계측 대상(include/exclude)은 원래 인자 파일을 따르고 보고서 위치만 바꿈.
+                    val options = koverAgentOptions.get()[koverArgs.path] ?: readKoverAgentOptions(koverArgs).orEmpty()
+                    val index = koverAgents++
+                    val argsFile = File(temporaryDir, "kover-agent-$index.args")
+                    argsFile.writeText("report.file=${File(koverReports, "$index.ic").path}\n$options\n")
+                    "-javaagent:${javaAgentJar(arg).path}=file:${argsFile.path}"
+                }
+                else -> arg
             }
         }
         val jvmArgsFile = File(temporaryDir, "test-jvm-args.txt").apply { writeText(isolatedJvmArgs.joinToString("\u0000")) }
-        val gradleConfiguration = if (useGradleTest.get()) File(temporaryDir, "gradle-test.properties").also { file ->
+        val gradleConfiguration = if (gradleTest) File(temporaryDir, "gradle-test.properties").also { file ->
             val properties = Properties().apply {
                 putAll(gradleTestSettings.get())
+                setProperty("nestedInputDirectory", records.directory.path)
+                setProperty("maxWorkers", workerLeases.maxWorkerCount.toString())
                 fun entries(name: String, values: List<String>) {
                     setProperty("$name.count", values.size.toString())
                     values.forEachIndexed { index, value -> setProperty("$name.$index", value) }
                 }
                 entries("jvmArg", isolatedJvmArgs)
+                // 사용자 init script 뒤에 mutakt의 init script를 더함. 중첩 빌드의 `test`에서 커버리지 도구가 일반 출력을 지우는 동작을 뺌.
+                val nestedInit = File(temporaryDir, NESTED_INIT_SCRIPT).apply {
+                    writeBytes(MutateTask::class.java.getResourceAsStream("/$NESTED_INIT_SCRIPT")!!.use { it.readBytes() })
+                }
+                val selection = File(temporaryDir, NESTED_SELECTION_SCRIPT).apply {
+                    writeBytes(MutateTask::class.java.getResourceAsStream("/$NESTED_SELECTION_SCRIPT")!!.use { it.readBytes() })
+                }
+                val userInitScripts = (0 until gradleTestSettings.get()["initScript.count"]!!.toInt()).map { gradleTestSettings.get()["initScript.$it"]!! }
+                entries("initScript", userInitScripts + nestedInit.path + selection.path)
                 entries("runnerClasspath", runnerClasspath.files.map { it.path })
                 entries("testClasspath", testClasspath.files.map { it.path })
                 entries("testClassesDir", testClassesDirs.files.map { it.path })
@@ -602,7 +773,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             timeoutFloorMillis.orNull?.let { floor -> it.args("--timeout-floor-millis", floor.toString()) }
             gradleConfiguration?.let { config -> it.args("--gradle-test-configuration", config.path) }
             it.isIgnoreExitValue = true
-            testTimeout.orNull?.takeUnless { useGradleTest.get() }?.let { limit ->
+            testTimeout.orNull?.takeUnless { gradleTest }?.let { limit ->
                 val millis = try { limit.toMillis() } catch (_: ArithmeticException) { Long.MAX_VALUE }
                 it.args("--test-timeout-millis", millis.toString())
                 it.args("--test-max-parallel-forks", testMaxParallelForks.get().toString())
@@ -621,8 +792,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         }
         // 러너가 판정할 수 없다고 알린 경우(테스트 클래스 없음, `test`의 `onlyIf`가 거짓)도 판정한 것이 없음.
         val status = if (judged == 0 && notJudgedFile.isFile) "not_judged" else "completed"
-        writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, status)
-        publishHeld(publication, taskLock)
+        writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, gradleTest, status)
+        publishHeld(publication, taskLock, if (gradleTest) records.merge() else null)
     }
 
     /**
@@ -640,6 +811,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         requestedParallel: Int,
         forksPerRun: Int,
         budget: Int?,
+        gradleTest: Boolean,
         status: String,
     ) {
         val base = projectDir.orNull
@@ -648,14 +820,14 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val reason = notJudgedFile.takeIf { it.isFile }?.readText()
         val sourceFiles = taskCatalog?.points?.values?.map { it.file }?.distinct()?.size?.toString() ?: METADATA_UNKNOWN
         val javaVersion = try { javaLauncher.get().metadata.languageVersion.asInt().toString() } catch (_: Exception) { METADATA_UNKNOWN }
-        val timeout = if (useGradleTest.get()) METADATA_UNKNOWN else testTimeout.orNull?.let { limit ->
+        val timeout = if (gradleTest) METADATA_UNKNOWN else testTimeout.orNull?.let { limit ->
             try { limit.toMillis().toString() } catch (_: ArithmeticException) { Long.MAX_VALUE.toString() }
         } ?: "none"
         val entries = listOf(
             "schema" to "1",
             "task" to path,
             "status" to status,
-            "execution_mode" to if (useGradleTest.get()) "gradle" else "junit",
+            "execution_mode" to if (gradleTest) "gradle" else "junit",
             "test_task_enabled" to testTaskEnabled.get().toString(),
             "test_dry_run" to testDryRun.get().toString(),
             "test_java_version" to javaVersion,
@@ -707,6 +879,25 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         return names
     }
 
+    /**
+     * `useTestNG()`의 `test`가 고른 클래스와 `testng` 엔진이 빠뜨리는 클래스.
+     * 상위 클래스는 테스트 클래스패스에서 찾음(`test`의 탐지와 같음).
+     */
+    private fun testNGSelection(): TestNGSelection {
+        val candidates = linkedMapOf<String, File>()
+        candidateClassFiles.asFileTree.visit(object : EmptyFileVisitor(), ReproducibleFileVisitor {
+            override fun isReproducibleFileOrder() = true
+
+            override fun visitFile(file: FileVisitDetails) {
+                val name = file.relativePath.pathString.removeSuffix(".class")
+                if (file.name.endsWith(".class") && file.name != "module-info.class" && !ANONYMOUS_CLASS.matches(name)) {
+                    candidates[name] = file.file
+                }
+            }
+        })
+        return ClassFileLookup(testClasspath.files.toList()).use { lookup -> gradleTestNGSelection(candidates, lookup::read) }
+    }
+
     /** 테스트 JVM이 받는 환경 변수. Gradle 프로세스의 환경 변수 [process]에 빌드가 `test`에서 바꾼 것을 덧씌움. */
     private fun testJvmEnvironment(process: Map<String, String>) =
         process - removedTestEnvironment.get() + testEnvironment.get()
@@ -736,7 +927,7 @@ abstract class MutateSummaryTask : DefaultTask() {
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val notJudged: RegularFileProperty
 
-    /** 실행 메타데이터 [MutateTask.runMetadata]. 범위 줄을 찍는 데 읽음. 없으면 범위 줄을 찍지 않음. */
+    /** 실행 메타데이터 [MutateTask.runMetadata]. 기록한 분석 범위와 실행 환경을 출력하는 데 씀. */
     @get:InputFiles
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val runMetadata: RegularFileProperty
@@ -825,12 +1016,14 @@ internal fun checkTestJavaVersion(version: Int, javaHome: String) {
     }
 }
 
-/** 요약에 찍을 범위 줄. 메타데이터에 없는 값은 `unknown`으로 둠. */
+/** 요약에 찍을 분석 범위와 실행 환경. 메타데이터에 없는 값은 `unknown`으로 둠. */
 internal fun scopeSummaryLines(values: Map<String, String>): List<String> {
     fun value(key: String) = values[key] ?: METADATA_UNKNOWN
     return listOf(
         "mutakt: scope: operators with mutants ${value("operators_in_catalog")}; excluded (intentional) ${value("excluded_roots")}",
         "mutakt: scope: catalog coverage only; source coverage ${value("source_coverage")}",
+        "mutakt: environment: test Java ${value("test_java_version")}, host OS ${value("os_name")}, " +
+            "execution ${value("execution_mode")}, native encoding ${value("native_encoding")}, log charset setting ${value("log_charset")}",
     ) + if (values["compiler_scope"] == "verified") listOf(
         "mutakt: scope: ${value("active_operators")} active operators: ${value("operator_contract")}",
         "mutakt: scope: files included=${value("source_files_included")}, excluded=${value("source_files_excluded")}, suppressed=${value("source_files_suppressed")}; suppressed declarations=${value("suppressed_declarations")}",

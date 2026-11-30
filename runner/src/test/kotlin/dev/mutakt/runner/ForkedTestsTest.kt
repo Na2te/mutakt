@@ -20,6 +20,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.DosFileAttributes
 import java.nio.file.attribute.UserDefinedFileAttributeView
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -75,6 +76,26 @@ object FakeTestRun {
                 Thread.sleep(Long.MAX_VALUE)
             }
             "staged-only" -> File(result.path + ".part").writeText("1 0")
+            // 결과를 다 쓴 뒤 옮기기 전에 러너의 제한(작업 디렉터리의 publish-late-start.txt에 적힌 시각 +
+            // PUBLISH_LATE_LIMIT_MILLIS)이 지나고, 그 1초 뒤에야 옮김. 옮긴 뒤에도 끝나지 않음.
+            "publish-late" -> {
+                val part = File(result.path + ".part").apply { writeText("1 0") }
+                val start = File(result.parentFile.parentFile, "publish-late-start.txt").readText().toLong()
+                Thread.sleep(maxOf(0, start + PUBLISH_LATE_LIMIT_MILLIS + 1_000 - System.currentTimeMillis()))
+                Files.move(part.toPath(), result.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                Thread.sleep(Long.MAX_VALUE)
+            }
+            // 결과를 다 쓰고 옮기지 못한 채 끝나지 않음.
+            "staged-then-hang" -> {
+                File(result.path + ".part").writeText("1 0")
+                Thread.sleep(Long.MAX_VALUE)
+            }
+            // 별도 빌드가 `test` 태스크의 timeout을 지우지 못한 기록을 남기고 테스트를 마침.
+            "timeout-not-cleared" -> {
+                File(result.parentFile, TIMEOUT_NOT_CLEARED).writeText("The value for this property is final")
+                File(result.parentFile, CLASSPATH_CHECK).writeText("ok")
+                result.writeText("1 0")
+            }
             // 작업 번호를 성공 수 자리에, 혼자 쓰는 빈 임시 디렉터리와 번호에 맞는 Gradle 프로퍼티를 받았는지를 실패 수
             // 자리에 적음. 동시에 도는 실행과 임시 디렉터리를 같이 쓰면 그 실행이 남긴 파일도 보임.
             "4" -> {
@@ -172,6 +193,9 @@ object FakeTestRun {
         }
     }
 }
+
+/** `publish-late` 실행에 주는 러너의 제한(밀리초). JVM이 떠서 결과를 다 쓸 만큼 넉넉함. */
+private const val PUBLISH_LATE_LIMIT_MILLIS = 10_000L
 
 /** A child process receives the run namespace through its environment. */
 object FakeRunIdChild {
@@ -326,6 +350,58 @@ class ForkedTestsTest {
         // test 태스크가 정한 임시 디렉터리는 없으면 만들어서 씀.
         val userTmp = File(dir, "user tmp")
         assertEquals(userTmp, runTmpDir(dir, "-Djava.io.tmpdir=$userTmp").parentFile)
+    }
+
+    @Test
+    fun `a temp directory given inside a JVM argument file is the parent of run temp directories`(@TempDir dir: File) {
+        // `jvmArgs("@jvm.args")`의 파일 안에 둔 값도 `test` 태스크의 JVM이 받는 값임. 같은 프로퍼티는 펼친 순서의 마지막
+        // 값이 이김.
+        val inFile = File(dir, "in file")
+        val argFile = File(dir, "jvm.args").apply { writeText("-Dother=x\n\"-Djava.io.tmpdir=${inFile.path.replace("\\", "\\\\")}\"\n") }
+        assertEquals(inFile, runTmpDir(dir, "@${argFile.path}").parentFile)
+        assertEquals(inFile, runTmpDir(dir, "-Djava.io.tmpdir=${File(dir, "before")}", "@${argFile.path}").parentFile)
+        val after = File(dir, "after")
+        assertEquals(after, runTmpDir(dir, "@${argFile.path}", "-Djava.io.tmpdir=$after").parentFile)
+    }
+
+    @Test
+    fun `argument file comments and quotes agree with the actual Java launcher`(@TempDir dir: File) {
+        File(dir, "ArgProbe.java").writeText("""
+            import java.util.Base64;
+            import java.nio.charset.StandardCharsets;
+            class ArgProbe {
+                public static void main(String[] args) {
+                    for (String arg : args) System.out.println(Base64.getEncoder().encodeToString(arg.getBytes(StandardCharsets.UTF_8)));
+                }
+            }
+        """.trimIndent())
+        val content = buildString {
+            append("ArgProbe.java\n-Djava.io.tmpdir=scratch#cache\r\n")
+            append("\"-Dquoted=scratch#cache\" standalone # comment\n")
+            append("prefix'KEPT'unquoted#comment\nNEXT\n\"\" next\n")
+            append(" ".repeat(4092 - length))
+            append("longToken#comment across the read boundary\nnextToken\n")
+            append("\"a\\\n   b\" trailing#comment")
+        }
+        val file = File(dir, "probe.args").apply { writeText(content, nativeCharset) }
+        val process = ProcessBuilder(File(System.getProperty("java.home"), "bin/java").path, "@${file.name}")
+            .directory(dir).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().readLines()
+        assertEquals(0, process.waitFor(), output.toString())
+        val actual = output.map { String(java.util.Base64.getDecoder().decode(it), Charsets.UTF_8) }
+        assertEquals(actual, expandJavaArgumentFiles(listOf("@${file.name}"), dir).drop(1))
+    }
+
+    @Test
+    fun `argument files expand in order the way java reads them`(@TempDir dir: File) {
+        val file = File(dir, "a.args").apply { writeText("-Da=1 # comment\n'-Db=two words'\n@nested") }
+        assertEquals(
+            listOf("-Dz=0", "-Da=1", "-Db=two words", "@nested", "@literal", "@", "--disable-@files", "@${file.path}"),
+            expandJavaArgumentFiles(
+                listOf("-Dz=0", "@${file.name}", "@@literal", "@", "--disable-@files", "@${file.path}"), dir,
+            ),
+        )
+        assertEquals(listOf("-Dz=0"), expandJavaArgumentFiles(listOf("-Dz=0", "@missing.args"), dir))
     }
 
     @Test
@@ -673,8 +749,8 @@ class ForkedTestsTest {
         assertEquals(RunResult.TimedOutBeforeTests, tests.run("1", 2_000))
         val absent = assertThrows(IllegalStateException::class.java) { tests.run("classpath-absent", 30_000) }
         assertTrue("without reporting that its tests ran on the classpath copy" in absent.message!!, absent.message)
-        val crashed = assertThrows(IllegalStateException::class.java) { tests.run("2", 30_000) }
-        assertTrue("Crashed" in crashed.message!!, crashed.message)
+        // 결과도 기록도 없이 끝난 실행은 별도 빌드가 테스트 전에 실패한 것이라 판정을 멈추지 않고 그 실행만 `Crashed`로 둠.
+        assertEquals(RunResult.Crashed(0, beforeTests = true), tests.run("2", 30_000))
     }
 
     @Test
@@ -686,8 +762,8 @@ class ForkedTestsTest {
         )
         assertEquals(RunResult.StoppedByGradle(GradleStop.TASK_TIMEOUT, 5_000), tests.run("gradle-task-timeout", 30_000))
         assertEquals(RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null), tests.run("gradle-lock-timeout", 30_000))
-        // 기록 없이 끝난 실행은 그대로 중단함.
-        assertThrows(IllegalStateException::class.java) { tests.run("2", 30_000) }
+        // 멈춤 기록 없이 끝난 실행은 테스트 전에 끝난 `Crashed`임.
+        assertEquals(RunResult.Crashed(0, beforeTests = true), tests.run("2", 30_000))
     }
 
     @Test
@@ -713,6 +789,58 @@ class ForkedTestsTest {
         assertTrue(tests.run("staged-only", null) is RunResult.InvalidResult)
         val outcome = tests.run("partial-failure", 30_000)
         assertTrue(outcome is RunResult.InvalidResult, outcome.toString())
+    }
+
+    @Test
+    fun `a nested build that fails before its tests is a crash of that run and names its own log`(@TempDir dir: File) {
+        val warnings = Collections.synchronizedList(mutableListOf<String>())
+        val tests = ForkedTests(
+            java = File(ProcessHandle.current().info().command().get()),
+            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+            workDir = dir, rootDir = dir, mainClass = FakeTestRun::class.java.name, requireClasspathCheck = true,
+            warn = { warnings += it },
+        )
+
+        // 준비 태스크 실패처럼 클래스패스 기록 없이 출력만 남기고 끝남.
+        assertEquals(RunResult.Crashed(19, beforeTests = true), tests.run("noisy-crash", 30_000))
+
+        val log = File(dir, "crashes").listFiles()!!.single()
+        assertTrue(log.readText().contains("diagnostic tail retained"))
+        assertTrue(tests.testsRunningWhenInterrupted("noisy-crash").any { log.absolutePath in it })
+        val warning = warnings.single()
+        assertTrue(log.absolutePath in warning && "noisy-crash" in warning && "before the test task started" in warning, warning)
+        assertFalse("baseline.log" in warning, warning)
+        // 클래스패스 기록이 틀린 실행은 여전히 판정을 멈춤.
+        assertThrows(IllegalStateException::class.java) { tests.run("classpath-defeated", 30_000) }
+    }
+
+    @Test
+    fun `a result whose publication finishes just after the deadline is read`(@TempDir dir: File) {
+        val tests = forkedTests(dir)
+        File(dir, "publish-late-start.txt").writeText(System.currentTimeMillis().toString())
+
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("publish-late", PUBLISH_LATE_LIMIT_MILLIS))
+        // 끝내 옮기지 못한 결과는 잠깐 기다린 뒤 틀린 결과임.
+        val stuck = tests.run("staged-then-hang", 5_000)
+        assertTrue(stuck is RunResult.InvalidResult, stuck.toString())
+    }
+
+    @Test
+    fun `a task timeout the nested build could not clear is reported once with its reason`(@TempDir dir: File) {
+        val warnings = Collections.synchronizedList(mutableListOf<String>())
+        val tests = ForkedTests(
+            java = File(ProcessHandle.current().info().command().get()),
+            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+            workDir = dir, rootDir = dir, mainClass = FakeTestRun::class.java.name, requireClasspathCheck = true,
+            warn = { warnings += it },
+        )
+
+        repeat(2) { assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("timeout-not-cleared", 30_000)) }
+
+        val warning = warnings.single()
+        assertTrue("could not remove the timeout of the test task" in warning && "property is final" in warning, warning)
+        // 실행 디렉터리는 기록을 읽은 뒤 지움.
+        assertTrue(dir.listFiles()!!.none { it.name.startsWith("run-") }, dir.listFiles()!!.toList().toString())
     }
 
     @Test

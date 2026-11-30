@@ -1,7 +1,9 @@
 package dev.mutakt.gradle
 
-import org.junit.jupiter.api.Assertions.assertFalse
+import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.assertArrayEquals
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -9,6 +11,56 @@ import java.io.File
 import java.util.zip.ZipFile
 
 class ArtifactIsolationTest {
+    @Test
+    fun `inline calls in custom tests and published test fixtures use isolated mutation classes`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        val build = File(dir, "build.gradle.kts")
+        build.writeText(build.readText().replace("plugins {", "plugins {\n    `java-test-fixtures`") + "\n" + """
+            val integrationSources = sourceSets.create("integrationTest")
+            sourceSets.create("tooling")
+            dependencies {
+                add(integrationSources.implementationConfigurationName, sourceSets.main.get().output)
+                add(integrationSources.implementationConfigurationName, platform("org.junit:junit-bom:6.1.3"))
+                add(integrationSources.implementationConfigurationName, "org.junit.jupiter:junit-jupiter")
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            tasks.test {
+                testClassesDirs += integrationSources.output.classesDirs
+                classpath += integrationSources.runtimeClasspath
+            }
+            mutakt { failureRepeats.set(1) }
+        """.trimIndent())
+        sample.source("src/main/kotlin/Feature.kt", "inline fun forCustom() = true\ninline fun forFixture() = true\ninline fun forInlineFixture() = true")
+        sample.source("src/tooling/kotlin/Unbuilt.kt", "fun unusedTool() = absentToolingDependency()")
+        sample.source("src/integrationTest/kotlin/ExtraTest.kt", """
+            class ExtraTest { @org.junit.jupiter.api.Test fun checksCustom() = org.junit.jupiter.api.Assertions.assertTrue(forCustom()) }
+        """)
+        sample.source("src/testFixtures/kotlin/Fixture.kt", "fun throughFixture() = forFixture()\ninline fun throughInlineFixture() = forInlineFixture()")
+        sample.source("src/test/kotlin/FixtureTest.kt", """
+            class FixtureTest {
+                @org.junit.jupiter.api.Test fun checksFixture() = org.junit.jupiter.api.Assertions.assertTrue(throughFixture())
+                @org.junit.jupiter.api.Test fun checksInlineFixture() = org.junit.jupiter.api.Assertions.assertTrue(throughInlineFixture())
+            }
+        """)
+        sample.gradle("test", "testFixturesJar").build()
+        val fixtureJar = File(dir, "build/libs").listFiles()!!.single { it.name.endsWith("-test-fixtures.jar") }
+        val plain = fixtureJar.readBytes()
+        val result = sample.gradle("mutate", "testFixturesJar", "-Pmutakt=true", "--configuration-cache").build()
+        val rows = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t') }
+        assertEquals(List(3) { "KILLED" }, rows.map { it[4] }, result.output)
+        listOf("checksCustom", "checksFixture", "checksInlineFixture").forEachIndexed { index, name ->
+            assertTrue(rows[index].drop(6).any { name in it }, rows.toString())
+        }
+        assertArrayEquals(plain, fixtureJar.readBytes())
+        ZipFile(fixtureJar).use { jar ->
+            val fixture = jar.getInputStream(jar.getEntry("FixtureKt.class")).use { it.readBytes() }
+            assertTrue("dev/mutakt/runtime" !in fixture.toString(Charsets.ISO_8859_1))
+        }
+        val repeated = sample.gradle("mutate", "testFixturesJar", "-Pmutakt=true", "--configuration-cache").build()
+        assertEquals(TaskOutcome.UP_TO_DATE, repeated.task(":mutate")?.outcome)
+        assertTrue("Configuration cache entry reused" in repeated.output, repeated.output)
+    }
+
     @Test
     fun `mutation tests cannot contaminate the production jar or its dependencies`(@TempDir dir: File) {
         val sample = SampleProject(dir)

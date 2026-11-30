@@ -16,9 +16,9 @@ class UpToDateTest {
     private val weak = listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED")
     private val strong = listOf("KILLED", "KILLED", "SURVIVED", "KILLED")
 
-    /** [strict]가 참일 때만 경계값까지 확인하는 테스트를 가진 프로젝트. */
-    private fun project(dir: File, strict: String): SampleProject {
-        val sample = SampleProject(dir)
+    /** [strict]가 참일 때만 경계값까지 확인하는 테스트를 가진 프로젝트. 별도 빌드로 `test`를 돌리면 [published]여야 함. */
+    private fun project(dir: File, strict: String, published: Boolean = false): SampleProject {
+        val sample = SampleProject(dir, published = published)
         sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
         sample.source(
             "src/test/kotlin/AgeTest.kt",
@@ -70,6 +70,32 @@ class UpToDateTest {
 
         // 부모 환경이 바뀌면 구성을 다시 계산해 명시적 값/삭제와 물려받은 값을 구별함.
         assertRan(strict, dir, strong)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["no-cache", "configuration-cache", "build-cache"])
+    fun `a shell value the nested build reads before the test task overrides it`(option: String, @TempDir dir: File) {
+        // Gradle 실행 방식의 별도 빌드는 셸 환경을 그대로 받음. 그 빌드의 doFirst는 `test`가 덮어쓰는 변수도 셸 값으로 읽음.
+        val sample = project(dir, "System.getProperty(\"strict\") == \"1\"", published = true)
+        File(dir, "build.gradle.kts").appendText("\n" + """
+            tasks.test {
+                environment("STRICT", "worker")
+                doFirst { (this as Test).systemProperty("strict", System.getenv("STRICT") ?: "") }
+            }
+            tasks.named("mutate") { outputs.cacheIf { true } }
+        """.trimIndent())
+        File(dir, "settings.gradle.kts").appendText("\nbuildCache { local { directory = file(\"build-cache\") } }\n")
+        val args = mutate(option == "configuration-cache") + if (option == "build-cache") arrayOf("--build-cache") else emptyArray()
+        fun run(strict: String) = sample.gradle(*args).withEnvironment(System.getenv() + ("STRICT" to strict)).build()
+
+        val weakRun = run("0")
+        assertEquals(TaskOutcome.SUCCESS, weakRun.task(":mutate")?.outcome, weakRun.output)
+        assertEquals(weak, statuses(dir))
+        // 캐시에서 꺼내 오는지 보려고 지난 결과를 지움. 남겨 두면 UP-TO-DATE를 먼저 봄.
+        if (option == "build-cache") listOf("report.tsv", "run-metadata.tsv").forEach { File(dir, "build/mutakt/$it").delete() }
+        val strictRun = run("1")
+        assertEquals(strong, statuses(dir), strictRun.output)
+        assertEquals(TaskOutcome.SUCCESS, strictRun.task(":mutate")?.outcome, strictRun.output)
     }
 
     @Test

@@ -12,6 +12,63 @@ import java.io.File
 
 class GradleTestExecutionTest {
     @ParameterizedTest
+    @ValueSource(strings = ["property", "argument file"])
+    fun `each nested run isolates the temp directory chosen by a test action`(method: String, @TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        val base = File(dir, "scratch area").apply { mkdir() }
+        val keep = File(base, "keep.txt").apply { writeText("existing") }
+        sample.source("options.args", "\"-Djava.io.tmpdir=${base.invariantSeparatorsPath}\"")
+        File(dir, "build.gradle.kts").appendText("\n" + """
+            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            val scratch = file("scratch area")
+            tasks.test { doFirst { ${if (method == "property") "systemProperty(\"java.io.tmpdir\", scratch.absolutePath)" else "jvmArgs(\"@options.args\")"} } }
+            mutakt { failureRepeats.set(1) }
+        """.trimIndent())
+        sample.source("src/main/kotlin/Feature.kt", "fun feature() = true")
+        sample.source("src/test/java/TempTest.java", """
+            import java.nio.file.*;
+            public class TempTest {
+                @org.junit.jupiter.api.Test void record() throws Exception {
+                    Path temp = Files.createTempFile("probe", ".tmp");
+                    try {
+                        Path setting = Path.of(System.getProperty("java.io.tmpdir"));
+                        org.junit.jupiter.api.Assertions.assertTrue(Files.isSameFile(setting, temp.getParent()));
+                        Files.writeString(Path.of("seen.txt"), setting.toRealPath() + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                    } finally { Files.delete(temp); }
+                }
+            }
+        """)
+        val observations = File(dir, "seen.txt")
+        sample.gradle("test").build()
+        assertEquals(base.canonicalFile, File(observations.readLines().single()).canonicalFile)
+        sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+        val paths = observations.readLines().drop(1).map { File(it).canonicalFile }
+        assertTrue(paths.size >= 2, paths.toString())
+        assertEquals(paths.size, paths.distinct().size, paths.toString())
+        assertTrue(paths.all { it.parentFile == base.canonicalFile && !it.exists() }, paths.toString())
+        assertEquals("existing", keep.readText())
+    }
+
+    /** 중첩 빌드의 init script는 buildSrc에도 적용됨. buildSrc에서 `:app:test`를 찾으면 기준 실행이 멈췄음. */
+    @Test
+    fun `Gradle execution of a subproject test works with buildSrc`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        sample.module("app")
+        File(dir, "app/build.gradle.kts").appendText("\nmutakt { testExecution.set(\"gradle\") }\n")
+        sample.source("buildSrc/build.gradle.kts", "plugins { java }")
+        sample.source("buildSrc/src/main/java/Marker.java", "public class Marker {}")
+        sample.source("app/src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source("app/src/test/kotlin/AgeTest.kt", """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            class AgeTest { @Test fun adult() = assertTrue(isAdult(30)) }
+        """)
+        sample.gradle(":app:mutate", "-Pmutakt=true").build()
+        val rows = File(dir, "app/build/mutakt/report.tsv").readLines().map { it.split('\t') }
+        assertTrue(rows.isNotEmpty() && rows.any { it[4] == "KILLED" && "AgeTest#adult" in it.drop(6).joinToString() }, rows.toString())
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = ["junit-include", "testng-exclude"])
     fun `auto execution preserves native category and group selection`(selection: String, @TempDir dir: File) {
         val sample = nativeSelectionProject(dir, selection)
@@ -96,6 +153,39 @@ class GradleTestExecutionTest {
         assertTrue("Configuration cache entry reused" in rerun.output, rerun.output)
         assertEquals(verdicts, report.readLines().map { it.split('\t')[4] })
         assertEquals(original, ordinaryReport.readText())
+    }
+
+    @Test
+    fun `tests selected with --tests on the command line are the tests mutate runs`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        File(dir, "build.gradle.kts").appendText("\ndependencies { testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\") }\n")
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source("src/test/kotlin/WeakTest.kt", """
+            import org.junit.jupiter.api.Test
+            import org.junit.jupiter.api.Assertions.assertTrue
+            class WeakTest {
+                @Test fun adult() = assertTrue(isAdult(30))
+            }
+        """)
+        sample.source("src/test/kotlin/StrongTest.kt", """
+            import org.junit.jupiter.api.Test
+            import org.junit.jupiter.api.Assertions.assertTrue
+            class StrongTest {
+                @Test fun boundary() = assertTrue(isAdult(18))
+            }
+        """)
+        val report = File(dir, "build/mutakt/report.tsv")
+        fun verdicts() = report.readLines().map { it.split('\t')[4] }
+
+        // `test`만 WeakTest를 돌림. mutate도 같은 테스트만 돌려야 함. StrongTest까지 돌리면 점수가 부풀어 오름.
+        val selected = sample.gradle("test", "--tests", "WeakTest", "mutate", "-Pmutakt=true", "--configuration-cache").build()
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), verdicts(), selected.output)
+        assertTrue("because of its filter" in selected.output, selected.output)
+
+        // 선택이 없어지면 다시 판정함.
+        val all = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
+        assertEquals(TaskOutcome.SUCCESS, all.task(":mutate")?.outcome, all.output)
+        assertEquals(listOf("KILLED", "KILLED", "SURVIVED", "KILLED"), verdicts(), all.output)
     }
 
     @ParameterizedTest

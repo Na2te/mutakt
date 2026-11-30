@@ -46,9 +46,10 @@ fun main(args: Array<String>) {
     val loader = Thread.currentThread().contextClassLoader
     // `useTestNG()`의 `test`는 안쪽 클래스도 따로 돌려 빼지 않음.
     val framework = options["--test-framework"]
+    val classFiles = classFileReader(loader)
     val selectors = File(options.getValue("--test-class-names-file")).readLines()
         .filter { it.isNotBlank() && (framework == "testng" || !runsOnlyThroughEnclosingClass(it, loader)) }
-        .filter { framework != "junit4" || isGradleJUnit4Test(it, loader) }
+        .filter { framework != "junit4" || isGradleJUnit4Test(it.replace('.', '/'), classFiles) }
         .map { selectClass(it) }
     if (selectors.isEmpty()) {
         writeResult(File(options.getValue("--result")), NO_TEST_CLASSES_RESULT)
@@ -56,9 +57,10 @@ fun main(args: Array<String>) {
     }
     val request = LauncherDiscoveryRequestBuilder.request().selectors(selectors).filters(*filters(options)).build()
     val listener = SummaryGeneratingListener()
+    val identities = FailureIdentities()
     try {
         val running = RunningTests(File(File(options.getValue("--result")).parentFile, "running-tests.txt"))
-        LauncherFactory.create().execute(request, listener, running)
+        LauncherFactory.create().execute(request, listener, running, identities)
     } catch (e: Throwable) {
         // JUnit은 OutOfMemoryError 같은 오류를 실패로 바꾸지 않고 다시 던짐. 그대로 두면 테스트가 남긴 일반 스레드 때문에
         // JVM이 끝나지 않아, 시간 제한이 없는 기준 실행은 영영 기다림. 결과 파일 없이 끝내면 러너가 결과 없이 끝난 실행으로 판정함.
@@ -74,10 +76,8 @@ fun main(args: Array<String>) {
     listener.summary.printFailuresTo(PrintWriter(diagnosticOutput, true, Charsets.UTF_8))
     // 실패 수에는 테스트 클래스 초기화(@BeforeAll 등) 실패도 들어감.
     val summary = listener.summary
-    val failures = summary.failures.map { failure ->
-        val test = failure.testIdentifier
-        escapeField("${test.uniqueId} ${test.displayName}")
-    }.distinct()
+    // 반복 실행과 비교하는 값이라 실행마다 바뀔 수 있는 표시 이름은 뺌([FailureIdentities]). 표시 이름은 위 요약에 있음.
+    val failures = summary.failures.map { escapeField(identities.of(it.testIdentifier)) }.distinct()
     writeTestResult(File(options.getValue("--result")), summary.testsSucceededCount, summary.totalFailureCount, failures)
     // 판정은 이미 결과 파일에 있음. 테스트가 등록한 hook이 끝나지 않으면 강제로 끝냄. 아니면 시간 초과로 잘못 판정됨.
     Thread {
@@ -169,24 +169,10 @@ private fun isInsideEnclosedRunner(testClass: Class<*>, loader: ClassLoader): Bo
     return runner.name == "org.junit.experimental.runners.Enclosed"
 }
 
-/** Gradle의 JUnit 4 탐지는 클래스·상위 클래스의 TestCase, @RunWith, @Test를 인정함. suite()만 있으면 제외함. */
-private fun isGradleJUnit4Test(name: String, loader: ClassLoader): Boolean {
-    try {
-        val candidate = Class.forName(name, false, loader)
-        if (Modifier.isAbstract(candidate.modifiers)) return false
-        return generateSequence<Class<*>>(candidate) { it.superclass }.takeWhile { it != Any::class.java }.any { type ->
-            type.name in junit3CaseClasses ||
-                type.declaredAnnotations.any { it.annotationClass.java.name == "org.junit.runner.RunWith" } ||
-                type.declaredMethods.any { method -> method.declaredAnnotations.any { it.annotationClass.java.name == "org.junit.Test" } }
-        }
-    } catch (e: Exception) {
-        throw IllegalStateException("mutakt: cannot inspect JUnit 4 class $name; use testExecution.set(\"gradle\")", e)
-    } catch (e: LinkageError) {
-        throw IllegalStateException("mutakt: cannot inspect JUnit 4 class $name; use testExecution.set(\"gradle\")", e)
-    }
+/** [isGradleJUnit4Test]에 넘길 클래스 파일 읽기. `test`가 클래스패스에서 클래스 파일을 찾는 것과 같음. */
+private fun classFileReader(loader: ClassLoader): (String) -> ByteArray? = { internalName ->
+    runCatching { loader.getResourceAsStream("$internalName.class")?.use { it.readBytes() } }.getOrNull()
 }
-
-private val junit3CaseClasses = setOf("junit.framework.TestCase", "groovy.util.GroovyTestCase", "groovy.test.GroovyTestCase")
 
 /** 태그·엔진 옵션을 JUnit Platform 필터로 바꿈. 값은 쉼표로 이어져 있음(태그와 엔진 ID에는 쉼표를 쓸 수 없음). */
 private fun filters(options: Map<String, String>): Array<Filter<*>> {

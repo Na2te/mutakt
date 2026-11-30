@@ -78,8 +78,8 @@ class ParallelVerificationTest {
             } finally { active.decrementAndGet() }
         }, maxParallelForks = 2).run(mutants, report)
         assertEquals(listOf(Status.TIMED_OUT, Status.SURVIVED), MutationReport.read(report).map { it.status })
+        // 마지막 라운드는 대조 실행 사이에 반복을 연달아 두 번 돌림.
         val repeated = sequence.indexOfLast { it == "#0" }
-        assertEquals(NO_MUTANT, sequence[repeated - 1])
-        assertEquals(NO_MUTANT, sequence[repeated + 1])
+        assertEquals(listOf(NO_MUTANT, "#0", "#0", NO_MUTANT), sequence.subList(repeated - 2, repeated + 2))
     }
 }

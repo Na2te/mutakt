@@ -18,10 +18,11 @@ class NestedInvocationTest {
 
             val prepare = tasks.register("probePrepare") { doLast { error("excluded task ran") } }
             val offline = gradle.startParameter.isOffline
+            val workers = gradle.startParameter.maxWorkerCount
             val observations = file("offline.txt")
             tasks.test {
                 dependsOn(prepare)
-                doFirst { observations.appendText(offline.toString() + "\n") }
+                doFirst { observations.appendText(offline.toString() + "," + workers + "\n") }
             }
         """.trimIndent())
         sample.source("src/main/kotlin/A.kt", "fun number(n: Int): Int = n")
@@ -32,13 +33,17 @@ class NestedInvocationTest {
         """)
         sample.gradle("testClasses", "-Pmutakt=true").build()
         val args = arrayOf("build", "mutate", "-Pmutakt=true", "--offline", "-x", "pP", "-x", "test", "--configuration-cache")
-        val run = sample.gradle(*args).build()
-        assertTrue("the outer build excludes :test" in run.output, run.output)
+        fun run(workers: Int) = sample.gradle(*args, "--max-workers=$workers").build()
+        val firstRun = run(1)
+        assertTrue("the outer build excludes :test" in firstRun.output, firstRun.output)
         assertEquals("KILLED", File(dir, "build/mutakt/report.tsv").readLines().single().split('\t')[4])
-        val observations = File(dir, "offline.txt").readLines()
-        assertTrue(observations.size >= 5, observations.toString())
-        assertEquals(setOf("true"), observations.toSet())
-        assertEquals(TaskOutcome.UP_TO_DATE, sample.gradle(*args).build().task(":mutate")?.outcome)
+        val observations = File(dir, "offline.txt")
+        val first = observations.readLines()
+        assertTrue(first.size >= 5, first.toString())
+        assertEquals(setOf("true,1"), first.toSet())
+        assertEquals(TaskOutcome.UP_TO_DATE, run(1).task(":mutate")?.outcome)
+        assertEquals(TaskOutcome.SUCCESS, run(2).task(":mutate")?.outcome)
+        assertEquals(setOf("true,2"), observations.readLines().drop(first.size).toSet())
     }
 
     @ParameterizedTest @ValueSource(strings = ["current", "8.3"])

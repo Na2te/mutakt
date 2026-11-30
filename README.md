@@ -28,8 +28,11 @@ Gradle `test` task. Android local unit tests are supported with AGP 9 built-in K
 Multiplatform mutation execution are not supported.
 
 The [release procedure](RELEASING.md) publishes all artifacts and the plugin marker to Maven Central.
-The installation example uses the published `0.1.0`. To check a development build, use the local candidate procedure.
-See the [published releases](https://github.com/Na2te/mutakt/releases).
+The installation example uses the published `0.1.0`. For that version, use the
+[0.1.0 usage guide](https://github.com/Na2te/mutakt/blob/v0.1.0/README.md).
+This README describes the current checkout. Cross-project testing with `targetProject`, `mutateAggregate` and
+per-task run metadata were added after 0.1.0. To try them, follow the
+[local candidate procedure](RELEASING.md#local-candidate-verification). See the [published releases](https://github.com/Na2te/mutakt/releases).
 
 ## Usage
 
@@ -149,7 +152,9 @@ target's mutants are judged by this task; use `mutateAggregate` to merge reports
 unset to judge the test project's own mutants. Each test project can select one target at a time.
 
 The source's mutant classes are placed ahead of ordinary dependency classes for consumer tests and for the
-consumer's test-only main compilation, so inline dependency code can also be mutated. Ordinary JARs and
+consumer's test-only main compilation, so inline dependency code can also be mutated. A consumer that uses
+`testFixtures(project(":core"))` loads test-only copies of the fixture classes from the selected source project.
+This also covers inline functions copied from a fixture into the consumer's tests. Ordinary JARs and
 production compilations keep the original classes. Included-build targets, transitive-only dependencies,
 Android sources and Kotlin Multiplatform sources are not supported by this selection.
 
@@ -180,11 +185,28 @@ at their left operand, so a catalog from an older version can show another colum
 |---|---|---|---|---|---|
 | `:app#3` | `NegateComparison` | absolute path | `12` | `KILLED` | `9` |
 
-Following columns name the failing tests: JUnit unique ID and display name in direct mode, or class, method and
-display name with Gradle execution. Tabs, line breaks and
-backslashes inside a name are escaped as `\t`, `\n`, `\r` and `\\`. After a crash or timeout, entries prefixed
-`running at last checkpoint:` identify the tests last observed running; they are diagnostic candidates, not proof
-that a particular test caused the JVM to stop. An exit before test execution can leave those columns empty.
+Following columns name the failing tests: the JUnit unique ID in direct mode, or `class#name` as Gradle reports
+the test with Gradle execution, prefixed by the names of the suites and containers above its class
+(`AlphaSuite > JUnit Jupiter > identity(String) > SharedTest#identity(String)[1]`, `Alpha > Models#round trip` for a
+Kotest context), so the same test under two suites or contexts is two tests. These identities are what a repeat
+compares (see [Flaky tests](#flaky-tests)), so
+they leave out display names, which may print a lambda address, a random value or a time and differ between runs.
+A parameterized or dynamic test is identified by its position (`[test-template-invocation:#1]`, `each(int)[1]`).
+In direct mode a JUnit 4 `Parameterized` parameter set, whose unique ID carries its name, is identified by its
+position too (`[test:%5B#0%5D]`), also inside a JUnit 4 `Suite`. With Gradle execution Gradle names a JUnit 4
+`Parameterized` test after its
+parameters (`check[name]`), so a `name` pattern that prints a changing value makes a certain kill `UNSTABLE`; use
+`{index}` or a stable `toString`. In direct mode the TestNG engine numbers invocations in the order they start
+(`[invoc:0]`). That is the data row order when a method's invocations run on one thread; when they run on several
+threads (a `parallel = true` DataProvider, `threadPoolSize`) the row is identified by its parameter values instead
+(`[row:Alpha]`), so a `toString` that prints a changing value makes a certain kill `UNSTABLE`. A failure that cannot be
+told apart from another test in the same run (parallel rows with equal values, or two Gradle tests with the same
+identity and different results) is prefixed `no stable identity:` and its mutant is `UNSTABLE` without repeats.
+Tabs, line breaks and backslashes inside a name are escaped as `\t`, `\n`, `\r`
+and `\\`. After a crash or timeout, entries prefixed `running at last checkpoint:` identify the tests last observed
+running, with their display names; they are diagnostic candidates, not proof that a particular test caused the JVM
+to stop. The list is updated in place as each test starts and ends, so it survives a JVM that halts or is stopped
+at the limit. An exit before test execution can leave those columns empty.
 
 The id is the module path and a number. In the path, `%` and characters outside printable ASCII become `%` and
 four hex digits (`:café` → `:caf%00E9`).
@@ -207,13 +229,15 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
 - `operators_in_catalog` counts mutants by operator. `operator_contract` lists every active compiler operator.
   The summary shows included, excluded and file-suppressed source counts, separately suppressed declarations (counting
   suppressed expressions), size-limited declarations, restored JVM methods and partial mutants with their verdicts. `compiler_skipped_code`
-  lists `size_limit` and `bytecode_fallback`, plus `suspend_return` and `dispatch_skipped` when the compiler recorded
+  lists `size_limit` and `bytecode_fallback`, plus `suspend_return`, `dispatch_skipped` and `smart_cast_skipped` when the compiler recorded
   at least one row of that kind; each of those also has its own entry with the count. Without such rows the value is
   unchanged, and an unverified scope reports all of them as `unknown`. The compiler counts a
   suppressed file once. `source_coverage` stays `unknown` because the runner does not measure executed source lines.
 - `compiler_scope` records whether the compiler files match the selected module and variant. Missing, legacy or
   inconsistent scope files produce `unknown` with a reason for the affected facts. The judged report still determines
   the score. Metadata also records `excluded_roots`, `variant`, `target_project`, `os_name`, `native_encoding` and `log_charset`.
+  The console summary prints the recorded test Java version, host OS, execution mode, native encoding and log charset setting.
+  An older record with a missing field shows `unknown` for that field.
 
 `score` is `unavailable` with a reason when nothing was judged (`not judged: …`), the catalog has no mutation
 points, results are unresolved, or catalog mutants have no report row. No mutants is never reported as 100%
@@ -240,6 +264,8 @@ The metadata stays in the build directory until `clean` removes it. Mutakt keeps
 
 Run `./gradlew mutateAggregate -Pmutakt=true` at the root to run registered mutation tasks in the same build,
 including registered Android variant tasks, and merge their reports. Configuration cache is supported.
+The summary names each project that applied mutakt to an unsupported module, including on configuration cache reuse.
+These projects have no mutation task and contribute no mutants to the percentage.
 The root build directory receives:
 
 - `build/mutakt/aggregate/report.tsv`: the same report columns described above, with one row per unique mutant.
@@ -272,6 +298,26 @@ ranges, full settings snapshots and expanded failure-log retention remain future
 - When nothing changed, `mutate` is `UP-TO-DATE` and `mutateSummary` prints the last summary again, or why the
   mutants were not judged. If `mutate` is skipped (`enabled = false`, `onlyIf`), `mutateSummary` prints nothing.
   `./gradlew mutate --rerun -Pmutakt=true` judges everything again.
+- Editing a build file also makes `mutate` judge everything again: the settings file, each project's build file,
+  every script (`*.gradle`, `*.gradle.kts`), `gradle.properties` and version catalog (`*.toml`) anywhere under a
+  project directory (including `gradle/` and subfolders such as `config/`), buildSrc and included builds
+  (`includeBuild`, build-logic: their scripts and everything under `src`), init scripts passed with `-I` and those
+  Gradle reads by itself (`init.gradle`, `init.d` in the Gradle user home and installation), and `gradle.properties`
+  in the Gradle user home and installation. Each build file counts
+  with its path from the root directory, so swapping the contents of `gradle/a/policy.gradle` and
+  `gradle/b/policy.gradle` counts as a change. Project build directories (also moved ones), folders named `build`,
+  folders starting with `.`, `node_modules` and folders that cannot be read are not searched. A script applied from
+  outside the project directories is not tracked; use `--rerun` after changing one. When `mutate` runs the Gradle `test` task,
+  it also tracks local files on a resolved `buildscript` classpath, including those of an applied script.
+- Changing a JVM argument file configured on `test` (`jvmArgs("@jvm.args")`, read from the test working directory) also makes
+  `mutate` judge everything again. So does replacing a `-javaagent` jar or `-agentpath` library at the same path, also
+  one named in such a file (relative paths are read from the test working directory). The agents of JaCoCo and Kover
+  follow the plugin version in the build script and are not hashed.
+  Quote paths containing `#` in a JVM argument file. For example, `"-Djava.io.tmpdir=scratch#cache"` passes the
+  full path to Java. An unquoted `#` starts a launcher comment and can discard part or all of that argument.
+  When running the Gradle `test` task, `mutate` also tracks `@` files added by its `doFirst` actions. Declare the file
+  with `inputs.file("runtime.args")` on `test` so that ordinary `test` also reruns when the options change.
+  If a hook reads another file to decide which options to use, declare that file as a test input too.
 - A changed environment variable that the tests see, also one from your shell, makes `mutate` judge everything again.
   Variables that shells and terminals set per folder, session or command do not count: `PWD`, `OLDPWD`, `SHLVL`, `_`,
   `WT_SESSION`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `TMUX_PANE` and names starting with `=` (cmd.exe's `=C:`,
@@ -280,7 +326,8 @@ ranges, full settings snapshots and expanded failure-log retention remain future
   and version, so it changes on agent updates), `CODEX_*`, `PASEO_*`, `VSCODE_*`, `SESSIONNAME` and `EFC_*` (Windows 11
   names it `EFC_<explorer PID>_<hash>`, which changes on every logon). Other variables count, so switching between an
   IDE and a terminal can judge everything again. Variables the build sets or removes on `test` are always tracked,
-  even if a name above matches.
+  even if a name above matches. When `mutate` runs the `test` task in a separate build, that build gets your shell
+  environment as it is, so the shell value of a variable that `test` overrides also counts (a `doFirst` can read it).
   To ignore more, list names (`*` matches any characters) in `ignoredEnvironmentVariables`; the test JVM still
   receives them:
   `mutakt { ignoredEnvironmentVariables.add("MY_SESSION_*") }`
@@ -293,10 +340,17 @@ ranges, full settings snapshots and expanded failure-log retention remain future
 Every test run, including baseline, mutant and verification runs, starts fresh JVMs, so state in memory never leaks
 from one run into the next, but files and databases on disk do. By default, mutakt uses the JUnit Platform
 Launcher directly for simple suites. With `useJUnit()` (including Gradle's JUnit 4 default) it selects only
-Vintage. With `useTestNG()` it selects only the TestNG engine. `useJUnitPlatform()` keeps the task's engine
+Vintage and the classes Gradle's JUnit 4 detector runs, read from their class files like Gradle, so a helper class
+whose methods use a `testCompileOnly` type is skipped as in `test`. With `useTestNG()` it passes Gradle's selected
+classes to the TestNG engine. A child that only inherits an `@Test` method from an abstract parent is skipped. A
+class-level `@Test` on that parent makes Gradle select the child. The engine skips
+classes without `@Test` that Gradle still hands to TestNG, such as a class with only `@BeforeSuite`; when the compiled
+test classes have one, `"auto"` runs the `test` task in a separate build instead and names the class. `useJUnitPlatform()` keeps the task's engine
 and tag filters. When `test` has include/exclude method filters, JUnit 4 categories, TestNG groups, suite XML,
 listeners or ordering options, `forkEvery`,
-`maxParallelForks > 1`, extra task actions such as `doFirst`/`doLast`, `finalizedBy` (except JaCoCo reports) or
+`maxParallelForks > 1`, extra task actions such as `doFirst`/`doLast` (Kover's own `doFirst` does not count),
+`finalizedBy` (except JaCoCo and Kover reports and verification), tests selected on the command line
+(`./gradlew test --tests Weak mutate -Pmutakt=true`) or
 `onlyIf`, it runs the actual Gradle `test` task in a separate build for each run and logs which setting made it
 choose that. This preserves class splitting, per-worker heaps, hooks, task dependencies and finalizers, at the cost
 of Gradle startup time. A test task with `dryRun` enabled, including `./gradlew test --test-dry-run mutate -Pmutakt=true`,
@@ -306,13 +360,21 @@ With `auto` or `gradle`, a user-supplied `onlyIf` (or an unreadable condition li
 real test task again, including after a previous successful run. With forced `junit`, mutakt warns and runs directly.
 Changes to registered scalar test inputs also invalidate the previous verdict. Mutakt fingerprints supported values
 with SHA-256 and reruns when a value cannot be tracked. A suite with stable inputs and no custom condition can stay up to date.
+For Gradle test execution, `mutate` saves the paths and SHA-256 hashes observed by the nested builds in its local receipt.
+It reruns if a file changed, a fork left an incomplete record, or the forks observed different contents for the same path.
+Gradle can reuse the local up-to-date result and configuration cache. Build-cache storage and retrieval of this task's
+result are disabled in this mode because the complete list of inputs is first known during execution.
 
 Set `mutakt { testExecution.set("gradle") }` to always use the actual task, including Gradle method filters,
 JUnit 4 categories, TestNG groups and `onlyIf`. `"junit"` uses the direct Launcher and reports native framework
 settings it cannot reproduce or an incompatible adapter. `"auto"` is the default and uses Gradle for those cases.
 The nested build reuses prepared classes, the original Gradle installation and project properties. Its task
-history and test reports are isolated; JaCoCo report finalizers are skipped to preserve ordinary coverage.
-It also honors `--offline` and user task exclusions (`-x`) in the calling project's scope. For example,
+history and test reports are isolated; JaCoCo and Kover report and verification finalizers (`koverVerify`,
+`koverHtmlReport`, ...) are skipped and Kover's `doFirst` that deletes the binary coverage report is removed, to
+preserve ordinary coverage. Mutation runs write their Kover coverage elsewhere, so a Kover verification there would
+read no coverage and fail. Command-line `--tests` patterns of the outer `test` apply to the nested `test` as well.
+Each nested build uses the calling Gradle invocation's worker limit, including `--max-workers`. It also honors
+`--offline` and user task exclusions (`-x`) in the calling project's scope. For example,
 `build mutate -x test` skips the ordinary test invocation and still uses the backing test task for mutation
 testing. Other tasks matched by the same exclusion stay excluded. The outer build's `--dependency-verification`,
 command-line `--include-build` and `--refresh-dependencies` options do not carry over to the nested build.
@@ -324,7 +386,7 @@ Both execution modes use these settings of your `test` task:
 | JDK | `kotlin { jvmToolchain(17) }` |
 | JVM arguments, heap size, assertions | `jvmArgs(...)`, also `jvmArgs("@jvm.args")`; `maxHeapSize` (512 MB per worker if unset, as under `test`); `enableAssertions` |
 | System properties | `systemProperty("mode", "x")` |
-| Environment variables | `environment("MODE", "x")`, applied to the current build's environment, also when the configuration cache is reused |
+| Environment variables | `environment("MODE", "x")`, applied to the current build's environment, also when the configuration cache is reused. A `null` value (Groovy `environment 'X', System.getenv('UNSET')`) reaches the tests as the text `null`, as under `test` |
 | Working directory | `workingDir = file("work")` |
 | Tags and engines | `useJUnitPlatform { excludeTags("slow") }` |
 | Test class patterns and order | `exclude("**/*IT*")`; classes run in the order `test` uses |
@@ -337,15 +399,18 @@ Limitations of direct JUnit execution (use `testExecution.set("gradle")` when th
 
 | Setting | Effect, and what to do |
 |---|---|
-| `filter { includeTestsMatching(...) }` | The tests it leaves out run too. mutakt warns and multiplies the first run's configured time limit by 10 |
+| `filter { includeTestsMatching(...) }`, `test --tests ...` | The tests it leaves out run too. mutakt warns and multiplies the first run's configured time limit by 10 |
 | `forkEvery`, `maxParallelForks` | All test classes of a run share one JVM and its heap ([more heap](#troubleshooting)). mutakt warns about both |
 | `doFirst`, `doLast` | Never run for `mutate`, so settings made inside `doFirst { }` do not reach the tests. Forced `"junit"` warns about them. Set them at configuration time |
-| `finalizedBy` | `"auto"` selects Gradle execution (except for JaCoCo reports); forced `"junit"` warns that it is not applied |
+| `finalizedBy` | `"auto"` selects Gradle execution (except for JaCoCo and Kover reports and verification); forced `"junit"` warns that it is not applied |
 | `onlyIf { }` | `"auto"` selects Gradle execution; forced `"junit"` warns that it is not applied and runs the tests anyway |
 | JUnit 4 categories, TestNG groups, suite XML, listeners and ordering | `"auto"` applies the native settings with Gradle. Forced `"junit"` reports which setting requires Gradle |
+| A TestNG class with only suite, test, group hooks or `@Factory` (no `@Test`) | `"auto"` selects Gradle execution; forced `"junit"` does not run that class, so its hooks do not run |
 
-With either mode, JaCoCo runtime APIs remain available with `output=none`. Mutation runs do not write ordinary
-coverage files or open coverage sockets. Other `-javaagent`s still apply. If you explicitly force `"junit"` while
+With either mode, JaCoCo runtime APIs remain available with `output=none`, also when Kover uses JaCoCo. Kover's own
+agent still instruments the tests and writes to `build/tmp/mutate/kover` instead. Mutation runs do not write or
+delete ordinary coverage files (JaCoCo's `build/jacoco`, Kover's `build/kover/bin-reports`) or open coverage sockets.
+Other `-javaagent`s still apply. If you explicitly force `"junit"` while
 `test` splits classes, its one JVM uses the JVM's default heap unless you configure a heap size.
 
 If the run without mutants fails, `mutate` stops, shows the end of `build/tmp/mutate/baseline.log` and points at
@@ -368,8 +433,9 @@ mutakt adds to every test JVM (its `-D` values come after yours and win):
 - a fresh UUID in `-Dmutakt.runId` and `MUTAKT_RUN_ID` for every attempt, including controls and retries.
   Child processes inherit the environment variable. Gradle test forks within one attempt share the UUID;
   combine it with `org.gradle.test.worker` when each fork needs its own resource
-- a new, empty `java.io.tmpdir`, deleted after the run: a folder with a 4-character name in the one your `test` task
-  sets (or the system temp directory), so paths there are 5 characters longer than under `test` (mind Unix socket paths,
+- a new, empty `java.io.tmpdir`, deleted after the run. Mutakt creates a folder with a 4-character name under the
+  directory your `test` task chooses, including through a JVM argument file or a `doFirst` action on the Gradle task.
+  The default parent is the system temp directory. Paths are 5 characters longer than under `test` (mind Unix socket paths,
   at most about 100). The property ends in a directory separator. If that parent has characters outside the Windows
   code page, the folder goes in `build/tmp/mutate`
 - UTF-8 standard output and error. Standard input is closed, as under `test`
@@ -429,16 +495,21 @@ If a test changes classes in the copy during the run, `mutate` stops with
 |---|---|
 | Without mutants, first | Direct execution: your `test` task's `timeout` × its `maxParallelForks`, multiplied by 10 if it has a `filter`. Gradle execution: your `test` task's own `timeout`, as under `test`; later runs ignore it and use the limits below. Unset means no configured limit |
 | Mutant | L = 3 × the first run's time × effective mutation concurrency + 5 s. Running over it only starts timeout verification |
-| Without mutants, during timeout verification or after a run that ended without results | 2 × L; if it times out, once more at 3 × that limit |
-| Mutant, repeated during timeout verification | The larger of 2 × L and 6 × the time the run without mutants just before it took, + 5 s |
+| Without mutants, during timeout or failure verification, or after a run that ended without results | 2 × L; if it times out or leaves an invalid result, once more at 3 × that limit |
+| Mutant, repeated during timeout or failure verification | The larger of 2 × L and 6 × the time the run without mutants just before it took, + 5 s |
 
 For Gradle execution, the measured run time includes Gradle startup. The `test` task's `timeout` applies only to the
 first run without mutants; mutakt removes it from every later run, which its own limits bound. A run that Gradle itself
 stops, by that timeout or by a lock wait, is never a verdict: a mutant run goes to timeout verification and is never
 confirmed as `TIMED_OUT` by it; a run without mutants is retried like one that timed out. This covers what the build
 init script of mutakt sees. A lock wait that ends Gradle before that script runs (very early Gradle startup) leaves no
-record and is still reported as `CRASHED`. If a build has already finalized the `timeout` property of the `test` task,
-mutakt cannot remove it; the run is then stopped by Gradle at that timeout, which is still not a verdict. A timeout in a preparation
+record and is still reported as `CRASHED`. More generally, a mutant run whose separate build fails before the `test`
+task starts its tests (a task it depends on fails, Gradle runs out of memory, a lock wait) is `CRASHED`: the other
+mutants are still judged, the report is published with the score withheld, and a warning names that run's output
+under `build/tmp/mutate/crashes`. The same failure in the first run without mutants stops `mutate`, and a
+`test` task that ran on another classpath than mutakt's copy still stops it. If a build has already finalized the
+`timeout` property of the `test` task, mutakt cannot remove it and warns once with the reason Gradle gave; the run is
+then stopped by Gradle at that timeout, which is still not a verdict. A timeout in a preparation
 task or a hook is subject to that task's own Gradle timeout.
 
 A run over its limit is killed, so its `@AfterEach` methods, `finally` blocks and shutdown hooks do not run. The
@@ -447,7 +518,7 @@ stops with `mutakt: tests no longer pass without any mutant after the test JVM o
 they fail only once, `mutate` warns that a test may be flaky and goes on. Let fixtures tolerate leftovers (delete
 before create, `DROP TABLE IF EXISTS`), or keep their files under `@TempDir` or `java.io.tmpdir`.
 
-A timeout is judged by comparison with runs without mutants made at the same time, with all other mutation runs paused: a run without mutants, the mutant again, then another run without mutants. A round confirms the timeout when the repeat hits its limit and that limit is at least 4 × what the run without mutants after it took. `TIMED_OUT` needs two such rounds in a row, each ended by a new run without mutants. A busy machine slows the runs without mutants as well, so it makes verification longer but does not turn a mutant that finishes into `TIMED_OUT`. If a round does not confirm, the verification goes on once more with the run without mutants after it as the new reference; if the next round does not confirm either, the mutant is `UNSTABLE` with `the timeout was not confirmed`. A repeat that finishes is judged by its result; with parallel runs it makes the mutant `UNSTABLE`, unless the first run was stopped by Gradle, which is then judged by the repeat as in a serial run. A run without mutants that fails, even if it passes when run again, makes the mutant `UNSTABLE` and leaves the score unavailable. Under Gradle execution, a run that reaches its limit before the `test` task started its tests never counts. A run that wrote its results before the limit but was slow to exit is judged by those results. A Gradle lock wait or task timeout never counts. A mutant that never ends costs L, two runs without mutants and at least two repeats of 2 × L or more; on a busy machine the repeats grow with the runs without mutants.
+A timeout is judged by comparison with runs without mutants made at the same time, with all other mutation runs paused: a run without mutants, the mutant again, then another run without mutants. A round confirms the timeout when the repeat hits its limit and that limit is at least 4 × what the run without mutants after it took. `TIMED_OUT` needs two such rounds in a row, each ended by a new run without mutants. The round that would make it `TIMED_OUT` runs the mutant twice in a row, with no run without mutants between, and both must hit the limit: a suite whose state alternates between runs (a run that finishes leaves a file that makes the next run hang, and the hanging run removes it) would otherwise slow every repeat and none of the runs without mutants. If the second repeat finishes, the mutant is `UNSTABLE`. A busy machine slows the runs without mutants as well, so it makes verification longer but does not turn a mutant that finishes into `TIMED_OUT`. If a round does not confirm, the verification goes on once more with the run without mutants after it as the new reference; if the next round does not confirm either, the mutant is `UNSTABLE` with `the timeout was not confirmed`. A repeat that finishes is judged by its result; with parallel runs it makes the mutant `UNSTABLE`, unless the first run was stopped by Gradle, which is then judged by the repeat as in a serial run. A run without mutants that fails, even if it passes when run again, makes the mutant `UNSTABLE` and leaves the score unavailable. Under Gradle execution, a run that reaches its limit before the `test` task started its tests never counts. A run that wrote its results before the limit but was slow to exit is judged by those results. A run still moving its result file into place at the limit gets up to 2 s more to finish; a result that is still unfinished then, or malformed, is invalid, which makes a mutant run `UNSTABLE` and a run without mutants run once more like one that timed out. A run without mutants that is invalid again when run once more stops `mutate`, in failure verification as in timeout verification. A Gradle lock wait or task timeout never counts. A mutant that never ends costs L, three runs without mutants and at least three repeats of 2 × L or more; on a busy machine the repeats grow with the runs without mutants.
 
 A run without mutants that exceeds its limit absorbs short CPU stalls, for example from an antivirus: it is run once more at 3 × that limit. If it passes, `mutate` warns and judging goes on. If it times out again, `mutate`
 stops with `... nor within ... when run once more ... The machine may be too busy, or state it left behind, such as a
@@ -613,10 +684,10 @@ testRuntimeOnly("org.junit.support:testng-engine:1.0.6")        // TestNG
 |---|---|
 | `NegateComparison` | `a < b` ↔ `a >= b`, `a <= b` ↔ `a > b` |
 | `ConditionalBoundary` | `a < b` ↔ `a <= b`, `a > b` ↔ `a >= b` |
-| `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`) |
-| `RemoveBooleanNegation` | Explicit built-in Boolean `!a` or `a.not()` → `a`; excludes custom operators and generated negations (`!=`, `!in`, `!is`, null guards). Equivalent mutants can occur. |
+| `NegateEquality` | `a == b` ↔ `a != b` (including `Float`·`Double`). Skips comparisons guarding a smart cast as described below. |
+| `RemoveBooleanNegation` | Explicit built-in Boolean `!a` or `a.not()` → `a`. Excludes custom operators, generated negations (`!=`, `!in`, `!is`, null guards), and negations guarding a smart cast. Equivalent mutants can occur. |
 | `RemoveUnitCall` | Remove ordinary calls returning exactly `Unit` (including Java `void` and ordinary functions named `invoke`), while evaluating the receiver and supplied arguments once in order. A null Java receiver still fails at the call, after the arguments, and the removed call does not fail. A `@JvmStatic` function of an `object` initializes the object only when called, so its removed call leaves the object uninitialized. Excludes nullable/value returns, inline, suspend, generic, accessor, function-value, `operator fun invoke`, omitted-default, inherited fake override, nonordinary-origin and `kotlin.*` runtime/helper calls. |
-| `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types. Skips integer `x + 0`, `x - 0`, `x * 1`, `x / 1`, `x * -1` and `x / -1` with the constant on the right, whose replacement always gives the same value; floating-point ones stay, since `-0.0 + 0.0` is `0.0` |
+| `ReplaceArithmetic` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` for signed primitive numbers (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`), including mixed numeric overloads with identical operand and result types. Skips `x + 0`, `x - 0`, `x * 1`, `x / 1`, `x * -1` and `x / -1` with a constant of exactly that value on the right, whose replacement always gives the same value. The right operand counts as a constant when Kotlin evaluates it as one in the original source (`-1L`, `3 - 2`), not a call of a user function such as one named `unaryMinus`. When either operand is `Float` or `Double`, `* ±1` and `/ ±1` are skipped (both give exactly `x` or `-x`, also for `-0.0`, infinities and `NaN`). `± 0` and `± 0.0` are also skipped when the left operand is an integer type (`b + 0.0` for a `Byte b`), since a converted integer is never `-0.0`; they stay when the left operand is `Float` or `Double`, since `-0.0 + 0.0` is `0.0`. Fractional constants such as `price * 1.1`, `n + 0.5` and `n * -1.5f` are always mutated |
 | `ReplaceLogical` | `a && b` ↔ `a \|\| b`, keeping short-circuit evaluation. Excludes the `,` and guard joins of `when (x)` branches and expressions inside calls rewritten by power-assert. |
 | `TrueReturn`, `FalseReturn` | Return `true` / `false` from a function declared to return `Boolean` |
 | `ZeroReturn` | Return `0` from a function declared to return non-null `Byte`, `Short`, `Int`, `Long`, `Float` or `Double` |
@@ -669,7 +740,10 @@ accessors, compiler-generated members and returns of type `Unit` or `Nothing` ar
 references, `Char`, unsigned numbers, value classes, a type parameter `T` without `?`) keep their return values. A
 return of the same constant (`= true` for `TrueReturn`, `0` for `ZeroReturn`, `null` for `NullReturn`) gets no
 mutant, since no test could detect it; this includes a constant expression the compiler folds to that value (`1 - 1`,
-`1 < 2`). Returning `x - x` for the same immutable signed integer also omits `ZeroReturn`. The subtraction can
+`1 < 2`). The same holds when every normal completion of the returned expression gives that constant: each branch of
+an `if` or a `when` with `else`, the body and every `catch` of a `try`, and the last expression of a block. Branches
+of type `Nothing` (`throw`, `error()`, `TODO()`, a call returning `Nothing`) never complete and are ignored, so
+`if (x > 0) true else error("neg")` gets no `TrueReturn`, while `if (c) true else false` keeps both. Returning `x - x` for the same immutable signed integer also omits `ZeroReturn`. The subtraction can
 still be changed to addition. Repeated getter calls, narrowing conversions and floating-point subtraction are
 evaluated separately. `-0.0` is still mutated to `0.0`. A mutant can still be equivalent when the
 value happens to equal the constant on every tested path, for example a `hashCode()` that is never compared or a
@@ -749,6 +823,22 @@ An enum `when` with a runtime key evaluates each reached key and branch body at 
 the subject's ordinal must be read before any key. A nested integer switch in a branch result can therefore
 keep its own key mutations even when a null enum subject must throw before that branch runs.
 
+Kotlin compiles code after `if (count != null)` or `if (code == 404)` for a non-null `count` or `code`: it unboxes the
+`Int`, reads an enum's ordinal or calls a member directly. Inverting such an equality would send `null` into that code
+and throw `NullPointerException`, while the same edit made by hand compiles without the smart cast and returns, for
+example, `"count=null"`. Mutakt therefore leaves an `==`/`!=` unmutated when either operand is a variable, a property
+read on one (also through a receiver that is itself smart-cast or `!!`, such as `b.n` after `b == null` returned or
+`b!!.n`, and through a safe call such as `b?.n`, which also counts its receivers: `s?.length == 3` reads `s`), a nullable
+argument of a `Boolean` call such as `s.isNullOrEmpty()` (a contract can smart-cast it, and the IR does not record
+contracts, so this holds for any such call), or a `val` alias of one (including a `when (x)` subject and an alias
+initialized from a smart-cast value or `x!!`) that the same file smart-casts from a nullable to a non-null type. Two uses handle `null` like the edited source and do not count: a reference-typed value used as the
+receiver of `?.` or `?:` (`s?.length`) and one placed in a string template (`"in:$s"`). The IR does not record which
+check enabled a smart cast, so any such cast of that value counts, also one caused by a different check.
+The check follows immutable aliases of safe calls and Boolean conditions, including a negated contract. A successful
+safe cast such as `(x as? String) != null` can also narrow the type used to choose an overload, even if `x` was already
+non-null. Mutakt records each skipped equality or Boolean negation in `scope.tsv` as `smart_cast_skipped` with its
+operator, file, line and column.
+
 Some top-level conditions create a class or expand an inline call where Kotlin still needs the original
 condition to choose its dispatch. Mutakt records the affected comparisons in `scope.tsv` as
 `dispatch_skipped`, with their file, line, column and reason. The other source operations in the branch
@@ -766,6 +856,7 @@ not turn this into an error. The compiler also writes `scope.tsv` next to the mu
 `kind  file  line  name  detail` table with rows of kind `operator` (enabled operators), `kotlin`, `source`,
 `suppressed`, `size_limit` (code cut by a size limit), `suspend_return` (a return that requires its original context),
 `dispatch_skipped` (an enum `when` comparison left as written),
+`smart_cast_skipped` (a comparison or negation guarding a smart cast),
 `eliminated` (an ID absent from all emitted classes),
 `bytecode_fallback` (restored methods) and `partial` (surviving
 copies of an inline mutation). The scope includes its format version, module and catalog digest. The compiler writes
@@ -819,7 +910,7 @@ source comparison then share the same mutant ID. This order is independent of th
 
 | Limit | What to do |
 |---|---|
-| Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters, categories, groups, hooks, finalizers (except JaCoCo reports), `onlyIf` and class splitting select it automatically; forced `"junit"` warns |
+| Direct execution cannot apply every `test` setting ([list](#how-mutate-runs-your-tests)) | Use `mutakt { testExecution.set("gradle") }`; method filters (also `--tests`), categories, groups, hooks, finalizers (except JaCoCo and Kover reports), `onlyIf` and class splitting select it automatically; forced `"junit"` warns |
 | On macOS, a process that left the test's process group with `setsid`, and on every OS a process started through another service (Docker, `systemd-run`, ssh, Windows task scheduler or WMI) | Stop it in the test; descendants are terminated automatically on Windows (Job Object) and Linux (subreaper) |
 | A build that finishes writing some class files before mutakt copies them and others after can leave a copy that mixes two builds when each file was stable while it was checked; later changes no longer matter ([more](#how-mutate-runs-your-tests)) | Start `mutate` when no other build of the project runs |
 | Files the tests read by path, absolute paths in classpath configuration other than the project files AGP's test config names, `-javaagent` jars with a manifest `Class-Path` or `Boot-Class-Path`, and `-javaagent`s that `@` argument files, `JAVA_TOOL_OPTIONS` or `doFirst` add are not copied and are read live ([more](#how-mutate-runs-your-tests)) | Do not build the project while `mutate` runs |
@@ -835,6 +926,9 @@ source comparison then share the same mutant ID. This order is independent of th
 
 - Production classes in `build/classes/kotlin/main`, ordinary JARs, `distZip` and `installDist` use unmutated code.
   The separate `mutakt` compilation is used by test compilation and execution, including copied inline bodies.
+  When the test classpath includes another local Kotlin source set or the project's `java-test-fixtures` JAR,
+  tests use a separately compiled copy of its Kotlin classes. Inline calls in those classes see the mutations.
+  Gradle packages the fixture's original compilation into the test-fixtures JAR.
 - `io.github.na2te:mutakt-runtime` (Java 8, no dependencies) is added only to the mutation compilation and tests.
   It is absent from the production POM. Your pinned kotlin-stdlib stays as it is.
 - Maven and Ivy publish tasks of modules that apply mutakt fail with `mutakt: refusing to publish because this
