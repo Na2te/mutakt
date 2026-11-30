@@ -145,6 +145,11 @@ class GradleTestExecutionTest {
         val original = ordinaryReport.readText()
         val first = sample.gradle("mutate", "-Pmutakt=true", "--configuration-cache").build()
         assertTrue("score 50%" in first.output, first.output)
+        val settings = metadata(dir)
+        assertEquals("auto", settings["requested_execution_mode"])
+        assertEquals("gradle", settings["execution_mode"])
+        assertEquals("1", settings["configured_test_filter_patterns"])
+        assertEquals("0", settings["ignored_test_filter_patterns"])
         val report = File(dir, "build/mutakt/report.tsv")
         val verdicts = report.readLines().map { it.split('\t')[4] }
         assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), verdicts)

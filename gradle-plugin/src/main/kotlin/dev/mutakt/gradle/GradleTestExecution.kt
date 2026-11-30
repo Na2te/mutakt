@@ -26,6 +26,7 @@ internal fun configureGradleTestExecution(
     preferGradle: Boolean = false,
 ) {
     mutate.configure { task ->
+        task.requestedExecutionMode.set(extension.testExecution)
         task.directFrameworkProblem.set(project.provider {
             val test = testTask.get()
             val mode = extension.testExecution.get()

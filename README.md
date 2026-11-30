@@ -219,7 +219,10 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
 - `status` (`completed`, or `not_judged` when nothing could be judged), `execution_mode` (`junit` or `gradle`, the
   mode actually used), `test_task_enabled`, `test_java_version`.
 - Settings that shaped the run: requested and effective parallel runs, test JVMs per run, process budget, test
-  timeout, test filter arguments, and how many `test` filter patterns could not be applied.
+  timeout and test filter arguments. The snapshot gives the requested execution mode, configured test timeout,
+  parallel forks, `forkEvery`, timeout floor override and snapshot byte/file limits. It counts configured Gradle
+  method-filter patterns separately from ignored ones (zero with Gradle execution). User-supplied environment
+  exclusion patterns are counted without recording their names or values.
 - `timeout_rule` (`relative-1`: the timeout verification described under [time limits](#time-limits)) and
   `failure_repeats` (see [flaky tests](#flaky-tests)).
 - Scope: `test_class_count` with at most 20 `test_classes`, and `source_files_with_mutants` from the catalog.
@@ -239,6 +242,7 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
   The console summary names the test task, the project whose sources it mutated and the Android variant (`none` for JVM).
   For a verified compiler scope, `scope_file` gives the source-project-relative path to the file-by-file evidence.
   The summary also prints the recorded test Java version, host OS, execution mode, native encoding and log charset setting.
+  Completed reports repeat warnings about ignored Gradle test settings and concurrent mutation runs when reused.
   An older record with a missing field shows `unknown` for that field.
 
 `score` is `unavailable` with a reason when nothing was judged (`not judged: …`), the catalog has no mutation
@@ -289,8 +293,7 @@ when consumer reports judge all its selected catalog IDs through `targetProject`
 Per-task and custom report paths are honored. Keep module outputs separate; aggregate outputs must not
 overwrite input reports or catalogs. Files stay local in build directories, and normal `clean` removes build
 output. Aggregation does not upload data or capture full test stdout. It covers selected catalogs, without
-claiming all source or supported mutation points are covered, and does not merge included builds. Skipped-source
-ranges, full settings snapshots and expanded failure-log retention remain future work tracked in #181.
+claiming all source or supported mutation points are covered, and does not merge included builds.
 
 - After acquiring its run lock, `mutate` withdraws its previous completion marker and results before checking the
   catalog and judgment options. It publishes the report and any skip reason first, then atomically publishes
@@ -864,6 +867,13 @@ not turn this into an error. The compiler also writes `scope.tsv` next to the mu
 copies of an inline mutation). The scope includes its format version, module and catalog digest. The compiler writes
 `scope.sha256` last to bind the catalog and scope together. Gradle caches these files together for each compilation. The
 warning shows only when `compileMutaktKotlin` runs, not when it is up to date or from the build cache.
+
+`skipped_range` rows supplement these records. A suppressed declaration or expression has one-based inclusive
+start and end line/column coordinates when its source offsets exist. For size limits and restored JVM methods,
+each row spans consecutive source lines with affected mutation sites; gaps stay separate. A restored method can
+have copies of the same site in another method, which the `partial` rows identify. Whole-file exclusions and
+suppressions use the `source` row. The compiler catalog and scope can contain absolute source paths and stay
+in the build directory. The run metadata points to the scope relative to the selected source project.
 
 `@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything
 inside and without a warning. On a property it leaves out the initializer, delegate, getter and setter; on a local

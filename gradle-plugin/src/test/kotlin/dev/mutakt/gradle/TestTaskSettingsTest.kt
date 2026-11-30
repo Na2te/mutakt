@@ -700,6 +700,9 @@ class TestTaskSettingsTest {
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
 
         assertTrue("test filter" in output && "*AgeTest" in output, output)
+        val same = sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals(TaskOutcome.UP_TO_DATE, same.task(":mutate")?.outcome, same.output)
+        assertTrue("direct JUnit results omit these Gradle test settings: filter" in same.output, same.output)
     }
 
     @Test

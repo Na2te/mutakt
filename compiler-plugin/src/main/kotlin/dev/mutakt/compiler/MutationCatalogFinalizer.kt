@@ -99,6 +99,9 @@ internal class MutationCatalogFinalizer(
             method.warn(messages)
             scope.add("bytecode_fallback", method.file, method.line, method.name,
                 "bytes=${method.bytes};removed=${method.ids.count { it in byId && it !in live }}")
+            for ((file, points) in method.ids.mapNotNull(byId::get).groupBy { it.file }.toSortedMap()) {
+                scope.skippedLines(file, method.name, "bytecode_fallback", points.asSequence().map { it.line })
+            }
             for (id in method.ids.intersect(live).sorted()) {
                 val mutant = byId.getValue(id)
                 scope.add("partial", mutant.file, mutant.line, id, "${method.name};column=${mutant.column}")
