@@ -23,3 +23,12 @@ dependencies {
 tasks.test {
     useJUnitPlatform()
 }
+
+tasks.register<JavaExec>("benchmarkInstrumentation") {
+    group = "verification"
+    description = "Benchmarks Kotlin comparisons in fresh JVMs against plain code and the previous mutation runtime"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath.filter { it.exists() }
+    mainClass.set("dev.mutakt.compiler.InstrumentationBenchmark")
+    workingDir(rootProject.projectDir)
+}

@@ -1,5 +1,7 @@
 package dev.mutakt.runtime;
 
+import java.lang.invoke.SwitchPoint;
+
 /**
  * 변이체 스위치. 변이를 넣은 코드가 변이 지점마다 {@link #isGeneratedMutantActive}로 켜진 변이체인지 물음.
  *
@@ -16,9 +18,18 @@ public final class MutantSwitch {
     /** 아무 변이체도 켜지 않았을 때의 {@link #getActiveMutant()} 값. */
     public static final String NO_MUTANT = "";
 
-    /** 켜진 변이체. 없으면 {@code null}. */
-    private static volatile ActiveMutant active =
+    /** A runner fork normally keeps its initial selection for its entire lifetime. */
+    private static final ActiveMutant STARTUP =
         parse(initialMutant(System.getProperty(MUTANT_PROPERTY), System.getenv(MUTANT_ENV)));
+    private static final int STARTUP_INDEX = STARTUP == null ? -1 : STARTUP.index;
+    // Generated gates pass literal module names and indexes. JITs can specialize these constants at each call site.
+    private static final String STARTUP_MODULE = STARTUP == null ? null : STARTUP.module.intern();
+    private static final SwitchPoint STARTUP_SELECTION = new SwitchPoint();
+    private static volatile ActiveMutant active = STARTUP;
+
+    private static ActiveMutant currentSelection() {
+        return STARTUP_SELECTION.hasBeenInvalidated() ? active : STARTUP;
+    }
 
     private MutantSwitch() {
     }
@@ -31,7 +42,7 @@ public final class MutantSwitch {
      * @return 활성 변이체 번호. 켜진 변이체가 없으면 빈 문자열
      */
     public static String getActiveMutant() {
-        ActiveMutant current = active;
+        ActiveMutant current = currentSelection();
         return current == null ? NO_MUTANT : current.module + "#" + current.index;
     }
 
@@ -43,6 +54,10 @@ public final class MutantSwitch {
      */
     public static void setActiveMutant(String id) {
         active = parse(id);
+        // Publish the transition to every thread, including code already compiled with the startup selection.
+        if (!STARTUP_SELECTION.hasBeenInvalidated()) {
+            SwitchPoint.invalidateAll(new SwitchPoint[] {STARTUP_SELECTION});
+        }
     }
 
     /**
@@ -61,7 +76,7 @@ public final class MutantSwitch {
      * @return whether a mutation in this module is active
      */
     public static boolean hasActiveMutant(String module) {
-        ActiveMutant current = active;
+        ActiveMutant current = currentSelection();
         return current != null && current.module.equals(module);
     }
 
@@ -72,6 +87,9 @@ public final class MutantSwitch {
      * @return whether this mutation is active
      */
     public static boolean isGeneratedMutantActive(String module, int index) {
+        if (!STARTUP_SELECTION.hasBeenInvalidated()) {
+            return index == STARTUP_INDEX && STARTUP_MODULE != null && STARTUP_MODULE.equals(module);
+        }
         ActiveMutant current = active;
         return current != null && current.index == index && current.module.equals(module);
     }
