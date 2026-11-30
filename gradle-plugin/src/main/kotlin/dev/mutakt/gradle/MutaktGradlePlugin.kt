@@ -709,6 +709,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.report.set(reportFile)
             task.notJudged.set(project.layout.buildDirectory.file("$outputDir/not-judged.txt"))
             task.runMetadata.set(project.layout.buildDirectory.file("$outputDir/run-metadata.tsv"))
+            task.failureLog.set(project.layout.buildDirectory.file("$outputDir/failures.tsv"))
             task.defaultOutputDirectory.set(project.layout.buildDirectory.dir(outputDir))
             task.reservedCatalogs.from(project.layout.buildDirectory.file("$outputDir/catalog/mutants.tsv"))
             task.reservedCatalogs.from(extension.targetProject.map { target ->
@@ -723,7 +724,11 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             // Gradle only checks reuse for an enabled task whose conditions passed. An executing task
             // withdraws this entry and restores it after successfully publishing its completion marker.
             task.usesService(currentReports)
-            task.outputs.upToDateWhen { executed -> currentReports.get().add((executed as MutateTask).report.get().asFile); true }
+            task.outputs.upToDateWhen { executed ->
+                val mutation = executed as MutateTask
+                currentReports.get().add(mutation.report.get().asFile)
+                mutation.usesPreviousOutputPaths()
+            }
         }
         configureGradleTestExecution(project, mutate, testTask, extension, androidVariant != null)
         project.gradle.projectsEvaluated {
@@ -755,6 +760,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.report.set(mutate.flatMap { it.report })
             task.notJudged.set(mutate.flatMap { it.notJudged })
             task.runMetadata.set(mutate.flatMap { it.runMetadata })
+            task.failureLog.set(mutate.flatMap { it.failureLog })
             task.catalog.set(mutate.flatMap { it.catalog })
             task.scopeModule.set(mutate.flatMap { it.scopeModule })
             task.projectDir.set(project.projectDir)
@@ -787,6 +793,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             values<String>("reportPaths").put(path, configuredReport.map { it.asFile.path })
             values<String>("catalogPaths").put(path, mutate.flatMap { it.catalog }.map { it.asFile.path }.orElse(""))
             values<String>("metadataPaths").put(path, mutate.flatMap { it.runMetadata }.map { it.asFile.path })
+            if (task.hasProperty("failureLogPaths")) values<String>("failureLogPaths").put(path, mutate.flatMap { it.failureLog }.map { it.asFile.path })
             values<String>("reasonPaths").put(path, mutate.flatMap { it.notJudged }.map { it.asFile.path })
             values<Boolean>("current").put(path, currentReports.map { reports -> configuredReport.get().asFile in reports })
             task.usesService(currentReports)

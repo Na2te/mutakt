@@ -19,9 +19,12 @@ import java.util.concurrent.ConcurrentHashMap
 internal fun escapeField(value: String): String = value.replace("\\", "\\\\")
     .replace("\t", "\\t").replace("\r", "\\r").replace("\n", "\\n")
 
-internal fun unescapeField(value: String): String = Regex("""\\([\\tnr])""").replace(value) {
-    when (it.groupValues[1]) { "t" -> "\t"; "n" -> "\n"; "r" -> "\r"; else -> "\\" }
-}
+private val escapedField = Regex("""\\([\\tnr])""")
+
+internal fun unescapeField(value: String): String =
+    if ('\\' !in value) value else escapedField.replace(value) {
+        when (it.groupValues[1]) { "t" -> "\t"; "n" -> "\n"; "r" -> "\r"; else -> "\\" }
+    }
 
 /**
  * halt/시간 초과에는 JUnit 요약이 없으므로 실행 중인 테스트를 별도로 남김.
@@ -35,8 +38,9 @@ internal class RunningTests(private val file: File) : TestExecutionListener {
     private val running = linkedMapOf<String, String>()
     private var channel: FileChannel? = null
 
-    /** 지금까지 쓴 가장 긴 내용의 길이. 그보다 짧게 쓸 때 남는 앞 내용을 빈 줄로 덮음. */
-    private var written = 0
+    private var bytes = ByteArray(0)
+    /** Any nonblank bytes from the previous checkpoint lie inside this prefix. */
+    private var previousLength = 0
 
     @Synchronized
     override fun executionStarted(test: TestIdentifier) {
@@ -57,12 +61,16 @@ internal class RunningTests(private val file: File) : TestExecutionListener {
         runCatching {
             val output = channel ?: FileChannel.open(file.toPath(), CREATE, WRITE, TRUNCATE_EXISTING).also { channel = it }
             val text = running.values.joinToString("\n").toByteArray(Charsets.UTF_8)
-            val buffer = ByteBuffer.allocate(maxOf(text.size, written)).put(text)
-            while (buffer.hasRemaining()) buffer.put('\n'.code.toByte())
-            buffer.flip()
+            val length = maxOf(text.size, previousLength)
+            if (bytes.size < length) bytes = ByteArray(length)
+            text.copyInto(bytes)
+            bytes.fill('\n'.code.toByte(), text.size, length)
+            val buffer = ByteBuffer.wrap(bytes, 0, length)
+            // A short write that throws still leaves this whole prefix to clear at the next checkpoint.
+            previousLength = length
             var position = 0L
             while (buffer.hasRemaining()) position += output.write(buffer, position)
-            written = maxOf(written, text.size)
+            previousLength = text.size
         }
     }
 }
@@ -89,11 +97,14 @@ internal const val NO_STABLE_IDENTITY = "no stable identity: "
  */
 internal class FailureIdentities : TestExecutionListener {
     @Volatile private var plan: TestPlan? = null
+    // Failure IDs are resolved after execution, when the plan contains all dynamically registered children.
+    private val vintagePositions = HashMap<TestIdentifier, VintageRowPositions>()
 
     /** TestNG 메서드(호출의 부모 unique ID)마다 호출을 시작한 스레드와 행 값의 개수. */
     private val testNgInvocations = ConcurrentHashMap<String, TestNgInvocations>()
 
     override fun testPlanExecutionStarted(testPlan: TestPlan) {
+        vintagePositions.clear()
         plan = testPlan
     }
 
@@ -103,8 +114,10 @@ internal class FailureIdentities : TestExecutionListener {
         testNgInvocations.computeIfAbsent(method) { TestNgInvocations() }.add(Thread.currentThread(), rowValues(test.displayName))
     }
 
-    fun of(test: TestIdentifier): String =
-        testNgId(test) ?: plan?.let { runCatching { stableVintageId(test, it) }.getOrNull() } ?: test.uniqueId
+    fun of(test: TestIdentifier): String {
+        if (!test.uniqueId.startsWith("[engine:junit-vintage]")) return testNgId(test) ?: test.uniqueId
+        return plan?.let { runCatching { stableVintageId(test, it, vintagePositions) }.getOrNull() } ?: test.uniqueId
+    }
 
     /** 여러 스레드에서 돈 TestNG 호출이면 행의 값으로 만든 식별자. 아니면 null. */
     private fun testNgId(test: TestIdentifier): String? {
@@ -152,8 +165,29 @@ private val invocationName = Regex("""^\[\d+] (.+)$""", RegexOption.DOT_MATCHES_
 private fun rowValues(displayName: String): String? =
     invocationName.find(displayName)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
 
+/** Only visit siblings through the furthest failure. Later or out-of-order failures reuse that prefix. */
+private class VintageRowPositions(siblings: Set<TestIdentifier>) {
+    private val remaining = siblings.iterator()
+    private val seen = HashMap<TestIdentifier, Int>()
+
+    fun indexOf(row: TestIdentifier): Int? {
+        seen[row]?.let { return it }
+        while (remaining.hasNext()) {
+            val sibling = remaining.next()
+            val index = seen.size
+            seen[sibling] = index
+            if (sibling == row) return index
+        }
+        return null
+    }
+}
+
 /** [test]가 Vintage의 `Parameterized` 묶음 안에 있으면 묶음 이름을 순서로 바꾼 unique ID. 아니면 null. */
-private fun stableVintageId(test: TestIdentifier, plan: TestPlan): String? {
+private fun stableVintageId(
+    test: TestIdentifier,
+    plan: TestPlan,
+    positions: MutableMap<TestIdentifier, VintageRowPositions>,
+): String? {
     val segments = UniqueId.parse(test.uniqueId).segments
     if (segments.first().type != "engine" || segments.first().value != "junit-vintage") return null
     // 엔진부터 [test]까지. k번째 노드의 unique ID는 segments의 앞 k+1개임.
@@ -169,8 +203,10 @@ private fun stableVintageId(test: TestIdentifier, plan: TestPlan): String? {
         val name = segments[k].value
         if (segments[k].type != "test" || segments[k - 1].type !in setOf("runner", "test")) continue
         if (name.length < 2 || !name.startsWith('[') || !name.endsWith(']')) continue
-        val index = plan.getChildren(chain[k - 1]).indexOf(chain[k])
-        if (index < 0) return null
+        // Vintage exposes the row order as a set of siblings. Index a parameterized runner once per plan.
+        val parent = chain[k - 1]
+        val rows = positions.getOrPut(parent) { VintageRowPositions(plan.getChildren(parent)) }
+        val index = rows.indexOf(chain[k]) ?: return null
         val stable = "[#$index]"
         values[k] = stable
         for (j in k + 1 until values.size) values[j] = values[j].replace(name, stable)

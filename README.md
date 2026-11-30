@@ -100,6 +100,11 @@ Before retries, a serial run takes about
 Each initially failing mutant is repeated `failureRepeats` times (default 2) between two control runs without
 mutations ([flaky tests](#flaky-tests)).
 
+Two benchmarks in the source checkout measure different parts of this cost. `./gradlew :compiler-plugin:benchmarkInstrumentation`
+times the first call and warmed Kotlin comparisons in fresh JVMs. `benchmarks/execution/run.mjs` times complete
+mutation runs against two local builds and checks their report rows, test IDs and invocation counts. The fixtures
+and reproduction commands are under `benchmarks/instrumentation` and `benchmarks/execution`.
+
 Only builds with `-Pmutakt=true` compile mutants in. `compileMutaktKotlin` writes separate test-only classes;
 ordinary `compileKotlin`, JARs and distributions keep the original code. See [artifact isolation](#artifact-isolation).
 
@@ -219,9 +224,15 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
 - `status` (`completed`, or `not_judged` when nothing could be judged), `execution_mode` (`junit` or `gradle`, the
   mode actually used), `test_task_enabled`, `test_java_version`.
 - Settings that shaped the run: requested and effective parallel runs, test JVMs per run, process budget, test
-  timeout, test filter arguments, and how many `test` filter patterns could not be applied.
+  timeout and test filter arguments. The snapshot gives the requested execution mode, configured test timeout,
+  parallel forks, `forkEvery`, timeout floor override and snapshot byte/file limits. It counts configured Gradle
+  method-filter patterns separately from ignored ones (zero with Gradle execution). User-supplied environment
+  exclusion patterns are counted without recording their names or values.
 - `timeout_rule` (`relative-1`: the timeout verification described under [time limits](#time-limits)) and
   `failure_repeats` (see [flaky tests](#flaky-tests)).
+- `failure_log` gives the project-relative location of the [assertion failure log](#assertion-failure-log),
+  `external` for a custom path outside the project, or `none` when the run produced no assertion records.
+  `failure_log_policy`, `diagnostic_bytes_per_attempt`, `failure_log_max_bytes` and `crash_log_max_files` record its retention policy.
 - Scope: `test_class_count` with at most 20 `test_classes`, and `source_files_with_mutants` from the catalog.
 - Report/catalog relationship: project-relative `catalog` and `report` paths, `catalog_mutants`, `report_rows`,
   `unjudged_mutants`, `verdicts`, `unresolved`, `score` and `score_unavailable_reason`.
@@ -236,7 +247,10 @@ beside `report.tsv`, which keeps its format. It has a `key` / `value` header and
 - `compiler_scope` records whether the compiler files match the selected module and variant. Missing, legacy or
   inconsistent scope files produce `unknown` with a reason for the affected facts. The judged report still determines
   the score. Metadata also records `excluded_roots`, `variant`, `target_project`, `os_name`, `native_encoding` and `log_charset`.
-  The console summary prints the recorded test Java version, host OS, execution mode, native encoding and log charset setting.
+  The console summary names the test task, the project whose sources it mutated and the Android variant (`none` for JVM).
+  For a verified compiler scope, `scope_file` gives the source-project-relative path to the file-by-file evidence.
+  The summary also prints the recorded test Java version, host OS, execution mode, native encoding and log charset setting.
+  Completed reports repeat warnings about ignored Gradle test settings and concurrent mutation runs when reused.
   An older record with a missing field shows `unknown` for that field.
 
 `score` is `unavailable` with a reason when nothing was judged (`not judged: …`), the catalog has no mutation
@@ -259,6 +273,42 @@ carriage return or line feed cannot be recorded. The compiler then reports one e
 catalog or scope file; rename the file or exclude its directory. Other paths, including spaces, backslashes and non-ASCII
 characters, are written and read exactly as before, and the catalog header and format are unchanged.
 The metadata stays in the build directory until `clean` removes it. Mutakt keeps it local.
+
+### Assertion failure log
+
+When a mutant execution or its verification control reports failed tests, `mutate` publishes `build/mutakt/failures.tsv` (under
+`build/mutakt/<variant>/` for Android). The summary prints a link. To find it after `mutateAggregate`,
+take a `current=true` row in `aggregate/tasks.tsv` and look up `failure_log` in the referenced run metadata.
+Set `failureLog` on the mutation task to change the destination.
+
+The UTF-8 TSV header is `record`, `mutant`, `attempt`, `test_id`, `exception`, `test_frame`. Look up the
+mutant ID from `report.tsv`. Each `failure` row describes a failed test from an execution that returned a
+valid result. Attempt 1 is the first execution of that mutant. A `control_failure` row identifies a failed test
+that ran with mutations disabled while verifying the mutant in that row. Each mutant's control attempts are
+numbered separately starting at 1, including passing controls and retries. A passing recovery preserves the
+earlier failure. Passing attempts produce no rows. An initial baseline failure uses `baseline.log`.
+The test ID uses the execution mode's verdict identifier
+and the same escaping as the report. A repeat can name a different failed test when the mutant is `UNSTABLE`.
+The frame gives the declaring test class and a positive line number when that class appears on the reported
+exception's stack. Missing exception types and frames are `unknown`.
+
+The `structured-v1` policy keeps the first reported exception type per test ID. It excludes assertion messages,
+expected and actual values, full traces, file paths, and process output. As in the verdict report, a framework's
+test ID can itself contain parameter values. Rows use at most 64 KiB per mutant or control attempt and the complete file
+uses at most 1 MiB per mutation task. A final `truncated` row marks omitted rows. The existing verdict report
+retains all its original identifiers regardless of diagnostic limits.
+
+The task publishes this file with the report, before the completion marker. A fresh execution withdraws the last
+log, including when no tests run. Before publication it checks the size and compares the staged bytes with the
+runner's SHA-256 digest. An unexpected staging file stops publication. A skipped mutation task can leave its previous build files on disk,
+and aggregation marks that task's reports as stale. Aggregation keeps a reference to each participating task's
+metadata without copying the logs. Mutakt does not upload these files. If you explicitly enable remote Gradle
+build caching for the mutation task, its declared outputs include the structured log.
+
+The completion marker's `output_fingerprints` row binds the task, output roles, destinations and file contents
+using SHA-256. After a Gradle build-cache restore, mutakt checks the restored generation even if the host's private
+receipt describes a different run. The fingerprints contain no path text. Changing an output destination executes
+the task so it can withdraw files at the old locations.
 
 ### Aggregate reports
 
@@ -287,8 +337,7 @@ when consumer reports judge all its selected catalog IDs through `targetProject`
 Per-task and custom report paths are honored. Keep module outputs separate; aggregate outputs must not
 overwrite input reports or catalogs. Files stay local in build directories, and normal `clean` removes build
 output. Aggregation does not upload data or capture full test stdout. It covers selected catalogs, without
-claiming all source or supported mutation points are covered, and does not merge included builds. Skipped-source
-ranges, full settings snapshots and expanded failure-log retention remain future work tracked in #181.
+claiming all source or supported mutation points are covered, and does not merge included builds.
 
 - After acquiring its run lock, `mutate` withdraws its previous completion marker and results before checking the
   catalog and judgment options. It publishes the report and any skip reason first, then atomically publishes
@@ -863,6 +912,13 @@ copies of an inline mutation). The scope includes its format version, module and
 `scope.sha256` last to bind the catalog and scope together. Gradle caches these files together for each compilation. The
 warning shows only when `compileMutaktKotlin` runs, not when it is up to date or from the build cache.
 
+`skipped_range` rows supplement these records. A suppressed declaration or expression has one-based inclusive
+start and end line/column coordinates when its source offsets exist. For size limits and restored JVM methods,
+each row spans consecutive source lines with affected mutation sites; gaps stay separate. A restored method can
+have copies of the same site in another method, which the `partial` rows identify. Whole-file exclusions and
+suppressions use the `source` row. The compiler catalog and scope can contain absolute source paths and stay
+in the build directory. The run metadata points to the scope relative to the selected source project.
+
 `@Suppress("mutakt")` on a function or class, or `@file:Suppress("mutakt")`, leaves it out by hand, with everything
 inside and without a warning. On a property it leaves out the initializer, delegate, getter and setter; on a local
 variable its initializer; on a parameter its default value. Later assignments are separate code and stay mutated.
@@ -963,8 +1019,12 @@ Two kinds of flakiness can still make a kill wrong, and `failureRepeats` address
 
 Finite repeats cannot prove that a suite is free of flakiness: a test that fails with a period longer than the
 repeats, or coincidentally in every repeat, can still produce a wrong `KILLED`. The report names failing tests.
-For JVM exits without results, the last 64 KiB of output is retained under `build/tmp/mutate/crashes` and referenced
-by the report; exit codes do not prove a mutation kill. Re-check a suspicious mutant with `MUTAKT_MUTANT`
+For JVM exits without results, the runner keeps the last 64 KiB of combined output under the task's temporary
+`crashes` directory (normally `build/tmp/mutate/crashes`). A task keeps at most 16 such files (1 MiB total).
+This raw output can include sensitive data. The report references each retained local file. A retry retires
+that mutant's previous tail, and a fresh execution clears prior tails. These temporary files stay on the machine
+where the tests ran. The working `baseline.log` keeps the full output of the most recent run without mutants.
+Re-check a suspicious mutant with `MUTAKT_MUTANT`
 ([reading the results](#reading-the-results)). A flaky failure in the first run without mutants stops `mutate`. A
 recovered control failure during failure verification makes that mutant `UNSTABLE`; recovery checks after interrupted
 runs follow the policy under [time limits](#time-limits). Each repeat has the time limit of

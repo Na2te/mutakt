@@ -18,7 +18,9 @@ class ScopeRecordTest {
         scope.writeText("stale\n")
         val source = "fun isAdult(age: Int) = age >= 18\n" +
             "@Suppress(\"mutakt\") fun s(x: Int) = x > 1\n" +
-            "fun big(x: Int): Int {\nvar c = 0\n${(0 until 1000).joinToString("\n") { "if (x < $it) c++" }}\nreturn c\n}"
+            "fun big(x: Int): Int {\nvar c = 0\n" +
+            (0 until 1000).joinToString("\n") { if (it == 700) "\nif (x < 700) c++" else "if (x < $it) c++" } +
+            "\nreturn c\n}"
         compile(source, catalog)
 
         val rows = scope.readLines()
@@ -33,12 +35,30 @@ class ScopeRecordTest {
         assertEquals(listOf(listOf("kotlin", "-", "-", KotlinCompilerVersion.VERSION, "-")), table.filter { it[0] == "kotlin" })
         assertEquals(listOf(listOf("source", path, "-", "-", "included")), table.filter { it[0] == "source" })
         assertEquals(listOf(listOf("suppressed", path, "2", "function s", "-")), table.filter { it[0] == "suppressed" })
-        // `big`은 3행에서 시작하고 비교는 5~1004행임. 앞 500개(5~504행)를 변이하고 505행부터 뺌. `return c`는 지점 1001번째임.
+        // 505행부터 생략됨. 705행은 빈 줄이고, 마지막 지점은 1006행의 return임.
         assertEquals(
             listOf(listOf("size_limit", path, "3", "function big", "mutated=500;points=1001;first_skipped_line=505")),
             table.filter { it[0] == "size_limit" },
         )
+        assertEquals(listOf(
+            listOf("505", "reason=size_limit;end_line=704"),
+            listOf("706", "reason=size_limit;end_line=1006"),
+        ), table.filter { it[0] == "skipped_range" && it[3] == "function big" }.map { listOf(it[2], it[4]) })
         assertFalse(rows.any { it == "stale" })
+    }
+
+    @Test
+    fun `suppressed expressions retain the precise multiline extent`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        compile("""
+            fun f(n: Int) = @Suppress("mutakt") (
+                n > 0
+            ) || n < -1
+        """.trimIndent(), catalog)
+        val rows = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+        val range = rows.single { it[0] == "skipped_range" && it[3] == "expression" }
+        assertEquals("1", range[2])
+        assertEquals("reason=suppressed;column=37;end_line=3;end_column=1", range[4])
     }
 
     @Test

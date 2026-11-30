@@ -1,11 +1,12 @@
 package dev.mutakt.runner
 
+import dev.mutakt.jvm.DIAGNOSTIC_ATTEMPT_BYTES
 import java.io.InputStream
 import kotlin.concurrent.thread
 
 /** Drain all child output while keeping only the last 64 KiB in memory. */
 internal class DiagnosticTail(private val input: InputStream) : AutoCloseable {
-    private val tail = ByteArray(64 * 1024)
+    private val tail = ByteArray(DIAGNOSTIC_ATTEMPT_BYTES)
     private var next = 0
     private var size = 0
     private val reader = thread(isDaemon = true, name = "mutakt-diagnostic-output") {

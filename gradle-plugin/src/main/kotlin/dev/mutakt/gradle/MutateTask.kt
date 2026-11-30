@@ -1,5 +1,8 @@
 package dev.mutakt.gradle
 
+import dev.mutakt.jvm.CRASH_LOG_LIMIT
+import dev.mutakt.jvm.DIAGNOSTIC_ATTEMPT_BYTES
+import dev.mutakt.jvm.FAILURE_LOG_BYTES
 import dev.mutakt.jvm.javaArgumentFileTokens
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
@@ -194,6 +197,11 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:OutputFile
     abstract val runMetadata: RegularFileProperty
 
+    /** Structured diagnostics for ordinary failed mutant executions, published before the completion marker. */
+    @get:OutputFile abstract val failureLog: RegularFileProperty
+
+    @get:Input val outputLayout: List<String> get() = publication().layoutFingerprints()
+
     @get:Internal abstract val defaultOutputDirectory: DirectoryProperty
     @get:Internal abstract val reservedCatalogs: ConfigurableFileCollection
     @get:Internal internal abstract val currentReports: Property<CurrentReports>
@@ -245,6 +253,26 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
 
     @get:Input
     abstract val logCharset: Property<String>
+
+    @get:Internal
+    abstract val requestedExecutionMode: Property<String>
+
+    /** Safe run settings. Gradle tracks exactly the values that a reused report will show. */
+    @get:Input
+    val reportedSettings: Map<String, String>
+        get() = mapOf(
+            "requested_execution_mode" to requestedExecutionMode.get(),
+            "snapshot_max_bytes" to snapshotMaxBytes.get().toString(),
+            "snapshot_max_files" to snapshotMaxFiles.get().toString(),
+            "ignored_environment_pattern_count" to ignoredEnvironmentVariables.get().size.toString(),
+            "configured_test_max_parallel_forks" to testMaxParallelForks.get().toString(),
+            "configured_test_fork_every" to testForkEvery.get().toString(),
+            "configured_test_filter_patterns" to ignoredTestFilterPatterns.get().size.toString(),
+            "configured_test_timeout_millis" to (testTimeout.orNull?.let { limit ->
+                try { limit.toMillis().toString() } catch (_: ArithmeticException) { Long.MAX_VALUE.toString() }
+            } ?: "none"),
+            "timeout_floor_override_millis" to (timeoutFloorMillis.orNull?.toString() ?: "none"),
+        )
 
     /** 구성 단계에 정한 실행 방식. 참이면 Gradle 실행 방식임. 거짓이어도 [runsGradleTest]가 테스트 클래스를 보고 바꿀 수 있음. */
     @get:Input
@@ -408,7 +436,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
 
     /**
      * `test` 태스크의 시간 제한. 기준 실행에만 [testMaxParallelForks]를 곱해 둠. 필터가 빼던 테스트까지 돌면 추가로
-     * 10배의 여유를 줌. 값이 없을 때만 제한이 없음. 판정은 바꾸지 않아 입력으로 두지 않음.
+     * 10배의 여유를 줌. 값이 없을 때만 제한이 없음. 메타데이터에 적는 밀리초 값은 [reportedSettings]가 추적함.
      */
     @get:Internal
     abstract val testTimeout: Property<Duration>
@@ -452,7 +480,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Internal
     abstract val gradleUserHome: Property<File>
 
-    /** 실행 전에 복사해 둘 테스트 클래스패스의 바이트 상한. 판정은 바꾸지 않아 입력으로 두지 않음. */
+    /** 실행 전에 복사해 둘 테스트 클래스패스의 바이트 상한. [reportedSettings]가 추적함. */
     @get:Internal
     abstract val snapshotMaxBytes: Property<Long>
 
@@ -556,16 +584,22 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     )
 
     private fun publication() = MutationOutputs(path, projectDir.orNull, defaultOutputDirectory.get().asFile, temporaryDir,
-        report.get().asFile, notJudged.get().asFile, runMetadata.get().asFile, MutateLockFiles(rootDir.get(), temporaryDir).outputReceipt)
+        report.get().asFile, notJudged.get().asFile, runMetadata.get().asFile, MutateLockFiles(rootDir.get(), temporaryDir).outputReceipt,
+        failureLog.get().asFile)
 
     internal fun nestedInputsUnchanged(): Boolean = publication().nestedInputsUnchanged()
+    internal fun usesPreviousOutputPaths(): Boolean = publication().usesPreviousPaths()
 
     private fun protectedCatalogs() = reservedCatalogs.files + listOfNotNull(catalog.orNull?.asFile)
 
     /** Gradle may delete a newly declared output before the first task action. */
     internal fun verifyOutputOwnership(): Boolean {
         try {
-            withMutationLock { _, _ -> publication().checkDestinations(protectedCatalogs()) }
+            withMutationLock { _, _ ->
+                val outputs = publication()
+                outputs.checkDestinations(protectedCatalogs())
+                outputs.rememberCheckedLayout()
+            }
         } catch (failure: Exception) {
             // Gradle's normal console wraps exceptions from onlyIf without showing their cause.
             logger.error("mutakt: cannot prepare outputs for $path: ${failure.message}")
@@ -751,6 +785,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             it.args(
                 "--catalog", catalogFile.path,
                 "--report", reportFile.path,
+                "--failure-log", publication.workingFailures.path,
+                "--failure-log-checksum", publication.workingFailureChecksum.path,
                 "--not-judged", notJudgedFile.path,
                 "--test-class-names-file", classNamesFile.path,
                 "--classpath-file", classpathFile.path,
@@ -792,7 +828,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         }
         // 러너가 판정할 수 없다고 알린 경우(테스트 클래스 없음, `test`의 `onlyIf`가 거짓)도 판정한 것이 없음.
         val status = if (judged == 0 && notJudgedFile.isFile) "not_judged" else "completed"
-        writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, gradleTest, status)
+        writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel,
+            requestedParallel, forksPerRun, budget, gradleTest, status, if (gradleTest) emptyList() else nativeOnly)
         publishHeld(publication, taskLock, if (gradleTest) records.merge() else null)
     }
 
@@ -813,16 +850,17 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         budget: Int?,
         gradleTest: Boolean,
         status: String,
+        unappliedTestSettings: List<String> = emptyList(),
     ) {
         val base = projectDir.orNull
         fun shown(file: File) = projectRelativePath(file, base)
         val rows = if (reportFile.isFile) reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
         val reason = notJudgedFile.takeIf { it.isFile }?.readText()
         val sourceFiles = taskCatalog?.points?.values?.map { it.file }?.distinct()?.size?.toString() ?: METADATA_UNKNOWN
+        val sourceBase = sourceProjectDir.orNull ?: base
+        val scopeFile = catalogFile.resolveSibling("scope.tsv")
         val javaVersion = try { javaLauncher.get().metadata.languageVersion.asInt().toString() } catch (_: Exception) { METADATA_UNKNOWN }
-        val timeout = if (gradleTest) METADATA_UNKNOWN else testTimeout.orNull?.let { limit ->
-            try { limit.toMillis().toString() } catch (_: ArithmeticException) { Long.MAX_VALUE.toString() }
-        } ?: "none"
+        val settings = reportedSettings
         val entries = listOf(
             "schema" to "1",
             "task" to path,
@@ -835,20 +873,29 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             "effective_parallel_runs" to parallel.toString(),
             "test_jvms_per_run" to forksPerRun.toString(),
             "max_concurrent_test_processes" to (budget?.toString() ?: "none"),
-            "test_timeout_millis" to timeout,
+            "test_timeout_millis" to if (gradleTest) METADATA_UNKNOWN else settings.getValue("configured_test_timeout_millis"),
             "timeout_rule" to TIMEOUT_RULE,
             "failure_repeats" to failureRepeats.get().toString(),
+            "failure_log" to if (publication().workingFailures.isFile) shown(failureLog.get().asFile) else "none",
+            "failure_log_policy" to "structured-v1",
+            "diagnostic_bytes_per_attempt" to DIAGNOSTIC_ATTEMPT_BYTES.toString(),
+            "failure_log_max_bytes" to FAILURE_LOG_BYTES.toString(),
+            "crash_log_max_files" to CRASH_LOG_LIMIT.toString(),
             "test_filter_args" to testFilterArgs.get().joinToString(" "),
-            "ignored_test_filter_patterns" to ignoredTestFilterPatterns.get().size.toString(),
+            "ignored_test_filter_patterns" to if (gradleTest) "0" else settings.getValue("configured_test_filter_patterns"),
+            "unapplied_test_settings" to unappliedTestSettings.joinToString(", ") {
+                if (it.startsWith("TestNG class ")) "TestNG class selection" else it.substringBefore(" (")
+            }.ifEmpty { "none" },
             "test_class_count" to classNames.size.toString(),
             "test_classes" to classNames.take(METADATA_CLASS_NAME_LIMIT).joinToString(",") +
                 if (classNames.size > METADATA_CLASS_NAME_LIMIT) ",..." else "",
             "source_files_with_mutants" to sourceFiles,
+            "scope_file" to if (scopeFile.isFile) projectRelativePath(scopeFile, sourceBase) else "none",
             "catalog" to if (catalogFile.isFile) shown(catalogFile) else "none",
             "report" to shown(report.get().asFile),
             "not_judged_reason" to reason.orEmpty(),
-        ) + reportRelationship(taskCatalog, rows, reason).entries + scopeEntries(
-            taskCatalog?.points?.values.orEmpty().map { it.operator }, excludedSourceRoots.get().map(::File), sourceProjectDir.orNull ?: base,
+        ) + settings.toList() + reportRelationship(taskCatalog, rows, reason).entries + scopeEntries(
+            taskCatalog?.points?.values.orEmpty().map { it.operator }, excludedSourceRoots.get().map(::File), sourceBase,
             variant.orNull, targetProjectPath.orNull, System.getProperty("os.name"), System.getProperty("native.encoding"), logCharset.get(),
             CompilerScope.read(catalogFile, scopeModule.orNull), rows.filter { it.size >= 6 }.associate { it[0] to it[4] },
         )
@@ -913,6 +960,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
 @DisableCachingByDefault(because = "Only prints the report of mutate")
 abstract class MutateSummaryTask : DefaultTask() {
     @get:Optional @get:InputFiles @get:PathSensitive(PathSensitivity.NONE)
+    abstract val failureLog: RegularFileProperty
+
+    @get:Optional @get:InputFiles @get:PathSensitive(PathSensitivity.NONE)
     abstract val catalog: RegularFileProperty
 
     @get:Optional @get:Input
@@ -946,7 +996,7 @@ abstract class MutateSummaryTask : DefaultTask() {
             .associate { it.substringBefore('\t') to it.substringAfter('\t') }
         if (rows.isEmpty()) {
             notJudged.get().asFile.takeIf { it.exists() }?.let { logger.warn("mutakt: ${it.readText()}") }
-            if (metadata.isNotEmpty()) scopeSummaryLines(metadata).forEach { logger.lifecycle(it) }
+            showScope(metadata)
             return
         }
         // 점수는 메타데이터와 같은 검증(reportRelationship)으로 정함. 카탈로그와 맞지 않는 결과 파일은 점수를 내지 않음.
@@ -957,7 +1007,21 @@ abstract class MutateSummaryTask : DefaultTask() {
             showVerdicts(rows, assessment.entries.toMap(), metadata)
         }
         logger.lifecycle("mutakt: report at ${reportFile.toURI()}")
-        if (metadata.isNotEmpty()) scopeSummaryLines(metadata).forEach { logger.lifecycle(it) }
+        if (metadata["failure_log"]?.let { it != "none" } == true) {
+            failureLog.orNull?.asFile?.takeIf { it.isFile }?.let { logger.lifecycle("mutakt: assertion failure log at ${it.toURI()}") }
+        }
+        showScope(metadata)
+    }
+
+    private fun showScope(metadata: Map<String, String>) {
+        if (metadata.isEmpty()) return
+        scopeSummaryLines(metadata).forEach { logger.lifecycle(it) }
+        if (metadata["status"] != "completed") return
+        metadata["unapplied_test_settings"]?.takeUnless { it == "none" }?.let {
+            logger.warn("mutakt: direct JUnit results omit these Gradle test settings: $it")
+        }
+        val parallel = metadata["effective_parallel_runs"]?.toIntOrNull() ?: 1
+        if (parallel > 1) logger.warn("mutakt: this report used up to $parallel concurrent mutation runs; tests sharing files, ports or databases can affect verdicts")
     }
 
     private fun showVerdicts(rows: List<List<String>>, relation: Map<String, String>, metadata: Map<String, String>) {
@@ -1019,14 +1083,22 @@ internal fun checkTestJavaVersion(version: Int, javaHome: String) {
 /** 요약에 찍을 분석 범위와 실행 환경. 메타데이터에 없는 값은 `unknown`으로 둠. */
 internal fun scopeSummaryLines(values: Map<String, String>): List<String> {
     fun value(key: String) = values[key] ?: METADATA_UNKNOWN
+    val task = value("task")
+    val target = when (val configured = value("target_project")) {
+        "none" -> if (task.startsWith(':')) task.substringBeforeLast(':').ifEmpty { ":" } else METADATA_UNKNOWN
+        else -> configured
+    }
     return listOf(
         "mutakt: scope: operators with mutants ${value("operators_in_catalog")}; excluded (intentional) ${value("excluded_roots")}",
         "mutakt: scope: catalog coverage only; source coverage ${value("source_coverage")}",
+        "mutakt: scope: task $task, source project $target, variant ${value("variant")}",
         "mutakt: environment: test Java ${value("test_java_version")}, host OS ${value("os_name")}, " +
             "execution ${value("execution_mode")}, native encoding ${value("native_encoding")}, log charset setting ${value("log_charset")}",
-    ) + if (values["compiler_scope"] == "verified") listOf(
+    ) + if (values["compiler_scope"] == "verified") listOfNotNull(
         "mutakt: scope: ${value("active_operators")} active operators: ${value("operator_contract")}",
         "mutakt: scope: files included=${value("source_files_included")}, excluded=${value("source_files_excluded")}, suppressed=${value("source_files_suppressed")}; suppressed declarations=${value("suppressed_declarations")}",
         "mutakt: scope: ${value("compiler_skipped_code")}, partial=${value("partial_mutants")} (${value("partial_verdicts")})",
+        values["scope_file"]?.takeUnless { it in setOf("none", METADATA_EXTERNAL, METADATA_UNKNOWN) }
+            ?.let { "mutakt: scope: source details in $it (relative to source project $target)" },
     ) else listOf("mutakt: compiler scope: ${value("compiler_scope")}")
 }

@@ -20,6 +20,22 @@ class ScopeRecord {
         rows += row(kind, file, line, name, detail)
     }
 
+    /** Group consecutive lines that actually contain skipped sites. Gaps can contain separately mutated code. */
+    internal fun skippedLines(file: String, name: String, reason: String, lines: Sequence<Int>) {
+        val sorted = lines.filter { it > 0 }.toSortedSet().iterator()
+        if (!sorted.hasNext()) return
+        var first = sorted.next()
+        var last = first
+        for (line in sorted) {
+            if (line - last > 1) {
+                add("skipped_range", file, first, name, "reason=$reason;end_line=$last")
+                first = line
+            }
+            last = line
+        }
+        add("skipped_range", file, first, name, "reason=$reason;end_line=$last")
+    }
+
     /** 머리글과 지금까지의 줄로 [target]을 새로 씀. */
     fun write(target: File) {
         target.parentFile?.mkdirs()

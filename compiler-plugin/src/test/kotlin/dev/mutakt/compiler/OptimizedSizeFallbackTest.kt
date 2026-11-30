@@ -112,6 +112,9 @@ class OptimizedSizeFallbackTest {
         val fallback = scope(catalog).single { it[0] == "bytecode_fallback" }
         assertEquals("SourceKt.g(I)I", fallback[3])
         assertTrue(fallback[4].endsWith(";removed=161"), fallback[4])
+        val restored = scope(catalog).single { it[0] == "skipped_range" && it[3] == fallback[3] }
+        assertEquals(lineOf(source, "comparison 1").toString(), restored[2])
+        assertEquals("reason=bytecode_fallback;end_line=${lineOf(source, "return")}", restored[4])
 
         val lambda = lineOf(source, "lambda")
         val mutants = MutantCatalog.read(catalog)

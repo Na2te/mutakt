@@ -13,6 +13,114 @@ import java.io.IOException
 import java.util.Properties
 
 class MutationOutputsTest {
+    private fun stageFailures(outputs: MutationOutputs, text: String) {
+        val bytes = text.toByteArray()
+        outputs.workingFailures.writeBytes(bytes)
+        outputs.workingFailureChecksum.writeBytes(java.security.MessageDigest.getInstance("SHA-256").digest(bytes))
+    }
+
+    @Test
+    fun `an oversized staged failure log never reaches published outputs`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val defaults = File(dir, "out")
+        val report = File(defaults, "report.tsv")
+        val marker = File(defaults, "run-metadata.tsv")
+        val outputs = MutationOutputs(":mutate", dir, defaults, work, report, File(defaults, "reason"), marker, File(dir, "receipt"))
+        outputs.workingReport.writeText("report")
+        outputs.workingFailures.writeBytes(ByteArray(1_048_577))
+        outputs.workingMetadata.writeText("marker")
+        val failure = assertThrows(GradleException::class.java) { outputs.publish() }
+        assertTrue("exceeds 1048576 bytes" in failure.message.orEmpty())
+        assertTrue(defaults.listFiles().orEmpty().isEmpty())
+        outputs.workingFailures.writeText("small but foreign")
+        assertThrows(GradleException::class.java) { outputs.publish() }
+        stageFailures(outputs, "recorded")
+        outputs.workingFailures.writeText("replaced")
+        assertThrows(GradleException::class.java) { outputs.publish() }
+        assertEquals("replaced", outputs.workingFailures.readText())
+        assertTrue(outputs.workingFailures.delete())
+        assertThrows(GradleException::class.java) { outputs.publish() }
+        assertTrue(defaults.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun `cached ownership binds the complete generation to task roles locations and contents`(@TempDir dir: File) {
+        val project = File(dir, "project")
+        val work = File(project, "work").apply { mkdirs() }
+        val outside = File(dir, "private-directory")
+        val marker = File(outside, "custom-data.tsv")
+        val report = File(outside, "report.tsv")
+        val reason = File(outside, "reason.txt")
+        val log = File(outside, "log.tsv")
+        val receipt = File(project, ".gradle/receipt")
+        fun outputs(task: String = ":mutate", target: File = log, movement: File = marker) =
+            MutationOutputs(task, project, project, work, report, reason, movement, receipt, target)
+        fun publish(withFailures: Boolean) {
+            val output = outputs()
+            output.withdraw(emptyList())
+            output.workingReport.writeText(if (withFailures) "report A" else "report B")
+            if (withFailures) stageFailures(output, "structured A") else output.workingReason.writeText("disabled")
+            output.workingMetadata.writeText(renderRunMetadata(listOf("schema" to "1", "task" to ":mutate",
+                "status" to if (withFailures) "completed" else "not_judged")))
+            output.publish()
+        }
+        publish(true)
+        val original = listOf(marker, report, log).associateWith { it.readBytes() }
+        val metadata = marker.readText()
+        assertFalse("private-directory" in metadata)
+        assertTrue(metadata.lineSequence().single { it.startsWith("output_fingerprints\t") }.substringAfter('\t').length <= METADATA_VALUE_LIMIT)
+        publish(false)
+        assertTrue(reason.delete())
+        original.forEach { (file, bytes) -> file.writeBytes(bytes) }
+        outputs().checkDestinations(emptyList())
+        log.writeText("foreign")
+        assertThrows(GradleException::class.java) { outputs().withdraw(emptyList()) }
+        assertEquals("foreign", log.readText())
+        log.writeBytes(original.getValue(log))
+        assertThrows(GradleException::class.java) { outputs(task = ":other").withdraw(emptyList()) }
+        val elsewhere = File(outside, "elsewhere").apply { writeBytes(original.getValue(log)) }
+        assertThrows(GradleException::class.java) { outputs(target = elsewhere).withdraw(emptyList()) }
+        assertArrayEquals(original.getValue(log), elsewhere.readBytes())
+        val movedMarker = File(outside, "marker-copy").apply { writeBytes(original.getValue(marker)) }
+        assertThrows(GradleException::class.java) { outputs(movement = movedMarker).withdraw(emptyList()) }
+        assertArrayEquals(original.getValue(marker), movedMarker.readBytes())
+        // A's checksum verifies the old file at its owned path even though the private receipt is still B's.
+        assertTrue(elsewhere.delete())
+        assertFalse(outputs(target = elsewhere).usesPreviousPaths())
+        outputs(target = elsewhere).withdraw(emptyList())
+        assertFalse(marker.exists() || report.exists() || log.exists() || elsewhere.exists())
+    }
+
+    @Test
+    fun `failure logs preserve foreign files and cannot collide with inputs or working files`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val report = File(dir, "report.tsv")
+        val marker = File(dir, "metadata.tsv")
+        val failureLog = File(dir, "failures.tsv")
+        fun outputs(log: File) = MutationOutputs(":mutate", dir, dir, work, report, File(dir, "reason"), marker, File(dir, "receipt"), log)
+        marker.writeText("key\tvalue\nschema\t1\ntask\t:mutate\nstatus\tcompleted\n")
+        failureLog.writeText("foreign file")
+        assertThrows(GradleException::class.java) { outputs(failureLog).withdraw(emptyList()) }
+        assertEquals("foreign file", failureLog.readText())
+        assertTrue(marker.delete())
+        assertTrue(failureLog.delete())
+        val catalog = File(work, "crashes/" + "a".repeat(64) + ".log").apply {
+            parentFile.mkdirs()
+            writeText("selected catalog")
+        }
+        assertThrows(GradleException::class.java) { outputs(failureLog).withdraw(listOf(catalog)) }
+        assertEquals("selected catalog", catalog.readText())
+        for (input in listOf(File(work, "failures.tsv"), File(work, "failures.sha256"))) {
+            input.writeText("selected input")
+            assertThrows(GradleException::class.java) { outputs(failureLog).withdraw(listOf(input)) }
+            assertEquals("selected input", input.readText())
+        }
+        for (alias in listOf(report, marker, File(work, "failures.tsv"), catalog)) {
+            assertThrows(GradleException::class.java) { outputs(alias).withdraw(emptyList()) }
+        }
+        assertEquals("selected catalog", catalog.readText())
+    }
+
     @Test
     fun `all nested forks must finish and agree before a verdict can be reused`(@TempDir dir: File) {
         val input = File(dir, "policy.jar").absolutePath
@@ -133,13 +241,15 @@ class MutationOutputsTest {
         val reason = File(dir, "out/reason.txt")
         val marker = File(dir, "out/run-metadata.tsv")
         val outputs = MutationOutputs(":mutate", dir, File(dir, "out"), work, report, reason, marker, File(dir, ".gradle/receipt"))
+        val failures = File(dir, "out/failures.tsv")
         outputs.workingReport.writeText(":#0\tGT\tA.kt\t1\tKILLED\t1\n")
+        stageFailures(outputs, "diagnostics")
         outputs.workingReason.writeText("reason")
         outputs.workingMetadata.writeText("status\tcompleted")
 
         // 내놓기 전에 잃음: 아무것도 내놓지 않음.
         assertFalse(outputs.publishWhile { false })
-        assertFalse(report.exists() || reason.exists() || marker.exists())
+        assertFalse(report.exists() || reason.exists() || marker.exists() || failures.exists())
 
         // 내놓는 사이 잃음: 내놓은 것을 거둠. 그사이 다른 실행이 바꾼 파일은 남김.
         var checks = 0
@@ -147,13 +257,13 @@ class MutationOutputsTest {
             if (++checks == 2) reason.writeText("another run's reason")
             checks == 1
         })
-        assertFalse(report.exists() || marker.exists())
+        assertFalse(report.exists() || marker.exists() || failures.exists())
         assertEquals("another run's reason", reason.readText())
         assertEquals("reason", outputs.workingReason.readText(), "a working file was removed")
         reason.delete()
 
         assertTrue(outputs.publishWhile { true })
-        assertTrue(report.isFile && reason.isFile && marker.isFile)
+        assertTrue(report.isFile && reason.isFile && marker.isFile && failures.isFile)
     }
 
     @Test @EnabledOnOs(OS.WINDOWS)

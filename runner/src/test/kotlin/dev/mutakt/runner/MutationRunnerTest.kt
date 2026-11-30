@@ -925,6 +925,29 @@ class MutationRunnerTest {
     }
 
     @Test
+    fun `parallel timeout and assertion verification associate controls with their own mutant`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        val started = CountDownLatch(2)
+        val attempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        val controls = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        val runner = MutationRunner(runTests = { id, _ ->
+            if (id == NO_MUTANT) passing else {
+                if (attempts.merge(id, 1, Int::plus) == 1) {
+                    started.countDown()
+                    check(started.await(30, TimeUnit.SECONDS))
+                }
+                if (id == "#0") RunResult.TimedOut else RunResult.Finished(1, 1, listOf("mutant-test"))
+            }
+        }, maxParallelForks = 2, runControlTests = { owner, _ ->
+            val attempt = controls.merge(owner, 1, Int::plus)
+            if (owner == "#0" && attempt == 1) RunResult.Finished(1, 1, listOf("timeout-control-test")) else passing
+        })
+        runner.run(mutants.take(2), report)
+        assertEquals(listOf(Status.UNSTABLE, Status.KILLED), MutationReport.read(report).map { it.status })
+        assertEquals(mapOf("#0" to 2, "#1" to 2), controls.toMap())
+    }
+
+    @Test
     fun `a parallel timeout is confirmed alone with one run without mutants before and after`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
         val running = mutableListOf<String>()

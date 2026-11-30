@@ -13,8 +13,13 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.MethodSource
 import org.junit.platform.engine.TestDescriptor
 import org.junit.platform.engine.UniqueId
+import org.junit.platform.engine.discovery.DiscoverySelectors.selectClass
 import org.junit.platform.engine.support.descriptor.AbstractTestDescriptor
+import org.junit.platform.launcher.EngineFilter
 import org.junit.platform.launcher.TestIdentifier
+import org.junit.platform.launcher.TestPlan
+import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder
+import org.junit.platform.launcher.core.LauncherFactory
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
 import org.junit.runners.Suite
@@ -155,6 +160,39 @@ class FailureIdentityTest {
         val name = VolatileVintageNames::class.java.name
         assertTrue(failure.startsWith("[engine:junit-vintage]/[runner:${VolatileVintageSuite::class.java.name}]/"), failure)
         assertTrue(failure.endsWith("/[test:%5B#1%5D]/[test:verify%5B#1%5D($name)]"), failure)
+    }
+
+    @Test
+    fun `all failing Vintage rows share one sibling lookup per parameterized runner and plan`() {
+        val request = LauncherDiscoveryRequestBuilder.request().selectors(selectClass(VolatileVintageNames::class.java))
+            .filters(EngineFilter.includeEngines("junit-vintage")).build()
+        val discovered = LauncherFactory.create().discover(request)
+        val runner = discovered.getChildren(discovered.roots.single()).single()
+        val tests = discovered.getChildren(runner).map { row -> discovered.getChildren(row).single() }
+        assertEquals(2, tests.size)
+        var lookups = 0
+        var visited = 0
+        val plan = object : TestPlan(true, discovered.configurationParameters, discovered.outputDirectoryCreator) {
+            override fun getParent(test: TestIdentifier) = discovered.getParent(test)
+            override fun getChildren(parent: TestIdentifier): Set<TestIdentifier> {
+                lookups++
+                val siblings = discovered.getChildren(parent)
+                return object : Set<TestIdentifier> by siblings {
+                    override fun iterator() = siblings.asSequence().onEach { visited++ }.iterator()
+                }
+            }
+        }
+        val identities = FailureIdentities()
+        repeat(2) { run ->
+            identities.testPlanExecutionStarted(plan)
+            val first = identities.of(tests.first())
+            assertEquals(run * 2 + 1, visited, "a single early failure should not read the rest of the plan")
+            val second = identities.of(tests.last())
+            assertNotEquals(first, second)
+            assertEquals(first, identities.of(tests.first()), "out-of-order failures reuse the visited prefix")
+            assertEquals((run + 1) * 2, visited)
+            assertEquals(run + 1, lookups)
+        }
     }
 
     @Test

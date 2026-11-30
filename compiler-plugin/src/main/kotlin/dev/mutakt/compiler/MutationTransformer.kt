@@ -474,7 +474,7 @@ class MutationTransformer(
         val finder = context.finderForSource(file)
         val ranges = suppressedExpressionRanges(file) { finder.findClass(it) != null }
         if (ranges.isEmpty()) return
-        ranges.sortedBy { it.first }.forEach { scope.add("suppressed", file.fileEntry.name, lineOf(it.first), "expression") }
+        ranges.sortedBy { it.first }.forEach { recordSuppressed(it.first, it.last + 1, "expression") }
         file.acceptChildrenVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) {
                 // 식 본문의 암시적 `return`처럼 길이가 없는 생성 코드는 범위 끝에 놓여도 그 식의 일부가 아님.
@@ -491,7 +491,16 @@ class MutationTransformer(
 
     /** `@Suppress("mutakt")`가 붙어 변이하지 않는 [declaration]을 [scope]에 남김. */
     private fun recordSuppressed(declaration: IrDeclaration, name: String) {
-        scope.add("suppressed", file.fileEntry.name, lineOf(declaration.startOffset), name)
+        recordSuppressed(declaration.startOffset, declaration.endOffset, name)
+    }
+
+    private fun recordSuppressed(start: Int, end: Int, name: String) {
+        scope.add("suppressed", file.fileEntry.name, lineOf(start), name)
+        if (start < 0 || end <= start) return
+        val column = file.fileEntry.getColumnNumber(start) + 1
+        val endColumn = file.fileEntry.getColumnNumber(end - 1) + 1
+        scope.add("skipped_range", file.fileEntry.name, lineOf(start), name,
+            "reason=suppressed;column=$column;end_line=${lineOf(end - 1)};end_column=$endColumn")
     }
 
     /** [file]의 1부터 세는 줄 번호. */
@@ -550,6 +559,8 @@ class MutationTransformer(
             "size_limit", file.fileEntry.name, lineOf(start), what,
             "mutated=$used;points=$points;first_skipped_line=$firstLine",
         )
+        scope.skippedLines(file.fileEntry.name, what, "size_limit",
+            skipped.asSequence().flatten().map { lineOf(it.position) })
         return whole
     }
 
@@ -1111,6 +1122,8 @@ class MutationTransformer(
             val firstSkippedLine = lineOf(plan.includedPoints.first().source.startOffset)
             scope.add("size_limit", file.fileEntry.name, line, "constant expression",
                 "mutated=0;points=${plan.includedPoints.size};first_skipped_line=$firstSkippedLine")
+            scope.skippedLines(file.fileEntry.name, "constant expression", "size_limit",
+                plan.includedPoints.asSequence().map { lineOf(it.source.startOffset) })
             messages.report(CompilerMessageSeverity.FIXED_WARNING, "mutakt: constant expression at ${file.fileEntry.name}:$line not mutated: too large to specialize")
             return expression
         }

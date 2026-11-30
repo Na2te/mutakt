@@ -12,6 +12,8 @@ def resultFile = new File(config.getProperty('result'))
 def runDir = new File(config.getProperty('run'))
 def tempLoader = null
 def testTemp = null
+def failureDetails = null
+def captureFailures = config.getProperty('mutant') || config.getProperty('verificationControl') == 'true'
 // A doFirst registered before project configuration runs after the user's doFirst actions and before the Test action.
 gradle.beforeProject { project ->
     project.tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { task ->
@@ -58,9 +60,10 @@ if (inputRecord != null) {
 }
 def successes = new java.util.concurrent.atomic.AtomicLong()
 def failures = new java.util.concurrent.atomic.AtomicLong()
-def failedTests = java.util.Collections.synchronizedList([])
-// 실패 식별자마다 그 식별자로 끝난 테스트의 결과 종류. 한 식별자에 실패와 다른 결과가 함께 있으면 서로 다른 테스트를 가리지 못한 것임.
-def outcomes = new java.util.concurrent.ConcurrentHashMap()
+def failedTests = java.util.Collections.synchronizedSet(new LinkedHashSet<String>())
+// A failing identity is ambiguous if it also belongs to a successful or skipped test.
+def nonFailedIds = java.util.concurrent.ConcurrentHashMap.newKeySet()
+def ambiguousId = { id -> nonFailedIds.contains(id) }
 // dev.mutakt.runner.NO_STABLE_IDENTITY와 같은 글자. 러너는 이것이 붙은 실패를 KILLED로 확정하지 않음.
 def noStableIdentity = 'no stable identity: '
 def ran = new java.util.concurrent.atomic.AtomicBoolean()
@@ -84,6 +87,11 @@ def writeAtomically = { String name, String text ->
 
 // Registered here, not after projectsEvaluated, so a lock wait during configuration is recorded too.
 gradle.buildFinished { build ->
+    if (build.failure == null && completed.get() && failures.get() > 0 && failureDetails != null) {
+        try {
+            failureDetails.write(runDir, ambiguousId as java.util.function.Predicate)
+        } catch (Exception ignored) { /* The test result still governs the verdict. */ }
+    }
     try { testTemp?.close() } finally { tempLoader?.close() }
     if (build.failure == null && completed.get()) {
         if (inputRecord != null) {
@@ -100,8 +108,8 @@ gradle.buildFinished { build ->
         }
         // Write then rename, so a runner reading it at a timeout never sees a half-written result.
         def partial = new File(resultFile.path + '.part')
-        def ids = ran.get() && failures.get() > 0 ? failedTests.unique(false).collect { id ->
-            outcomes.get(id)?.size() > 1 ? noStableIdentity + id : id
+        def ids = ran.get() && failures.get() > 0 ? failedTests.collect { id ->
+            ambiguousId(id) ? noStableIdentity + id : id
         } : []
         byte[] body = ids.join('\n').getBytes(java.nio.charset.StandardCharsets.UTF_8)
         def header = ran.get() ? successes.get().toString() + ' ' + failures.get() :
@@ -150,7 +158,8 @@ gradle.projectsEvaluated {
     // test on Windows with antivirus. Written bytes are with the OS at once, so a build killed at the limit still leaves
     // them. A shorter list is padded with blank lines, which the runner skips.
     def checkpointChannel = null
-    def checkpointLength = 0
+    byte[] checkpointBytes = new byte[0]
+    int previousLength = 0
     def checkpointClosed = false
     def checkpoint = { descriptor, started ->
         synchronized (runningTests) {
@@ -163,12 +172,15 @@ gradle.projectsEvaluated {
                     java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)
             }
             byte[] text = runningTests.values().join('\n').getBytes(java.nio.charset.StandardCharsets.UTF_8)
-            def buffer = java.nio.ByteBuffer.allocate(Math.max(text.length, checkpointLength)).put(text)
-            while (buffer.hasRemaining()) buffer.put((byte) 10)
-            buffer.flip()
+            // The tail past the previous text is already blank, even if an earlier name was much longer.
+            int length = Math.max(text.length, previousLength)
+            if (checkpointBytes.length < length) checkpointBytes = new byte[length]
+            System.arraycopy(text, 0, checkpointBytes, 0, text.length)
+            java.util.Arrays.fill(checkpointBytes, text.length, length, (byte) 10)
+            def buffer = java.nio.ByteBuffer.wrap(checkpointBytes, 0, length)
             long position = 0
             while (buffer.hasRemaining()) position += checkpointChannel.write(buffer, position)
-            checkpointLength = Math.max(checkpointLength, text.length)
+            previousLength = text.length
         }
     }
     def closeCheckpoint = {
@@ -286,8 +298,23 @@ gradle.projectsEvaluated {
             // Repeats compare these, so the display name stays out: it may print a lambda address, a random value or a time.
             // Gradle's name already tells invocations apart ('each(int)[1]'); a JUnit 4 Parameterized test keeps its own name.
             def id = escape(identityOf(descriptor))
-            outcomes.computeIfAbsent(id) { java.util.concurrent.ConcurrentHashMap.newKeySet() }.add(result.resultType)
-            if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) failedTests.add(id)
+            if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
+                failedTests.add(id)
+                if (captureFailures) {
+                    try {
+                        synchronized (failedTests) {
+                            if (failureDetails == null) {
+                                failureDetails = tempLoader.loadClass('dev.mutakt.runner.FailureDetails').getDeclaredConstructor().newInstance()
+                            }
+                        }
+                        def exception = result.exceptions.find()
+                        // Gradle can transport an exception as a placeholder if its class is not on the build classpath.
+                        def type = exception?.metaClass?.respondsTo(exception, 'getExceptionClassName') ?
+                            exception.getExceptionClassName() : exception?.getClass()?.name
+                        failureDetails.record(id, type, exception, descriptor.className)
+                    } catch (Exception ignored) { /* Missing exception details are recorded as unknown. */ }
+                }
+            } else nonFailedIds.add(id)
             checkpoint(descriptor, false)
         }
     })

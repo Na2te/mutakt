@@ -158,6 +158,57 @@ class FailureIdentityTest {
     }
 
     @Test
+    fun `a Gradle failure sharing an ID with a pass or skip has no stable identity`(@TempDir dir: File) {
+        val sample = sample(dir, "gradle")
+        File(dir, "build.gradle.kts").appendText("""
+
+            dependencies { testImplementation("junit:junit:4.13.2") }
+            tasks.test { useJUnit() }
+        """.trimIndent())
+        sample.source("src/test/java/DuplicateTest.java", """
+            import org.junit.runner.*;
+            import org.junit.runner.notification.*;
+
+            @RunWith(DuplicateTest.Duplicates.class)
+            public class DuplicateTest {
+                public static class Duplicates extends Runner {
+                    private final Description suite = Description.createSuiteDescription(DuplicateTest.class);
+                    public Duplicates(Class<?> type) {
+                        for (String name : new String[] { "withPass", "withSkip", "bothFail" }) {
+                            for (int i = 0; i < 2; i++) {
+                                suite.addChild(Description.createTestDescription(type.getName(), name, name + i));
+                            }
+                        }
+                    }
+                    public Description getDescription() { return suite; }
+                    public void run(RunNotifier notifier) {
+                        int i = 0;
+                        for (Description row : suite.getChildren()) {
+                            if (i == 3) {
+                                notifier.fireTestIgnored(row);
+                            } else {
+                                notifier.fireTestStarted(row);
+                                if (i != 0 && AKt.number(2) != 2) {
+                                    notifier.fireTestFailure(new Failure(row, new AssertionError("mutated")));
+                                }
+                                notifier.fireTestFinished(row);
+                            }
+                            i++;
+                        }
+                    }
+                }
+            }
+        """)
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        val row = report(dir)
+        assertEquals("UNSTABLE", row[4])
+        val ids = row.drop(6).filterNot { it.startsWith("verification:") }
+        assertEquals(setOf("no stable identity: DuplicateTest#withPass", "no stable identity: DuplicateTest#withSkip",
+            "DuplicateTest#bothFail"), ids.toSet())
+        assertEquals(3, ids.size)
+    }
+
+    @Test
     fun `Gradle execution records 10000 running tests without a new file per test`(@TempDir dir: File) {
         val sample = sample(dir, "gradle")
         // 변이체가 살아남아 테스트는 기준 실행과 변이 실행, 두 번만 돎.
