@@ -27,15 +27,18 @@ const parent = path.join(root, 'build/benchmarks/execution');
 fs.mkdirSync(parent, { recursive: true });
 const dir = fs.mkdtempSync(path.join(parent, values.mode + '-'));
 const source = 'src/main/kotlin/Age.kt';
-fs.mkdirSync(path.dirname(path.join(dir, source)), { recursive: true });
-for (const file of [source, 'settings.gradle.kts']) {
-  fs.copyFileSync(path.join(root, 'examples/jvm', file), path.join(dir, file));
+for (const build of builds) {
+  const project = path.join(dir, build.name);
+  fs.mkdirSync(path.dirname(path.join(project, source)), { recursive: true });
+  for (const file of [source, 'settings.gradle.kts']) {
+    fs.copyFileSync(path.join(root, 'examples/jvm', file), path.join(project, file));
+  }
+  fs.copyFileSync(path.join(fixture, 'build.gradle.kts'), path.join(project, 'build.gradle.kts'));
+  fs.cpSync(path.join(fixture, 'src/test'), path.join(project, 'src/test'), { recursive: true });
 }
-fs.copyFileSync(path.join(fixture, 'build.gradle.kts'), path.join(dir, 'build.gradle.kts'));
-fs.cpSync(path.join(fixture, 'src/test'), path.join(dir, 'src/test'), { recursive: true });
 const wrapper = path.join(root, 'gradle/wrapper/gradle-wrapper.jar');
 const java = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', 'java') : 'java';
-const read = file => fs.readFileSync(path.join(dir, file), 'utf8').trimEnd();
+const read = file => fs.readFileSync(file, 'utf8').trimEnd();
 const median = xs => {
   const sorted = [...xs].sort((a, b) => a - b);
   return (sorted[Math.floor((xs.length - 1) / 2)] + sorted[Math.floor(xs.length / 2)]) / 2;
@@ -72,6 +75,7 @@ let fullExecution;
 console.log('Consumer and Gradle logs:', dir);
 function run(build, round) {
   const label = build.name + '-' + round;
+  const project = path.join(dir, build.name);
   const witness = path.join(dir, label);
   fs.mkdirSync(witness);
   const log = fs.openSync(path.join(dir, label + '.log'), 'w');
@@ -81,14 +85,19 @@ function run(build, round) {
     '-PbenchRows=' + rows, '-PbenchLabelLength=' + labelLength, '-PbenchMode=' + values.mode, '-PbenchWitness=' + witness,
     '--max-workers=1', '--no-build-cache', '--console=plain'];
   if (values.offline) args.push('--offline');
-  const processResult = spawnSync(java, args, { cwd: dir, stdio: ['ignore', log, log] });
+  const processResult = spawnSync(java, args, { cwd: project, stdio: ['ignore', log, log] });
   fs.closeSync(log);
-  if (processResult.status !== 0) throw Error(processResult.error?.message ?? read(label + '.log').slice(-4000));
-  const reportText = read('build/mutakt/report.tsv');
+  if (processResult.status !== 0) throw Error(processResult.error?.message ?? read(path.join(dir, label + '.log')).slice(-4000));
+  const output = path.join(project, 'build/mutakt');
+  const reportText = read(path.join(output, 'report.tsv'));
   verifyExampleReport(reportText);
-  const report = reportText.split(/\r?\n/).map(line => line.split('\t'))
-    .map(cols => [...cols.slice(0, 6), ...cols.slice(6).sort()]);
-  const metadata = Object.fromEntries(read('build/mutakt/run-metadata.tsv').split(/\r?\n/).slice(1).map(line => line.split('\t')));
+  const report = reportText.split(/\r?\n/).map(line => {
+    const cols = line.split('\t');
+    const relative = path.relative(project, path.resolve(project, cols[2])).split(path.sep).join('/');
+    assert.equal(relative, source, 'every row must name the instrumented source in this consumer');
+    return [cols[0], cols[1], relative, ...cols.slice(3, 6), ...cols.slice(6).sort()];
+  });
+  const metadata = Object.fromEntries(read(path.join(output, 'run-metadata.tsv')).split(/\r?\n/).slice(1).map(line => line.split('\t')));
   assert.equal(metadata.score, '50%');
   assert.equal(metadata.execution_mode, values.mode);
   assert.deepEqual(metadata.test_classes.split(',').sort(), ['AgeRowsTest', 'OrderedTest']);
@@ -102,9 +111,9 @@ function run(build, round) {
   fullExecution ??= result;
   assert.deepEqual(result, fullExecution, 'complete verdicts, failure identities or selection changed');
   for (const file of ['report.tsv', 'run-metadata.tsv']) {
-    fs.copyFileSync(path.join(dir, 'build/mutakt', file), path.join(dir, label + '.' + file));
+    fs.copyFileSync(path.join(output, file), path.join(dir, label + '.' + file));
   }
-  const [start, end] = read('build/benchmark-timing.txt').split(/\r?\n/).map(Number);
+  const [start, end] = read(path.join(project, 'build/benchmark-timing.txt')).split(/\r?\n/).map(Number);
   const perMutant = Math.round((end - firstBaselineEnd) / report.length);
   assert(perMutant > 0 && firstBaselineEnd >= start);
   console.log(`${label}: task ${end - start} ms, ${perMutant} ms/judged mutant after baseline, ${attempts} full-suite attempts`);
