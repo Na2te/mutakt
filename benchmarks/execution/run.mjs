@@ -65,20 +65,24 @@ function witnesses(folder, report) {
   const counts = new Map();
   for (const run of runs.values()) {
     assert.deepEqual(run.suites, { matrix: rows, ordered: 3 });
-    assert(Number.isSafeInteger(run.cpu) && run.cpu >= -1, 'missing test JVM CPU witness');
-    assert(run.shutdown >= run.end, 'shutdown witness predates the final test witness');
     counts.set(run.mutant, (counts.get(run.mutant) ?? 0) + 1);
   }
   // One initial baseline, two bracketing controls and two isolated repeats for each initially failing mutant.
   const expected = new Map([['', 1 + 2 * report.filter(r => r[4] === 'KILLED').length]]);
   for (const row of report) expected.set(row[0], row[4] === 'KILLED' ? 3 : 1);
-  assert.deepEqual(counts, expected);
+  assert.deepEqual(counts, expected, 'timing requires the same full-suite attempts (check verification retries and test selection)');
+  for (const run of runs.values()) {
+    if (run.shutdown === undefined) continue;
+    assert(Number.isSafeInteger(run.cpu) && run.cpu >= -1, 'invalid test JVM CPU witness');
+    assert(run.shutdown >= run.end, 'shutdown witness predates the final test witness');
+  }
   const initial = [...runs.values()].sort((a, b) => a.end - b.end)[0];
   assert.equal(initial.mutant, '');
   const later = [...runs.values()].filter(run => run !== initial);
-  const cpuPerMutant = later.some(run => run.cpu < 0) ? null :
-    Math.round(later.reduce((sum, run) => sum + run.cpu, 0) / report.length);
-  const postTestPerMutant = Math.round(later.reduce((sum, run) => sum + (run.shutdown - run.end), 0) / report.length);
+  const cpuPerMutant = later.every(run => run.cpu >= 0) ?
+    Math.round(later.reduce((sum, run) => sum + run.cpu, 0) / report.length) : null;
+  const postTestPerMutant = later.every(run => run.shutdown !== undefined) ?
+    Math.round(later.reduce((sum, run) => sum + (run.shutdown - run.end), 0) / report.length) : null;
   return { firstBaselineEnd: initial.end, attempts: runs.size, cpuPerMutant, postTestPerMutant };
 }
 
@@ -103,6 +107,9 @@ function run(build, round) {
   fs.closeSync(log);
   if (processResult.status !== 0) throw Error(processResult.error?.message ?? read(path.join(dir, label + '.log')).slice(-4000));
   const output = path.join(project, 'build/mutakt');
+  for (const file of ['report.tsv', 'run-metadata.tsv']) {
+    fs.copyFileSync(path.join(output, file), path.join(dir, label + '.' + file));
+  }
   const reportText = read(path.join(output, 'report.tsv'));
   verifyExampleReport(reportText);
   const report = reportText.split(/\r?\n/).map(line => {
@@ -119,38 +126,37 @@ function run(build, round) {
     assert.equal(row.length - 6, row[4] === 'KILLED' ? rows : 0, 'expected one distinct failure ID per failing age row');
     assert.equal(new Set(row.slice(6)).size, row.length - 6);
   }
-  const { attempts, firstBaselineEnd, cpuPerMutant, postTestPerMutant } = witnesses(witness, report);
   const result = { report, metadata: Object.fromEntries(['test_classes', 'test_class_count', 'score', 'verdicts',
     'catalog_mutants', 'unjudged_mutants', 'unresolved', 'effective_parallel_runs'].map(key => [key, metadata[key]])) };
   fullExecution ??= result;
   assert.deepEqual(result, fullExecution, 'complete verdicts, failure identities or selection changed');
-  for (const file of ['report.tsv', 'run-metadata.tsv']) {
-    fs.copyFileSync(path.join(output, file), path.join(dir, label + '.' + file));
-  }
+  const { attempts, firstBaselineEnd, cpuPerMutant, postTestPerMutant } = witnesses(witness, report);
   const [start, end] = read(path.join(project, 'build/benchmark-timing.txt')).split(/\r?\n/).map(Number);
   const perMutant = Math.round((end - firstBaselineEnd) / report.length);
   assert(perMutant > 0 && firstBaselineEnd >= start);
   console.log(`${label}: task ${end - start} ms, ${perMutant} ms/judged mutant after baseline, ` +
     `test JVM CPU ${cpuPerMutant ?? 'unavailable'} ms/judged mutant, ` +
-    `after last test in each JVM ${postTestPerMutant} ms/judged mutant, ${attempts} full-suite attempts`);
+    `after last test in each JVM ${postTestPerMutant ?? 'unavailable'} ms/judged mutant, ${attempts} full-suite attempts`);
   if (round !== 0) {
     measurements[build.name].push(perMutant);
     cpuMeasurements[build.name].push(cpuPerMutant);
     postTestMeasurements[build.name].push(postTestPerMutant);
   }
 }
-// Round zero warms each published build. Alternate measured order to spread host load and cache effects.
+const medians = times => Object.fromEntries(Object.entries(times).map(([k, xs]) => [k, median(xs)]));
+// Persist only complete pairs. A later retry can reject a round after its first member was already measured.
+// Round zero warms each build. Alternate measured order to spread host load and cache effects.
 for (let round = 0; round <= samples; round++) {
   for (const build of round % 2 === 0 ? builds : [...builds].reverse()) run(build, round);
+  if (round === 0) continue;
+  const summary = {
+    mode: values.mode, rows, labelLength, samples: round, requestedSamples: samples,
+    msPerMutant: measurements, testJvmCpuMsPerMutant: cpuMeasurements, testJvmPostTestMsPerMutant: postTestMeasurements,
+    versions: Object.fromEntries(builds.map(build => [build.name, build.version])),
+    medianMsPerMutant: medians(measurements), medianTestJvmCpuMsPerMutant: medians(cpuMeasurements),
+    medianTestJvmPostTestMsPerMutant: medians(postTestMeasurements),
+  };
+  const json = JSON.stringify(summary, null, 2);
+  fs.writeFileSync(path.join(dir, 'measurements.json'), json + '\n');
+  if (round === samples) console.log(json);
 }
-const medians = times => Object.fromEntries(Object.entries(times).map(([k, xs]) => [k, median(xs)]));
-const summary = {
-  mode: values.mode, rows, labelLength, samples, msPerMutant: measurements, testJvmCpuMsPerMutant: cpuMeasurements,
-  testJvmPostTestMsPerMutant: postTestMeasurements,
-  versions: Object.fromEntries(builds.map(build => [build.name, build.version])),
-  medianMsPerMutant: medians(measurements), medianTestJvmCpuMsPerMutant: medians(cpuMeasurements),
-  medianTestJvmPostTestMsPerMutant: medians(postTestMeasurements),
-};
-const json = JSON.stringify(summary, null, 2);
-fs.writeFileSync(path.join(dir, 'measurements.json'), json + '\n');
-console.log(json);
