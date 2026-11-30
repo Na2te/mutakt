@@ -37,6 +37,22 @@ class EndlessTest {
     }
 }
 
+@EnabledIfSystemProperty(named = MARKER_PROPERTY, matches = ".+")
+class RecoveringControlTest {
+    @Test fun mutantFailure() {
+        if (!System.getProperty("mutakt.mutant").isNullOrEmpty()) {
+            File(System.getProperty(MARKER_PROPERTY)).createNewFile()
+            throw AssertionError("private mutant message")
+        }
+    }
+
+    @Test fun controlFailure() {
+        if (System.getProperty("mutakt.mutant").isNullOrEmpty() && File(System.getProperty(MARKER_PROPERTY)).delete()) {
+            throw IllegalStateException("private control message")
+        }
+    }
+}
+
 /** [MainTest]가 띄웠다가 강제로 끝내는 Gradle 데몬 대역. `mutate` 태스크처럼 받은 인자로 러너를 띄우고 기다림. */
 object FakeGradleDaemon {
     @JvmStatic
@@ -46,6 +62,30 @@ object FakeGradleDaemon {
 }
 
 class MainTest {
+    @Test
+    fun `a passing recovery retains the failed verification control and its owning mutant`(@TempDir dir: File) {
+        val log = File(dir, "failures.tsv")
+        val args = runnerArgs(dir, File(dir, "pending")) + listOf("--failure-log", log.path)
+        File(dir, "test-class-names.txt").writeText(RecoveringControlTest::class.java.name)
+        val output = File(dir, "console")
+        val runner = ProcessBuilder(listOf(java, "-cp", classpath, "dev.mutakt.runner.MainKt") + args)
+            .redirectErrorStream(true).redirectOutput(output).start()
+        try {
+            assertTrue(runner.waitFor(90, TimeUnit.SECONDS))
+            assertEquals(0, runner.exitValue(), output.readText())
+        } finally { if (runner.isAlive) runner.destroyForcibly().waitFor() }
+        assertEquals(Status.UNSTABLE, MutationReport.read(File(dir, "report.tsv")).single().status)
+        assertTrue("private control message" !in File(dir, "baseline.log").readText())
+        val rows = log.readLines().drop(1).map { it.split('\t') }
+        assertEquals(listOf("failure", "control_failure"), rows.map { it.first() })
+        val control = rows.last()
+        assertEquals(listOf(":#0", "1"), control.subList(1, 3))
+        assertTrue(control[3].endsWith("[method:controlFailure()]"), control.toString())
+        assertEquals("java.lang.IllegalStateException", control[4])
+        assertTrue(control[5].matches(Regex(Regex.escape(RecoveringControlTest::class.java.name) + ":[1-9][0-9]*")))
+        assertTrue("private" !in log.readText())
+    }
+
     @Test
     fun `standalone runner protects a catalog that looks like a previous crash log`(@TempDir dir: File) {
         val args = runnerArgs(dir, File(dir, "started")).toMutableList()

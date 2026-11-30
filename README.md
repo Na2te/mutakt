@@ -276,22 +276,25 @@ The metadata stays in the build directory until `clean` removes it. Mutakt keeps
 
 ### Assertion failure log
 
-When a mutant execution reports failed tests, `mutate` publishes `build/mutakt/failures.tsv` (under
+When a mutant execution or its verification control reports failed tests, `mutate` publishes `build/mutakt/failures.tsv` (under
 `build/mutakt/<variant>/` for Android). The summary prints a link. To find it after `mutateAggregate`,
 take a `current=true` row in `aggregate/tasks.tsv` and look up `failure_log` in the referenced run metadata.
 Set `failureLog` on the mutation task to change the destination.
 
 The UTF-8 TSV header is `record`, `mutant`, `attempt`, `test_id`, `exception`, `test_frame`. Look up the
 mutant ID from `report.tsv`. Each `failure` row describes a failed test from an execution that returned a
-valid result. Attempt 1 is the first execution of that mutant. Later numbers include retries and verification
-runs. Passing attempts and controls produce no rows. The test ID uses the execution mode's verdict identifier
+valid result. Attempt 1 is the first execution of that mutant. A `control_failure` row identifies a failed test
+that ran with mutations disabled while verifying the mutant in that row. Each mutant's control attempts are
+numbered separately starting at 1, including passing controls and retries. A passing recovery preserves the
+earlier failure. Passing attempts produce no rows. An initial baseline failure uses `baseline.log`.
+The test ID uses the execution mode's verdict identifier
 and the same escaping as the report. A repeat can name a different failed test when the mutant is `UNSTABLE`.
 The frame gives the declaring test class and a positive line number when that class appears on the reported
 exception's stack. Missing exception types and frames are `unknown`.
 
 The `structured-v1` policy keeps the first reported exception type per test ID. It excludes assertion messages,
 expected and actual values, full traces, file paths, and process output. As in the verdict report, a framework's
-test ID can itself contain parameter values. Rows use at most 64 KiB per mutant attempt and the complete file
+test ID can itself contain parameter values. Rows use at most 64 KiB per mutant or control attempt and the complete file
 uses at most 1 MiB per mutation task. A final `truncated` row marks omitted rows. The existing verdict report
 retains all its original identifiers regardless of diagnostic limits.
 

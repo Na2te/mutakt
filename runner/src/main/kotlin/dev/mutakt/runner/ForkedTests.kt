@@ -61,7 +61,7 @@ class ForkedTests(
     rootDir: File,
     maxParallelForks: Int = 1,
     private val mainClass: String = "dev.mutakt.runner.TestRunMain",
-    private val commandFactory: ((File, Path, Int, String, Boolean) -> List<String>)? = null,
+    private val commandFactory: ((File, Path, Int, String, Boolean, Boolean) -> List<String>)? = null,
     /**
      * 참이면 테스트를 돌린 실행마다 그 테스트가 복사본 클래스패스로 돌았다는 기록([CLASSPATH_CHECK]이 `ok`)이 있어야 결과를
      * 받음. Gradle 실행 방식은 별도 빌드의 `Test` 태스크가 이 기록을 남김. 테스트 클래스가 없어 아무것도 돌지 않은 실행만
@@ -119,6 +119,7 @@ class ForkedTests(
     private val crashLogs = ConcurrentHashMap<String, String>()
     private var crashLimitWarned = false
     private val attempts = ConcurrentHashMap<String, Int>()
+    private val controlAttempts = ConcurrentHashMap<String, Int>()
     private val failureLog = FailureLog()
     internal fun writeFailureLog(file: File) = failureLog.write(file)
 
@@ -191,27 +192,36 @@ class ForkedTests(
         ?.let { runCatching { Charset.forName(it.substringAfter('=')) }.getOrNull() }
         ?: Charsets.UTF_8
 
-    fun run(mutant: String, timeoutMillis: Long?): RunResult {
+    fun run(mutant: String, timeoutMillis: Long?): RunResult = execute(mutant, timeoutMillis, null)
+
+    internal fun runControl(verifiedMutant: String, timeoutMillis: Long): RunResult =
+        execute(NO_MUTANT, timeoutMillis, verifiedMutant)
+
+    private fun execute(mutant: String, timeoutMillis: Long?, controlFor: String?): RunResult {
         val worker = freeWorkers.take()
         try {
-            return runAs(worker, mutant, timeoutMillis).also { classes.checkUnchanged() }
+            return runAs(worker, mutant, timeoutMillis, controlFor).also { classes.checkUnchanged() }
         } finally {
             freeWorkers.put(worker)
         }
     }
 
-    private fun runAs(worker: Int, mutant: String, timeoutMillis: Long?): RunResult {
+    private fun runAs(worker: Int, mutant: String, timeoutMillis: Long?, controlFor: String?): RunResult {
         // 결과 파일을 둘 디렉터리와 임시 디렉터리 모두 이번에 새로 만든 것만 씀. 이름이 같은 디렉터리가 이미 있으면
         // 다른 이름으로 만듦. 그래서 중단된 러너가 남긴 파일을 지우지 못했어도 이번 실행에는 보이지 않음.
         val runDir = Files.createTempDirectory(workDir.toPath(), "run-")
-        val attempt = if (mutant == NO_MUTANT) 0 else attempts.merge(mutant, 1, Int::plus)!!
+        val attempt = when {
+            controlFor != null -> controlAttempts.merge(controlFor, 1, Int::plus)!!
+            mutant != NO_MUTANT -> attempts.merge(mutant, 1, Int::plus)!!
+            else -> 0
+        }
         var tmpDir: Path? = null
         try {
             // 러너가 강제로 끝나 finally가 돌지 못하면 다음 러너가 기록을 보고 임시 디렉터리를 지움.
             tmpDir = tmpDirs.create()
-            return runIn(runDir, tmpDir, worker, mutant, timeoutMillis).also { result ->
+            return runIn(runDir, tmpDir, worker, mutant, timeoutMillis, controlFor != null).also { result ->
                 if (attempt > 0 && result is RunResult.Finished && result.failed > 0) {
-                    failureLog.record(mutant, attempt, result.failedTests, runDir.toFile())
+                    failureLog.record(controlFor ?: mutant, attempt, result.failedTests, runDir.toFile(), control = controlFor != null)
                 }
                 val running = runDir.resolve("running-tests.txt").toFile()
                 interruptedTests[mutant] = if (result is RunResult.Finished || !running.exists()) emptyList()
@@ -259,7 +269,7 @@ class ForkedTests(
         }
     }
 
-    private fun runIn(runDir: Path, tmpDir: Path, worker: Int, mutant: String, timeoutMillis: Long?): RunResult {
+    private fun runIn(runDir: Path, tmpDir: Path, worker: Int, mutant: String, timeoutMillis: Long?, control: Boolean): RunResult {
         val result = runDir.resolve("result.txt").toFile()
         val runId = mutationRunId(runDir)
         val command =
@@ -278,10 +288,10 @@ class ForkedTests(
                 "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
                 "-Dsun.stdout.encoding=UTF-8", "-Dsun.stderr.encoding=UTF-8",
                 mainClass, "--result", result.path,
-            ) + testRunArgs
+            ) + testRunArgs + if (control) listOf("--verification-control", "true") else emptyList()
             // 테스트가 띄운 하위 프로세스는 시스템 프로퍼티를 물려받지 못해 환경 변수로도 넘김. 기준 실행에도 빈 값을 넣어
             // 러너가 물려받은 번호로 변이체가 켜지지 않게 함.
-        val selectedCommand = commandFactory?.invoke(result, tmpDir, worker, mutant, timeoutMillis != null) ?: command
+        val selectedCommand = commandFactory?.invoke(result, tmpDir, worker, mutant, timeoutMillis != null, control) ?: command
         synchronized(crashLogs) { crashLogs.remove(mutant)?.let { Files.deleteIfExists(Path.of(it)) } }
         val tree = ProcessTree.start(java, selectedCommand, runDir,
             if (mutant == NO_MUTANT) Redirect.to(baselineLog) else Redirect.PIPE,

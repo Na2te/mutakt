@@ -58,9 +58,10 @@ internal class FailureLog {
     private var truncated = false
 
     @Synchronized
-    fun record(mutant: String, attempt: Int, failedTests: List<String>, runDir: File) {
+    fun record(mutant: String, attempt: Int, failedTests: List<String>, runDir: File, control: Boolean = false) {
         if (contents.size() == 0) contents.write("record\tmutant\tattempt\ttest_id\texception\ttest_frame\n".toByteArray())
         val details = try { readDetails(runDir) } catch (_: java.io.IOException) { emptyMap() }
+        val record = if (control) "control_failure" else "failure"
         var attemptBytes = 0
         for (id in failedTests) {
             val available = minOf(DIAGNOSTIC_ATTEMPT_BYTES - attemptBytes, FAILURE_LOG_BYTES - contents.size() - TRUNCATED.size)
@@ -70,7 +71,7 @@ internal class FailureLog {
             }
             val escaped = escapeField(id)
             val detail = details[escaped] ?: "$UNKNOWN\t$UNKNOWN"
-            val row = "failure\t${escapeField(mutant)}\t$attempt\t$escaped\t$detail\n".toByteArray()
+            val row = "$record\t${escapeField(mutant)}\t$attempt\t$escaped\t$detail\n".toByteArray()
             if (row.size <= available) {
                 contents.write(row)
                 attemptBytes += row.size

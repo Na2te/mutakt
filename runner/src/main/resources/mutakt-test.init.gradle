@@ -13,6 +13,7 @@ def runDir = new File(config.getProperty('run'))
 def tempLoader = null
 def testTemp = null
 def failureDetails = null
+def captureFailures = config.getProperty('mutant') || config.getProperty('verificationControl') == 'true'
 // A doFirst registered before project configuration runs after the user's doFirst actions and before the Test action.
 gradle.beforeProject { project ->
     project.tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { task ->
@@ -22,9 +23,6 @@ gradle.beforeProject { project ->
             def selector = tempLoader.loadClass('dev.mutakt.runner.NestedRunTempDirectory')
             testTemp = selector.open(task.allJvmArgs, task.workingDir, new File(config.getProperty('tmp')))
             task.systemProperty('java.io.tmpdir', testTemp.directory.absolutePath + File.separator)
-            if (config.getProperty('mutant')) {
-                failureDetails = tempLoader.loadClass('dev.mutakt.runner.FailureDetails').getDeclaredConstructor().newInstance()
-            }
         }
     }
 }
@@ -302,8 +300,13 @@ gradle.projectsEvaluated {
             def id = escape(identityOf(descriptor))
             if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
                 failedTests.add(id)
-                if (failureDetails != null) {
+                if (captureFailures) {
                     try {
+                        synchronized (failedTests) {
+                            if (failureDetails == null) {
+                                failureDetails = tempLoader.loadClass('dev.mutakt.runner.FailureDetails').getDeclaredConstructor().newInstance()
+                            }
+                        }
                         def exception = result.exceptions.find()
                         // Gradle can transport an exception as a placeholder if its class is not on the build classpath.
                         def type = exception?.metaClass?.respondsTo(exception, 'getExceptionClassName') ?

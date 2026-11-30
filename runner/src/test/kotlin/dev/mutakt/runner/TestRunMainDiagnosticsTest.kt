@@ -82,5 +82,8 @@ class TestRunMainDiagnosticsTest {
         val output = tests.baselineLog.readText()
         assertTrue("failure after replacing System.out" in output, output)
         assertTrue("ReplacesOutputBeforeFailure" in output, output)
+        val failures = File(dir, "failures.tsv")
+        tests.writeFailureLog(failures)
+        assertEquals(false, failures.exists())
     }
 }

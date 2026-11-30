@@ -69,10 +69,11 @@ class FailureLogTest {
         val log = FailureLog()
         log.record(":#1", 1, listOf("id"), dir)
         bytes.writeText("id\tExample contains private data\tsecret:5\nid\tValid\tsome/secret/path:30\n")
-        log.record(":#1", 2, listOf("id"), dir)
+        log.record(":#1", 2, listOf("id"), dir, control = true)
         val file = File(dir, "out")
         log.write(file)
-        assertEquals(listOf(1, 2).map { "failure\t:#1\t$it\tid\tunknown\tunknown" }, file.readLines().drop(1))
+        assertEquals(listOf("failure\t:#1\t1\tid\tunknown\tunknown", "control_failure\t:#1\t2\tid\tunknown\tunknown"),
+            file.readLines().drop(1))
         val unused = File(dir, "clean")
         FailureLog().write(unused)
         assertFalse(unused.exists())

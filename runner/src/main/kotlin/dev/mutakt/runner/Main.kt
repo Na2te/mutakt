@@ -195,6 +195,7 @@ private fun runMutants(
     try {
         MutationRunner(
             tests::run,
+            runControlTests = tests::runControl,
             timeoutFloorMillis = options["--timeout-floor-millis"]?.toLong() ?: DEFAULT_TIMEOUT_FLOOR_MILLIS,
             maxParallelForks = maxParallelForks,
             testTimeoutMillis = options["--test-timeout-millis"]?.toLong(),

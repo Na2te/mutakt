@@ -82,7 +82,7 @@ fun main(args: Array<String>) {
     val summary = listener.summary
     // 반복 실행과 비교하는 값이라 실행마다 바뀔 수 있는 표시 이름은 뺌([FailureIdentities]). 표시 이름은 위 요약에 있음.
     val resultFile = File(options.getValue("--result"))
-    val details = if (mutantRun && summary.totalFailureCount > 0) FailureDetails() else null
+    val details = if (summary.totalFailureCount > 0 && (mutantRun || options["--verification-control"] == "true")) FailureDetails() else null
     val failures = summary.failures.map { failure ->
         val test = failure.testIdentifier
         val id = escapeField(identities.of(test))

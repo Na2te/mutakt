@@ -53,6 +53,7 @@ private const val TIMEOUT_CONFIRM_ROUNDS = 2
  * @param awaitHeartbeat 실행이 끝나기를 [heartbeatMillis] 동안 기다려 끝났으면 참. 테스트가 가짜 시계와 함께 바꿈.
  * @param beforeReport 판정을 결과 파일에 적기 직전마다 [run]을 부른 스레드에서 불림. 던지거나 돌아오지 않으면 그 판정은
  *   적지 않음. 러너는 여기서 잠금을 잃지 않았는지 봄([LockWatch]).
+ * @param runControlTests 변이를 끈 채 대조 테스트를 실행함. 첫 인자는 실패 근거를 연결할 확인 대상 변이 번호임.
  */
 class MutationRunner(
     private val runTests: (mutant: String, timeoutMillis: Long?) -> RunResult,
@@ -71,6 +72,8 @@ class MutationRunner(
     private val awaitHeartbeat: (finished: CountDownLatch, millis: Long) -> Boolean =
         { finished, millis -> finished.await(millis, TimeUnit.MILLISECONDS) },
     private val beforeReport: () -> Unit = {},
+    private val runControlTests: (verifiedMutant: String, timeoutMillis: Long) -> RunResult =
+        { _, limit -> runTests(NO_MUTANT, limit) },
 ) {
     init {
         require(maxParallelForks >= 1) { "mutakt: maxParallelForks must be at least 1, but was $maxParallelForks" }
@@ -402,7 +405,7 @@ class MutationRunner(
         var millis = 0L
         fun attempt(limit: Long): RunResult {
             val start = nanoTime()
-            val result = runWatched(NO_MUTANT, limit)
+            val result = runWatched(NO_MUTANT, limit) { runControlTests(mutant.id, limit) }
             millis = maxOf(millis, TimeUnit.NANOSECONDS.toMillis(nanoTime() - start))
             return result
         }
@@ -443,7 +446,9 @@ class MutationRunner(
      * 순서대로 찍어서 뒤의 판정도 그동안 찍히지 않음. 아무것도 찍지 않으면 출력 없는 작업을 10분 뒤에 끝내는 CI가 실행을 끊음.
      * 사용자도 멈춘 것과 구별하지 못함.
      */
-    private fun runWatched(mutant: String, timeoutMillis: Long?): RunResult {
+    private fun runWatched(
+        mutant: String, timeoutMillis: Long?, execute: () -> RunResult = { runTests(mutant, timeoutMillis) },
+    ): RunResult {
         val what = if (mutant == NO_MUTANT) "the test run without mutants" else "mutant $mutant"
         // 1분마다 찍는 줄이라 초 아래는 버림.
         val limit = timeoutMillis?.let { "time limit ${(it / 1000).seconds}" } ?: "no time limit"
@@ -458,7 +463,7 @@ class MutationRunner(
             }
         }
         try {
-            return runTests(mutant, timeoutMillis)
+            return execute()
         } finally {
             finished.countDown()
         }

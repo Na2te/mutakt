@@ -10,6 +10,43 @@ class FailureLogTest {
     @Test fun `JUnit retains verified evidence through skips and cache restores`(@TempDir dir: File) = verify("junit", dir)
     @Test fun `nested Gradle retains verified evidence`(@TempDir dir: File) = verify("gradle", dir)
 
+    @Test
+    fun `nested Gradle retains a failing control after a passing recovery`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\nmutakt { testExecution.set(\"gradle\") }\n")
+        sample.source("src/main/kotlin/A.kt", "fun number(n: Int): Int = n")
+        val controlError = """throw IllegalStateException("private control message")"""
+        val source = sample.source("src/test/kotlin/ATest.kt", """
+            import java.io.File
+            import org.junit.jupiter.api.Test
+            class ATest {
+                private val pending = File("pending-control")
+                @Test fun mutantFailure() {
+                    if (number(2) != 2) {
+                        pending.createNewFile()
+                        throw AssertionError("private mutant message")
+                    }
+                }
+                @Test fun controlFailure() {
+                    if (System.getProperty("mutakt.mutant").isNullOrEmpty() && pending.delete()) {
+                        $controlError
+                    }
+                }
+            }
+        """)
+        sample.gradle("mutate", "-Pmutakt=true", "--max-workers=1").build()
+        val report = File(dir, "build/mutakt/report.tsv").readLines().single().split('\t')
+        assertEquals("UNSTABLE", report[4])
+        val log = File(dir, "build/mutakt/failures.tsv").readText()
+        val rows = log.lineSequence().drop(1).filter(String::isNotBlank).map { it.split('\t') }.toList()
+        assertEquals(listOf("failure", "control_failure"), rows.map { it[0] })
+        assertEquals(listOf(report[0], "1"), rows.last().subList(1, 3))
+        assertTrue("controlFailure" in rows.last()[3])
+        val line = source.readLines().indexOfFirst { controlError in it } + 1
+        assertEquals(listOf("java.lang.IllegalStateException", "ATest:$line"), rows.last().takeLast(2))
+        assertFalse("private" in log)
+    }
+
     private fun verify(execution: String, dir: File) {
         val sample = SampleProject(dir, published = true)
         File(dir, "build.gradle.kts").appendText("""
