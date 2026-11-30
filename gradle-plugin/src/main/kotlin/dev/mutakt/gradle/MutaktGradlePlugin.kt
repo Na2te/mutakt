@@ -7,7 +7,6 @@ import org.gradle.api.artifacts.Configuration
 import org.gradle.api.Task
 import org.gradle.api.artifacts.ResolveException
 import org.gradle.api.attributes.java.TargetJvmVersion
-import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.FileCollection
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.provider.Provider
@@ -380,8 +379,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             // 변이를 넣은 코드가 `isMutantActive`를 부르므로 런타임이 필요함.
             if (target.mutantsEnabled) {
                 checkKotlinVersion((kotlinPlugin as KotlinBasePlugin).pluginVersion)
-                val targetClasses = createMutantCompilation(target)
-                configureMutationTarget(target, extension, targetClasses)
+                createMutantCompilation(target, extension)
             }
             registerMutateTask(target, extension)
         }
@@ -409,55 +407,51 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
     }
 
     /** 테스트를 가진 소비 프로젝트가 직접 의존 모듈의 변이 목록과 테스트 전용 클래스를 선택함. */
-    private fun configureMutationTarget(project: Project, extension: MutaktExtension, targetClasses: ConfigurableFileCollection) {
-        project.afterEvaluate {
-            val path = extension.targetProject.orNull ?: return@afterEvaluate
-            require(path.startsWith(":")) { "mutakt: targetProject must be an absolute project path, but was $path" }
-            val source = project.rootProject.findProject(path)
-                ?: throw GradleException("mutakt: targetProject $path must belong to the same build")
-            if (source == project) return@afterEvaluate
-            val dependency = project.configurations.getByName("testRuntimeClasspath").allDependencies
-                .filterIsInstance<org.gradle.api.artifacts.ProjectDependency>().any { candidate ->
-                    // Gradle 8 exposes the project object; newer releases expose its path directly.
-                    val pathMethod = candidate.javaClass.methods.firstOrNull { it.name == "getPath" && it.parameterCount == 0 }
-                    val dependencyPath = if (pathMethod != null) pathMethod.invoke(candidate) as String
-                    else (candidate.javaClass.getMethod("getDependencyProject").invoke(candidate) as Project).path
-                    dependencyPath == path
-                }
-            if (!dependency) throw GradleException("mutakt: targetProject $path must be a direct test runtime project dependency of ${project.path}")
-            project.evaluationDependsOn(path)
-            if (!source.isKotlinJvm || !source.plugins.hasPlugin("io.github.na2te.mutakt")) {
-                throw GradleException("mutakt: targetProject $path must apply Kotlin/JVM and io.github.na2te.mutakt")
+    private fun configureMutationTarget(project: Project, extension: MutaktExtension): KotlinCompilation<*>? {
+        val path = extension.targetProject.orNull ?: return null
+        require(path.startsWith(":")) { "mutakt: targetProject must be an absolute project path, but was $path" }
+        val source = project.rootProject.findProject(path)
+            ?: throw GradleException("mutakt: targetProject $path must belong to the same build")
+        if (source == project) return null
+        val dependency = project.configurations.getByName("testRuntimeClasspath").allDependencies
+            .filterIsInstance<org.gradle.api.artifacts.ProjectDependency>().any { candidate ->
+                // Gradle 8 exposes the project object; newer releases expose its path directly.
+                val pathMethod = candidate.javaClass.methods.firstOrNull { it.name == "getPath" && it.parameterCount == 0 }
+                val dependencyPath = if (pathMethod != null) pathMethod.invoke(candidate) as String
+                else (candidate.javaClass.getMethod("getDependencyProject").invoke(candidate) as Project).path
+                dependencyPath == path
             }
-            val sourceCompilation = source.extensions.getByType(KotlinJvmExtension::class.java)
-                .target.compilations.getByName("mutakt")
-            val classes = sourceCompilation.output.classesDirs
-            targetClasses.from(classes)
-            val kotlin = project.extensions.getByType(KotlinJvmExtension::class.java)
-            // Both test code and the consumer's test-only main compilation may inline dependency code.
-            for (name in listOf("test", "mutakt")) {
-                val compilation = kotlin.target.compilations.getByName(name)
-                compilation.compileDependencyFiles = classes + compilation.compileDependencyFiles
-            }
-            project.tasks.withType(Test::class.java).configureEach { test -> test.classpath = classes + test.classpath }
-            project.tasks.named("mutate", MutateTask::class.java).configure { task ->
-                task.catalog.set(source.catalogFile())
-                task.scopeModule.set(source.buildTreePath)
-                // 제외 범위와 그 기준은 실제로 변이한 소스 프로젝트의 것임. 소비 프로젝트의 빌드 디렉터리가 아님.
-                task.excludedSourceRoots.set(source.layout.buildDirectory.map { listOf(it.asFile.path) })
-                task.sourceProjectDir.set(source.projectDir)
-                task.dependsOn(sourceCompilation.compileTaskProvider)
-                task.description = "Runs this project's tests against mutants in $path (needs -Pmutakt=true)"
-            }
+        if (!dependency) throw GradleException("mutakt: targetProject $path must be a direct test runtime project dependency of ${project.path}")
+        project.evaluationDependsOn(path)
+        if (!source.isKotlinJvm || !source.plugins.hasPlugin("io.github.na2te.mutakt")) {
+            throw GradleException("mutakt: targetProject $path must apply Kotlin/JVM and io.github.na2te.mutakt")
         }
+        val sourceCompilation = source.extensions.getByType(KotlinJvmExtension::class.java).target.compilations.getByName("mutakt")
+        val classes = sourceCompilation.output.classesDirs
+        val kotlin = project.extensions.getByType(KotlinJvmExtension::class.java)
+        // Both test code and the consumer's test-only main compilation may inline dependency code.
+        for (name in listOf("test", "mutakt")) {
+            val compilation = kotlin.target.compilations.getByName(name)
+            compilation.compileDependencyFiles = classes + compilation.compileDependencyFiles
+        }
+        project.tasks.withType(Test::class.java).configureEach { test -> test.classpath = classes + test.classpath }
+        project.tasks.named("mutate", MutateTask::class.java).configure { task ->
+            task.catalog.set(source.catalogFile())
+            task.scopeModule.set(source.buildTreePath)
+            // 제외 범위와 그 기준은 실제로 변이한 소스 프로젝트의 것임. 소비 프로젝트의 빌드 디렉터리가 아님.
+            task.excludedSourceRoots.set(source.layout.buildDirectory.map { listOf(it.asFile.path) })
+            task.sourceProjectDir.set(source.projectDir)
+            task.dependsOn(sourceCompilation.compileTaskProvider)
+            task.description = "Runs this project's tests against mutants in $path (needs -Pmutakt=true)"
+        }
+        return sourceCompilation
     }
 
     /** 일반 classes/jar/distribution은 원본을 쓰고, 테스트에만 별도 컴파일한 변이 클래스를 앞세움. */
-    private fun createMutantCompilation(project: Project): ConfigurableFileCollection {
+    private fun createMutantCompilation(project: Project, extension: MutaktExtension) {
         val kotlin = project.extensions.getByType(KotlinJvmExtension::class.java)
         val main = kotlin.target.compilations.getByName("main")
         val mutants = kotlin.target.compilations.create("mutakt")
-        val targetClasses = project.files()
         mutants.defaultSourceSet.kotlin.setSrcDirs(emptyList<Any>())
         mutants.associateWith(main)
         // 사용자 구성(잠금 대상)에 넣지 않는 전용 구성. 변이 컴파일 라이브러리와 테스트 클래스패스에만 직접 붙임.
@@ -519,9 +513,9 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             tests.associateWith(mutants)
             // inline 함수는 테스트 컴파일 때 복사되므로 런타임 클래스패스만 바꾸면 변이가 빠짐.
             tests.compileDependencyFiles = mutants.output.classesDirs + tests.compileDependencyFiles
-            configureTestCompilationCopies(project, kotlin, targetClasses + mutants.output.classesDirs, runtimeConfig)
+            val source = configureMutationTarget(project, extension)
+            configureTestCompilationCopies(project, kotlin, mutants, runtimeConfig, source)
         }
-        return targetClasses
     }
 
     /**

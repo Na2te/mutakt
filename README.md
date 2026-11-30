@@ -149,7 +149,9 @@ target's mutants are judged by this task; use `mutateAggregate` to merge reports
 unset to judge the test project's own mutants. Each test project can select one target at a time.
 
 The source's mutant classes are placed ahead of ordinary dependency classes for consumer tests and for the
-consumer's test-only main compilation, so inline dependency code can also be mutated. Ordinary JARs and
+consumer's test-only main compilation, so inline dependency code can also be mutated. A consumer that uses
+`testFixtures(project(":core"))` loads test-only copies of the fixture classes from the selected source project.
+This also covers inline functions copied from a fixture into the consumer's tests. Ordinary JARs and
 production compilations keep the original classes. Included-build targets, transitive-only dependencies,
 Android sources and Kotlin Multiplatform sources are not supported by this selection.
 

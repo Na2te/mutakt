@@ -1,6 +1,8 @@
 package dev.mutakt.gradle
 
+import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
@@ -8,6 +10,57 @@ import java.io.File
 import java.util.jar.JarFile
 
 class CrossModuleMutationTest {
+    @Test
+    fun `fixtures from the selected source project exercise its inline mutants`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        sample.module("core")
+        sample.module("app", "core")
+        val sourceBuild = File(dir, "core/build.gradle.kts")
+        sourceBuild.writeText(sourceBuild.readText().replace("plugins {", "plugins {\n    `java-test-fixtures`"))
+        sample.source("core/src/main/kotlin/Feature.kt", """
+            inline fun checkedByFixture() = true
+            inline fun checkedByInlineFixture() = true
+            inline fun uncovered() = true
+        """)
+        sample.source("core/src/testFixtures/kotlin/SharedChecks.kt", """
+            fun throughFixture() = checkedByFixture()
+            inline fun throughInlineFixture() = checkedByInlineFixture()
+        """)
+        File(dir, "app/build.gradle.kts").appendText("\n" + """
+            dependencies {
+                testImplementation(testFixtures(project(":core")))
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            mutakt {
+                targetProject.set(":core")
+                testExecution.set(providers.gradleProperty("mode").orElse("auto"))
+                failureRepeats.set(1)
+            }
+        """.trimIndent())
+        sample.source("app/src/test/kotlin/SharedFixtureTest.kt", """
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            class SharedFixtureTest {
+                @Test fun viaFixture() = assertTrue(throughFixture())
+                @Test fun viaInlineFixture() = assertTrue(throughInlineFixture())
+            }
+        """)
+        sample.gradle(":app:test", ":core:testFixturesJar").build()
+        val archive = File(dir, "core/build/libs").listFiles()!!.single { it.name.endsWith("-test-fixtures.jar") }
+        val plain = archive.readBytes()
+        for (mode in listOf("junit", "gradle")) {
+            val result = sample.gradle(":app:mutate", ":core:testFixturesJar", "-Pmutakt=true", "-Pmode=$mode", "--configuration-cache").build()
+            val rows = File(dir, "app/build/mutakt/report.tsv").readLines().map { it.split('\t') }
+            assertEquals(listOf("KILLED", "KILLED", "SURVIVED"), rows.map { it[4] }, result.output)
+            assertTrue(rows[0].drop(6).any { "viaFixture" in it }, rows.toString())
+            assertTrue(rows[1].drop(6).any { "viaInlineFixture" in it }, rows.toString())
+            assertArrayEquals(plain, archive.readBytes())
+        }
+        val repeated = sample.gradle(":app:mutate", ":core:testFixturesJar", "-Pmutakt=true", "-Pmode=gradle", "--configuration-cache").build()
+        assertTrue("Configuration cache entry reused" in repeated.output, repeated.output)
+        assertEquals(TaskOutcome.UP_TO_DATE, repeated.task(":app:mutate")?.outcome)
+    }
+
     @ParameterizedTest
     @ValueSource(strings = ["junit", "gradle"])
     fun `consumer tests judge dependency inline mutations without changing production jars`(execution: String, @TempDir dir: File) {
