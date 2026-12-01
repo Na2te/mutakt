@@ -2,19 +2,16 @@
 
 Mutation testing for Kotlin, built as a Kotlin compiler plugin.
 
-Mutation testing plants one small bug (a *mutant*) in your code, such as `>=` turned into `>`, and runs your
-tests. If a test fails, the mutant is *killed*. If every test passes, it *survived*: no test checks what that
-code does.
+Mutation testing changes one operation in your code, such as `>=` to `>`, and runs your tests.
+A confirmed test failure *kills* the mutant. It *survives* when the tests finish without detecting the change.
+A test can execute the changed line and still miss it if the inputs give the same answer with both operators.
 
-Existing JVM tools mutate bytecode, so on Kotlin they also mutate code the compiler
-generated (null checks, data class members, coroutine state machines, Compose
-`$changed` masks) and flood reports with mutants no test can kill. mutakt mutates
-the IR before lowering and skips the comparisons the compiler adds there.
-
-All mutants are compiled into one build ("mutant schemata"):
+mutakt works on Kotlin's intermediate representation before the compiler lowers it to JVM code.
+It can select source comparisons and skip comparisons introduced by the compiler. All mutants
+are compiled into one build ("mutant schemata"). A boundary mutation of `a >= b` looks like this.
 
 ```kotlin
-if (isGeneratedMutantActive(":app", 17)) a >= b else a < b
+if (isGeneratedMutantActive(":app", 17)) a > b else a >= b
 ```
 
 A runner switches the active mutant between test runs, so there is no
@@ -22,17 +19,17 @@ recompilation per mutant.
 
 ## Status
 
-Early development. Kotlin/JVM modules work with direct JUnit Platform execution or their
-Gradle `test` task. Android local unit tests are supported with AGP 9 built-in Kotlin; see
-[Android support](ANDROID.md) for the verified matrix and sample. Device instrumentation and Kotlin
-Multiplatform mutation execution are not supported.
+mutakt supports Kotlin **2.4.21** for Kotlin/JVM modules and Android local JVM unit tests with AGP 9
+built-in Kotlin. Android uses the same mutation operators and runs the variant's Gradle test task.
+Device instrumentation and Kotlin Multiplatform are planned. [Android setup](ANDROID.md) · [Roadmap](https://github.com/Na2te/mutakt/issues/189)
 
-The [release procedure](RELEASING.md) publishes all artifacts and the plugin marker to Maven Central.
-The installation example uses the published `0.1.0`. For that version, use the
-[0.1.0 usage guide](https://github.com/Na2te/mutakt/blob/v0.1.0/README.md).
-This README describes the current checkout. Cross-project testing with `targetProject`, `mutateAggregate` and
-per-task run metadata were added after 0.1.0. To try them, follow the
-[local candidate procedure](RELEASING.md#local-candidate-verification). See the [published releases](https://github.com/Na2te/mutakt/releases).
+**Published 0.1.0.** The installation example below uses the plugin marker and artifacts from Maven Central.
+For its operators, verdicts and configuration, see the [0.1.0 guide](https://github.com/Na2te/mutakt/blob/v0.1.0/README.md).
+
+**Current checkout.** The reference below includes changes since 0.1.0, such as failure verification,
+cross-project testing with `targetProject`, `mutateAggregate` and per-task run metadata. For example,
+0.1.0 counted a mutant JVM that exited without results as `KILLED`. This checkout records `CRASHED`
+and withholds the score. See the [release notes](RELEASE_NOTES.md) and [local installation steps](RELEASING.md#local-candidate-verification).
 
 ## Usage
 
@@ -74,11 +71,13 @@ dependencies {  // your usual JUnit setup
 tasks.test { useJUnitPlatform() }
 ```
 
-**3. Run it:**
+**3. Run the mutation tests**
 
 ```
 ./gradlew mutate -Pmutakt=true
 ```
+
+The published [JVM example](examples/jvm/README.md) prints this summary with 0.1.0.
 
 ```
 > Task :mutate
@@ -95,7 +94,7 @@ mutakt: report at file:/home/me/app/build/mutakt/report.tsv
 `Age.kt` holds `fun isAdult(age: Int) = age >= 18`, and the only test checks `isAdult(30)`. In 0.1.0
 the survivor changes `>=` to `>`. A test for `isAdult(18)` detects it. The development version also
 generates two return-value mutants. Two of its four mutants survive until the suite checks both 18 and 17.
-Before retries, a serial run takes about
+For a serial direct JUnit run with stable passes and test failures, the current checkout takes about
 (mutants + 1 + (failureRepeats + 2) × initially failing mutants) × (time of the test suite + JVM startup time).
 Each initially failing mutant is repeated `failureRepeats` times (default 2) between two control runs without
 mutations ([flaky tests](#flaky-tests)).
@@ -141,7 +140,8 @@ tests, and [mutateAggregate](#aggregate-reports) for a unique-mutant score acros
 
 ### Testing a dependency module
 
-To judge `:core` mutations using tests in `:app`, configure the **test project**, `app/build.gradle.kts`:
+In the current checkout, configure `targetProject` in the **test project** to judge a dependency's mutations.
+For example, to test `:core` with the suite in `:app`, add this to `app/build.gradle.kts`.
 
 ```kotlin
 mutakt {
@@ -215,8 +215,9 @@ running, with their display names; they are diagnostic candidates, not proof tha
 to stop. The list is updated in place as each test starts and ends, so it survives a JVM that halts or is stopped
 at the limit. An exit before test execution can leave those columns empty.
 
-The id is the module path and a number. In the path, `%` and characters outside printable ASCII become `%` and
-four hex digits (`:café` → `:caf%00E9`).
+An ID contains the source module path and a numeric index. Android variant IDs in this checkout also include
+the variant, for example `:app::debug#0`. In module paths, `%` and characters outside printable ASCII
+become `%` and four hex digits (`:café` → `:caf%00E9`). See the [Android ID examples](ANDROID.md#local-unit-tests).
 
 ### Run metadata
 
@@ -391,10 +392,11 @@ claiming all source or supported mutation points are covered, and does not merge
 Every test run, including baseline, mutant and verification runs, starts fresh JVMs, so state in memory never leaks
 from one run into the next, but files and databases on disk do. By default, mutakt uses the JUnit Platform
 Launcher directly for simple suites. With `useJUnit()` (including Gradle's JUnit 4 default) it selects only
-Vintage and the classes Gradle's JUnit 4 detector runs, read from their class files like Gradle, so a helper class
-whose methods use a `testCompileOnly` type is skipped as in `test`. With `useTestNG()` it passes Gradle's selected
-classes to the TestNG engine. A child that only inherits an `@Test` method from an abstract parent is skipped. A
-class-level `@Test` on that parent makes Gradle select the child. The engine skips
+Vintage and the classes Gradle's JUnit 4 detector runs. A concrete child can run a method annotated with
+`@org.junit.Test` on its abstract parent. Reading the class files also lets mutakt skip helpers with a
+`testCompileOnly` type as Gradle does. With `useTestNG()` it passes Gradle's selected classes to the TestNG engine.
+Gradle skips a child whose only TestNG annotation is a method-level `@Test` on an abstract parent. A
+class-level TestNG `@Test` on that parent makes Gradle select the child. The engine skips
 classes without `@Test` that Gradle still hands to TestNG, such as a class with only `@BeforeSuite`; when the compiled
 test classes have one, `"auto"` runs the `test` task in a separate build instead and names the class. `useJUnitPlatform()` keeps the task's engine
 and tag filters. When `test` has include/exclude method filters, JUnit 4 categories, TestNG groups, suite XML,
