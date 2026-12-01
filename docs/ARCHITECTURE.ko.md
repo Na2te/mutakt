@@ -1,6 +1,6 @@
 # mutakt 구조
 
-이 문서는 현재 개발 버전의 동작을 설명함. Maven Central에서 설치한 0.1.0의 판정과 설정은 [0.1.0 사용 가이드](https://github.com/Na2te/mutakt/blob/v0.1.0/README.md)에 있음.
+mutakt 0.2.0이 변이를 만들고 테스트 결과를 판정하는 과정을 설명한다. 설치 방법과 실행 예제는 [한국어 사용 가이드](../README.ko.md)에서 볼 수 있다.
 
 ## 뮤테이션 테스트란
 

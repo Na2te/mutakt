@@ -17,11 +17,11 @@ buildscript {
 }
 plugins {
     id("com.android.library") version "9.4.1" // or com.android.application
-    id("io.github.na2te.mutakt") version "0.1.0"
+    id("io.github.na2te.mutakt") version "0.2.0"
 }
 ```
 
-The example installs the published `0.1.0`. Add `mavenCentral()` to both plugin and dependency repositories
+Add `mavenCentral()` to both plugin and dependency repositories
 and keep `google()` for AGP and Android dependencies. The sample's settings and build files show the complete setup.
 [Android example](examples/android/README.md) · [AGP Kotlin version override](https://developer.android.com/build/releases/agp-9-0-0-release-notes#runtime-dependency-on-kotlin-gradle-plugin).
 
@@ -31,14 +31,11 @@ and keep `google()` for AGP and Android dependencies. The sample's settings and 
 ./gradlew mutate -Pmutakt=true           # all enabled local unit-test variants
 ```
 
-Each variant writes `build/mutakt/<variant>/report.tsv`. In the sample, the original test passes.
+Each variant writes `build/mutakt/<variant>/report.tsv`. The sample test passes on the original code and kills
+`NegateComparison` and `FalseReturn`. The other two mutants, `ConditionalBoundary` and `TrueReturn`, survive.
+The score is 2 of 4 (50%).
 
-| Sample result | KILLED | SURVIVED | Score |
-|---|---|---|---|
-| Published 0.1.0 | `NegateComparison` | `ConditionalBoundary` | 1 of 2 (50%) |
-| Current checkout | `NegateComparison`, `FalseReturn` | `ConditionalBoundary`, `TrueReturn` | 2 of 4 (50%) |
-
-The current checkout writes `mutants.tsv`, `scope.tsv` and their verification record `scope.sha256`
+The compiler writes `mutants.tsv`, `scope.tsv` and their verification record `scope.sha256`
 under `build/mutakt/<variant>/catalog/`. Gradle restores the three files together from the build cache.
 
 `compileMutakt<Variant>Kotlin` recompiles the original variant's Kotlin sources, Java source references,
@@ -50,13 +47,12 @@ first, including `internal inline` functions; Java test compilation and the test
 Ordinary APK/AAR compilation and runtime configurations are unchanged. The mutakt runtime is added to a
 private compilation configuration and the local test classpath. It is not packaged into the APK/AAR. Mutation
 catalogs and IDs include the variant, and different variants have separate reports and caches.
-The current checkout separates the project path and variant with `::`. For example, the Android variant
+The ID separates the project path and variant with `::`. For example, the Android variant
 `debug` in `:app` uses IDs such as `:app::debug#0`, and the JVM project `:app:debug` uses
-`:app:debug#0`. A root Android project uses `::debug#0`. When replaying a mutant from an older
-report for an Android subproject, use the ID in the newly generated catalog.
+`:app:debug#0`. A root Android project uses `::debug#0`. To replay a mutant, copy its ID from the catalog for that build.
 
-The default execution mode runs the AGP local test task for the baseline and for each mutant.
-The current checkout also uses that task for the control runs and repeats that verify failures and timeouts.
+The default execution mode runs the AGP local test task for the baseline, each mutant, and the control
+runs and repeats that verify failures and timeouts.
 This keeps JUnit 4, task hooks, native libraries, resources and framework-specific test setup under Gradle.
 JUnit Platform suites can retain their existing Gradle configuration. Each run gets new workers, a private
 temporary directory, and separate logs/results; process cleanup uses the same containment as JVM mutation

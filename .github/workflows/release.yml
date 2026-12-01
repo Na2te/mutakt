@@ -6,7 +6,6 @@ on:
       version:
         description: Release version (without v or SNAPSHOT)
         required: true
-        default: '0.1.0'
       publish:
         description: Publish publicly to Maven Central after validation
         type: boolean

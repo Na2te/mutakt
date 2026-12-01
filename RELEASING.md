@@ -13,9 +13,10 @@ is not required for this route. Publishing does not change the GitHub repository
 | Runtime | `io.github.na2te:mutakt-runtime` |
 
 All artifacts share one version. Releases use `MAJOR.MINOR.PATCH`, optionally with a prerelease suffix such as
-`-rc.1`. Development remains `0.1.0-SNAPSHOT`. The compiler plugin currently requires Kotlin 2.4.21 exactly;
-changing Kotlin compatibility requires a new mutakt release and updated examples. Published versions are
-immutable: corrections use a new version.
+`-rc.1`. The root `gradle.properties` sets the development snapshot. The release workflow overrides it with
+`-PreleaseVersion` for every artifact. The compiler plugin requires Kotlin 2.4.21 exactly.
+Changing Kotlin compatibility requires a new mutakt release and updated examples. Corrections to a published
+version require a new version number.
 
 ## One-time publishing setup
 
@@ -37,7 +38,7 @@ this key. Set `GPGV` to its executable path when it is not on PATH (for example 
 
 ## Release procedure
 
-1. Include the release notes in the reviewed changes. Merge them and wait for `CI` to pass on that exact `main` commit.
+1. Update the release notes, both READMEs and the example plugin versions. Merge the reviewed changes and wait for `CI` to pass on that exact `main` commit.
 2. Run the `Release` workflow on `main` with the intended version and **publish unchecked**. This builds the
    candidate and checks installation in a separate project using only repository artifacts. It does not upload
    to Central. Review the `release-candidate` artifact.
@@ -79,7 +80,7 @@ node scripts/release-smoke.mjs verify build/mutakt-install
 
 For signing, set `SIGNING_KEY` and `SIGNING_PASSWORD` in the environment, omit `unsignedRelease`, and run the
 verifier without `--unsigned`. Runtime Javadoc includes its Java API; all documentation JARs contain the usage
-guides, license, release notes and independent JVM/Android examples. They are available from Maven Central
+guides in English and Korean, license, release notes and independent JVM/Android examples. They are available from Maven Central
 even when the GitHub repository is private. Generated example outputs and local SDK settings are excluded.
 Sources are included for all implementation artifacts. Marker
 publications are POM-only. The verifier checks metadata, checksums, companion JARs and cryptographic signatures;

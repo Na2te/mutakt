@@ -11,7 +11,7 @@ val releaseVersion = providers.gradleProperty("releaseVersion")
 val unsignedRelease = providers.gradleProperty("unsignedRelease").map(String::toBoolean).orElse(false)
 if (releaseVersion.isPresent) {
     require(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?").matches(releaseVersion.get()) &&
-        !releaseVersion.get().endsWith("-SNAPSHOT")) { "releaseVersion must be a release version, such as 0.1.0; received '${releaseVersion.get()}'" }
+        !releaseVersion.get().endsWith("-SNAPSHOT")) { "releaseVersion must be a release version, such as 0.2.0; received '${releaseVersion.get()}'" }
     allprojects { version = releaseVersion.get() }
 }
 
@@ -23,7 +23,7 @@ subprojects {
     plugins.withId("java") {
         extensions.configure<JavaPluginExtension> { withJavadocJar() }
         tasks.named<Jar>("javadocJar") {
-            from(rootProject.files("README.md", "ANDROID.md", "RELEASING.md", "RELEASE_NOTES.md", "LICENSE"))
+            from(rootProject.files("README.md", "README.ko.md", "ANDROID.md", "RELEASING.md", "RELEASE_NOTES.md", "LICENSE"))
             // 배포하는 docs·examples·keys 파일은 release-files.txt에 적힌 것뿐. 로컬에 놓인 임의의 파일은 들어가지 않음.
             val releaseFiles = rootProject.file("release-files.txt").readLines().map(String::trim)
                 .filter { it.isNotEmpty() && !it.startsWith("#") }
@@ -87,7 +87,7 @@ tasks.register<Zip>("releaseBundle") {
     from(layout.buildDirectory.dir("release-repository")) { include("**/${releaseVersion.orNull}/*") }
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
-    doFirst { check(releaseVersion.isPresent) { "Supply -PreleaseVersion=0.1.0 (and signing credentials)" } }
+    doFirst { check(releaseVersion.isPresent) { "Supply -PreleaseVersion=VERSION (and signing credentials)" } }
 }
 
 /** 빌드 디렉터리 안의 Maven 저장소. Gradle 플러그인 테스트가 여기서 mutakt 산출물을 받아 씀. */

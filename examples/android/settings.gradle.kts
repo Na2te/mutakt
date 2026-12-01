@@ -7,7 +7,7 @@ pluginManagement {
     }
     plugins {
         id("com.android.library") version providers.gradleProperty("agpVersion").getOrElse("9.4.1")
-        id("io.github.na2te.mutakt") version providers.gradleProperty("mutaktVersion").getOrElse("0.1.0")
+        id("io.github.na2te.mutakt") version providers.gradleProperty("mutaktVersion").getOrElse("0.2.0")
     }
 }
 dependencyResolutionManagement {

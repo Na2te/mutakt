@@ -1,5 +1,7 @@
 # mutakt
 
+English | [한국어](README.ko.md)
+
 Mutation testing for Kotlin, built as a Kotlin compiler plugin.
 
 Mutation testing changes one operation in your code, such as `>=` to `>`, and runs your tests.
@@ -17,24 +19,16 @@ if (isGeneratedMutantActive(":app", 17)) a > b else a >= b
 A runner switches the active mutant between test runs, so there is no
 recompilation per mutant.
 
-## Status
+## Supported projects
 
 mutakt supports Kotlin **2.4.21** for Kotlin/JVM modules and Android local JVM unit tests with AGP 9
 built-in Kotlin. Android uses the same mutation operators and runs the variant's Gradle test task.
 Device instrumentation and Kotlin Multiplatform are planned. [Android setup](ANDROID.md) · [Roadmap](https://github.com/Na2te/mutakt/issues/189)
 
-**Published 0.1.0.** The installation example below uses the plugin marker and artifacts from Maven Central.
-For its operators, verdicts and configuration, see the [0.1.0 guide](https://github.com/Na2te/mutakt/blob/v0.1.0/README.md).
-
-**Current checkout.** The reference below includes changes since 0.1.0, such as failure verification,
-cross-project testing with `targetProject`, `mutateAggregate` and per-task run metadata. For example,
-0.1.0 counted a mutant JVM that exited without results as `KILLED`. This checkout records `CRASHED`
-and withholds the score. See the [release notes](RELEASE_NOTES.md) and [local installation steps](RELEASING.md#local-candidate-verification).
-
 ## Usage
 
-You need a Kotlin/JVM module with tests, and Gradle 8.3 or newer running on Java 17
-or newer ([compatibility](#compatibility)).
+Install mutakt **0.2.0** from Maven Central. For the Kotlin/JVM example, use a module with tests
+and Gradle 8.3 or newer running on Java 17 or newer. [Compatibility](#compatibility) · [Release notes](RELEASE_NOTES.md)
 
 **1. Add `mavenCentral()`** to both repository blocks of `settings.gradle.kts`:
 
@@ -59,7 +53,7 @@ If your build declares dependency repositories in its build files, add the secon
 ```kotlin
 plugins {
     kotlin("jvm") version "2.4.21"
-    id("io.github.na2te.mutakt") version "0.1.0"
+    id("io.github.na2te.mutakt") version "0.2.0"
 }
 
 dependencies {  // your usual JUnit setup
@@ -77,24 +71,21 @@ tasks.test { useJUnitPlatform() }
 ./gradlew mutate -Pmutakt=true
 ```
 
-The published [JVM example](examples/jvm/README.md) prints this summary with 0.1.0.
+The [JVM example](examples/jvm/README.md) produces this summary.
 
 ```
-> Task :mutate
-mutakt: judging 2 mutants; the tests run once without mutants, then once per mutant
-mutakt: judged 1 of 2 mutants
-mutakt: judged 2 of 2 mutants
-
 > Task :mutateSummary
-mutakt: 2 mutants, 1 survived, score 50%
-  survived  src/main/kotlin/Age.kt:1:25  ConditionalBoundary
+mutakt: 4 mutants, 2 survived, score 50%
+  survived  src/main/kotlin/Age.kt:1:29  ConditionalBoundary
+  survived  src/main/kotlin/Age.kt:1:25  TrueReturn
 mutakt: report at file:/home/me/app/build/mutakt/report.tsv
 ```
 
-`Age.kt` holds `fun isAdult(age: Int) = age >= 18`, and the only test checks `isAdult(30)`. In 0.1.0
-the survivor changes `>=` to `>`. A test for `isAdult(18)` detects it. The development version also
-generates two return-value mutants. Two of its four mutants survive until the suite checks both 18 and 17.
-For a serial direct JUnit run with stable passes and test failures, the current checkout takes about
+`Age.kt` holds `fun isAdult(age: Int) = age >= 18`. The only test checks `isAdult(30)`, so it catches
+`NegateComparison` and `FalseReturn`. Checking that `isAdult(18)` is true catches the change from `>=` to `>`.
+Checking that `isAdult(17)` is false catches the mutant that always returns `true`.
+
+A serial direct JUnit run with stable passes and test failures takes about
 (mutants + 1 + (failureRepeats + 2) × initially failing mutants) × (time of the test suite + JVM startup time).
 Each initially failing mutant is repeated `failureRepeats` times (default 2) between two control runs without
 mutations ([flaky tests](#flaky-tests)).
@@ -107,8 +98,7 @@ and reproduction commands are under `benchmarks/instrumentation` and `benchmarks
 Only builds with `-Pmutakt=true` compile mutants in. `compileMutaktKotlin` writes separate test-only classes;
 ordinary `compileKotlin`, JARs and distributions keep the original code. See [artifact isolation](#artifact-isolation).
 
-For unreleased development, run `./gradlew publishToMavenLocal` in a mutakt checkout, add `mavenLocal()` to
-both repository blocks, and use `0.1.0-SNAPSHOT`. Including the checkout with `includeBuild` does not work.
+To test a local build of mutakt, follow the [local installation steps](RELEASING.md#local-candidate-verification).
 
 ### Multi-module builds
 
@@ -117,12 +107,12 @@ Apply the plugin to every module you want mutated, and declare both plugins in t
 ```kotlin
 plugins {  // root build.gradle.kts; modules then apply kotlin("jvm") and id("io.github.na2te.mutakt")
     kotlin("jvm") version "2.4.21" apply false
-    id("io.github.na2te.mutakt") version "0.1.0" apply false
+    id("io.github.na2te.mutakt") version "0.2.0" apply false
 }
 ```
 
 To apply mutakt from a convention plugin in `build-logic` or `buildSrc`, give that build `mavenCentral()` and
-`implementation("io.github.na2te:mutakt-gradle-plugin:0.1.0")`.
+`implementation("io.github.na2te:mutakt-gradle-plugin:0.2.0")`.
 
 `./gradlew mutate -Pmutakt=true` at the root runs the `mutate` task of every module, one module at a time.
 
@@ -140,7 +130,7 @@ tests, and [mutateAggregate](#aggregate-reports) for a unique-mutant score acros
 
 ### Testing a dependency module
 
-In the current checkout, configure `targetProject` in the **test project** to judge a dependency's mutations.
+Configure `targetProject` in the **test project** to judge a dependency's mutations.
 For example, to test `:core` with the suite in `:app`, add this to `app/build.gradle.kts`.
 
 ```kotlin
@@ -215,7 +205,7 @@ running, with their display names; they are diagnostic candidates, not proof tha
 to stop. The list is updated in place as each test starts and ends, so it survives a JVM that halts or is stopped
 at the limit. An exit before test execution can leave those columns empty.
 
-An ID contains the source module path and a numeric index. Android variant IDs in this checkout also include
+An ID contains the source module path and a numeric index. Android variant IDs also include
 the variant, for example `:app::debug#0`. In module paths, `%` and characters outside printable ASCII
 become `%` and four hex digits (`:café` → `:caf%00E9`). See the [Android ID examples](ANDROID.md#local-unit-tests).
 

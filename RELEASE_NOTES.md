@@ -1,4 +1,9 @@
-## Unreleased changes since 0.1.0
+## mutakt 0.2.0
+
+Install `io.github.na2te.mutakt` version `0.2.0` with Maven Central in both the plugin and dependency
+repositories. Run `./gradlew mutate -Pmutakt=true`. This release supports Kotlin 2.4.21 on Kotlin/JVM
+and Android local JVM unit tests. The [documentation JAR](https://repo.maven.apache.org/maven2/io/github/na2te/mutakt-gradle-plugin/0.2.0/mutakt-gradle-plugin-0.2.0-javadoc.jar)
+includes the English and Korean guides and both runnable examples.
 
 ### Running tests and reading scores
 
@@ -12,7 +17,7 @@
 
 ### Kotlin mutations
 
-- The compiler also mutates arithmetic and Boolean expressions, return values and eligible calls returning `Unit`. The minimal JVM example now generates four mutants, including `FalseReturn` and `TrueReturn`. [Mutation operators](README.md#mutation-operators)
+- The compiler also mutates arithmetic and Boolean expressions, return values and eligible calls returning `Unit`. In the minimal JVM example, two of four mutants survive. A test at the age threshold catches `ConditionalBoundary`, and a test below it catches `TrueReturn`.
 - Expression and statement suppression uses the compiler-resolved `kotlin.Suppress` arguments, including string constants and aliases.
 - Short circuits, constant branches and contradictory comparisons exclude independently unreachable mutants from the score and JVM method budget. The compiler tracks ordering between immutable primitive operands, including across nested branches and after a guard returns.
 - Reachability follows calls returning `Nothing`, `try`/`finally` and labelled loop exits. Constant returns that fold to the replacement value drop their equivalent return mutant. Independently compiled nested methods keep their own mutation budget.
@@ -30,19 +35,6 @@
 ### Android and packaging
 
 - Android subproject mutant IDs use `::` before the variant, such as `:app::debug#0`. Use the current catalog when replaying a mutant. A JVM project named `:app:debug` can now contribute its own mutants to the same aggregate report.
-- Documentation JARs include the public files listed in `release-files.txt`. The release verifier checks for additional files under `docs/`, `examples/` and `keys/`.
+- All four documentation JARs include `README.md` and `README.ko.md`. The release verifier checks both guides and the files listed in `release-files.txt` under `docs/`, `examples/` and `keys/`.
 
-## 0.1.0
-
-Initial release of mutakt, a Kotlin mutation testing tool.
-
-- Opt-in mutation compilation for Kotlin/JVM, with ordinary JARs and distributions kept free of mutation code.
-- Isolated test processes, baseline verification, killed/surviving/timed-out verdicts and a TSV report with failing tests.
-- Gradle task execution for hooks, split test workers and native framework filters; direct JUnit Platform execution for simple suites.
-- Configuration cache support, JaCoCo runtime compatibility and power-assert diagnostics.
-- Android local JVM unit tests with AGP 9 built-in Kotlin, separate per-variant mutation outputs and ordinary APK/AAR isolation. Device instrumentation execution is not supported in this release.
-- Kotlin 2.4.21; Gradle 8.3 and newer; Java 17 or newer for the build and Java 11 or newer for tests.
-
-Install using the plugin ID `io.github.na2te.mutakt`, with Maven Central in plugin management and dependency
-repositories. Run `./gradlew mutate -Pmutakt=true`. See the README for exact compatibility and limitations, and
-`examples/jvm` for a minimal project that produces one killed and one surviving mutant.
+For the initial release, see the [0.1.0 release notes](https://github.com/Na2te/mutakt/releases/tag/v0.1.0).
