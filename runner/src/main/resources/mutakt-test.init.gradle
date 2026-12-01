@@ -294,7 +294,7 @@ gradle.projectsEvaluated {
                 failures.set(result.failedTestCount)
                 // An empty factory or an aborted suite is still a discovered suite.
                 discoveredNothing.set(result.testCount == 0 && !sawTestSuite.get() &&
-                    result.resultType != org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE)
+                    result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.SUCCESS)
             }
         }
         void beforeTest(org.gradle.api.tasks.testing.TestDescriptor descriptor) {
