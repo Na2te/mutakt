@@ -295,15 +295,6 @@ class ForkedTestsTest {
         assertEquals(listOf(keep), folder.listFiles().orEmpty().toList())
     }
 
-    @Test
-    fun `interrupted or incomplete results never publish assertion evidence`(@TempDir dir: File) {
-        val tests = forkedTests(dir)
-        assertTrue(tests.run("partial-failure", 2_000) is RunResult.InvalidResult)
-        val file = File(dir, "failures.tsv")
-        tests.writeFailureLog(file)
-        assertFalse(file.exists())
-    }
-
     @ParameterizedTest
     @ValueSource(strings = ["startup", "heap"])
     fun `JVM startup and heap failures preserve their diagnostic evidence`(kind: String, @TempDir dir: File) {
@@ -826,11 +817,14 @@ class ForkedTestsTest {
     }
 
     @Test
-    fun `a deadline cannot turn a truncated failure into a verdict`(@TempDir dir: File) {
+    fun `a truncated failure at the deadline is rejected and its assertion evidence is discarded`(@TempDir dir: File) {
         val tests = forkedTests(dir)
         assertTrue(tests.run("staged-only", null) is RunResult.InvalidResult)
         val outcome = tests.run("partial-failure", 30_000)
-        assertTrue(outcome is RunResult.InvalidResult, outcome.toString())
+        assertEquals(RunResult.InvalidResult("incomplete test failure payload"), outcome)
+        val evidence = File(dir, "failures.tsv")
+        tests.writeFailureLog(evidence)
+        assertFalse(evidence.exists())
     }
 
     @Test
