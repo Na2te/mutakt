@@ -134,6 +134,48 @@ class AndroidMutationTest {
     }
 
     @Test
+    fun `Android variant and same-named JVM child aggregate distinct mutants`(@TempDir dir: File) {
+        val app = File(dir, "app")
+        prepareExample(app)
+        File(app, "settings.gradle.kts").copyTo(File(dir, "settings.gradle.kts"))
+            .appendText("\ninclude(\":app\", \":app:debug\")\n")
+        File(dir, "build.gradle.kts").writeText("""
+            plugins {
+                kotlin("jvm") version "2.4.21" apply false
+                id("com.android.library") apply false
+                id("io.github.na2te.mutakt") apply false
+            }
+        """.trimIndent())
+        val vintage = """
+            dependencies { testRuntimeOnly("org.junit.vintage:junit-vintage-engine:6.1.3") }
+            mutakt { testExecution.set("junit") }
+        """.trimIndent()
+        File(app, "build.gradle.kts").appendText("\n$vintage\n")
+        val child = File(app, "debug").apply { mkdirs() }
+        File(child, "build.gradle.kts").writeText("""
+            plugins { kotlin("jvm"); id("io.github.na2te.mutakt") }
+            dependencies { testImplementation("junit:junit:4.13.2") }
+        """.trimIndent() + "\n$vintage\n")
+        File(child, "src/main/kotlin/Ready.kt").apply {
+            parentFile.mkdirs()
+            writeText("fun ready(): Boolean = true")
+        }
+        File(child, "src/test/kotlin/ReadyTest.kt").apply {
+            parentFile.mkdirs()
+            writeText("class ReadyTest { @org.junit.Test fun checkReady() = org.junit.Assert.assertTrue(ready()) }")
+        }
+
+        androidGradle(dir, "9.4.1", ":mutateAggregate", "-Pmutakt=true")
+        val rows = File(dir, "build/mutakt/aggregate/report.tsv").readLines().map { it.split('\t') }
+        val androidIds = (0..3).map { ":app::debug#$it" }
+        assertEquals((androidIds + ":app:debug#0").sorted(), rows.map { it[0] }.sorted())
+        assertEquals("KILLED", rows.single { it[0] == ":app:debug#0" }[4])
+        for (output in listOf(File(app, "build/mutakt/debug"), File(child, "build/mutakt"))) {
+            assertTrue("compiler_scope\tverified" in File(output, "run-metadata.tsv").readLines())
+        }
+    }
+
+    @Test
     fun `variant dry run publishes an empty report without executing tests`(@TempDir dir: File) {
         prepareExample(dir)
         val test = File(dir, "src/test/kotlin/example/mutakt/AgeTest.kt")

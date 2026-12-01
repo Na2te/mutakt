@@ -293,6 +293,10 @@ internal val PLUGINS_AFTER_MUTAKT = listOf(
  */
 internal fun encodeOptionValue(value: String): String = URLEncoder.encode(value, Charsets.UTF_8)
 
+/** Gradle project paths cannot contain an empty segment, so `::` uniquely identifies an Android variant. */
+internal fun Project.mutationModuleId(androidVariant: String? = null): String =
+    if (androidVariant == null) buildTreePath else "${buildTreePath.removeSuffix(":")}::$androidVariant"
+
 /**
  * [url]이 [dir] 안을 가리키는 파일 주소인지. 원격 주소와 `null`은 안이 아님.
  *
@@ -446,7 +450,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         project.tasks.withType(Test::class.java).configureEach { test -> test.classpath = classes + test.classpath }
         project.tasks.named("mutate", MutateTask::class.java).configure { task ->
             task.catalog.set(source.catalogFile())
-            task.scopeModule.set(source.buildTreePath)
+            task.scopeModule.set(source.mutationModuleId())
             // 제외 범위와 그 기준은 실제로 변이한 소스 프로젝트의 것임. 소비 프로젝트의 빌드 디렉터리가 아님.
             task.excludedSourceRoots.set(source.layout.buildDirectory.map { listOf(it.asFile.path) })
             task.sourceProjectDir.set(source.projectDir)
@@ -705,7 +709,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.testClassesDirs.from(testTask.flatMap { test -> project.provider { test.testClassesDirs } })
             // `-Pmutakt=true`가 없으면 목록을 비워 둠. 그러면 변이 없는 코드를 돌리는 대신 안내와 함께 실패함.
             if (project.mutantsEnabled) task.catalog.set(project.layout.buildDirectory.file("$outputDir/catalog/mutants.tsv"))
-            task.scopeModule.set(project.buildTreePath + (androidVariant?.let { ":$it" } ?: ""))
+            task.scopeModule.set(project.mutationModuleId(androidVariant))
             task.report.set(reportFile)
             task.notJudged.set(project.layout.buildDirectory.file("$outputDir/not-judged.txt"))
             task.runMetadata.set(project.layout.buildDirectory.file("$outputDir/run-metadata.tsv"))
@@ -837,7 +841,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
                 SubpluginOption("catalog", encodeOptionValue(it.asFile.path)),
                 // 테스트 JVM 하나에 의존 모듈들의 변이체가 함께 올라가므로 번호에 모듈 경로를 넣음. 이 경로는 `includeBuild`로
                 // 묶인 빌드까지 프로젝트마다 다름.
-                SubpluginOption("module", encodeOptionValue(project.buildTreePath)),
+                SubpluginOption("module", encodeOptionValue(project.mutationModuleId())),
                 // KSP·kapt·Wire 같은 생성기는 빌드 디렉터리에 소스를 씀. 사용자가 고칠 수 없는 코드라 변이하면 점수만 흐림.
                 SubpluginOption("exclude", encodeOptionValue(project.layout.buildDirectory.get().asFile.path)),
             ) + originals.files.map { original -> SubpluginOption("original-classes", encodeOptionValue(original.path)) }
