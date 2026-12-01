@@ -128,7 +128,9 @@ To apply mutakt from a convention plugin in `build-logic` or `buildSrc`, give th
 `./gradlew mutate -Pmutakt=true` at the root runs the `mutate` task of every module, one module at a time.
 
 By default each module judges its mutants with its own tests. A module without test classes leaves its
-mutants unjudged. Use [targetProject](#testing-a-dependency-module) to judge dependency code with consumer
+mutants unjudged. A module containing only test helpers also leaves them unjudged when its Gradle test task
+permits zero discovered tests. If tests are discovered and all are skipped or aborted, the baseline fails.
+Use [targetProject](#testing-a-dependency-module) to judge dependency code with consumer
 tests, and [mutateAggregate](#aggregate-reports) for a unique-mutant score across registered tasks.
 
 - If mutakt cannot see the Kotlin Gradle plugin, the build stops with `mutakt cannot see the Kotlin Gradle plugin
@@ -926,9 +928,9 @@ On a line of its own before a statement it leaves out the whole statement. Follo
 inside an expression, it applies, as Kotlin reads annotations, only to the operand right after it (Kotlin warns when
 that is the left side of an assignment), so put the part in parentheses: `fun f(x: Int) = @Suppress("mutakt") (x - x)`
 leaves out the subtraction and the return mutant of its value, the way to drop a mutant you have shown to be
-equivalent. On expressions the name is matched as written and resolved like Kotlin does: `kotlin.Suppress`, an import
-alias of it, or `Suppress` unless an import or a class of the same package names another `Suppress`; a type alias
-is not followed. It needs no dependency. Each suppressed declaration or expression is a `suppressed` row of `scope.tsv`
+equivalent. For expressions the compiler resolves `kotlin.Suppress` and its arguments, including import aliases,
+type aliases and compile-time string constants. For example, `@Suppress(rule)` applies when `const val rule = "mutakt"`.
+Each suppressed declaration or expression is a `suppressed` row of `scope.tsv`
 (named `expression` for an expression). The annotation is also the way to exclude code intentionally. The Gradle
 integration also checks generated JVM instructions after external
 inline bodies have been expanded. If the initial estimate exceeds 65,535 bytes, Mutakt checks whether Kotlin's
