@@ -37,7 +37,7 @@ this key. Set `GPGV` to its executable path when it is not on PATH (for example 
 
 ## Release procedure
 
-1. Merge the reviewed changes and wait for `CI` to pass for that exact `main` commit. Update `RELEASE_NOTES.md`.
+1. Include the release notes in the reviewed changes. Merge them and wait for `CI` to pass on that exact `main` commit.
 2. Run the `Release` workflow on `main` with the intended version and **publish unchecked**. This builds the
    candidate and checks installation in a separate project using only repository artifacts. It does not upload
    to Central. Review the `release-candidate` artifact.
@@ -45,7 +45,7 @@ this key. Set `GPGV` to its executable path when it is not on PATH (for example 
    all publications, uploads a user-managed deployment, waits for Central validation, and publishes it.
 4. The workflow then installs from public repositories with a new Gradle user home and no local repository. It
    verifies normal tests, `KILLED`/`SURVIVED` results and an unmutated JAR. Only after that does it create tag
-   `vVERSION` and the GitHub release. Mark issue #35 complete only after this public installation succeeds.
+   `vVERSION` and the GitHub release.
 
 Central credentials and signing credentials are supplied only to the steps that need them. Configuration
 caching is disabled for signing. CI and dry runs need no publishing secrets.
@@ -60,15 +60,21 @@ record the release against the original commit; do not publish a second bundle f
 `release-files.txt` lists the public files under `docs/`, `examples/` and `keys/` for documentation JARs.
 Update the list when adding or retiring a distributed example or document.
 
-Use Java 17 or newer to build. On PowerShell, quote `-P` arguments containing versions or paths.
+Use Java 17 or newer to build and make a JDK 17 available for the example's toolchain. The commands below use
+`0.0.0-local` for the candidate so its artifacts have distinct coordinates from the public release.
+Run them from the repository root. The `prepare` command creates `build/mutakt-install` and requires
+that path to be unused. On PowerShell, use
+`$repoUri = node -p "require('node:url').pathToFileURL('build/release-repository').href"` for the first
+line and `gradlew.bat` for each wrapper.
 
 ```sh
-./gradlew releaseBundle -PreleaseVersion=0.1.0 -PunsignedRelease=true
-node scripts/verify-release.mjs build/release-repository 0.1.0 --unsigned
-node scripts/release-smoke.mjs prepare /tmp/mutakt-install
-/tmp/mutakt-install/gradlew -p /tmp/mutakt-install test jar -PmutaktVersion=0.1.0 -PmutaktRepository=file:///absolute/path/to/build/release-repository
-/tmp/mutakt-install/gradlew -p /tmp/mutakt-install mutate jar -Pmutakt=true -PmutaktVersion=0.1.0 -PmutaktRepository=file:///absolute/path/to/build/release-repository
-node scripts/release-smoke.mjs verify /tmp/mutakt-install
+repoUri=$(node -p "require('node:url').pathToFileURL('build/release-repository').href")
+./gradlew releaseBundle "-PreleaseVersion=0.0.0-local" -PunsignedRelease=true --no-configuration-cache
+node scripts/verify-release.mjs build/release-repository 0.0.0-local --unsigned
+node scripts/release-smoke.mjs prepare build/mutakt-install
+./build/mutakt-install/gradlew -p build/mutakt-install test jar "-PmutaktVersion=0.0.0-local" "-PmutaktRepository=$repoUri"
+./build/mutakt-install/gradlew -p build/mutakt-install mutate jar -Pmutakt=true "-PmutaktVersion=0.0.0-local" "-PmutaktRepository=$repoUri"
+node scripts/release-smoke.mjs verify build/mutakt-install
 ```
 
 For signing, set `SIGNING_KEY` and `SIGNING_PASSWORD` in the environment, omit `unsignedRelease`, and run the

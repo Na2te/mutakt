@@ -1,21 +1,22 @@
 # Android local unit-test example
 
-This library uses AGP 9.4.1 with built-in Kotlin 2.4.21, SDK 36 and JUnit 4. It calls an internal inline Kotlin
-function that references Java code and generated BuildConfig. The comparison and the Boolean return produce KILLED and
-SURVIVED mutants, for a 50% score. See [Android support](../../ANDROID.md) for the exact support matrix and
-the separate device-test design.
+This library uses AGP 9.4.1 with built-in Kotlin 2.4.21, SDK 36 and JUnit 4. The local unit test checks
+the generated `BuildConfig` and calls an internal inline Kotlin function that reads the age limit from Java.
+The example defaults to the published mutakt `0.1.0`.
 
-After the first public release, use a Gradle 9.8.2 wrapper in this directory, set `ANDROID_HOME`, and run:
+Use a Gradle 9.8.2 wrapper in this directory, set `ANDROID_HOME` to your SDK, and run
 
 ```sh
 ./gradlew testDebugUnitTest bundleDebugAar
 ./gradlew mutateDebug bundleDebugAar -Pmutakt=true
 ```
 
-The report is `build/mutakt/debug/report.tsv`. The normal AAR under `build/outputs/aar` retains the original
-code and does not contain the mutation runtime. `mutate` runs all enabled local unit-test variants.
+In `build/mutakt/debug/report.tsv`, 0.1.0 reports one killed and one surviving comparison mutant.
+The current checkout also generates two Boolean return mutants, with two killed and two surviving overall.
+Both score 50%. The ordinary AAR under `build/outputs/aar` contains the original code.
+`mutate` runs all enabled local unit-test variants. See the [Android guide](../../ANDROID.md#local-unit-tests).
 
-Before publication, maintainers can run the repository wrapper with `-p examples/android`,
+To test a development build, maintainers can run the repository wrapper with `-p examples/android`,
 `-PmutaktVersion=0.1.0-SNAPSHOT`, and `-PmutaktRepository=file:///absolute/path/to/mutakt/build/repo` after
-`publishAllPublicationsToLocalRepository`. That checks locally published candidates, not public installation.
+`publishAllPublicationsToLocalRepository`.
 Quote these `-P` arguments on PowerShell.
