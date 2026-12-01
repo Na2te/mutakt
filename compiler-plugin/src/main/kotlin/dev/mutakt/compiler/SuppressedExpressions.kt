@@ -1,103 +1,72 @@
 package dev.mutakt.compiler
 
 import org.jetbrains.kotlin.KtNodeTypes
-import org.jetbrains.kotlin.com.intellij.lang.LighterASTNode
-import org.jetbrains.kotlin.com.intellij.openapi.util.Ref
-import org.jetbrains.kotlin.com.intellij.util.diff.FlyweightCapableTreeStructure
+import org.jetbrains.kotlin.KtSourceElement
+import org.jetbrains.kotlin.diagnostics.DiagnosticReporter
+import org.jetbrains.kotlin.fir.FirSession
+import org.jetbrains.kotlin.fir.analysis.checkers.MppCheckerKind
+import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
+import org.jetbrains.kotlin.fir.analysis.checkers.expression.ExpressionCheckers
+import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirAnnotationCallChecker
+import org.jetbrains.kotlin.fir.analysis.checkers.unwrapVarargValue
+import org.jetbrains.kotlin.fir.analysis.extensions.FirAdditionalCheckersExtension
 import org.jetbrains.kotlin.fir.backend.FirMetadataSource
+import org.jetbrains.kotlin.fir.declarations.FirDeclarationDataKey
+import org.jetbrains.kotlin.fir.declarations.FirDeclarationDataRegistry
+import org.jetbrains.kotlin.fir.declarations.FirFile
+import org.jetbrains.kotlin.fir.declarations.findArgumentByName
+import org.jetbrains.kotlin.fir.declarations.toAnnotationClassIdSafe
+import org.jetbrains.kotlin.fir.expressions.FirAnnotationCall
+import org.jetbrains.kotlin.fir.expressions.FirLiteralExpression
+import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrar
+import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.lexer.KtTokens
-import org.jetbrains.kotlin.name.ClassId
-import org.jetbrains.kotlin.name.FqName
-import org.jetbrains.kotlin.name.Name
-import org.jetbrains.kotlin.parsing.KotlinLightParser
-import org.jetbrains.kotlin.text
+import org.jetbrains.kotlin.name.StandardClassIds
+import org.jetbrains.kotlin.util.getChildren
 
-private val SUPPRESS = Name.identifier("Suppress")
-private val KOTLIN_SUPPRESS = "kotlin.Suppress"
+private object SuppressedRangesKey : FirDeclarationDataKey()
+private var FirFile.suppressedRanges: MutableSet<IntRange>? by FirDeclarationDataRegistry.data(SuppressedRangesKey)
 
-/**
- * [file]에서 `@Suppress("mutakt")`를 붙인 식·문장의 소스 범위. 선언에 붙인 것은 IR에 남아 [MutationTransformer]가 따로 봄.
- *
- * IR의 식에는 애너테이션이 없고, IR을 만들 때는 FIR의 함수 본문도 이미 비어 있음. 그래서 컴파일러가 읽은 것과 같은 소스를
- * 같은 Kotlin 파서로 다시 읽음. 애너테이션이 붙는 대상도 Kotlin을 그대로 따름. 한 줄을 따로 차지하면 다음 문장 전체에,
- * 뒤에 같은 줄로 이어지거나 식 안에 있으면 바로 뒤의 피연산자에만 붙음. `@Suppress("mutakt") a + b`는 `a`만 가리키므로
- * `@Suppress("mutakt") (a + b)`로 씀.
- *
- * 이름은 Kotlin의 우선순위대로 풂: 명시적 import(별칭 포함) → 같은 패키지 → `*` import → 기본 `kotlin.*`. 같은 패키지나 `*`
- * import에 `Suppress` 클래스가 있는지는 [classExists]로 확인함. `kotlin.Suppress`가 아닌 것으로 풀리는 이름은 보지 않음.
- */
-internal fun suppressedExpressionRanges(file: IrFile, classExists: (ClassId) -> Boolean): List<IntRange> {
-    val text = (file.metadata as? FirMetadataSource.File)?.fir?.source?.text ?: return emptyList()
-    if (!text.contains("\"mutakt\"")) return emptyList()
-    val tree = KotlinLightParser.buildLightTree(text, null, null)
-    val names = suppressNames(tree, file.packageFqName, classExists)
-    val ranges = mutableListOf<IntRange>()
-    fun visit(node: LighterASTNode) {
-        val children = tree.childrenOf(node)
-        if (node.tokenType == KtNodeTypes.ANNOTATED_EXPRESSION && children.any { tree.suppressesMutakt(it, names) }) {
-            children.lastOrNull { it.tokenType !in ANNOTATION_PARTS && it.tokenType !in KtTokens.WHITESPACES && it.tokenType !in KtTokens.COMMENTS }
-                ?.let { ranges += it.startOffset until it.endOffset }
-        }
-        children.forEach(::visit)
+/** 식의 애너테이션은 IR에 남지 않으므로 FIR에서 인수를 해석한 뒤 파일에 적용 범위를 기록함. */
+internal object ExpressionSuppressionRegistrar : FirExtensionRegistrar() {
+    override fun ExtensionRegistrarContext.configurePlugin() {
+        +::SuppressionCheckers
     }
-    visit(tree.root)
-    return ranges
 }
 
-/** 이 파일에서 `kotlin.Suppress`를 가리키는 애너테이션 이름. 공백과 백틱은 뺀 소스 표기로 비교함. */
-private fun suppressNames(
-    tree: FlyweightCapableTreeStructure<LighterASTNode>, pkg: FqName, classExists: (ClassId) -> Boolean,
-): Set<String> {
-    val imports = mutableListOf<List<String>>()
-    fun collect(node: LighterASTNode) {
-        if (node.tokenType == KtNodeTypes.IMPORT_DIRECTIVE) {
-            imports += tree.toString(node).toString().replace("`", "").trim().split(Regex("\\s+"))
-        } else {
-            tree.childrenOf(node).forEach(::collect)
-        }
+private class SuppressionCheckers(session: FirSession) : FirAdditionalCheckersExtension(session) {
+    override val expressionCheckers = object : ExpressionCheckers() {
+        override val annotationCallCheckers = setOf(ExpressionSuppressionChecker)
     }
-    collect(tree.root)
-    val names = mutableSetOf(KOTLIN_SUPPRESS)
-    var explicit: String? = null
-    val starPackages = mutableListOf<String>()
-    for (parts in imports) {
-        val path = parts.getOrNull(1) ?: continue
-        val alias = if (parts.getOrNull(2) == "as") parts.getOrNull(3) else null
-        if (path.endsWith(".*")) {
-            starPackages += path.removeSuffix(".*")
-            continue
-        }
-        val visible = alias ?: path.substringAfterLast('.')
-        if (path == KOTLIN_SUPPRESS) names += visible
-        if (visible == SUPPRESS.asString()) explicit = path
-    }
-    val plain = when {
-        explicit != null -> explicit == KOTLIN_SUPPRESS
-        pkg.asString() != "kotlin" && classExists(ClassId(pkg, SUPPRESS)) -> false
-        starPackages.any { it != "kotlin" && classExists(ClassId(FqName(it), SUPPRESS)) } -> false
-        else -> true
-    }
-    if (plain) names += SUPPRESS.asString()
-    return names
 }
 
-private val ANNOTATION_PARTS = setOf(KtNodeTypes.ANNOTATION_ENTRY, KtNodeTypes.ANNOTATION)
-
-private fun FlyweightCapableTreeStructure<LighterASTNode>.childrenOf(node: LighterASTNode): List<LighterASTNode> {
-    val ref = Ref<Array<LighterASTNode?>>()
-    val count = getChildren(node, ref)
-    return (0 until count).mapNotNull { ref.get()[it] }
+private object ExpressionSuppressionChecker : FirAnnotationCallChecker(MppCheckerKind.Common) {
+    context(context: CheckerContext, reporter: DiagnosticReporter)
+    @OptIn(SymbolInternals::class)
+    override fun check(expression: FirAnnotationCall) {
+        if (expression.toAnnotationClassIdSafe(context.session) != StandardClassIds.Annotations.Suppress) return
+        val names = expression.findArgumentByName(StandardClassIds.Annotations.ParameterNames.suppressNames) ?: return
+        if (names.unwrapVarargValue().none { (it as? FirLiteralExpression)?.value == "mutakt" }) return
+        val range = expression.source?.annotatedExpressionRange() ?: return
+        val file = context.containingFileSymbol?.fir ?: return
+        val ranges = file.suppressedRanges ?: mutableSetOf<IntRange>().also { file.suppressedRanges = it }
+        ranges.add(range)
+    }
 }
 
-/** [node]가 이름 목록에 `"mutakt"`가 든 [names]의 애너테이션 항목이거나 그런 항목을 담은 `@[…]`인지. */
-private fun FlyweightCapableTreeStructure<LighterASTNode>.suppressesMutakt(node: LighterASTNode, names: Set<String>): Boolean =
-    when (node.tokenType) {
-        KtNodeTypes.ANNOTATION_ENTRY -> {
-            val entry = toString(node).toString()
-            val name = entry.removePrefix("@").substringBefore('(').replace(Regex("\\s|`"), "")
-            name in names && entry.contains('(') && "\"mutakt\"" in entry.substringAfter('(')
-        }
-        KtNodeTypes.ANNOTATION -> childrenOf(node).any { suppressesMutakt(it, names) }
-        else -> false
-    }
+/** 애너테이션 뒤의 피연산자 범위는 괄호를 포함함. `@[…]`는 항목을 감싸는 노드가 하나 더 있음. */
+private fun KtSourceElement.annotatedExpressionRange(): IntRange? {
+    val tree = treeStructure
+    val parent = tree.getParent(lighterASTNode) ?: return null
+    val expression = if (parent.tokenType == KtNodeTypes.ANNOTATION) tree.getParent(parent) else parent
+    if (expression?.tokenType != KtNodeTypes.ANNOTATED_EXPRESSION) return null
+    val operand = expression.getChildren(tree).lastOrNull {
+        it.tokenType != KtNodeTypes.ANNOTATION_ENTRY && it.tokenType != KtNodeTypes.ANNOTATION &&
+            it.tokenType !in KtTokens.WHITE_SPACE_OR_COMMENT_BIT_SET
+    } ?: return null
+    return tree.getStartOffset(operand) until tree.getEndOffset(operand)
+}
+
+internal fun suppressedExpressionRanges(file: IrFile): Set<IntRange> =
+    (file.metadata as? FirMetadataSource.File)?.fir?.suppressedRanges.orEmpty()

@@ -423,7 +423,7 @@ class MutationTransformer(
 
     /**
      * `@Suppress("mutakt")`가 붙었는지. 붙은 함수·클래스·파일·프로퍼티·지역 변수·매개변수는 안쪽까지 통째로 변이하지 않고
-     * 경고도 하지 않음. 식·문장에 붙인 것은 IR에 남지 않아 [suppressExpressions]가 소스에서 찾음.
+     * 경고도 하지 않음. 식·문장은 [suppressExpressions]에서 FIR가 해석한 애너테이션의 범위를 확인함.
      *
      * 표준 라이브러리의 애너테이션이라 의존성 없이 씀. 컴파일러는 모르는 이름이어도 경고하지 않아 `-Werror`에도 안전함.
      */
@@ -471,8 +471,7 @@ class MutationTransformer(
      * 범위 안의 람다·지역 클래스도 함께 빠짐. 크기 상한을 세기 전에 해야 이 지점들이 상한을 차지하지 않음.
      */
     private fun suppressExpressions(file: IrFile) {
-        val finder = context.finderForSource(file)
-        val ranges = suppressedExpressionRanges(file) { finder.findClass(it) != null }
+        val ranges = suppressedExpressionRanges(file)
         if (ranges.isEmpty()) return
         ranges.sortedBy { it.first }.forEach { recordSuppressed(it.first, it.last + 1, "expression") }
         file.acceptChildrenVoid(object : IrVisitorVoid() {

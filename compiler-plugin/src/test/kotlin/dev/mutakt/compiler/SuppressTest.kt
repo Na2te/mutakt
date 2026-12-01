@@ -4,8 +4,9 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.net.URLClassLoader
 
-/** `@Suppress("mutakt")`를 붙인 선언만 변이하지 않는지 봄. */
+/** `@Suppress("mutakt")`가 붙은 선언과 식의 변이 범위를 확인함. */
 class SuppressTest {
     @Test
     fun `functions and classes marked @Suppress("mutakt") get no mutants`(@TempDir dir: File) {
@@ -171,6 +172,38 @@ class SuppressTest {
             mapOf(4 to listOf("ReplaceArithmetic", "ZeroReturn")),
             MutantCatalog.read(shadowed).groupBy({ it.line }, { it.operator }).mapValues { it.value.sorted() },
         )
+    }
+
+    @Test
+    fun `expression suppression uses resolved annotation arguments including external constants`(@TempDir dir: File) {
+        val dependency = compile(
+            """
+            package keys
+            const val key = "mu" + "takt"
+            const val unrelated = "unused"
+            """.trimIndent(),
+            enabled = false,
+        ) as URLClassLoader
+        val catalog = File(dir, "mutants.tsv")
+        val source = """
+            import keys.key as external
+            import keys.unrelated
+            typealias Quiet = kotlin.Suppress
+            fun baseline(x: Int) = (x >= 4)
+            fun comment(x: Int) = @Suppress("unused" /* previously "mutakt" */) (x >= 4)
+            fun constant(x: Int) = @Suppress(external) (x >= 4)
+            fun folded(x: Int) = @Suppress("mu" + "takt") (x >= 4)
+            fun named(x: Int) = @Quiet(names = ["unused", external]) (x >= 4)
+            fun other(x: Int) = @Suppress(unrelated, "MUTAKT") (x >= 4)
+        """.trimIndent()
+        dependency.use {
+            compile(source, catalog, additionalClasspath = listOf(File(it.urLs.single().toURI())))
+        }
+
+        val counts = MutantCatalog.read(catalog).groupingBy { it.line }.eachCount()
+        assertEquals(mapOf(4 to 4, 5 to 4, 9 to 4), counts)
+        val scope = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+        assertEquals(listOf("6", "7", "8"), scope.filter { it[0] == "suppressed" }.map { it[2] })
     }
 
     @Test

@@ -7,6 +7,7 @@ import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.config.MessageCollectorAccess
 import org.jetbrains.kotlin.config.messageCollector
+import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrarAdapter
 import java.io.File
 
 /**
@@ -23,6 +24,7 @@ class MutaktCompilerPluginRegistrar : CompilerPluginRegistrar() {
     @OptIn(MessageCollectorAccess::class)
     override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
         if (configuration.get(ENABLED_KEY) != true) return
+        FirExtensionRegistrarAdapter.registerExtension(ExpressionSuppressionRegistrar)
         val catalog = configuration.get(CATALOG_KEY)?.let(::File)
         val excludedRoots = configuration.getList(EXCLUDED_ROOTS_KEY).map(::File)
         val module = configuration.get(MODULE_KEY) ?: ""
