@@ -60,6 +60,8 @@ if (inputRecord != null) {
 }
 def successes = new java.util.concurrent.atomic.AtomicLong()
 def failures = new java.util.concurrent.atomic.AtomicLong()
+def sawTestSuite = new java.util.concurrent.atomic.AtomicBoolean()
+def discoveredNothing = new java.util.concurrent.atomic.AtomicBoolean()
 def failedTests = java.util.Collections.synchronizedSet(new LinkedHashSet<String>())
 // A failing identity is ambiguous if it also belongs to a successful or skipped test.
 def nonFailedIds = java.util.concurrent.ConcurrentHashMap.newKeySet()
@@ -114,6 +116,7 @@ gradle.buildFinished { build ->
         byte[] body = ids.join('\n').getBytes(java.nio.charset.StandardCharsets.UTF_8)
         def header = ran.get() ? successes.get().toString() + ' ' + failures.get() :
             (skipped.get() ? 'test-task-skipped' : 'no-test-classes')
+        if (discoveredNothing.get()) header = 'no-tests-discovered'
         if (ran.get() && failures.get() > 0) header += ' ' + ids.size() + ' ' + body.length + '\n'
         partial.withOutputStream { out ->
             out.write(header.getBytes(java.nio.charset.StandardCharsets.UTF_8))
@@ -285,9 +288,13 @@ gradle.projectsEvaluated {
             }
         }
         void afterSuite(org.gradle.api.tasks.testing.TestDescriptor descriptor, org.gradle.api.tasks.testing.TestResult result) {
+            if (descriptor.className != null) sawTestSuite.set(true)
             if (descriptor.parent == null) {
                 successes.set(result.successfulTestCount)
                 failures.set(result.failedTestCount)
+                // An empty factory or an aborted suite is still a discovered suite.
+                discoveredNothing.set(result.testCount == 0 && !sawTestSuite.get() &&
+                    result.resultType != org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE)
             }
         }
         void beforeTest(org.gradle.api.tasks.testing.TestDescriptor descriptor) {

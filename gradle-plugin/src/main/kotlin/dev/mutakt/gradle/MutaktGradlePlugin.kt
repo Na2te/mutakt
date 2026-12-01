@@ -99,6 +99,21 @@ internal fun Project.catalogFile() = catalogDir().map { it.file("mutants.tsv") }
 private val JUNIT_LAUNCHER_JAR = Regex("""junit-platform-launcher-(.+)\.jar""", RegexOption.IGNORE_CASE)
 private val JUNIT_ENGINE_JAR = Regex("""junit-platform-engine-(.+)\.jar""", RegexOption.IGNORE_CASE)
 
+/** Test name filters have their own no-match policy. Framework filters can legitimately select no tests. */
+private fun Test.failsOnEmptyDiscovery(): Boolean {
+    if (filter.includePatterns.isNotEmpty() || filter.excludePatterns.isNotEmpty() || commandLineTestPatterns(this).isNotEmpty()) {
+        return filter.isFailOnNoMatchingTests
+    }
+    if (GradleVersion.current().baseVersion < GradleVersion.version("9.0")) return false
+    val frameworkFilters = when (val framework = options) {
+        is JUnitPlatformOptions -> framework.includeTags.isNotEmpty() || framework.excludeTags.isNotEmpty()
+        is JUnitOptions -> framework.includeCategories.isNotEmpty() || framework.excludeCategories.isNotEmpty()
+        is TestNGOptions -> framework.includeGroups.isNotEmpty() || framework.excludeGroups.isNotEmpty()
+        else -> false
+    }
+    return !frameworkFilters && failOnNoDiscoveredTests.get()
+}
+
 /** 원래 Test가 선택한 프레임워크와 엔진·태그를 직접 러너와 태스크 입력에 함께 전달함. */
 private fun Test.platformFilterArgs(): List<String> {
     if (options is JUnitOptions) return listOf("--test-framework", "junit4", "--include-engines", "junit-vintage")
@@ -692,6 +707,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.testForkEvery.set(testTask.flatMap { test -> project.provider { test.forkEvery } })
             task.testTaskEnabled.set(testTask.flatMap { test -> project.provider { test.enabled } })
             task.testDryRun.set(testTask.flatMap { it.dryRun })
+            task.failOnEmptyDiscovery.set(testTask.flatMap { test -> project.provider { test.failsOnEmptyDiscovery() } })
             // `test`에 선언한 입력 파일(테스트 데이터 등)이 바뀌면 판정도 바뀔 수 있어 `mutate`의 입력에도 넣음.
             task.inputs.files(testTask.flatMap { test -> project.provider { test.inputs.files } }).withPropertyName("testTaskInputFiles")
             task.maxParallelForks.convention(extension.maxParallelForks)

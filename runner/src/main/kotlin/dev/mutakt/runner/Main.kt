@@ -212,6 +212,13 @@ private fun runMutants(
         ).run(mutants, File(options.getValue("--report")))
     } catch (_: NoTestClassesException) {
         notJudged("no test classes found, so ${mutantCount(mutants.size)} not judged")
+    } catch (_: NoTestsDiscoveredException) {
+        // A successful nested Test task has already applied its own no-discovery and filter policies.
+        if (gradle == null && options["--fail-on-empty-discovery"] != "false") {
+            System.err.println("mutakt: no tests were discovered, and the test task requires a match")
+            return 1
+        }
+        notJudged("no test classes with runnable tests were discovered, so ${mutantCount(mutants.size)} not judged")
     } catch (_: TestTaskSkippedException) {
         notJudged("the test task was skipped because an onlyIf condition is false, so ${mutantCount(mutants.size)} not judged")
     } catch (e: IllegalStateException) {

@@ -469,6 +469,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
     @get:Input
     abstract val testDryRun: Property<Boolean>
 
+    @get:Input
+    abstract val failOnEmptyDiscovery: Property<Boolean>
+
     /** 빌드의 루트 디렉터리. 러너는 테스트 클래스패스 중 이 안의 jar도 실행 중에 바뀌는지 지켜봄. */
     @get:Internal
     abstract val rootDir: Property<File>
@@ -651,6 +654,9 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 // 꺼 둔 테스트는 평소 빌드에서도 돌지 않음. 기기가 있어야 도는 테스트처럼 여기서만 실패하거나 멈출 수 있음.
                 notJudgedFile.writeText("the test task is disabled, so its tests are not run and $mutantsAre not judged")
             } else {
+                if (testNG != null && failOnEmptyDiscovery.get() && testClassNames().isNotEmpty()) {
+                    throw GradleException("mutakt: no tests were discovered, and the test task requires a match")
+                }
                 // 실패나 0%로 남기지 않음. 다른 모듈의 테스트로 검증하는 코드일 수 있고, 멀티모듈 전체의 실행을 막게 됨.
                 notJudgedFile.writeText("no test classes found, so $mutantsAre not judged")
             }
@@ -806,6 +812,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 "--failure-repeats", repeats.toString(),
             )
             it.args(testFilterArgs.get())
+            it.args("--fail-on-empty-discovery", failOnEmptyDiscovery.get().toString())
             timeoutFloorMillis.orNull?.let { floor -> it.args("--timeout-floor-millis", floor.toString()) }
             gradleConfiguration?.let { config -> it.args("--gradle-test-configuration", config.path) }
             it.isIgnoreExitValue = true

@@ -456,6 +456,20 @@ class MutationRunnerTest {
     }
 
     @Test
+    fun `empty discovery is accepted only as a baseline while skipped mutant tests survive`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        assertThrows<NoTestsDiscoveredException> {
+            MutationRunner(runTests = { _, _ -> RunResult.NoTestsDiscovered }).run(mutants, report)
+        }
+        val missing = assertThrows<IllegalStateException> {
+            MutationRunner(runTests = { id, _ -> if (id == NO_MUTANT) passing else RunResult.NoTestsDiscovered }).run(mutants, report)
+        }
+        assertTrue("after a passing baseline" in missing.message.orEmpty(), missing.message)
+        MutationRunner(runTests = { id, _ -> if (id == NO_MUTANT) passing else RunResult.Finished(0, 0) }).run(mutants.take(1), report)
+        assertEquals(Status.SURVIVED, MutationReport.read(report).single().status)
+    }
+
+    @Test
     fun `a suite that ends the JVM stops before judging mutants`(@TempDir dir: File) {
         val exiting = MutationRunner(runTests = { _, _ -> RunResult.Crashed(exitCode = 0) })
 
