@@ -398,7 +398,7 @@ class-level `@Test` on that parent makes Gradle select the child. The engine ski
 classes without `@Test` that Gradle still hands to TestNG, such as a class with only `@BeforeSuite`; when the compiled
 test classes have one, `"auto"` runs the `test` task in a separate build instead and names the class. `useJUnitPlatform()` keeps the task's engine
 and tag filters. When `test` has include/exclude method filters, JUnit 4 categories, TestNG groups, suite XML,
-listeners or ordering options, `forkEvery`,
+listeners or ordering options, listeners registered on the Gradle test task (including `beforeTest` and `afterSuite`), `forkEvery`,
 `maxParallelForks > 1`, extra task actions such as `doFirst`/`doLast` (Kover's own `doFirst` does not count),
 `finalizedBy` (except JaCoCo and Kover reports and verification), tests selected on the command line
 (`./gradlew test --tests Weak mutate -Pmutakt=true`) or
@@ -455,6 +455,7 @@ Limitations of direct JUnit execution (use `testExecution.set("gradle")` when th
 | `doFirst`, `doLast` | Never run for `mutate`, so settings made inside `doFirst { }` do not reach the tests. Forced `"junit"` warns about them. Set them at configuration time |
 | `finalizedBy` | `"auto"` selects Gradle execution (except for JaCoCo and Kover reports and verification); forced `"junit"` warns that it is not applied |
 | `onlyIf { }` | `"auto"` selects Gradle execution; forced `"junit"` warns that it is not applied and runs the tests anyway |
+| Gradle test, output and metadata listeners registered on the task | `"auto"` uses Gradle to run the callbacks. Forced `"junit"` warns that it skips them |
 | JUnit 4 categories, TestNG groups, suite XML, listeners and ordering | `"auto"` applies the native settings with Gradle. Forced `"junit"` reports which setting requires Gradle |
 | A TestNG class with only suite, test, group hooks or `@Factory` (no `@Test`) | `"auto"` selects Gradle execution; forced `"junit"` does not run that class, so its hooks do not run |
 

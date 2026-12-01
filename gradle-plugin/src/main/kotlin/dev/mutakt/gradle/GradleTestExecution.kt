@@ -10,9 +10,11 @@ import org.gradle.api.provider.Provider
 import org.gradle.api.provider.ValueSource
 import org.gradle.api.provider.ValueSourceParameters
 import org.gradle.api.tasks.TaskProvider
+import org.gradle.api.tasks.testing.AbstractTestTask
 import org.gradle.api.tasks.testing.Test
 import org.gradle.execution.selection.BuildTaskSelector
 import org.gradle.internal.build.BuildStateRegistry
+import org.gradle.internal.event.AnonymousListenerBroadcast
 import org.gradle.util.internal.NameMatcher
 import java.io.File
 import java.nio.file.Files
@@ -34,7 +36,12 @@ internal fun configureGradleTestExecution(
             if (test.dryRun.get()) null else directFrameworkProblem(test, checkAdapter)
         })
         task.directFrameworkProblem.finalizeValueOnRead()
-        task.testExecutionSettings.set(project.provider { nativeOnlySettings(project, testTask.get(), task.directFrameworkProblem.orNull) })
+        val testListeners = project.objects.property(Boolean::class.java).value(project.provider {
+            testListenersRequireGradle(testTask.get())
+        })
+        task.testExecutionSettings.set(project.provider {
+            nativeOnlySettings(project, testTask.get(), task.directFrameworkProblem.orNull, testListeners.get())
+        })
         // TestNG의 `auto`는 실행할 때 테스트 클래스 파일을 보고 Gradle 실행 방식으로 바꿀 수 있음(MutateTask.runsGradleTest).
         task.autoTestNG.set(project.provider {
             extension.testExecution.get() == "auto" && testTask.get().options is org.gradle.api.tasks.testing.testng.TestNGOptions
@@ -87,7 +94,11 @@ internal fun configureGradleTestExecution(
         task.gradleInitScripts.from(gradleInitScripts(project))
         // The dependency graph is built after user configuration, including late Test input registrations.
         val configurationCache = project.gradle.startParameter.isConfigurationCacheRequested
-        task.dependsOn(java.util.concurrent.Callable { task.testValueInputs.bind(testTask.get(), configurationCache) })
+        task.dependsOn(java.util.concurrent.Callable {
+            // Gradle clears the task's listeners after running test. Capture them before 'test mutate' executes either task.
+            testListeners.finalizeValue()
+            task.testValueInputs.bind(testTask.get(), configurationCache)
+        })
         task.outputs.upToDateWhen { current -> (current as MutateTask).canReuseTestResult() }
         task.outputs.doNotCacheIf("nested Test inputs are discovered during execution, or test conditions require reevaluation") { current ->
             (current as MutateTask).runsGradleTest.get() || !current.canReuseTestResult()
@@ -151,13 +162,14 @@ private fun MutateTask.canReuseTestResult(): Boolean =
  * 직접 JUnit 실행이 따르지 못하고 `test` 태스크를 돌려야 지켜지는 설정의 이름. 비어 있으면 직접 실행으로 충분함.
  * 순서는 고정이라 로그와 경고가 같은 글이 됨.
  */
-private fun nativeOnlySettings(project: Project, test: Test, frameworkProblem: String?): List<String> {
+private fun nativeOnlySettings(project: Project, test: Test, frameworkProblem: String?, testListeners: Boolean): List<String> {
     // mutakt와 JaCoCo 플러그인이 더하는 doFirst 동작은 직접 실행이 이미 대신함. Kover의 doFirst는 일반 커버리지 파일을
     // 지우기만 함. 변이 실행의 Kover 에이전트는 다른 파일에 써서 직접 실행에 그 동작이 필요 없음.
     val knownActions = 1 + (if (project.providers.gradleProperty("mutakt").orNull == "true") 1 else 0) +
         (if (project.plugins.hasPlugin("jacoco")) 1 else 0)
     return buildList {
         frameworkProblem?.let(::add)
+        if (testListeners) add("test task listeners")
         if (test.forkEvery > 0) add("forkEvery")
         if (test.maxParallelForks > 1) add("maxParallelForks")
         if (test.actions.count { !isKoverAction(it) } > knownActions) add("doFirst/doLast actions")
@@ -170,6 +182,27 @@ private fun nativeOnlySettings(project: Project, test: Test, frameworkProblem: S
         if (hasOnlyIfConditions(test) != false) add("onlyIf")
     }
 }
+
+/** Gradle exposes listener registration and removal, but no public getter for the task's current subscriptions. */
+internal fun testListenersRequireGradle(test: Test): Boolean = runCatching {
+    val type = AbstractTestTask::class.java
+    val fields = type.declaredFields.associateBy { it.name }
+    fun registered(name: String): Boolean {
+        val field = fields["${name}Subscriptions"]
+        if (field != null) {
+            // Gradle 8.4+ stores listener objects and Groovy callback dispatches together, including beforeTest/afterSuite.
+            val subscriptions = field.apply { isAccessible = true }.get(test)
+            val listeners = subscriptions.javaClass.getDeclaredField("subscribedListeners").apply { isAccessible = true }
+            return (listeners.get(subscriptions) as Collection<*>).isNotEmpty()
+        }
+        // In 8.3 the anonymous broadcaster always has one forwarding dispatch plus any task-local listeners.
+        val broadcasterField = fields.getValue("${name}Broadcaster").apply { isAccessible = true }
+        val broadcaster = broadcasterField.get(test) as AnonymousListenerBroadcast<*>
+        return broadcaster.size() != 1
+    }
+    registered("testListener") || registered("testOutputListener") ||
+        (type.methods.any { it.name == "addTestMetadataListener" } && registered("testMetadataListener"))
+}.getOrDefault(true) // An unknown Gradle layout must run the actual Test task.
 
 /**
  * 명령줄 `--tests`로 [test]에 넣은 패턴. 정렬해 둠. Gradle 내부 API(`DefaultTestFilter.getCommandLineIncludePatterns`)라
