@@ -96,6 +96,48 @@ class ModuleWithoutTestsTest {
         assertEquals(4, File(dir, "app/build/mutakt/report.tsv").readLines().size)
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = ["junit", "gradle"])
+    fun `test helpers without tests leave dependency mutants to the consumer`(execution: String, @TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        sample.module("core")
+        sample.module("checks", "core")
+        sample.source("core/src/main/kotlin/Feature.kt", "fun feature() = true")
+        sample.source("core/src/test/kotlin/TestInputs.kt", "class TestInputs")
+        sample.source("checks/src/test/kotlin/FeatureTest.kt", """
+            import org.junit.jupiter.api.Test
+            class FeatureTest { @Test fun enabled() { check(feature()) } }
+        """)
+        File(dir, "core/build.gradle.kts").appendText("\n" + """
+            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            if (!providers.gradleProperty("strict").isPresent) tasks.test { failOnNoDiscoveredTests.set(false) }
+            mutakt { testExecution.set("$execution") }
+        """.trimIndent())
+        File(dir, "checks/build.gradle.kts").appendText("\n" + """
+            mutakt { targetProject.set(":core"); testExecution.set("junit") }
+        """.trimIndent())
+
+        sample.gradle(":core:test").build()
+        val aggregate = sample.gradle("mutateAggregate", "-Pmutakt=true", "--configuration-cache").build()
+        val skippedReason = File(dir, "core/build/mutakt/not-judged.txt").readText()
+        assertTrue("no test classes with runnable tests" in skippedReason, skippedReason)
+        assertEquals("", File(dir, "core/build/mutakt/report.tsv").readText())
+        assertEquals("KILLED", File(dir, "build/mutakt/aggregate/report.tsv").readLines().single().split('\t')[4])
+        assertTrue("0 unjudged, 0 unresolved, 0 skipped tasks, score 100%" in aggregate.output, aggregate.output)
+
+        val strict = sample.gradle(":core:mutate", "-Pmutakt=true", "-Pstrict", "--configuration-cache").buildAndFail()
+        assertEquals(TaskOutcome.FAILED, strict.task(":core:mutate")?.outcome, strict.output)
+        assertTrue("no tests were discovered" in strict.output || "did not discover any tests" in strict.output, strict.output)
+
+        sample.source("core/src/test/kotlin/EmptyFactory.kt", """
+            import org.junit.jupiter.api.DynamicTest
+            import org.junit.jupiter.api.TestFactory
+            class EmptyFactory { @TestFactory fun cases() = emptyList<DynamicTest>() }
+        """)
+        val factory = sample.gradle(":core:mutate", "-Pmutakt=true").buildAndFail()
+        assertTrue("no test passed" in factory.output, factory.output)
+    }
+
     @Test
     fun `forcing direct JUnit without Vintage stops the task with an engine hint`(@TempDir dir: File) {
         val sample = SampleProject(dir)

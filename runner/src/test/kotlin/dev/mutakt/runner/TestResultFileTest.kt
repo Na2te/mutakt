@@ -25,7 +25,8 @@ class TestResultFileTest {
     @Test
     fun `short empty and inconsistent publications are inconclusive`(@TempDir dir: File) {
         val result = File(dir, "result.txt")
-        for (invalid in listOf("", "1 1", "0 1 1 5", "0 2 2 1\nx", "0 2 2 3\nx\nx", "0 2 1 8\nshort", "0 0\n")) {
+        for (invalid in listOf("", "1 1", "0 1 1 5", "0 2 2 1\nx", "0 2 2 3\nx\nx", "0 2 1 8\nshort", "0 0\n",
+            "no-tests-discover", "no-tests-discovered\n")) {
             result.writeText(invalid)
             assertInstanceOf(RunResult.InvalidResult::class.java, readTestResult(result), invalid)
         }

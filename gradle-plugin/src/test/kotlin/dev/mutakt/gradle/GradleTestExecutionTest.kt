@@ -1,6 +1,10 @@
 package dev.mutakt.gradle
 
+import org.gradle.api.tasks.testing.TestMetadataListener
+import org.gradle.api.tasks.testing.TestOutputListener
+import org.gradle.testfixtures.ProjectBuilder
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -331,6 +335,65 @@ class GradleTestExecutionTest {
     }
 
     @Test
+    fun `output and metadata callbacks require Gradle until their listeners are removed`() {
+        val test = ProjectBuilder.builder().build().tasks.register("test", org.gradle.api.tasks.testing.Test::class.java).get()
+        val output = TestOutputListener { _, _ -> }
+        val metadata = TestMetadataListener { _, _ -> }
+        test.addTestOutputListener(output)
+        assertTrue(testListenersRequireGradle(test))
+        test.addTestMetadataListener(metadata)
+        test.removeTestOutputListener(output)
+        assertTrue(testListenersRequireGradle(test))
+        test.removeTestMetadataListener(metadata)
+        assertFalse(testListenersRequireGradle(test))
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["8.3", "current"])
+    fun `auto preserves a test listener after the ordinary task runs and respects its removal`(version: String, @TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        if (version == "8.3") {
+            val jdk17 = System.getProperty("mutakt.jdk17")
+            assumeTrue(jdk17 != null, "needs JDK 17 for Gradle 8.3")
+            sample.source("gradle.properties", "org.gradle.java.home=${jdk17.replace('\\', '/')}")
+        }
+        fun gradle(vararg args: String) = sample.gradle(*args).apply { if (version != "current") withGradleVersion(version) }
+        ageSources(sample)
+        File(dir, "build.gradle.kts").appendText("""
+
+            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            class SuiteGate(val permit: File) : TestListener {
+                override fun beforeSuite(suite: TestDescriptor) {}
+                override fun beforeTest(test: TestDescriptor) {}
+                override fun afterTest(test: TestDescriptor, result: TestResult) {}
+                override fun afterSuite(suite: TestDescriptor, result: TestResult) {
+                    if (suite.parent == null && result.successfulTestCount < 2 && !permit.delete()) {
+                        throw GradleException("suite requires two passing tests")
+                    }
+                }
+            }
+            tasks.test {
+                val listener = SuiteGate(file("allow-one-suite"))
+                addTestListener(listener)
+                if (providers.gradleProperty("removeListener").isPresent) removeTestListener(listener)
+            }
+        """)
+        val ordinary = gradle("test").buildAndFail()
+        assertTrue("suite requires two passing tests" in ordinary.output, ordinary.output)
+
+        // The ordinary Test succeeds once and Gradle clears its registered listeners before mutate starts.
+        File(dir, "allow-one-suite").createNewFile()
+        val failed = gradle("test", "mutateAggregate", "-Pmutakt=true").buildAndFail()
+        assertEquals(TaskOutcome.SUCCESS, failed.task(":test")?.outcome, failed.output)
+        assertEquals(TaskOutcome.FAILED, failed.task(":mutate")?.outcome, failed.output)
+        assertTrue("because of its test task listeners" in failed.output, failed.output)
+        assertTrue("suite requires two passing tests" in failed.output, failed.output)
+
+        val removed = gradle("mutate", "-Pmutakt=true", "-PremoveListener=true", "--configuration-cache").build()
+        assertEquals("junit", metadata(dir)["execution_mode"], removed.output)
+    }
+
+    @Test
     fun `onlyIf on the test task is honored by running the test task`(@TempDir dir: File) {
         val sample = SampleProject(dir, published = true)
         File(dir, "build.gradle.kts").appendText("\ntasks.test { onlyIf { true } }\n")
@@ -354,7 +417,9 @@ class GradleTestExecutionTest {
     @Test
     fun `forced direct execution warns about test task settings it does not apply`(@TempDir dir: File) {
         val sample = SampleProject(dir)
+        sample.source("test-listener.gradle", "tasks.test { beforeTest { throw new GradleException('direct execution ran a Gradle listener') } }")
         File(dir, "build.gradle.kts").appendText("""
+            apply(from = "test-listener.gradle")
             val finish = tasks.register("finishTest") { doLast { file("finish-runs.txt").appendText("done\n") } }
             tasks.test {
                 maxParallelForks = 2
@@ -367,7 +432,7 @@ class GradleTestExecutionTest {
         ageSources(sample)
         val output = sample.gradle("mutate", "-Pmutakt=true").build().output
         assertTrue("direct JUnit execution does not apply" in output, output)
-        for (setting in listOf("doFirst/doLast actions", "finalizedBy (:finishTest)", "onlyIf", "maxParallelForks")) {
+        for (setting in listOf("test task listeners", "doFirst/doLast actions", "finalizedBy (:finishTest)", "onlyIf", "maxParallelForks")) {
             assertTrue(setting in output, "$setting in $output")
         }
     }

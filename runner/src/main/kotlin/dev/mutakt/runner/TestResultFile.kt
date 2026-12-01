@@ -28,6 +28,7 @@ internal fun readTestResult(file: File): RunResult {
         val newline = bytes.indexOf('\n'.code.toByte())
         val header = String(bytes, 0, if (newline < 0) bytes.size else newline, Charsets.US_ASCII)
         if (newline < 0 && header == NO_TEST_CLASSES_RESULT) return RunResult.NoTestClasses
+        if (newline < 0 && header == NO_TESTS_DISCOVERED_RESULT) return RunResult.NoTestsDiscovered
         if (newline < 0 && header == TEST_TASK_SKIPPED_RESULT) return RunResult.TestTaskSkipped
         val counts = header.split(' ').map { it.toLongOrNull()?.takeIf { n -> n >= 0 } }
         val succeeded = counts.getOrNull(0)

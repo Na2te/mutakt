@@ -46,6 +46,10 @@ first, including `internal inline` functions; Java test compilation and the test
 Ordinary APK/AAR compilation and runtime configurations are unchanged. The mutakt runtime is added to a
 private compilation configuration and the local test classpath. It is not packaged into the APK/AAR. Mutation
 catalogs and IDs include the variant, and different variants have separate reports and caches.
+Android IDs separate the project path and variant with `::`. For example, the Android variant
+`debug` in `:app` uses IDs such as `:app::debug#0`, and the JVM project `:app:debug` uses
+`:app:debug#0`. A root Android project uses `::debug#0`. When replaying a mutant from an older
+report for an Android subproject, use the ID in the newly generated catalog.
 
 The default execution mode runs the actual AGP local test task once for the baseline and once per mutant.
 This keeps JUnit 4, task hooks, native libraries, resources and framework-specific test setup under Gradle.

@@ -97,6 +97,7 @@ internal const val NO_STABLE_IDENTITY = "no stable identity: "
  */
 internal class FailureIdentities : TestExecutionListener {
     @Volatile private var plan: TestPlan? = null
+    val hasOnlyEngineRoots: Boolean get() = plan?.let { p -> p.roots.all { p.getChildren(it).isEmpty() } } == true
     // Failure IDs are resolved after execution, when the plan contains all dynamically registered children.
     private val vintagePositions = HashMap<TestIdentifier, VintageRowPositions>()
 

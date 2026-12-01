@@ -111,6 +111,7 @@ class MutationRunner(
             )
         }
         if (baseline == RunResult.NoTestClasses) throw NoTestClassesException()
+        if (baseline == RunResult.NoTestsDiscovered) throw NoTestsDiscoveredException()
         if (baseline == RunResult.TestTaskSkipped) throw TestTaskSkippedException()
         if (baseline is RunResult.InvalidResult) throw BaselineFailedException("mutakt: invalid baseline result: ${baseline.reason}")
         // Gradle 실행 방식에서 별도 빌드가 테스트를 시작하기 전에 실패하면 System.exit·메모리 부족 안내는 맞지 않음.
@@ -482,6 +483,7 @@ class MutationRunner(
 
     private fun judge(run: RunResult): Status = when (run) {
         RunResult.NoTestClasses -> error("mutakt: test classes disappeared after the baseline; cannot judge mutants")
+        RunResult.NoTestsDiscovered -> error("mutakt: no tests were discovered after a passing baseline; cannot judge mutants")
         RunResult.TestTaskSkipped -> error(TEST_TASK_SKIPPED_MESSAGE)
         // 변이체 때문에 테스트가 건너뛰어지기만 하면 실패가 아니므로 놓친 것으로 셈.
         is RunResult.Finished -> if (run.failed > 0) Status.KILLED else Status.SURVIVED
@@ -518,6 +520,7 @@ internal class BaselineFailedException(message: String) : IllegalStateException(
 
 /** 실행할 테스트 클래스가 없어서 판정을 건너뜀. 실행했지만 전부 중단된 테스트와 구별함. */
 internal class NoTestClassesException : IllegalStateException()
+internal class NoTestsDiscoveredException : IllegalStateException()
 
 /** `test` 태스크의 `onlyIf`가 거짓이라 기준 실행에서 태스크가 건너뛰어져 판정을 건너뜀. */
 internal class TestTaskSkippedException : IllegalStateException()

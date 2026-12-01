@@ -92,7 +92,7 @@ private fun createAndroidMutants(project: Project, factory: KotlinJvmFactory, te
                 listOf(
                     "enabled" to "true",
                     "catalog" to catalog.get().asFile.path,
-                    "module" to "${project.buildTreePath}:$variant",
+                    "module" to project.mutationModuleId(variant),
                     "exclude" to project.layout.buildDirectory.get().asFile.path,
                     "original-classes" to original.get().destinationDirectory.get().asFile.path,
                 ).forEach { (key, value) -> addPluginArgument("dev.mutakt", SubpluginOption(key, encodeOptionValue(value))) }

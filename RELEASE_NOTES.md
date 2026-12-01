@@ -1,5 +1,8 @@
 ## Unreleased changes since 0.1.0
 
+- Android subproject mutant IDs use `::` before the variant, such as `:app::debug#0`. Use the current catalog when replaying a mutant. A JVM project named `:app:debug` can now contribute its own mutants to the same aggregate report.
+- Expression and statement suppression uses the compiler-resolved `kotlin.Suppress` arguments, including string constants and aliases.
+- The default execution mode uses the Gradle test task for task-level test listeners. Modules containing only test helpers can contribute unjudged mutants when their test task permits zero discovered tests.
 - Short circuits, constant branches and contradictory comparisons exclude independently unreachable mutants from the score and JVM method budget. The compiler tracks ordering between immutable primitive operands, including across nested branches and after a guard returns.
 - Reachability follows calls returning `Nothing`, `try`/`finally` and labelled loop exits. Constant returns that fold to the replacement value drop their equivalent return mutant. Independently compiled nested methods keep their own mutation budget.
 - Scores exclude the zero-return mutant for an immutable integer minus itself and boundary changes on integer comparisons where the operands cannot be equal.

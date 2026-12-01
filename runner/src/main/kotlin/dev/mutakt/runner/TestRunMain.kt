@@ -27,7 +27,8 @@ internal val TEST_SELECTION_OPTIONS =
  *
  * 켤 변이체는 `-Dmutakt.mutant`로 받고, 런타임의 `activeMutant`가 시작할 때 읽음. 인자는
  * `--result <결과 파일>`과 [TEST_SELECTION_OPTIONS]이고, 결과 파일에
- * `성공 수 실패 수`를 씀. 선택할 클래스가 없으면 [NO_TEST_CLASSES_RESULT]를 씀. 결과 파일이 없으면 테스트가 끝나기 전에 JVM이 끝난 것임.
+ * `성공 수 실패 수`를 씀. 클래스 파일이 없으면 [NO_TEST_CLASSES_RESULT], 파일이 있지만 테스트를 발견하지 못하면
+ * [NO_TESTS_DISCOVERED_RESULT]를 씀. 결과 파일이 없으면 테스트가 끝나기 전에 JVM이 끝난 것임.
  */
 fun main(args: Array<String>) {
     // 테스트가 System.out을 바꿔도 러너의 진단은 시작할 때 연결된 로그에 남김.
@@ -51,19 +52,20 @@ fun main(args: Array<String>) {
     // `useTestNG()`의 `test`는 안쪽 클래스도 따로 돌려 빼지 않음.
     val framework = options["--test-framework"]
     val classFiles = classFileReader(loader)
-    val selectors = File(options.getValue("--test-class-names-file")).readLines()
-        .filter { it.isNotBlank() && (framework == "testng" || !runsOnlyThroughEnclosingClass(it, loader)) }
+    val resultFile = File(options.getValue("--result"))
+    val candidates = File(options.getValue("--test-class-names-file")).readLines().filter(String::isNotBlank)
+    val selectors = candidates.filter { framework == "testng" || !runsOnlyThroughEnclosingClass(it, loader) }
         .filter { framework != "junit4" || isGradleJUnit4Test(it.replace('.', '/'), classFiles) }
         .map { selectClass(it) }
     if (selectors.isEmpty()) {
-        writeResult(File(options.getValue("--result")), NO_TEST_CLASSES_RESULT)
+        writeResult(resultFile, if (candidates.isEmpty()) NO_TEST_CLASSES_RESULT else NO_TESTS_DISCOVERED_RESULT)
         exitProcess(0)
     }
     val request = LauncherDiscoveryRequestBuilder.request().selectors(selectors).filters(*filters(options)).build()
     val listener = SummaryGeneratingListener()
     val identities = FailureIdentities()
     try {
-        val running = RunningTests(File(File(options.getValue("--result")).parentFile, "running-tests.txt"))
+        val running = RunningTests(File(resultFile.parentFile, "running-tests.txt"))
         LauncherFactory.create().execute(request, listener, running, identities)
     } catch (e: Throwable) {
         // JUnit은 OutOfMemoryError 같은 오류를 실패로 바꾸지 않고 다시 던짐. 그대로 두면 테스트가 남긴 일반 스레드 때문에
@@ -81,7 +83,6 @@ fun main(args: Array<String>) {
     // 실패 수에는 테스트 클래스 초기화(@BeforeAll 등) 실패도 들어감.
     val summary = listener.summary
     // 반복 실행과 비교하는 값이라 실행마다 바뀔 수 있는 표시 이름은 뺌([FailureIdentities]). 표시 이름은 위 요약에 있음.
-    val resultFile = File(options.getValue("--result"))
     val details = if (summary.totalFailureCount > 0 && (mutantRun || options["--verification-control"] == "true")) FailureDetails() else null
     val failures = summary.failures.map { failure ->
         val test = failure.testIdentifier
@@ -97,7 +98,12 @@ fun main(args: Array<String>) {
         id
     }.distinct()
     if (details != null) runCatching { details.write(resultFile.absoluteFile.parentFile) }
-    writeTestResult(resultFile, summary.testsSucceededCount, summary.totalFailureCount, failures)
+    // An empty dynamic factory or a disabled suite still has a container under its engine.
+    val empty = summary.testsFoundCount == 0L && summary.totalFailureCount == 0L &&
+        summary.containersSkippedCount == 0L && summary.containersAbortedCount == 0L &&
+        identities.hasOnlyEngineRoots
+    if (empty) writeResult(resultFile, NO_TESTS_DISCOVERED_RESULT)
+    else writeTestResult(resultFile, summary.testsSucceededCount, summary.totalFailureCount, failures)
     // 판정은 이미 결과 파일에 있음. 테스트가 등록한 hook이 끝나지 않으면 강제로 끝냄. 아니면 시간 초과로 잘못 판정됨.
     Thread {
         Thread.sleep(SHUTDOWN_LIMIT_MILLIS)

@@ -11,13 +11,11 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
-import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.util.concurrent.CompletableFuture
+import java.nio.file.StandardOpenOption
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
 
 class ConcurrentMutateTest {
     @Test
@@ -175,10 +173,10 @@ class ConcurrentMutateTest {
         val work = File(dir, "build/tmp/mutate").apply { mkdirs() }
         val fifos = listOf(File(work, "test-class-names.txt"), File(work, "test-classpath.txt"))
         fifos.forEach { assertEquals(0, ProcessBuilder("mkfifo", it.path).inheritIO().start().waitFor()) }
-        val threads = Executors.newSingleThreadExecutor()
+        val threads = Executors.newFixedThreadPool(2)
         try {
             val run = threads.submit<String> { sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output }
-            fun drain(fifo: File) = CompletableFuture.supplyAsync { fifo.readText() }.get(5, TimeUnit.MINUTES)
+            fun drain(fifo: File) = threads.submit<String> { fifo.readText() }.get(5, TimeUnit.MINUTES)
             assertTrue(drain(fifos[0]).isNotBlank(), "mutate did not write the test class names")
             val taskLock = MutateLockFiles(dir, work).task
             if (lost == "deleted") Files.delete(taskLock.toPath()) else replace(taskLock)
@@ -190,10 +188,19 @@ class ConcurrentMutateTest {
             assertFalse(ran.exists(), "tests ran after the task lock was lost")
             assertFalse(File(dir, "build/mutakt/report.tsv").exists() || File(dir, "build/mutakt/run-metadata.tsv").exists())
         } finally {
-            // 러너가 떠서 FIFO를 읽으려 막혀 있으면 빈 내용으로 풀어 줌. 읽는 쪽이 없으면 여는 데몬 스레드만 남음.
-            fifos.forEach { fifo -> thread(isDaemon = true) { runCatching { FileOutputStream(fifo).close() } } }
             threads.shutdown()
-            threads.awaitTermination(10, TimeUnit.MINUTES)
+            try {
+                // 읽기와 쓰기를 함께 열어 대기 중인 쪽을 깨운 뒤, 다음 작업이 같은 FIFO에서 기다리지 않게 경로를 지운다.
+                for (fifo in fifos) {
+                    val path = fifo.toPath()
+                    Files.newByteChannel(path, StandardOpenOption.READ, StandardOpenOption.WRITE).use { Files.delete(path) }
+                }
+            } finally {
+                assertTrue(
+                    threads.awaitTermination(10, TimeUnit.MINUTES),
+                    "the Gradle build and FIFO reader must finish before temp directory cleanup",
+                )
+            }
         }
     }
 
