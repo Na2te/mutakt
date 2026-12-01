@@ -85,6 +85,21 @@ tasks.test {
     useJUnitPlatform {
         if (providers.gradleProperty("androidTests").orNull != "true") excludeTags("android")
     }
+    providers.gradleProperty("mutaktCiTestShard").orNull?.let { shard ->
+        val parts = requireNotNull(Regex("""([1-9]\d*)/([1-9]\d*)""").matchEntire(shard)) {
+            "Expected mutaktCiTestShard as index/count, got $shard"
+        }
+        val index = parts.groupValues[1].toInt()
+        val count = parts.groupValues[2].toInt()
+        require(index <= count) { "Test shard $index exceeds the shard count $count" }
+        inputs.property("mutaktCiTestShard", shard)
+        // Keep every outer class and its nested classes together, including newly added test classes.
+        exclude { candidate ->
+            val outer = candidate.relativePath.pathString.substringBefore('$').removeSuffix(".class")
+            !candidate.isDirectory && Math.floorMod(outer.hashCode(), count) + 1 != index
+        }
+        testLogging.events("passed", "skipped", "failed")
+    }
     val androidExample = rootProject.layout.projectDirectory.dir("examples/android")
     inputs.files(fileTree(androidExample) { exclude("build/**", ".gradle/**", ".kotlin/**", "local.properties") })
     systemProperty("mutakt.androidExample", androidExample.asFile.path)
