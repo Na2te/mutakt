@@ -17,7 +17,7 @@ buildscript {
 }
 plugins {
     id("com.android.library") version "9.4.1" // or com.android.application
-    id("io.github.na2te.mutakt") version "0.2.0"
+    id("io.github.na2te.mutakt") version "0.2.1"
 }
 ```
 

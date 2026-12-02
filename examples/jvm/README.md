@@ -1,7 +1,7 @@
 # Minimal Kotlin/JVM example
 
 This project consumes mutakt by its published plugin marker and Maven artifacts. It has no dependency on the
-mutakt source checkout. It requires JDK 17 and Gradle 8.3 or newer and uses mutakt `0.2.0` by default.
+mutakt source checkout. It requires JDK 17 and Gradle 8.3 or newer and uses mutakt `0.2.1` by default.
 
 Copy this directory into a separate project, add a Gradle wrapper, and run
 

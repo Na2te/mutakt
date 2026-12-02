@@ -6,7 +6,7 @@ mutakt는 Kotlin 코드를 조금 바꿨을 때 기존 테스트가 그 차이�
 
 ## 빠른 시작
 
-**mutakt 0.2.0**은 **Kotlin 2.4.21**에서 사용합니다. Kotlin/JVM 프로젝트에는 Gradle 8.3 이상이 필요하며, Gradle은 JDK 17 이상으로 실행하세요.
+**mutakt 0.2.1**은 **Kotlin 2.4.21**에서 사용합니다. Kotlin/JVM 프로젝트에는 Gradle 8.3 이상이 필요하며, Gradle은 JDK 17 이상으로 실행하세요.
 
 **1.** `settings.gradle.kts`의 플러그인 저장소와 의존성 저장소에 Maven Central을 추가하세요. 의존성 저장소를 모듈 빌드 파일에서 관리한다면 두 번째 `mavenCentral()`은 그곳에 넣으세요.
 
@@ -29,7 +29,7 @@ dependencyResolutionManagement {
 ```kotlin
 plugins {
     kotlin("jvm") version "2.4.21"
-    id("io.github.na2te.mutakt") version "0.2.0"
+    id("io.github.na2te.mutakt") version "0.2.1"
 }
 
 kotlin { jvmToolchain(17) }
