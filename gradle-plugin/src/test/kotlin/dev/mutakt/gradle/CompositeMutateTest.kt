@@ -5,8 +5,60 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.nio.file.Files
 
 class CompositeMutateTest {
+    @Test
+    fun `a nested test can use a build included on the command line`(@TempDir dir: File) {
+        val app = SampleProject(File(dir, "app").apply { mkdirs() }, published = true)
+        val helper = File(dir, "test fixtures/test-helper").apply { mkdirs() }
+        File(helper, "settings.gradle.kts").writeText("rootProject.name = \"test-helper\"")
+        File(helper, "build.gradle.kts").writeText(
+            """
+            val marker = layout.buildDirectory.file("fixture.txt")
+            tasks.register("prepareFixture") {
+                outputs.file(marker)
+                doLast { marker.get().asFile.writeText("ready") }
+            }
+            """.trimIndent(),
+        )
+        File(app.dir, "build.gradle.kts").appendText(
+            "\n" + """
+            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            val fixtureBuild = gradle.includedBuild("test-helper")
+            tasks.test { dependsOn(fixtureBuild.task(":prepareFixture")) }
+            mutakt { testExecution.set("gradle") }
+            """.trimIndent(),
+        )
+        app.source("src/main/kotlin/Value.kt", "fun value() = 7")
+        app.source(
+            "src/test/kotlin/ValueTest.kt",
+            """
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Assertions.assertTrue
+            import org.junit.jupiter.api.Test
+            import java.io.File
+
+            class ValueTest {
+                @Test fun usesFixture() {
+                    assertEquals("ready", File("../test fixtures/test-helper/build/fixture.txt").readText())
+                    assertTrue(value() >= 0)
+                }
+            }
+            """,
+        )
+        val include = arrayOf("--include-build", "../test fixtures/test-helper")
+        app.gradle("test", *include).build()
+        val marker = File(helper, "build/fixture.txt")
+        assertEquals("ready", marker.readText())
+        Files.delete(marker.toPath())
+
+        app.gradle("mutate", "-Pmutakt=true", *include).build()
+
+        val row = File(app.dir, "build/mutakt/report.tsv").readLines().single()
+        assertEquals("SURVIVED", row.split('\t')[4])
+    }
+
     @Test
     fun `the mutate tasks of a root build and an included build take turns`(@TempDir dir: File) {
         val shared = File(dir, "shared").apply { mkdirs() }

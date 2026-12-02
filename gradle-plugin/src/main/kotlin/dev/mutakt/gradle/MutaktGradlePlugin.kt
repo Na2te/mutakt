@@ -663,6 +663,9 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             CurrentReports::class.java,
         ) {}
         val reportFile = project.layout.buildDirectory.file("$outputDir/report.tsv")
+        val processEnvironment = project.providers.environmentVariablesPrefixedBy("")
+        // 셸과 같은 값을 test에 명시하거나 변수를 지운 경우에도 셸이 바뀌면 구성 캐시를 다시 계산해야 함.
+        val parentEnvironment = if (project.mutantsEnabled) processEnvironment.get() else null
 
         val mutate = project.tasks.register(name, MutateTask::class.java) { task ->
             task.group = "verification"
@@ -686,12 +689,12 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
             task.koverAgentOptions.set(task.testJvmArgs.map { args ->
                 args.mapNotNull(::koverAgentArgsFile).mapNotNull { file -> readKoverAgentOptions(file)?.let { file.path to it } }.toMap()
             })
-            // 환경 변수는 빌드가 `test`에서 바꾼 것만 구성 단계에 정하고 나머지는 실행할 때 읽음. `test.environment`를
-            // 통째로 넘기면 구성 캐시에 그때의 셸 환경이 굳음. 그러면 캐시를 다시 쓰는 빌드의 테스트가 이번 셸의 값을 보지 못함.
-            // `environmentVariablesPrefixedBy`는 ValueSource라 구성 캐시가 값 대신 읽는 방법을 저장함.
-            task.processEnvironment.set(project.providers.environmentVariablesPrefixedBy(""))
-            task.testEnvironment.convention(emptyMap())
-            task.removedTestEnvironment.convention(emptySet())
+            task.processEnvironment.set(processEnvironment)
+            // mutate를 먼저 생성해도 afterEvaluate에서 바꾼 test 환경까지 읽도록 차이 계산을 미룸.
+            if (parentEnvironment != null) {
+                task.testEnvironment.set(project.provider { testTask.get().changedEnvironment(parentEnvironment) })
+                task.removedTestEnvironment.set(project.provider { testTask.get().removedEnvironment(parentEnvironment) })
+            }
             task.testWorkingDir.set(testTask.flatMap { test -> project.provider { test.workingDir } })
             task.testTimeout.set(testTask.flatMap { it.timeout })
             task.testMaxParallelForks.set(testTask.flatMap { test -> project.provider { test.maxParallelForks } })
@@ -753,18 +756,6 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         configureGradleTestExecution(project, mutate, testTask, extension, androidVariant != null)
         project.gradle.projectsEvaluated {
             mutate.configure { it.onlyIf("mutation output ownership") { task -> (task as MutateTask).verifyOutputOwnership() } }
-        }
-        fun configureEnvironment() {
-            // 저장 단계의 늦은 읽기가 아니라 구성 중에 읽음. 뒤에 새로 생긴 변수도 캐시 입력으로 추적함.
-            val process = project.providers.environmentVariablesPrefixedBy("").get()
-            val configured = testTask.get()
-            mutate.configure { task ->
-                task.testEnvironment.set(configured.changedEnvironment(process))
-                task.removedTestEnvironment.set(configured.removedEnvironment(process))
-            }
-        }
-        if (project.mutantsEnabled) {
-            if (project.state.executed) configureEnvironment() else project.afterEvaluate { configureEnvironment() }
         }
         project.plugins.withId("jacoco") {
             val prepare = project.tasks.register("prepareMutakt${suffix}Jacoco", PrepareJacocoAgent::class.java) { task ->

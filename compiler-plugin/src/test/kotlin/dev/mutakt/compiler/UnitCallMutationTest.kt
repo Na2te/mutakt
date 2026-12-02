@@ -97,6 +97,51 @@ class UnitCallMutationTest {
         assertEquals("argument", loader.call("throwing"))
     }
 
+    @Test
+    fun `signature polymorphic writes keep their argument types and evaluate operands when removed`() {
+        val source = """
+            import java.lang.invoke.MethodHandles
+            import java.lang.invoke.VarHandle
+
+            class Slot { @JvmField @Volatile var number: Int = 0 }
+            val trace = StringBuilder()
+            val handle = MethodHandles.lookup().findVarHandle(Slot::class.java, "number", Int::class.javaPrimitiveType)
+                .withInvokeExactBehavior()
+            fun receiver(): VarHandle { trace.append("R"); return handle }
+            fun target(slot: Slot): Slot { trace.append("T"); return slot }
+            fun value(fail: Boolean): Int { trace.append("V"); if (fail) error("value"); return 9 }
+            fun write(fail: Boolean): String {
+                trace.clear()
+                val slot = Slot()
+                try { receiver().set(target(slot), value(fail)) }
+                catch (e: IllegalStateException) { trace.append("!") }
+                return "${'$'}trace:${'$'}{slot.number}"
+            }
+            val elements = MethodHandles.arrayElementVarHandle(Array<String>::class.java).withInvokeExactBehavior()
+            fun writeArray(value: String?): String? {
+                val array = arrayOf<String?>("before")
+                elements.setRelease(array, 0, value)
+                return array[0]
+            }
+        """.trimIndent()
+        fun outcomes(loader: ClassLoader) = listOf(
+            loader.call("write", false), loader.call("write", true),
+            loader.call("writeArray", "after"), loader.call("writeArray", null),
+        )
+
+        val ordinary = outcomes(compile(source, enabled = false))
+        assertEquals(listOf("RTV:9", "RTV!:0", "after", null), ordinary)
+        val catalog = File(temp, "varhandle.tsv")
+        val instrumented = compile(source, catalog)
+        assertEquals(ordinary, outcomes(instrumented))
+        val writes = MutantCatalog.read(catalog).filter { it.operator == "RemoveUnitCall" }
+        assertEquals(2, writes.size)
+        activeMutant = writes[0].id
+        assertEquals(listOf("RTV:0", "RTV!:0", "after", null), outcomes(instrumented))
+        activeMutant = writes[1].id
+        assertEquals(listOf("RTV:9", "RTV!:0", "before", "before"), outcomes(instrumented))
+    }
+
     /** 함수 [name]을 부르고 기록과 함께 결과를 돌려줌. 예외는 종류와 메시지로 적음. */
     private fun observe(loader: ClassLoader, name: String, vararg args: Any?): String {
         val result = runCatching { loader.call(name, *args) }.fold({ "=$it" }, {

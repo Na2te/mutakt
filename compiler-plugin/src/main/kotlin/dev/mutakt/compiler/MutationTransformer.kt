@@ -75,9 +75,11 @@ import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.getClass
 import org.jetbrains.kotlin.ir.types.isChar
+import org.jetbrains.kotlin.ir.types.isClassWithFqName
 import org.jetbrains.kotlin.ir.types.isDouble
 import org.jetbrains.kotlin.ir.types.isFloat
 import org.jetbrains.kotlin.ir.types.isInt
+import org.jetbrains.kotlin.ir.types.isNullableAny
 import org.jetbrains.kotlin.ir.types.isNullablePrimitiveType
 import org.jetbrains.kotlin.ir.types.isNullableString
 import org.jetbrains.kotlin.ir.types.isPrimitiveType
@@ -104,6 +106,8 @@ import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.CallableId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
+import org.jetbrains.kotlin.resolve.jvm.JAVA_METHOD_HANDLE_FQ_NAME
+import org.jetbrains.kotlin.resolve.jvm.JAVA_VAR_HANDLE_FQ_NAME
 import java.io.File
 
 /** 런타임 모듈의 Java 클래스 `dev.mutakt.runtime.MutantSwitch`. 변이 지점마다 이 클래스의 [IS_MUTANT_ACTIVE]를 부르는 코드를 넣음. */
@@ -1183,6 +1187,8 @@ class MutationTransformer(
                     receiver && argument is IrGetObjectValue && expression.symbol.owner.isObjectStatic() ->
                         ({ argument.deepCopyWithSymbols() })
                     receiver -> readReceiverOnce(argument!!, parameters[i].type)
+                    argument is IrVararg && expression.symbol.owner.hasJvmPolymorphicSignature() ->
+                        readPolymorphicArguments(argument)
                     else -> readOnce(argument!!, parameters[i].type)
                 }
             }
@@ -1567,6 +1573,21 @@ class MutationTransformer(
         return {
             IrTypeOperatorCallImpl(value.startOffset, value.endOffset, value.type, IrTypeOperator.IMPLICIT_NOTNULL, value.typeOperand, irGet(temporary))
         }
+    }
+
+    /** Kotlin's PolymorphicSignatureLowering derives the JVM descriptor from the types inside this IrVararg. */
+    private fun IrStatementsBuilder<*>.readPolymorphicArguments(arguments: IrVararg): () -> IrExpression {
+        arguments.transformChildren(object : IrElementTransformerVoid() {
+            override fun visitExpression(expression: IrExpression): IrExpression = readOnce(expression, expression.type)()
+        }, null)
+        return { arguments.deepCopyWithSymbols() }
+    }
+
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun IrSimpleFunction.hasJvmPolymorphicSignature(): Boolean {
+        if (!isExternal || parameters.size != 2 || parameters[1].varargElementType?.isNullableAny() != true) return false
+        val receiver = parameters[0].takeIf { it.kind == IrParameterKind.DispatchReceiver }?.type?.getClass() ?: return false
+        return receiver.isClassWithFqName(JAVA_METHOD_HANDLE_FQ_NAME) || receiver.isClassWithFqName(JAVA_VAR_HANDLE_FQ_NAME)
     }
 
     /** `object`(동반 객체 제외)의 `@JvmStatic` 함수. 호출이 static이라 받는 쪽 `INSTANCE`를 읽지 않음. */

@@ -72,6 +72,8 @@ internal fun configureGradleTestExecution(
                 .filterKeys { it != "org.gradle.daemon.registry.base" && it != "mutakt.test.configuration" }
                 .map { (key, value) -> "$key=$value" })
             entries("initScript", project.gradle.startParameter.initScripts.map { it.path })
+            // Settings-declared builds will be included again when the nested build reads settings.
+            entries("includedBuild", project.gradle.startParameter.includedBuilds.map { it.absolutePath })
             // `test --tests Weak mutate`처럼 명령줄로 고른 테스트. 중첩 빌드의 `test`에 같은 선택을 넣음(`mutakt-selection.init.gradle`).
             entries("commandLineTestPattern", commandLineTestPatterns(test))
             val prepared = linkedSetOf<Task>()
