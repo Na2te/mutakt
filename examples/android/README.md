@@ -2,7 +2,7 @@
 
 This library uses AGP 9.4.1 with built-in Kotlin 2.4.21, SDK 36 and JUnit 4. The local unit test checks
 the generated `BuildConfig` and calls an internal inline Kotlin function that reads the age limit from Java.
-The example uses mutakt `0.2.0` by default.
+The example uses mutakt `0.2.1` by default.
 
 Use a Gradle 9.8.2 wrapper in this directory, set `ANDROID_HOME` to your SDK, and run
 

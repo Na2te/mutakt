@@ -757,10 +757,12 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         fun configureEnvironment() {
             // 저장 단계의 늦은 읽기가 아니라 구성 중에 읽음. 뒤에 새로 생긴 변수도 캐시 입력으로 추적함.
             val process = project.providers.environmentVariablesPrefixedBy("").get()
+            // test 구성에서 에이전트 등의 의존성을 해석할 수 있으므로 프로젝트 잠금이 있는 동안 태스크를 생성함.
             val configured = testTask.get()
             mutate.configure { task ->
-                task.testEnvironment.set(configured.changedEnvironment(process))
-                task.removedTestEnvironment.set(configured.removedEnvironment(process))
+                // 환경 차이만 나중에 읽어 mutate를 먼저 생성해도 사용자의 afterEvaluate 설정까지 반영함.
+                task.testEnvironment.set(project.provider { configured.changedEnvironment(process) })
+                task.removedTestEnvironment.set(project.provider { configured.removedEnvironment(process) })
             }
         }
         if (project.mutantsEnabled) {

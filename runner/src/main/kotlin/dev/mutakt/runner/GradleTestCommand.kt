@@ -92,6 +92,7 @@ internal class GradleTestCommand(configuration: File) {
         ) + listOfNotNull(settings.getProperty("maxWorkers")?.let { "--max-workers=$it" }) +
             (if (settings.getProperty("offline").toBoolean()) listOf("--offline") else emptyList()) +
             entries("initScript").flatMap { listOf("--init-script", it) } +
+            entries("includedBuild").flatMap { listOf("--include-build", it) } +
             entries("projectProperty").map { "-P$it" } + entries("systemProperty").map { "-D$it" } +
             entries("excludedTask").flatMap { listOf("--exclude-task", it) } +
             listOf(settings.getProperty("testTask"))

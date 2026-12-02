@@ -6,7 +6,7 @@ mutakt checks whether your tests catch small changes to your Kotlin code. For ex
 
 ## Quick start
 
-Use **mutakt 0.2.0** with **Kotlin 2.4.21**. For Kotlin/JVM, use Gradle 8.3 or newer and run Gradle on JDK 17 or newer.
+Use **mutakt 0.2.1** with **Kotlin 2.4.21**. For Kotlin/JVM, use Gradle 8.3 or newer and run Gradle on JDK 17 or newer.
 
 **1.** In `settings.gradle.kts`, add Maven Central to both the plugin and dependency repositories. If you declare dependency repositories in the module build file, add the second `mavenCentral()` there.
 
@@ -29,7 +29,7 @@ dependencyResolutionManagement {
 ```kotlin
 plugins {
     kotlin("jvm") version "2.4.21"
-    id("io.github.na2te.mutakt") version "0.2.0"
+    id("io.github.na2te.mutakt") version "0.2.1"
 }
 
 kotlin { jvmToolchain(17) }
