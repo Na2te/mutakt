@@ -15,6 +15,7 @@ import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetObjectValue
@@ -206,9 +207,20 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
                 value = condition.argument
                 type = condition.typeOperand
             }
-            !truth && condition is IrCall && condition.symbol == builtIns.eqeqSymbol -> {
+            condition is IrCall && condition.symbol == builtIns.eqeqSymbol -> {
                 val left = condition.arguments[0] ?: return
                 val right = condition.arguments[1] ?: return
+                val leftBoolean = (left as? IrConst)?.value as? Boolean
+                val rightBoolean = (right as? IrConst)?.value as? Boolean
+                val constant = leftBoolean ?: rightBoolean
+                if (constant != null) {
+                    val predicate = if (leftBoolean != null) right else left
+                    links.add(condition)
+                    collectGuards(predicate, truth == constant, into, links)
+                    links.removeAt(links.lastIndex)
+                    return
+                }
+                if (truth) return
                 value = if (left.isNullConst()) right else if (right.isNullConst()) left else return
                 type = value.type.makeNotNull()
             }
@@ -228,6 +240,10 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
         val owner = fir as? FirContractDescriptionOwner ?: return true
         return owner.contractDescription != null
     }
+
+    /** A Boolean getter or function with no contract cannot narrow the receiver or arguments. */
+    private fun IrCall.canRefineArguments(): Boolean = symbol == builtIns.booleanNotSymbol ||
+        symbol == builtIns.eqeqSymbol || symbol == builtIns.eqeqeqSymbol || mayHaveContract()
 
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun indexControlFlow(root: IrElement, narrowingReads: Map<IrTypeOperatorCall, StablePath>) {
@@ -255,7 +271,7 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
                     is IrGetValue -> (value.symbol.owner as? IrVariable)?.takeUnless { it.isVar }
                         ?.initializer?.let(::lastDependentRead) ?: 0
                     is IrTypeOperatorCall -> lastDependentRead(value.argument)
-                    is IrCall -> if (value.type.isBoolean() || value.origin == IrStatementOrigin.EXCLEXCL) {
+                    is IrCall -> if (value.origin == IrStatementOrigin.EXCLEXCL || (value.type.isBoolean() && value.canRefineArguments())) {
                         value.arguments.maxOfOrNull(::lastDependentRead) ?: 0
                     } else 0
                     is IrWhen -> value.branches.maxOfOrNull {
@@ -280,10 +296,11 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
                         lastDependentRead(operands.right) > end) flowDependent += expression
                 }
                 is IrCall -> {
-                    val negation = RemoveBooleanNegation.targets(expression, builtIns)
-                    if ((negation || RemoveUnitCall.targets(expression, builtIns)) &&
+                    val predicate = RemoveBooleanNegation.targets(expression, builtIns) ||
+                        (expression.symbol == builtIns.eqeqSymbol && expression.arguments.any { it?.type?.isBoolean() == true })
+                    if ((predicate || RemoveUnitCall.targets(expression, builtIns)) &&
                         expression.arguments.any { lastDependentRead(it) > end } &&
-                        (negation || expression.mayHaveContract())) flowDependent += expression
+                        (predicate || expression.mayHaveContract())) flowDependent += expression
                 }
             }
         }
@@ -295,8 +312,7 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
      * 타입이 이미 널이 아닌 값은 셈하지 않음. 비교를 뒤집어도 그 값이 `null`이 되지 않음. 캐스트한 값을 담은 별칭
      * (`when (ne)`의 주제가 `E`로 캐스트한 `ne`를 담은 것)은 경로가 같아도 이렇게 걸러 뒤집음.
      *
-     * 다만 `Boolean`을 내는 호출은 널이 될 수 있는 인자 중 하나라도 캐스트되면 셈. `s.isNullOrEmpty() == false`처럼 계약
-     * (`contract`)이 인자를 캐스트하는데, 계약은 IR에 남지 않아 계약이 없는 호출도 함께 뺌.
+     * `s.isNullOrEmpty() == false`처럼 계약이 있는 Boolean 호출은 인자를 좁힐 수 있음. 계약 정보를 읽을 수 없는 호출도 함께 검사함.
      */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     fun castedAt(value: IrExpression?): Boolean {
@@ -311,7 +327,8 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
             value is IrTypeOperatorCall && value.operator == IrTypeOperator.SAFE_CAST ->
                 receiverPath(value.argument) in typeNarrowed || castedAt(value.argument)
             value is IrCall && value.symbol == builtIns.booleanNotSymbol -> castedAt(value.arguments[0])
-            value is IrCall && value.type.isBoolean() -> value.arguments.any { it != null && it.type.isNullable() && castedAt(it) }
+            value is IrCall && value.type.isBoolean() && value.canRefineArguments() ->
+                value.arguments.any { it != null && it.type.isNullable() && castedAt(it) }
             else -> false
         }
     }

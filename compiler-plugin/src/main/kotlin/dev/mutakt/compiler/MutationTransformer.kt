@@ -1495,7 +1495,8 @@ class MutationTransformer(
     private fun readsSmartCast(call: IrCall): Boolean = when {
         RemoveBooleanNegation.targets(call, context.irBuiltIns) -> RemoveBooleanNegation in operators &&
             (smartCasts.changesSmartCast(call) || call.arguments.any(smartCasts::castedAt))
-        NegateEquality.targets(call, context.irBuiltIns) -> NegateEquality in operators && call.arguments.any(smartCasts::castedAt)
+        NegateEquality.targets(call, context.irBuiltIns) -> NegateEquality in operators &&
+            (smartCasts.changesSmartCast(call) || call.arguments.any(smartCasts::castedAt))
         else -> RemoveUnitCall in operators && smartCasts.changesSmartCast(call)
     }
 
@@ -1503,8 +1504,8 @@ class MutationTransformer(
     private fun recordSmartCast(call: IrCall) {
         val operator = when {
             RemoveBooleanNegation.targets(call, context.irBuiltIns) -> RemoveBooleanNegation
-            smartCasts.changesSmartCast(call) -> RemoveUnitCall
-            else -> NegateEquality
+            NegateEquality.targets(call, context.irBuiltIns) -> NegateEquality
+            else -> RemoveUnitCall
         }
         recordSmartCast(call, operator.toString())
     }
