@@ -4,7 +4,6 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
-import org.junit.jupiter.api.Assumptions.abort
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -59,11 +58,14 @@ class NestedRunTempDirectoryTest {
 
     @Test
     fun `an unencodable user directory leaves the prepared directory in use`(@TempDir dir: File) {
-        val name = listOf("é", "한", "🧪").firstOrNull { !nativeCharset.newEncoder().canEncode(it) }
-            ?: abort("$nativeCharset supports the candidate directory names")
+        // A JVM property can contain an unpaired surrogate even on a UTF-8 system.
+        val names = listOf("é", "한", "🧪", "\uD800").filterNot(nativeCharset.newEncoder()::canEncode)
+        assertTrue(names.isNotEmpty())
         val prepared = dir.resolve("prepared").apply { mkdirs() }
-        NestedRunTempDirectory.open(listOf("-Djava.io.tmpdir=$name"), dir, prepared).use { run ->
-            assertEquals(prepared, run.directory)
+        for (name in names) {
+            NestedRunTempDirectory.open(listOf("-Djava.io.tmpdir=$name"), dir, prepared).use { run ->
+                assertEquals(prepared, run.directory)
+            }
         }
         assertTrue(prepared.isDirectory)
     }

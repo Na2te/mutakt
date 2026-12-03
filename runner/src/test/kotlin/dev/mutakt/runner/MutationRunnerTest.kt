@@ -55,6 +55,27 @@ class MutationRunnerTest {
     private val failing = RunResult.Finished(succeeded = 1, failed = 1)
 
     @Test
+    fun `both timeout multipliers must be positive and neither duration can be negative`() {
+        val execute = { _: String, _: Long? -> passing }
+        assertThrows<IllegalArgumentException> { MutationRunner(execute, testMaxParallelForks = 0, testFilterTimeoutMultiplier = 2) }
+        assertThrows<IllegalArgumentException> { MutationRunner(execute, testMaxParallelForks = 2, testFilterTimeoutMultiplier = 0) }
+        assertThrows<IllegalArgumentException> { MutationRunner(execute, timeoutFloorMillis = -1) }
+        assertThrows<IllegalArgumentException> { MutationRunner(execute, timeoutFloorMillis = 0, testTimeoutMillis = -1) }
+    }
+
+    @Test
+    fun `a zero test timeout is passed to the baseline`(@TempDir dir: File) {
+        val report = dir.resolve("report.tsv")
+        val limits = mutableListOf<Long?>()
+        MutationRunner(
+            runTests = { _, limit -> limits += limit; passing },
+            timeoutFloorMillis = 0, testTimeoutMillis = 0, nanoTime = { 0L },
+        ).run(mutants.take(1), report)
+        assertEquals(0L, limits.first())
+        assertEquals(Status.SURVIVED, MutationReport.read(report).single().status)
+    }
+
+    @Test
     fun `a nested build that crashes before any test starts records the stage of the failure`(@TempDir dir: File) {
         val crashed = RunResult.Crashed(exitCode = 23, beforeTests = true)
         val baseline = File(dir, "baseline.tsv")
