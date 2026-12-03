@@ -16,7 +16,15 @@ if plan:
     path = Path(".self-audit/plans", plan + ".tsv").resolve(strict=True)
     os.environ["MUTAKT_AUDIT_PENDING"] = str(path)
 suite = os.environ.get("SUITE")
+phase = os.environ.get("PHASE", "judge")
+if phase == "profile":
+    assert module == "gradle-plugin" and not suite
+    args.extend(["--phase", "profile"])
+elif phase == "targeted":
+    assert module == "gradle-plugin" and not suite and plan
+    profiles = Path(".self-audit/plans/profiles.tsv").resolve(strict=True)
+    args.extend(["--phase", "targeted", "--profiles", str(profiles)])
 if suite:
-    assert module == "gradle-plugin" and suite in {"1","2","3","4","5","6","7","8","android"} and plan
+    assert phase == "judge" and module == "gradle-plugin" and suite in {"1","2","3","4","5","6","7","8","android"} and plan
     args.extend(["--phase", "full", "--suite", suite, "--pending", str(path)])
 sys.exit(subprocess.call(args))

@@ -9,6 +9,8 @@ import json
 from catalog import FIELDS, MODULES, REVIEWED_JARS, REVISION, read_table, write_table
 
 RESULTS = {"KILLED", "TIMED_OUT", "SURVIVED", "CRASHED", "UNSTABLE", "UNRESOLVED"}
+GROUPS = set(map(str, range(1, 9))) | {"android"}
+PASSED = {"SUITE_PASSED_NOT_REACHED", "SUITE_PASSED_REACHED"}
 
 
 def proof_path(artifact, table, raw_path):
@@ -19,6 +21,39 @@ def proof_path(artifact, table, raw_path):
         if path.is_file() and path.resolve().is_relative_to(artifact.resolve()):
             return path
     raise ValueError(f"Missing evidence {raw_path!r} in {table}")
+
+
+def checked_group(archive, table, row, proof):
+    assert row["id"].startswith(":gradle-plugin#")
+    with proof.open(encoding="utf-8") as stream:
+        receipt = json.load(stream)
+    assert receipt["verdict"] == row["verdict"] and receipt["basis"] == row["basis"]
+    assert all(receipt["source_site"][k] == row[k] for k in FIELDS + ["active_id"])
+    [event] = receipt["events"]
+    group = event["group"].removeprefix("full-")
+    assert group in GROUPS | {"windows"}
+    control, selected = [json.loads(proof_path(archive, table, event[key]).read_text(encoding="utf-8"))
+                         for key in ("baseline", "selected")]
+    assert all(r["exit"] == 0 and r["valid"] and not r["failures"] and not r["infrastructure"] for r in (control, selected))
+    assert selected["cases"] == control["cases"] and selected["skipped"] == control["skipped"]
+    assert set(control["cases"]) - set(control["skipped"])
+    index = int(row["active_id"].split("#")[-1])
+    assert control["selection"] == "off" and selected["selection"] == str(index)
+    assert (index in selected["reached"]) == (row["verdict"] == "SUITE_PASSED_REACHED")
+    return group
+
+
+def classify(entries):
+    final = {entry["verdict"] for entry in entries if entry["verdict"] in RESULTS}
+    groups = {entry["group"] for entry in entries if entry.get("group")}
+    if GROUPS <= groups:
+        reached = any(entry["verdict"] == "SUITE_PASSED_REACHED" for entry in entries if entry.get("group"))
+        final.add("SURVIVED" if reached else "NO_COVERAGE")
+    if not final:
+        return "PENDING"
+    if len(final) == 1:
+        return next(iter(final))
+    return "CONFLICT"
 
 
 def main():
@@ -50,20 +85,22 @@ def main():
                 id_ = row["id"]
                 assert all(row[k] == originals[id_][k] == mapping[id_][k] for k in FIELDS)
                 assert row["active_id"] == mapping[id_]["active_id"]
-                if row["verdict"] not in RESULTS:
+                if row["verdict"] not in RESULTS | PASSED:
                     continue
                 assert row["basis"]
                 path = proof_path(archive, table, row["evidence"])
-                observations[id_].append({
+                entry = {
                     "verdict": row["verdict"], "basis": row["basis"], "run": prov["RUN_ID"], "attempt": prov["RUN_ATTEMPT"],
                     "file": path.relative_to(args.artifacts).as_posix(), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()
-                })
+                }
+                if row["verdict"] in PASSED:
+                    entry["group"] = checked_group(archive, table, row, path)
+                observations[id_].append(entry)
         files.append(str(archive.relative_to(args.artifacts)))
     rows = []
     for id_, original in originals.items():
         entries = observations.get(id_, [])
-        results = {e["verdict"] for e in entries}
-        status = "PENDING" if not entries else next(iter(results)) if len(results) == 1 else "CONFLICT"
+        status = classify(entries)
         rows.append({**original, "verdict": status, "observations": len(entries)})
     write_table(args.output / "results.tsv", FIELDS + ["verdict","observations"], rows)
     write_table(args.output / "pending.tsv", FIELDS, [

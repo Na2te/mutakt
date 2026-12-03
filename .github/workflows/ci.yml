@@ -1,12 +1,12 @@
 name: Self mutation audit
-run-name: Self mutation audit ${{ inputs.phase }} ${{ inputs.module }} ${{ inputs.offset }}
+run-name: Self mutation audit ${{ inputs.phase }} ${{ inputs.module }} ${{ inputs.offset }}+${{ inputs.count }}/${{ inputs.shards }} ${{ inputs.suite }} ${{ inputs.plan }}
 on:
   workflow_dispatch:
     inputs:
       phase:
         description: Build the reference or judge a batch of mutations
         type: choice
-        options: [bootstrap, judge]
+        options: [bootstrap, judge, profile, targeted]
         default: bootstrap
       module:
         type: choice
@@ -54,7 +54,7 @@ jobs:
           import json, os
           first, count, total = (int(os.environ[k]) for k in ("OFFSET", "COUNT", "SHARDS"))
           assert 0 <= first < total and 1 <= count <= 256 and first + count <= total
-          jobs = list(range(first, first + count)) if os.environ["PHASE"] == "judge" else [0]
+          jobs = [0] if os.environ["PHASE"] == "bootstrap" else list(range(first, first + count))
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("jobs=" + json.dumps(jobs), file=out)
 
@@ -86,15 +86,18 @@ jobs:
         timeout-minutes: 40
         run: python3 .self-audit/prepare.py
       - name: Prepare Android SDK for the local unit test suite
-        if: inputs.module == 'gradle-plugin' && inputs.suite == 'android'
+        if: inputs.module == 'gradle-plugin' && (inputs.suite == 'android' || inputs.phase == 'profile' || inputs.phase == 'targeted')
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+          if [[ ! -f "$ANDROID_HOME/platforms/android-36/android.jar" || ! -d "$ANDROID_HOME/build-tools/36.0.0" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+          fi
           test -f "$ANDROID_HOME/platforms/android-36/android.jar"
       - name: Execute mutation shard
-        if: inputs.phase == 'judge'
+        if: inputs.phase != 'bootstrap'
         timeout-minutes: 305
         env:
           MODULE: ${{ inputs.module }}
+          PHASE: ${{ inputs.phase }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ inputs.shards }}
           SUITE: ${{ inputs.suite }}

@@ -173,11 +173,17 @@ def main():
     # Every final survivor comes from the entire original suite through mutakt's own verifier.
     # A smaller group can only prove KILLED after a complete independent active full-suite run
     # reproduces all its failing test identities, bracketed by clean controls in mutakt itself.
+    baseline = None
     if args.mode=='adaptive':
         baseline_dir=next_attempt(shard,'whole-baseline')
-        baseline=witness(cfg,baseline_dir,'',deadline)
-        if baseline['passed']!=all_cases or baseline['failed']!=0:
-            raise RuntimeError(f'Whole original compiler baseline must pass {all_cases} tests: {baseline}')
+        try:
+            observed = witness(cfg, baseline_dir, '', deadline)
+            if observed['passed']==all_cases and observed['failed']==0:
+                baseline = observed
+            else:
+                print(f'Independent control was {observed["passed"]}/{all_cases}; using the packaged full-suite verifier.',flush=True)
+        except (RuntimeError, ValueError, OSError) as error:
+            print(f'Independent control unavailable ({error}); using the packaged full-suite verifier.',flush=True)
     for r in sites:
         if r['id'] in done:
             continue
@@ -193,7 +199,7 @@ def main():
         checked={}
         result=None
         try:
-            if args.mode=='adaptive':
+            if baseline is not None:
                 quick=attempt/'targeted'
                 try:
                     rec=judge(inputs,quick,[n],selected_tests(r,suites),deadline=deadline)

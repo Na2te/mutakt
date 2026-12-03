@@ -37,7 +37,13 @@ def run(cfg, directory, active, deadline, classes=None, agent=None):
     # Like the Gradle test task these tests require java.class.path, including its directories,
     # to be visible to in-process Kotlin compilation. A Java argument file only quotes the
     # launcher command; it does not replace java.class.path by a manifest JAR.
-    args = [*cfg['jvmArgs'], '-cp', os.pathsep.join(cfg['classpath']), '-Dmutakt.mutant='+active,
+    # The mutation task exports the Gradle FileCollection, which includes unbuilt empty source-set
+    # directories. ClasspathSnapshot.map drops missing entries and Gradle's test classpath does too.
+    # Passing their names to in-process kotlinc creates extra warnings and fails real -Werror tests.
+    classpath = [s for s in cfg['classpath'] if Path(s).exists()]
+    missing = [s for s in cfg['classpath'] if s not in classpath]
+    (directory/'classpath.json').write_text(json.dumps({'present':classpath,'absent':missing},indent=2),encoding='utf-8')
+    args = [*cfg['jvmArgs'], '-cp', os.pathsep.join(classpath), '-Dmutakt.mutant='+active,
             '-Dorg.gradle.test.worker=1', '-Dmutakt.worker=1', '-Dmutakt.runId='+token,
             '-Djava.io.tmpdir='+str(temporary)+os.sep, '-Dstdout.encoding=UTF-8', '-Dstderr.encoding=UTF-8',
             '-Dsun.stdout.encoding=UTF-8', '-Dsun.stderr.encoding=UTF-8']

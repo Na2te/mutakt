@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+import profiles
 
 
 PREFIX = "dev.mutakt.gradle."
@@ -83,7 +84,7 @@ class Lane:
         self.audit = self.root / "audit-output"
         self.out = opt.output.resolve() / f"shard-{opt.shard}"
         self.out.mkdir(parents=True, exist_ok=True)
-        suffix = opt.suite or "candidate"
+        suffix = opt.suite or opt.phase
         self.receipts = self.out / "evidence" / suffix
         scratch = Path(os.environ.get("MUTAKT_AUDIT_SCRATCH", self.root / ".gradle/self-mutation-audit"))
         self.work = scratch / digest(f"{opt.shard}-{opt.shards}-{suffix}".encode())[:8]
@@ -286,19 +287,30 @@ class Lane:
         complete &= signature(reruns[0]) == signature(reruns[1])
         return bool(complete), [run["path"] for run in (before, *reruns, after)]
 
-    def process(self, row, groups):
+    def process(self, row, groups, prioritization=None):
         ref, active = module_index(row["id"]), module_index(row["active_id"])
         events = []
         verdict, basis = "PENDING", "candidate groups completed without a confirmed failure"
+        if self.opt.phase == "targeted" and not groups:
+            basis = "no observed class profile available at the requested target rank"
         for group, patterns, suite in groups:
-            base = self.control(group, patterns, suite)
-            events.append({"group": group, "baseline": base["path"]})
-            if self.opt.phase == "candidate" and active not in base["reached"]:
+            if prioritization is None:
+                base = self.control(group, patterns, suite)
+                baseline_path = base["path"]
+                cases_sha = profiles.fingerprint(base["cases"])
+                skipped_sha = profiles.fingerprint(base["skipped"])
+                reached_in_base = active in base["reached"]
+            else:
+                baseline_path, profile = prioritization[group]
+                cases_sha, skipped_sha = profile["cases_sha256"], profile["skipped_sha256"]
+                reached_in_base = row["id"] in profile["ids"].split(",")
+            events.append({"group": group, "baseline": baseline_path})
+            if self.opt.phase != "full" and not reached_in_base:
                 events[-1]["status"] = "outside_observed_candidate_group"
                 continue
             run = self.test(active, f"{ref}-{group}", patterns, suite)
             events[-1]["selected"] = run["path"]
-            if not run["valid"] or run["cases"] != base["cases"] or run["skipped"] != base["skipped"]:
+            if not run["valid"] or profiles.fingerprint(run["cases"]) != cases_sha or profiles.fingerprint(run["skipped"]) != skipped_sha:
                 verdict, basis = "UNRESOLVED", "invalid, inconclusive or inconsistent test identities"
                 break
             if run["failures"]:
@@ -327,16 +339,24 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--shard", type=int, required=True)
     parser.add_argument("--shards", type=int, required=True)
-    parser.add_argument("--phase", choices=["candidate", "full"], default="candidate")
+    parser.add_argument("--phase", choices=["candidate", "profile", "targeted", "full"], default="candidate")
     parser.add_argument("--suite", choices=[str(i) for i in range(1, 9)] + ["android", "windows"])
     parser.add_argument("--pending", type=Path, default=os.environ.get("MUTAKT_AUDIT_PENDING"))
+    parser.add_argument("--profiles", type=Path, default=os.environ.get("MUTAKT_AUDIT_PROFILES"))
+    parser.add_argument("--target-offset", type=int, default=0)
+    parser.add_argument("--max-targets", type=int, default=1)
     parser.add_argument("--budget-minutes", type=int, default=250)
     opt = parser.parse_args()
     if not 0 <= opt.shard < opt.shards or (opt.phase == "full") != (opt.suite is not None):
         parser.error("require a valid zero-based shard and exactly one --suite for --phase full")
+    if opt.phase == "targeted" and (not opt.profiles or opt.target_offset < 0 or opt.max_targets < 1):
+        parser.error("targeted requires --profiles PATH and a valid offset/maximum")
     lane = Lane(opt)
     rows = [r for r in table(lane.audit / "catalog.tsv") if r["id"].startswith(":gradle-plugin#")]
     assert len(rows) == 868 and len({r["active_id"] for r in rows}) == 868
+    if opt.phase == "profile":
+        return profiles.profile(lane, rows, dump, module_index)
+    ranked = profiles.load(lane, opt.profiles, rows, dump) if opt.phase == "targeted" else None
     if opt.pending:
         allowed = {r["id"] for r in table(opt.pending)}
         rows = [r for r in rows if r["id"] in allowed]
@@ -356,7 +376,13 @@ def main():
         if lane.time_left() < 120:
             break
         try:
-            result = lane.process(row, groups)
+            if ranked is None:
+                result = lane.process(row, groups)
+            else:
+                choices = ranked.get(row["id"], [])[opt.target_offset:opt.target_offset + opt.max_targets]
+                targets = [(name, [name], "android" if suite == "android" else None) for _, name, suite, _, _ in choices]
+                sources = {name: (receipt, record) for _, name, _, receipt, record in choices}
+                result = lane.process(row, targets, sources)
         except (RuntimeError, subprocess.SubprocessError, OSError) as error:
             path = lane.receipts / ("error-" + str(module_index(row["id"])) + ".json")
             dump(path, {"source_site": row, "error": str(error)})
