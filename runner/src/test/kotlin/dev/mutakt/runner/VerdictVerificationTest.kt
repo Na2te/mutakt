@@ -99,6 +99,21 @@ class VerdictVerificationTest {
     }
 
     @Test
+    fun `a failed control after a crash identifies the mutant process that ended without results`(@TempDir dir: File) {
+        var crashed = false
+        val report = File(dir, "report.tsv")
+        val error = assertThrows(IllegalStateException::class.java) {
+            MutationRunner({ id, _ -> when {
+                id != NO_MUTANT -> RunResult.Crashed(19).also { crashed = true }
+                crashed -> failure
+                else -> pass
+            } }).run(listOf(mutant), report)
+        }
+        assertTrue("mutant ${mutant.id} ended without results" in error.message.orEmpty(), error.message)
+        assertTrue(MutationReport.read(report).isEmpty())
+    }
+
+    @Test
     fun `unexplained exits are reported with their code and never counted as test kills`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
         MutationRunner({ id, _ -> if (id == NO_MUTANT) pass else RunResult.Crashed(137) })

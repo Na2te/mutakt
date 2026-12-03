@@ -541,6 +541,8 @@ class MutationRunnerTest {
         assertEquals(listOf<Long?>(20_000), limits)
         assertTrue("did not finish within 20s" in error.message!!, error.message)
         assertTrue("The limit is the timeout of the test task (20s)" in error.message!!, error.message)
+        assertFalse("maxParallelForks" in error.message!!, error.message)
+        assertFalse("filter" in error.message!!, error.message)
         assertFalse(report.exists())
     }
 
@@ -563,6 +565,16 @@ class MutationRunnerTest {
     }
 
     @Test
+    fun `a larger budget for tests outside the Gradle filter explains the multiplier`(@TempDir dir: File) {
+        val runner = MutationRunner(
+            runTests = { _, limit -> assertEquals(60_000L, limit); RunResult.TimedOut },
+            testTimeoutMillis = 20_000, testFilterTimeoutMultiplier = 3,
+        )
+        val error = assertThrows<BaselineFailedException> { runner.run(mutants, File(dir, "report.tsv")) }
+        assertTrue("times 3 because the test filter is not applied" in error.message.orEmpty(), error.message)
+    }
+
+    @Test
     fun `no mutants means no test run and no report`(@TempDir dir: File) {
         var runs = 0
         val report = File(dir, "report.tsv")
@@ -576,14 +588,14 @@ class MutationRunnerTest {
     @Test
     fun `very large baseline time limits saturate instead of overflowing`(@TempDir dir: File) {
         val limits = mutableListOf<Long?>()
-        val runner = MutationRunner(
-            runTests = { _, limit -> limits += limit; RunResult.TimedOut },
-            testTimeoutMillis = Long.MAX_VALUE / 2 + 1,
-            testMaxParallelForks = 2,
-        )
-
-        assertThrows<IllegalStateException> { runner.run(mutants.take(1), File(dir, "report.tsv")) }
-        assertEquals(listOf(Long.MAX_VALUE), limits)
+        for (timeout in listOf(Long.MAX_VALUE / 2, Long.MAX_VALUE / 2 + 1)) {
+            val runner = MutationRunner(
+                runTests = { _, limit -> limits += limit; RunResult.TimedOut },
+                testTimeoutMillis = timeout, testMaxParallelForks = 2,
+            )
+            assertThrows<BaselineFailedException> { runner.run(mutants.take(1), File(dir, "report.tsv")) }
+        }
+        assertEquals(listOf(Long.MAX_VALUE - 1, Long.MAX_VALUE), limits)
     }
 
     @Test
