@@ -46,7 +46,7 @@ class TestResultFileTest {
             "invalid test result header" to listOf("", "1", "-1 0", "0 -1", "0 9223372036854775808"),
             "incomplete test failure payload" to listOf(
                 "0 0\n", "0 0 0 0", "1 1", "0 1 1 5", "0 1 ? 1\nx", "0 1 0 1\nx",
-                "0 1 2 3\nx\ny", "0 1 1 -1\nx", "0 2 1 8\nshort",
+                "0 1 2 3\nx\ny", "0 1 1 -1\nx", "0 2 1 8\nshort", "0 1 1\nx", "0 1 1 1 9\nx",
             ),
             "test failure identifiers do not match the header" to listOf("0 2 2 1\nx", "0 2 2 3\nx\nx", "0 2 2 3\nx\n "),
         )
