@@ -1,6 +1,7 @@
 package dev.mutakt.runner
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
@@ -97,15 +98,34 @@ class MainTest {
             writeText("authorized input")
         }
         args[args.indexOf("--catalog") + 1] = catalog.path
-        val output = File(dir, "console")
-        val runner = ProcessBuilder(runnerCommand(args))
-            .redirectErrorStream(true).redirectOutput(output).start()
-        try {
-            assertTrue(runner.waitFor(30, TimeUnit.SECONDS))
-            assertEquals(1, runner.exitValue())
-            assertTrue("outside the crash log directory" in output.readText())
-            assertEquals("authorized input", catalog.readText())
-        } finally { if (runner.isAlive) runner.destroyForcibly().waitFor() }
+        val diagnostic = rejectedRun(dir, args)
+        assertTrue("outside the crash log directory" in diagnostic, diagnostic)
+        assertEquals("authorized input", catalog.readText())
+    }
+
+    @Test
+    fun `standalone runner preserves existing files and rejects aliased diagnostic outputs`(@TempDir dir: File) {
+        val args = runnerArgs(dir, File(dir, "started"))
+        File(dir, "test-class-names.txt").writeText("")
+        val existing = File(dir, "failures.tsv").apply { writeText("previous results\n") }
+        val unused = File(dir, "new-failures.tsv")
+        val checksum = File(dir, "failures.sha256")
+        val report = File(dir, "report.tsv")
+        val reportAlias = File(dir, "./report.tsv")
+
+        fun rejects(log: File, digest: File, conflict: File) {
+            val diagnostics = listOf("--failure-log", log.path, "--failure-log-checksum", digest.path)
+            val diagnostic = rejectedRun(dir, args + diagnostics)
+            assertTrue("the assertion failure log requires a separate unused file: $conflict" in diagnostic, diagnostic)
+            assertFalse(File(dir, "baseline.log").exists(), "the baseline started")
+            assertFalse(report.exists(), "the runner wrote its report")
+        }
+        rejects(existing, checksum, existing)
+        assertEquals("previous results\n", existing.readText())
+        assertFalse(checksum.exists())
+
+        rejects(unused, reportAlias, reportAlias)
+        assertFalse(unused.exists())
     }
 
     @Test
@@ -231,6 +251,18 @@ class MainTest {
 
         assertTrue(line.startsWith("Failure: � diagnostic "), line.take(80))
         assertTrue(line.endsWith("... (line cut)"), line.takeLast(80))
+    }
+
+    private fun rejectedRun(dir: File, args: List<String>): String {
+        val output = File(dir, "console")
+        val runner = ProcessBuilder(runnerCommand(args))
+            .redirectErrorStream(true).redirectOutput(output).start()
+        try {
+            assertTrue(runner.waitFor(30, TimeUnit.SECONDS))
+            val diagnostic = output.readText()
+            assertEquals(1, runner.exitValue(), diagnostic)
+            return diagnostic
+        } finally { if (runner.isAlive) runner.destroyForcibly().waitFor() }
     }
 
     private fun runnerArgs(dir: File, marker: File): List<String> {
