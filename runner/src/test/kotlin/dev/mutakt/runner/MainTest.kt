@@ -20,6 +20,9 @@ import kotlin.streams.toList
 private val java = ProcessHandle.current().info().command().get()
 private val classpath = System.getProperty("java.class.path")
 
+private fun runnerCommand(args: List<String>): List<String> =
+    listOfNotNull(java, System.getProperty("mutakt.testCoverageAgent"), "-cp", classpath, "dev.mutakt.runner.MainKt") + args
+
 /** [EndlessTest]가 시작 표식을 남길 파일의 경로를 넘기는 시스템 프로퍼티. */
 private const val MARKER_PROPERTY = "mutakt.test.marker"
 
@@ -57,7 +60,7 @@ class RecoveringControlTest {
 object FakeGradleDaemon {
     @JvmStatic
     fun main(args: Array<String>) {
-        ProcessBuilder(listOf(java, "-cp", classpath, "dev.mutakt.runner.MainKt") + args).inheritIO().start().waitFor()
+        ProcessBuilder(args.toList()).inheritIO().start().waitFor()
     }
 }
 
@@ -68,7 +71,7 @@ class MainTest {
         val args = runnerArgs(dir, File(dir, "pending")) + listOf("--failure-log", log.path)
         File(dir, "test-class-names.txt").writeText(RecoveringControlTest::class.java.name)
         val output = File(dir, "console")
-        val runner = ProcessBuilder(listOf(java, "-cp", classpath, "dev.mutakt.runner.MainKt") + args)
+        val runner = ProcessBuilder(runnerCommand(args))
             .redirectErrorStream(true).redirectOutput(output).start()
         try {
             assertTrue(runner.waitFor(90, TimeUnit.SECONDS))
@@ -95,7 +98,7 @@ class MainTest {
         }
         args[args.indexOf("--catalog") + 1] = catalog.path
         val output = File(dir, "console")
-        val runner = ProcessBuilder(listOf(java, "-cp", classpath, "dev.mutakt.runner.MainKt") + args)
+        val runner = ProcessBuilder(runnerCommand(args))
             .redirectErrorStream(true).redirectOutput(output).start()
         try {
             assertTrue(runner.waitFor(30, TimeUnit.SECONDS))
@@ -131,7 +134,7 @@ class MainTest {
     @Test
     fun `the runner and its test JVM end when Gradle is killed`(@TempDir dir: File) {
         val marker = File(dir, "marker")
-        val daemonCommand = listOf(java, "-cp", classpath, FakeGradleDaemon::class.java.name) + runnerArgs(dir, marker)
+        val daemonCommand = listOf(java, "-cp", classpath, FakeGradleDaemon::class.java.name) + runnerCommand(runnerArgs(dir, marker))
         val gradle = ProcessBuilder(daemonCommand).redirectErrorStream(true).redirectOutput(Redirect.DISCARD).start()
         // 기준 실행 중에 Gradle을 끝냄. 기준 실행에는 시간 제한이 없어서 러너가 Gradle을 지켜보지 않으면 계속 기다림.
         val started = try {
@@ -236,7 +239,10 @@ class MainTest {
             .apply { writeText("id\toperator\tfile\tline\tcolumn\n:#0\tNegateComparison\tA.kt\t1\t1\n") }
         val classpathFile = File(dir, "classpath.txt").apply { writeText(classpath.replace(File.pathSeparator, "\n")) }
         // 강제로 끝난 러너가 남기는 임시 디렉터리가 시스템 임시 디렉터리에 쌓이지 않게 [dir] 안에 둠.
-        val jvmArgsFile = File(dir, "jvm-args.txt").apply { writeText("-D$MARKER_PROPERTY=$marker\u0000-Djava.io.tmpdir=$dir") }
+        val jvmArgsFile = File(dir, "jvm-args.txt").apply {
+            val args = listOfNotNull("-D$MARKER_PROPERTY=$marker", "-Djava.io.tmpdir=$dir", System.getProperty("mutakt.testCoverageAgent"))
+            writeText(args.joinToString("\u0000"))
+        }
         val classNamesFile = File(dir, "test-class-names.txt").apply { writeText(EndlessTest::class.java.name) }
         return listOf(
             "--catalog", catalog.path, "--report", File(dir, "report.tsv").path,
