@@ -1,0 +1,51 @@
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
+import groovy.json.JsonOutput
+import org.gradle.api.flow.FlowAction
+import org.gradle.api.flow.FlowParameters
+import org.gradle.api.flow.FlowScope
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import javax.inject.Inject
+
+abstract class PublishedPluginCoverageScope {
+    @Inject abstract FlowScope getScope()
+}
+
+abstract class WritePublishedPluginCoverage implements FlowAction<WritePublishedPluginCoverage.Parameters> {
+    interface Parameters extends FlowParameters {
+        @Input Property<String> getDirectory()
+        @Input Property<String> getPluginSource()
+        @Input Property<String> getVersion()
+    }
+
+    @Override void execute(Parameters parameters) {
+        def loader = ClassLoader.systemClassLoader
+        def rt = loader.loadClass('org.jacoco.agent.rt.RT')
+        def api = loader.loadClass('org.jacoco.agent.rt.IAgent')
+        def agent = rt.getMethod('getAgent').invoke(null)
+        def session = api.getMethod('getSessionId').invoke(agent)
+        if (session != 'mutakt-published-daemon') throw new GradleException("Unexpected coverage session $session")
+        byte[] bytes = api.getMethod('getExecutionData', Boolean.TYPE).invoke(agent, false)
+        def path = Files.createTempFile(new File(parameters.directory.get()).toPath(), 'daemon-', '.exec')
+        Files.write(path, bytes)
+        def receipt = [session: session, gradle: parameters.version.get(), source: parameters.pluginSource.get(),
+                       pid: ProcessHandle.current().pid(), exec: path.fileName.toString(), bytes: bytes.length]
+        Files.writeString(path.resolveSibling(path.fileName.toString() + '.json'), JsonOutput.toJson(receipt), StandardOpenOption.CREATE_NEW)
+    }
+}
+
+if (gradle.parent != null || System.getProperty('mutakt.test.configuration') != null) return
+gradle.beforeProject { project ->
+    project.pluginManager.withPlugin('io.github.na2te.mutakt') {
+        def type = project.plugins.getPlugin('io.github.na2te.mutakt').class.classLoader.loadClass('dev.mutakt.gradle.MutaktGradlePlugin')
+        def archive = new File(type.protectionDomain.codeSource.location.toURI())
+        if (!archive.isFile() || !archive.name.endsWith('.jar')) throw new GradleException("Expected installed plugin JAR, found $archive")
+        def version = gradle.gradleVersion
+        project.objects.newInstance(PublishedPluginCoverageScope).scope.always(WritePublishedPluginCoverage) { spec ->
+            spec.parameters.directory.set(project.providers.systemProperty('mutakt.audit.coverage.directory'))
+            spec.parameters.pluginSource.set(archive.absolutePath)
+            spec.parameters.version.set(version)
+        }
+    }
+}

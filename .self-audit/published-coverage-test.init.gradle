@@ -1,0 +1,9 @@
+import org.gradle.api.tasks.testing.Test
+
+gradle.beforeProject { project ->
+    if (project.path == ':gradle-plugin') {
+        project.tasks.withType(Test).configureEach {
+            systemProperty('org.gradle.testkit.dir', project.providers.gradleProperty('mutaktAuditTestKitHome').get())
+        }
+    }
+}
