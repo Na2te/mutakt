@@ -168,7 +168,9 @@ Kotlin Gradle 플러그인이 찾는 본체 `MutaktKotlinSupportPlugin`을 적�
 
 ## mutakt 자체 검사
 
-저장소 루트에서 다음 명령으로 네 배포 모듈의 JaCoCo 보고서를 만들고 라인·분기 커버리지를 검사한다. 모듈마다 미실행 라인과 분기가 각각 0이어야 통과한다. 보고서는 각 모듈의 `build/reports/jacoco/self/html/index.html`에 있다. PR과 `main`의 CI는 Windows·Linux·Android 테스트의 측정값을 합친다. TestKit의 `SampleProject`가 플러그인을 주입한 경우에는 빌드를 끝낼 때 해당 데몬의 실행 데이터를 기록한다. JaCoCo 검사에서 이 세션도 확인한다. 배포 JAR을 설치하는 경로는 격리된 소비 프로젝트에서 별도로 측정한다.
+저장소 루트에서 다음 명령으로 네 배포 모듈의 JaCoCo 보고서를 만들고 라인·분기 커버리지를 검사한다. 모듈마다 미실행 라인과 분기가 각각 0이어야 통과한다. 보고서는 각 모듈의 `build/reports/jacoco/self/html/index.html`에 있다.
+
+PR과 `main`의 CI는 Windows·Linux·Android 테스트의 측정값을 합친다. TestKit의 `SampleProject`가 플러그인을 주입하면 빌드가 끝날 때 해당 데몬의 실행 데이터를 기록하고 JaCoCo 검사에서 이 세션을 확인한다. 배포 JAR은 JVM 소비 프로젝트와 Android 라이브러리 예제에 각각 설치해 측정한다. Android 예제의 실행 데이터에는 변이 빌드를 구성하는 `createAndroidMutants` 함수가 실행된 기록이 있어야 한다.
 
 ```sh
 ./gradlew -I gradle/self-coverage.init.gradle selfCoverageCheck --continue

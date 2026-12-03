@@ -132,6 +132,35 @@ gradle.rootProject { root ->
                     }
                 }
                 check.configure { dependsOn(witness) }
+                def android = root.providers.gradleProperty('selfCoverageAndroidExec').map { root.layout.projectDirectory.file(it) }
+                if (android.isPresent()) {
+                    def androidXml = module.layout.buildDirectory.file('reports/jacoco/android-consumer/coverage.xml')
+                    def androidReport = module.tasks.register('selfCoverageAndroidReport', JacocoReport) {
+                        dependsOn(module.tasks.named('classes'))
+                        executionData.from(android)
+                        classDirectories.from(main.get().output.classesDirs.asFileTree.matching {
+                            include 'dev/mutakt/gradle/AndroidMutationKt.class'
+                        })
+                        reports.xml.required = true
+                        reports.xml.outputLocation = androidXml
+                        reports.html.required = false
+                    }
+                    def androidWitness = module.tasks.register('checkSelfCoverageAndroid') {
+                        dependsOn(androidReport)
+                        inputs.file(android)
+                        inputs.file(androidXml)
+                        doLast {
+                            def parser = new groovy.xml.XmlSlurper(false, false, true)
+                            parser.setFeature('http://apache.org/xml/features/nonvalidating/load-external-dtd', false)
+                            def counters = parser.parse(androidXml.get().asFile).package.class.method
+                                .findAll { it.@name.text() == 'createAndroidMutants' }.counter
+                            if (!counters.any { it.@type.text() == 'INSTRUCTION' && it.@covered.text().toInteger() > 0 }) {
+                                throw new GradleException('No executed instructions in AndroidMutationKt.createAndroidMutants from the Android consumer')
+                            }
+                        }
+                    }
+                    check.configure { dependsOn(androidWitness) }
+                }
             }
             // Analyze each artifact independently. The shared Kotlin source is compiled for
             // different JVM targets in runner and gradle-plugin, with different JaCoCo class IDs.

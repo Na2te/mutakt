@@ -206,6 +206,23 @@ jobs:
           test -f "$ANDROID_HOME/platforms/android-36/android.jar"
       - name: Verify Android variants and artifact isolation
         run: ./gradlew ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }} :gradle-plugin:test -PandroidTests=true --tests dev.mutakt.gradle.AndroidMutationTest --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
+      - name: Measure the published plugin in the Android example
+        if: env.MUTAKT_SELF_COVERAGE == 'true'
+        run: |
+          coverage="$GITHUB_WORKSPACE/build/self-coverage/android"
+          mkdir -p "$coverage"
+          version="$(sed -n 's/^version=//p' gradle.properties)"
+          export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }\"-javaagent:$GITHUB_WORKSPACE/build/self-coverage/agent/jacocoagent.jar=destfile=$coverage/consumer-forks.exec,append=true,includes=dev.mutakt.*\""
+          ./gradlew -p examples/android mutate bundleDebugAar selfCoverageDump -Pmutakt=true "-PmutaktVersion=$version" \
+            "-PmutaktRepository=file://$GITHUB_WORKSPACE/build/repo" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64 \
+            --no-daemon --no-build-cache --rerun-tasks -Pkotlin.compiler.execution.strategy=in-process \
+            -I "$GITHUB_WORKSPACE/gradle/self-coverage-dump.init.gradle" "-PselfCoverageDir=$coverage"
+      - uses: actions/upload-artifact@v7
+        if: env.MUTAKT_SELF_COVERAGE == 'true'
+        with:
+          name: coverage-android-consumer
+          if-no-files-found: error
+          path: build/self-coverage/android/consumer.exec
       - uses: actions/upload-artifact@v7
         if: env.MUTAKT_SELF_COVERAGE == 'true'
         with:
@@ -243,13 +260,19 @@ jobs:
             for module in gradle-plugin runner; do echo "coverage-windows/$module/build/jacoco/test.exec"; done
             for shard in {1..8}; do echo "coverage-gradle-$shard/test.exec"; done
             echo "coverage-android/test.exec"
+            echo "coverage-android-consumer/consumer.exec"
             echo "coverage-consumer/consumer.exec"
           } > coverage-data/manifest.txt
       - name: Check all four production artifacts
-        run: ./gradlew -I gradle/self-coverage.init.gradle selfCoverageCheck -PselfCoverageManifest=coverage-data/manifest.txt --continue
+        run: >-
+          ./gradlew -I gradle/self-coverage.init.gradle selfCoverageCheck
+          -PselfCoverageManifest=coverage-data/manifest.txt
+          -PselfCoverageAndroidExec=coverage-data/coverage-android-consumer/consumer.exec --continue
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: self-coverage-reports
           if-no-files-found: error
-          path: '*/build/reports/jacoco/self/'
+          path: |
+            */build/reports/jacoco/self/
+            gradle-plugin/build/reports/jacoco/android-consumer/coverage.xml
