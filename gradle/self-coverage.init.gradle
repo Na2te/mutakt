@@ -1,0 +1,120 @@
+import org.gradle.api.tasks.SourceSetContainer
+import org.gradle.api.tasks.testing.Test
+import org.gradle.process.CommandLineArgumentProvider
+import org.gradle.testing.jacoco.tasks.JacocoCoverageVerification
+import org.gradle.testing.jacoco.tasks.JacocoReport
+
+// ./gradlew -I gradle/self-coverage.init.gradle selfCoverageCheck
+// Keep measurement out of ordinary builds and out of published artifacts.
+gradle.rootProject { root ->
+    def jacocoVersion = '0.8.15'
+    root.pluginManager.apply('jacoco')
+    root.jacoco.toolVersion = jacocoVersion
+    root.tasks.register('selfCoverageAgent', Copy) {
+        group = 'verification'
+        description = 'Extracts the matching JaCoCo agent for the isolated installation test'
+        from(root.configurations.named('jacocoAgent').map { root.zipTree(it.singleFile) }) {
+            include 'jacocoagent.jar'
+        }
+        into(root.layout.buildDirectory.dir('self-coverage/agent'))
+    }
+    def data = root.files()
+    // A CI checkout can analyze the .exec files collected by all jobs for this commit.
+    // A manifest names each required file, relative to itself, so a missing shard is an error.
+    def manifest = root.providers.gradleProperty('selfCoverageManifest').map { root.layout.projectDirectory.file(it) }
+    if (manifest.isPresent()) {
+        def file = manifest.get()
+        def contents = root.providers.fileContents(file).asText.orNull
+        if (contents == null) throw new GradleException("Missing JaCoCo execution data manifest: ${file}")
+        def paths = contents.readLines().collect { it.trim() }.findAll { !it.isEmpty() }
+        if (paths.isEmpty() || paths.toSet().size() != paths.size()) {
+            throw new GradleException("Expected distinct JaCoCo execution data paths in ${file}")
+        }
+        data.from(paths.collect { file.asFile.parentFile.toPath().resolve(it).normalize().toFile() })
+    }
+    def validate = root.tasks.register('selfCoverageData') {
+        group = 'verification'
+        description = 'Requires execution data from every production module test suite'
+        inputs.files(data)
+        doLast {
+            def missing = data.files.findAll { !it.isFile() || it.length() == 0 }
+            if (data.isEmpty() || !missing.isEmpty()) {
+                throw new GradleException("Missing JaCoCo execution data: ${missing}")
+            }
+        }
+    }
+    def allReports = root.tasks.register('selfCoverageReport') {
+        group = 'verification'
+        description = 'Reports line and branch coverage of each production artifact across the test suites'
+    }
+    def check = root.tasks.register('selfCoverageCheck') {
+        group = 'verification'
+        description = 'Requires zero missed lines and branches in every production artifact'
+        dependsOn(allReports)
+    }
+
+    root.subprojects.each { module ->
+        module.pluginManager.withPlugin('java') {
+            module.pluginManager.apply('jacoco')
+            module.jacoco.toolVersion = jacocoVersion
+            def test = module.tasks.named('test', Test)
+            def execution = module.layout.buildDirectory.file('jacoco/test.exec')
+            test.configure {
+                jacoco.includes = ['dev.mutakt.*']
+                jacoco.destinationFile = execution.get().asFile
+                if (module.path in [':runtime', ':runner']) {
+                    def agent = jacoco
+                    jvmArgumentProviders.add({
+                        ["-Dmutakt.testCoverageAgent=${agent.asJvmArg}"]
+                    } as CommandLineArgumentProvider)
+                }
+            }
+            if (manifest.isPresent()) {
+                validate.configure { dependsOn(module.tasks.named('classes')) }
+            } else {
+                data.from(execution)
+                validate.configure { dependsOn(test) }
+            }
+            // The standard module report can also be used on its own while developing a test.
+            module.tasks.named('jacocoTestReport', JacocoReport) {
+                dependsOn(test)
+                reports.xml.required = true
+            }
+            def main = module.extensions.getByType(SourceSetContainer).named('main')
+            // Analyze each artifact independently. The shared Kotlin source is compiled for
+            // different JVM targets in runner and gradle-plugin, with different JaCoCo class IDs.
+            def report = module.tasks.register('selfCoverageArtifactReport', JacocoReport) {
+                dependsOn(validate)
+                executionData.from(data)
+                sourceSets(main.get())
+                reports.xml.required = true
+                reports.html.required = true
+                reports.xml.outputLocation = module.layout.buildDirectory.file('reports/jacoco/self/coverage.xml')
+                reports.html.outputLocation = module.layout.buildDirectory.dir('reports/jacoco/self/html')
+            }
+            allReports.configure { dependsOn(report) }
+            def verify = module.tasks.register('selfCoverageArtifactCheck', JacocoCoverageVerification) {
+                dependsOn(allReports)
+                executionData.from(data)
+                sourceSets(main.get())
+                violationRules {
+                    rule {
+                        for (metric in ['LINE', 'BRANCH']) {
+                            limit {
+                                counter = metric
+                                value = 'MISSEDCOUNT'
+                                maximum = 0.0
+                            }
+                            limit {
+                                counter = metric
+                                value = 'TOTALCOUNT'
+                                minimum = 1.0
+                            }
+                        }
+                    }
+                }
+            }
+            check.configure { dependsOn(verify) }
+        }
+    }
+}

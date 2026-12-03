@@ -55,6 +55,23 @@ class MutationRunnerTest {
     private val failing = RunResult.Finished(succeeded = 1, failed = 1)
 
     @Test
+    fun `a nested build that crashes before any test starts records the stage of the failure`(@TempDir dir: File) {
+        val crashed = RunResult.Crashed(exitCode = 23, beforeTests = true)
+        val baseline = File(dir, "baseline.tsv")
+        val failure = assertThrows<BaselineFailedException> {
+            MutationRunner({ _, _ -> crashed }).run(mutants, baseline)
+        }
+        assertTrue("before the test task started its tests" in failure.message.orEmpty())
+        assertTrue(MutationReport.read(baseline).isEmpty())
+
+        val report = File(dir, "mutant.tsv")
+        MutationRunner({ id, _ -> if (id == NO_MUTANT) passing else crashed }).run(mutants.take(1), report)
+        val row = MutationReport.read(report).single()
+        assertEquals(Status.CRASHED, row.status)
+        assertEquals(listOf("nested Gradle build ended before the test task started its tests: exit code 23"), row.killedBy)
+    }
+
+    @Test
     fun `invalid results leave individual mutants unresolved and stop invalid baselines or controls`(@TempDir dir: File) {
         val invalid = RunResult.InvalidResult("truncated identifier")
         val report = File(dir, "mutants.tsv")
@@ -458,6 +475,13 @@ class MutationRunnerTest {
     @Test
     fun `empty discovery is accepted only as a baseline while skipped mutant tests survive`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
+        assertThrows<NoTestClassesException> {
+            MutationRunner(runTests = { _, _ -> RunResult.NoTestClasses }).run(mutants, report)
+        }
+        val disappeared = assertThrows<IllegalStateException> {
+            MutationRunner(runTests = { id, _ -> if (id == NO_MUTANT) passing else RunResult.NoTestClasses }).run(mutants, report)
+        }
+        assertTrue("classes disappeared" in disappeared.message.orEmpty(), disappeared.message)
         assertThrows<NoTestsDiscoveredException> {
             MutationRunner(runTests = { _, _ -> RunResult.NoTestsDiscovered }).run(mutants, report)
         }

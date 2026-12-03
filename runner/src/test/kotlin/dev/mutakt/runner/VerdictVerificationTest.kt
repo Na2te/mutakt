@@ -48,6 +48,39 @@ class VerdictVerificationTest {
         assertEquals(Status.UNSTABLE, MutationReport.read(report).single().status)
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = [3, 4])
+    fun `a failing control after either timed out repeat prevents a confirmed timeout`(failedControl: Int, @TempDir dir: File) {
+        var controls = 0
+        val report = File(dir, "report.tsv")
+        MutationRunner({ id, _ -> when {
+            id != NO_MUTANT -> RunResult.TimedOut
+            ++controls == failedControl -> failure
+            else -> pass
+        } }, nanoTime = { 0L }).run(listOf(mutant), report)
+
+        val row = MutationReport.read(report).single()
+        assertEquals(Status.UNSTABLE, row.status)
+        assertTrue(row.killedBy.any { "after timeout verification" in it })
+        assertEquals(failedControl + 1, controls)
+    }
+
+    @Test
+    fun `two Gradle lock timeouts in the control stop verification without recording a kill`(@TempDir dir: File) {
+        val report = File(dir, "report.tsv")
+        var controls = 0
+        val stopped = assertThrows(IllegalStateException::class.java) {
+            MutationRunner({ id, _ -> when {
+                id != NO_MUTANT -> failure
+                ++controls == 1 -> pass
+                else -> RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null)
+            } }).run(listOf(mutant), report)
+        }
+        assertEquals(3, controls)
+        assertTrue("stopped by Gradle (LOCK_TIMEOUT)" in stopped.message.orEmpty())
+        assertTrue(MutationReport.read(report).isEmpty())
+    }
+
     @Test
     fun `a crashing verification repeat keeps its diagnostic reference`(@TempDir dir: File) {
         var runs = 0

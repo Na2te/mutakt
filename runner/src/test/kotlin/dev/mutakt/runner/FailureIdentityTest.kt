@@ -257,7 +257,8 @@ class FailureIdentityTest {
         val tests = ForkedTests(
             java = File(ProcessHandle.current().info().command().get()),
             classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
-            jvmArgs = properties.map { (name, value) -> "-D$name=$value" },
+            jvmArgs = listOfNotNull(System.getProperty("mutakt.testCoverageAgent")) +
+                properties.map { (name, value) -> "-D$name=$value" },
             testRunArgs = listOf("--test-class-names-file", names.path),
             workDir = work, rootDir = work,
         )

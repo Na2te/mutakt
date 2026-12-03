@@ -23,6 +23,7 @@ class JUnit4SelectionTest {
         val tests = ForkedTests(
             java = File(ProcessHandle.current().info().command().get()),
             classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File) + classes,
+            jvmArgs = listOfNotNull(System.getProperty("mutakt.testCoverageAgent")),
             testRunArgs = listOf(
                 "--test-class-names-file", names.path, "--test-framework", "junit4", "--include-engines", "junit-vintage",
             ),
