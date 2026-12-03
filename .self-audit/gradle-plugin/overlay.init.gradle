@@ -1,0 +1,34 @@
+// Every normal route to the plugin under test receives the same immutable, test-only JAR.
+// The test task still owns ordinary test discovery, JDKs, baselines and Gradle TestKit.
+import org.gradle.process.CommandLineArgumentProvider
+
+gradle.projectsEvaluated {
+    def module = gradle.rootProject.project(':gradle-plugin')
+    def arguments = gradle.startParameter.projectProperties
+    def jar = new File(arguments['auditPluginJar'])
+    def repo = new File(arguments['auditPluginRepo'])
+    def report = new File(arguments['auditTestXml'])
+    def metadataDir = new File(arguments['auditMetadata'])
+    def baseMetadata = module.layout.buildDirectory.dir('pluginUnderTestMetadata').get().asFile
+    def originalMetadata = new Properties()
+    new File(baseMetadata, 'plugin-under-test-metadata.properties').withInputStream { originalMetadata.load(it) }
+    def ordinary = [new File(module.layout.buildDirectory.get().asFile, 'classes/java/main'),
+                    new File(module.layout.buildDirectory.get().asFile, 'classes/kotlin/main'),
+                    new File(module.layout.buildDirectory.get().asFile, 'resources/main')] as Set
+    def original = originalMetadata.getProperty('implementation-classpath').split(java.util.regex.Pattern.quote(File.pathSeparator)).collect { new File(it) }
+    assert original.any { ordinary.contains(it) } && jar.isFile() && repo.isDirectory()
+    def modified = [jar] + original.findAll { !ordinary.contains(it) }
+    def metadata = new Properties()
+    metadata.setProperty('implementation-classpath', modified.collect { it.path }.join(File.pathSeparator))
+    metadataDir.mkdirs()
+    new File(metadataDir, 'plugin-under-test-metadata.properties').withOutputStream { metadata.store(it, null) }
+    module.tasks.named('test').configure { task ->
+        task.classpath = module.files(metadataDir, jar) + task.classpath.filter { !ordinary.contains(it) && it != baseMetadata }
+        task.systemProperty('mutakt.repo', repo.absolutePath)
+        task.jvmArgumentProviders.add({ ["-Dmutakt.plugin=${jar.absolutePath}"] } as CommandLineArgumentProvider)
+        task.reports.junitXml.outputLocation.set(report)
+        task.reports.junitXml.includeSystemOutLog.set(false)
+        task.reports.junitXml.includeSystemErrLog.set(false)
+        task.reports.html.required.set(false)
+    }
+}
