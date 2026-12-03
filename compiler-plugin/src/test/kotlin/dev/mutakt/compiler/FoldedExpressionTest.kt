@@ -105,6 +105,31 @@ class FoldedExpressionTest {
     }
 
     @Test
+    fun `a folded expression can use the exact copy budget`(@TempDir dir: File) {
+        val body = List(128) { "${'$'}{1 + 1}" }.joinToString(",")
+        val source = """
+            fun atLimit() = "$body"
+            fun overLimit() = "x$body"
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        // 128 three-node additions, 127 separators and the concatenation make 512 nodes.
+        // Copying those for all 128 alternatives uses exactly 65,536 nodes.
+        val atLimit = mutants.filter { it.line == 1 }
+        assertEquals(128, atLimit.size)
+        assertTrue(atLimit.all { it.operator == "ReplaceArithmetic" })
+        assertTrue(mutants.none { it.line == 2 })
+        assertTrue(File(dir, SCOPE_FILE_NAME).readText().contains("constant expression\tmutated=0;points=128"))
+        val expected = List(128) { "2" }.joinToString(",")
+        assertEquals(expected, compiled.call("atLimit"))
+        assertEquals("x$expected", compiled.call("overLimit"))
+        activeMutant = mutants.first().id
+        assertEquals("0" + expected.drop(1), compiled.call("atLimit"))
+        assertEquals("x$expected", compiled.call("overLimit"))
+    }
+
+    @Test
     fun `large folded expressions keep the original and record the omitted sites`(@TempDir dir: File) {
         val dollar = '$'
         val body = List(160) { "${dollar}{1 + 1}" }.joinToString("")
