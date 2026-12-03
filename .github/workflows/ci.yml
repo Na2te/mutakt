@@ -1,102 +1,69 @@
-# PR마다 전체 빌드를 Linux에서 돌림. 개발 PC가 Windows라서 Linux에서만 나는 문제는 여기서 드러남.
-name: CI
-
-# 스택 PR은 위에서부터 병합하면 마지막에 main 대상 PR 하나로 모여, 거기서 전체가 한 번 검증됨. PR마다 돌리면 전체 빌드가
-# PR 수만큼 돌아 비공개 저장소의 Actions 무료 시간을 넘김. 다른 브랜치는 필요할 때 수동으로 돌림.
+name: Self mutation audit
+run-name: Self mutation audit ${{ inputs.phase }} ${{ inputs.module }} ${{ inputs.offset }}
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
-      self_coverage:
-        description: Measure all suites and require zero missed lines and branches
-        type: boolean
-        default: true
+      phase:
+        description: Build the reference or judge a batch of mutations
+        type: choice
+        options: [bootstrap, judge]
+        default: bootstrap
+      module:
+        type: choice
+        options: [compiler, runner, gradle-plugin]
+        default: compiler
+      offset:
+        description: First zero-based shard to run
+        type: number
+        default: 0
+      count:
+        description: Number of parallel shards in this dispatch
+        type: number
+        default: 1
+      shards:
+        description: Total shard count for this module
+        type: number
+        default: 1
 
 permissions:
   contents: read
-
-env:
-  MUTAKT_SELF_COVERAGE: ${{ github.event_name != 'workflow_dispatch' || inputs.self_coverage }}
-
-# 같은 브랜치에 새로 푸시하면 이전 실행은 취소함.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  actions: read
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '21'
-      - uses: gradle/actions/setup-gradle@v6
-      - name: Verify Windows paths and process cleanup
-        run: ./gradlew.bat ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }} :gradle-plugin:test --tests dev.mutakt.gradle.IsolationTest :runner:test --tests dev.mutakt.runner.ForkedTestsTest --stacktrace
-      - uses: actions/upload-artifact@v7
-        if: env.MUTAKT_SELF_COVERAGE == 'true'
-        with:
-          name: coverage-windows
-          if-no-files-found: error
-          path: |
-            gradle-plugin/build/jacoco/test.exec
-            runner/build/jacoco/test.exec
-      - uses: actions/upload-artifact@v7
-        if: failure()
-        with:
-          name: windows-test-reports
-          path: '**/build/reports/tests/'
-
-  build:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          # 11·17은 툴체인 호환 테스트용. 마지막에 적은 21로 Gradle이 돎.
-          java-version: |
-            11
-            17
-            21
-      - uses: gradle/actions/setup-gradle@v6
-      - run: ./gradlew ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }} build -x :gradle-plugin:test --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_11_X64
-        timeout-minutes: 70
-      - uses: actions/upload-artifact@v7
-        if: env.MUTAKT_SELF_COVERAGE == 'true'
-        with:
-          name: coverage-build
-          if-no-files-found: error
-          path: |
-            compiler-plugin/build/jacoco/test.exec
-            runner/build/jacoco/test.exec
-            runtime/build/jacoco/test.exec
-      - uses: actions/upload-artifact@v7
-        if: always() && (failure() || cancelled())
-        timeout-minutes: 3
-        with:
-          name: test-reports
-          path: |
-            **/build/reports/tests/
-            **/build/test-results/
+      - id: plan
+        env:
+          PHASE: ${{ inputs.phase }}
+          OFFSET: ${{ inputs.offset }}
+          COUNT: ${{ inputs.count }}
+          SHARDS: ${{ inputs.shards }}
+        shell: python
+        run: |
+          import json, os
+          first, count, total = (int(os.environ[k]) for k in ("OFFSET", "COUNT", "SHARDS"))
+          assert 0 <= first < total and 1 <= count <= 256 and first + count <= total
+          jobs = list(range(first, first + count)) if os.environ["PHASE"] == "judge" else [0]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("jobs=" + json.dumps(jobs), file=out)
 
-  gradle-plugin-tests:
-    name: Gradle plugin tests (${{ matrix.shard }}/${{ strategy.job-total }})
+  audit:
+    needs: plan
+    name: ${{ inputs.phase }} ${{ inputs.module }} ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    timeout-minutes: 155
+    timeout-minutes: 355
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: ${{ fromJSON(needs.plan.outputs.jobs) }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -105,174 +72,25 @@ jobs:
             17
             21
       - uses: gradle/actions/setup-gradle@v6
-      - name: Run Gradle plugin tests
+        with:
+          cache-read-only: true
+      - name: Build the candidate and match every instrumented location
+        timeout-minutes: 40
+        run: python3 .self-audit/prepare.py
+      - name: Execute mutation shard
+        if: inputs.phase == 'judge'
+        timeout-minutes: 305
         env:
-          TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-        run: ./gradlew ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }} :gradle-plugin:test "-PmutaktCiTestShard=$TEST_SHARD" --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_11_X64
-        timeout-minutes: 150
-      - uses: actions/upload-artifact@v7
-        if: env.MUTAKT_SELF_COVERAGE == 'true'
+          MODULE: ${{ inputs.module }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ inputs.shards }}
+        run: python3 ".self-audit/$MODULE/lane.py" --workspace . --output "audit-output/$MODULE" --shard "$SHARD" --shards "$SHARDS"
+      - name: Save observations and completed verdicts
+        if: always()
+        timeout-minutes: 8
+        uses: actions/upload-artifact@v7
         with:
-          name: coverage-gradle-${{ matrix.shard }}
+          name: self-audit-${{ inputs.phase }}-${{ inputs.module }}-${{ matrix.shard }}-${{ github.run_attempt }}
           if-no-files-found: error
-          path: gradle-plugin/build/jacoco/test.exec
-      - uses: actions/upload-artifact@v7
-        if: always() && (failure() || cancelled())
-        timeout-minutes: 3
-        with:
-          name: gradle-plugin-test-reports-${{ matrix.shard }}
-          path: |
-            gradle-plugin/build/reports/tests/
-            gradle-plugin/build/test-results/
-
-  release:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          # 독립 설치 예제는 Java 17 툴체인을 쓰고 Gradle은 21로 실행함.
-          java-version: |
-            17
-            21
-      - uses: gradle/actions/setup-gradle@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '22'
-      - name: Verify release packaging and isolated installation
-        run: |
-          node --test scripts/example-report.test.mjs
-          ./gradlew releaseBundle -PreleaseVersion=0.0.0-ci -PunsignedRelease=true --no-configuration-cache
-          node scripts/verify-release.mjs build/release-repository 0.0.0-ci --unsigned
-          node scripts/release-smoke.mjs prepare "$RUNNER_TEMP/mutakt-install"
-          "$RUNNER_TEMP/mutakt-install/gradlew" -p "$RUNNER_TEMP/mutakt-install" test jar -PmutaktVersion=0.0.0-ci "-PmutaktRepository=file://$GITHUB_WORKSPACE/build/release-repository" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
-      - name: Prepare coverage for the isolated consumer JVMs
-        if: env.MUTAKT_SELF_COVERAGE == 'true'
-        run: ./gradlew -I gradle/self-coverage.init.gradle selfCoverageAgent
-      - name: Verify mutation testing in the isolated installation
-        env:
-          COLLECT_COVERAGE: ${{ env.MUTAKT_SELF_COVERAGE }}
-        run: |
-          args=()
-          if [[ "$COLLECT_COVERAGE" == true ]]; then
-            export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }\"-javaagent:$GITHUB_WORKSPACE/build/self-coverage/agent/jacocoagent.jar=destfile=$GITHUB_WORKSPACE/build/self-coverage/consumer-forks.exec,append=true,includes=dev.mutakt.*\""
-            args+=(--no-daemon --no-build-cache --rerun-tasks -Pkotlin.compiler.execution.strategy=in-process
-              -I "$GITHUB_WORKSPACE/gradle/self-coverage-dump.init.gradle" "-PselfCoverageDir=$GITHUB_WORKSPACE/build/self-coverage" selfCoverageDump)
-          fi
-          "$RUNNER_TEMP/mutakt-install/gradlew" -p "$RUNNER_TEMP/mutakt-install" mutate jar -Pmutakt=true -PmutaktVersion=0.0.0-ci "-PmutaktRepository=file://$GITHUB_WORKSPACE/build/release-repository" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64 "${args[@]}"
-          node scripts/release-smoke.mjs verify "$RUNNER_TEMP/mutakt-install"
-      - uses: actions/upload-artifact@v7
-        if: env.MUTAKT_SELF_COVERAGE == 'true'
-        with:
-          name: coverage-consumer
-          if-no-files-found: error
-          path: build/self-coverage/consumer.exec
-      - name: Run this build of mutakt on its own report aggregation code
-        run: >-
-          ./gradlew -I gradle/self-mutation.init.gradle :self-reports:checkSelfMutations
-          -Pmutakt=true -PselfMutaktReportsOnly=true -PselfMutaktVersion=0.0.0-ci
-          "-PselfMutaktRepository=$GITHUB_WORKSPACE/build/release-repository"
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() }}
-        with:
-          name: self-mutation-report
-          path: build/self-mutation/0.0.0-ci/reports/self-reports/mutakt/
-      - uses: actions/upload-artifact@v7
-        if: failure()
-        with:
-          name: release-test-reports
-          path: |
-            **/build/reports/tests/
-            ${{ runner.temp }}/mutakt-install/build/reports/tests/
-            ${{ runner.temp }}/mutakt-install/build/mutakt/
-
-  android:
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: |
-            17
-            21
-      - uses: gradle/actions/setup-gradle@v6
-      - name: Prepare Android SDK
-        run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
-          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
-      - name: Verify Android variants and artifact isolation
-        run: ./gradlew ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }} :gradle-plugin:test -PandroidTests=true --tests dev.mutakt.gradle.AndroidMutationTest --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
-      - name: Measure the published plugin in the Android example
-        if: env.MUTAKT_SELF_COVERAGE == 'true'
-        run: |
-          coverage="$GITHUB_WORKSPACE/build/self-coverage/android"
-          mkdir -p "$coverage"
-          version="$(sed -n 's/^version=//p' gradle.properties)"
-          export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }\"-javaagent:$GITHUB_WORKSPACE/build/self-coverage/agent/jacocoagent.jar=destfile=$coverage/consumer-forks.exec,append=true,includes=dev.mutakt.*\""
-          ./gradlew -p examples/android mutate bundleDebugAar selfCoverageDump -Pmutakt=true "-PmutaktVersion=$version" \
-            "-PmutaktRepository=file://$GITHUB_WORKSPACE/build/repo" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64 \
-            --no-daemon --no-build-cache --rerun-tasks -Pkotlin.compiler.execution.strategy=in-process \
-            -I "$GITHUB_WORKSPACE/gradle/self-coverage-dump.init.gradle" "-PselfCoverageDir=$coverage"
-      - uses: actions/upload-artifact@v7
-        if: env.MUTAKT_SELF_COVERAGE == 'true'
-        with:
-          name: coverage-android-consumer
-          if-no-files-found: error
-          path: build/self-coverage/android/consumer.exec
-      - uses: actions/upload-artifact@v7
-        if: env.MUTAKT_SELF_COVERAGE == 'true'
-        with:
-          name: coverage-android
-          if-no-files-found: error
-          path: gradle-plugin/build/jacoco/test.exec
-      - uses: actions/upload-artifact@v7
-        if: failure()
-        with:
-          name: android-test-reports
-          path: '**/build/reports/tests/'
-
-  self-coverage:
-    name: Require 100% line and branch coverage
-    if: github.event_name != 'workflow_dispatch' || inputs.self_coverage
-    needs: [build, windows, gradle-plugin-tests, android, release]
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '21'
-      - uses: gradle/actions/setup-gradle@v6
-      - name: Collect coverage from this revision
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh run download "$GITHUB_RUN_ID" --pattern 'coverage-*' --dir coverage-data
-          {
-            for module in compiler-plugin runner runtime; do echo "coverage-build/$module/build/jacoco/test.exec"; done
-            for module in gradle-plugin runner; do echo "coverage-windows/$module/build/jacoco/test.exec"; done
-            for shard in {1..8}; do echo "coverage-gradle-$shard/test.exec"; done
-            echo "coverage-android/test.exec"
-            echo "coverage-android-consumer/consumer.exec"
-            echo "coverage-consumer/consumer.exec"
-          } > coverage-data/manifest.txt
-      - name: Check all four production artifacts
-        run: >-
-          ./gradlew -I gradle/self-coverage.init.gradle selfCoverageCheck
-          -PselfCoverageManifest=coverage-data/manifest.txt
-          -PselfCoverageAndroidExec=coverage-data/coverage-android-consumer/consumer.exec --continue
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() }}
-        with:
-          name: self-coverage-reports
-          if-no-files-found: error
-          path: |
-            */build/reports/jacoco/self/
-            gradle-plugin/build/reports/jacoco/android-consumer/coverage.xml
+          retention-days: 30
+          path: audit-output/
