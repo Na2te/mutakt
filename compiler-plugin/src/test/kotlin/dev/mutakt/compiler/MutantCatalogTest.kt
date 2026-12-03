@@ -2,6 +2,7 @@ package dev.mutakt.compiler
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -82,6 +83,15 @@ class MutantCatalogTest {
         assertEquals(listOf("#0", "a#b#3"), mutants.map { it.id })
         assertEquals(listOf(1 to 2, 4 to 5), mutants.map { it.line to it.column })
         assertEquals(emptyList<Mutant>(), read(dir, header))
+    }
+
+    @Test
+    fun `a malformed row reports its physical line after blank rows`(@TempDir dir: File) {
+        val catalog = File(dir, "catalog.tsv")
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            read(dir, header, "#0\tZeroReturn\tA.kt\t1\t1", "", "incomplete")
+        }
+        assertTrue("$catalog, line 4:" in error.message.orEmpty(), error.message)
     }
 
     @Test
