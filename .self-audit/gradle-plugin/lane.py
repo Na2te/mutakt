@@ -360,7 +360,8 @@ def main():
     if opt.pending:
         allowed = {r["id"] for r in table(opt.pending)}
         rows = [r for r in rows if r["id"] in allowed]
-    assigned = [r for r in rows if module_index(r["id"]) % opt.shards == opt.shard]
+    assigned = rows[opt.shard::opt.shards] if opt.pending else [
+        r for r in rows if module_index(r["id"]) % opt.shards == opt.shard]
     groups = [(name, patterns, None) for name, patterns in GROUPS.items()]
     if opt.phase == "full":
         tests = {"android": ["AndroidMutationTest"], "windows": ["IsolationTest"]}.get(opt.suite, [])

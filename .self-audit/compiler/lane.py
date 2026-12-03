@@ -140,7 +140,11 @@ def main():
         chosen=subset if chosen is None else chosen & subset
     fields=['id','operator','file','line','column']
     sites=[{**dict(zip(fields,r)),'active_id':cfg['canonicalToActive'][r[0]]} for r in fixed
-           if int(r[0].split('#')[1])%args.shards==args.shard and (chosen is None or r[0] in chosen)]
+           if chosen is None or r[0] in chosen]
+    if pending_file:
+        sites = sites[args.shard::args.shards]
+    else:
+        sites = [r for r in sites if int(r['id'].split('#')[1]) % args.shards == args.shard]
     plan={'source':'f9702bc2bcb7227174caedba4bb38d2611553afd','frozen_compiler_catalog':manifest['normalizedCatalogSHA256'],
           'coordinator_build':json.loads(Path(cfg['binding']['build']).read_text()) if 'binding' in cfg else None,
           'shard':args.shard,'shards':args.shards,'mode':args.mode,'expected_full_tests':all_cases,

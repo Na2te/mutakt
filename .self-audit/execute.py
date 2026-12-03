@@ -23,6 +23,11 @@ if phase == "windows-coverage":
 if phase == "oracle":
     assert module == "gradle-plugin" and not suite and not plan
     sys.exit(subprocess.call([sys.executable, ".self-audit/hand_edits.py"]))
+if phase in {"retry", "windows-retry"}:
+    assert plan and not suite and module in {"runner","compiler"}
+    if phase == "windows-retry":
+        assert os.name == "nt"
+    args.extend(["--phase", "full"] if module == "runner" else ["--mode","full"])
 if phase == "profile":
     assert module == "gradle-plugin" and not suite
     args.extend(["--phase", "profile"])

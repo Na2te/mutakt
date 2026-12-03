@@ -2,6 +2,7 @@
 
 import json
 import os
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -43,4 +44,5 @@ run("verify-sites", [sys.executable, ".self-audit/catalog.py", "verify", str(roo
                      f"build/self-mutation/{VERSION}/modules", str(work)])
 provenance = {key: os.getenv("GITHUB_" + key) for key in ("SHA", "RUN_ID", "RUN_ATTEMPT")}
 provenance["source_revision"] = REVISION
+provenance["platform"] = platform.system()
 (work / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")

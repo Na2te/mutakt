@@ -91,6 +91,7 @@ def main():
                 path = proof_path(archive, table, row["evidence"])
                 entry = {
                     "verdict": row["verdict"], "basis": row["basis"], "run": prov["RUN_ID"], "attempt": prov["RUN_ATTEMPT"],
+                    "platform": prov.get("platform", "Linux"),
                     "file": path.relative_to(args.artifacts).as_posix(), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()
                 }
                 if row["verdict"] in PASSED:
@@ -98,11 +99,16 @@ def main():
                 observations[id_].append(entry)
         files.append(str(archive.relative_to(args.artifacts)))
     rows = []
+    windows = []
     for id_, original in originals.items():
         entries = observations.get(id_, [])
-        status = classify(entries)
-        rows.append({**original, "verdict": status, "observations": len(entries)})
+        linux = [e for e in entries if e["platform"] == "Linux"]
+        native = [e for e in entries if e["platform"] == "Windows"]
+        rows.append({**original, "verdict": classify(linux), "observations": len(linux)})
+        if native:
+            windows.append({**original, "linux":classify(linux), "windows":classify(native), "observations":len(native)})
     write_table(args.output / "results.tsv", FIELDS + ["verdict","observations"], rows)
+    write_table(args.output / "windows-results.tsv", FIELDS + ["linux","windows","observations"], windows)
     write_table(args.output / "pending.tsv", FIELDS, [
         {k:row[k] for k in FIELDS} for row in rows if row["verdict"] in {"PENDING", "CONFLICT", "UNRESOLVED", "CRASHED","UNSTABLE"}])
     states = {module: dict(Counter(r["verdict"] for r in rows if r["id"].startswith(f":{module}#"))) for module in MODULES}
