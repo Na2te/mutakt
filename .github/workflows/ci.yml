@@ -6,7 +6,7 @@ on:
       phase:
         description: Build the reference or judge a batch of mutations
         type: choice
-        options: [bootstrap, judge, profile, targeted, oracle]
+        options: [bootstrap, judge, profile, targeted, oracle, windows-coverage]
         default: bootstrap
       module:
         type: choice
@@ -61,7 +61,7 @@ jobs:
   audit:
     needs: plan
     name: ${{ inputs.phase }} ${{ inputs.module }} ${{ matrix.shard }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.phase == 'windows-coverage' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 355
     strategy:
       fail-fast: false
@@ -84,7 +84,7 @@ jobs:
           cache-read-only: true
       - name: Build the candidate and match every instrumented location
         timeout-minutes: 40
-        run: python3 .self-audit/prepare.py
+        run: python .self-audit/prepare.py
       - name: Prepare Android SDK for the local unit test suite
         if: inputs.module == 'gradle-plugin' && (inputs.suite == 'android' || inputs.phase == 'profile' || inputs.phase == 'targeted')
         run: |
@@ -102,7 +102,7 @@ jobs:
           SHARDS: ${{ inputs.shards }}
           SUITE: ${{ inputs.suite }}
           PLAN: ${{ inputs.plan }}
-        run: python3 .self-audit/execute.py
+        run: python .self-audit/execute.py
       - name: Save observations and completed verdicts
         if: always()
         timeout-minutes: 8

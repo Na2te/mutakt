@@ -17,6 +17,9 @@ if plan:
     os.environ["MUTAKT_AUDIT_PENDING"] = str(path)
 suite = os.environ.get("SUITE")
 phase = os.environ.get("PHASE", "judge")
+if phase == "windows-coverage":
+    assert os.name == "nt" and not suite and not plan
+    sys.exit(subprocess.call([sys.executable, ".self-audit/windows_coverage.py"]))
 if phase == "oracle":
     assert module == "gradle-plugin" and not suite and not plan
     sys.exit(subprocess.call([sys.executable, ".self-audit/hand_edits.py"]))
