@@ -1,0 +1,194 @@
+{
+  "dev.mutakt.compiler.ArithmeticMutationTest": {
+    "cases": 4,
+    "seconds": 6.514
+  },
+  "dev.mutakt.compiler.AuditSemanticsTest": {
+    "cases": 5,
+    "seconds": 31.972
+  },
+  "dev.mutakt.compiler.BooleanNegationMutationTest": {
+    "cases": 7,
+    "seconds": 5.619
+  },
+  "dev.mutakt.compiler.CatchReachabilityTest": {
+    "cases": 1,
+    "seconds": 0.507
+  },
+  "dev.mutakt.compiler.ComparisonOperatorTest": {
+    "cases": 8,
+    "seconds": 1.842
+  },
+  "dev.mutakt.compiler.ComparisonReachabilityTest": {
+    "cases": 6,
+    "seconds": 3.968
+  },
+  "dev.mutakt.compiler.CompilerFixtureIsolationTest": {
+    "cases": 1,
+    "seconds": 0.187
+  },
+  "dev.mutakt.compiler.CompletionReachabilityTest": {
+    "cases": 5,
+    "seconds": 3.515
+  },
+  "dev.mutakt.compiler.EmittedMutantsTest": {
+    "cases": 3,
+    "seconds": 0.971
+  },
+  "dev.mutakt.compiler.EquivalentArithmeticTest": {
+    "cases": 7,
+    "seconds": 1.986
+  },
+  "dev.mutakt.compiler.EquivalentReturnTest": {
+    "cases": 1,
+    "seconds": 0.607
+  },
+  "dev.mutakt.compiler.ExcludedSourcesTest": {
+    "cases": 3,
+    "seconds": 0.559
+  },
+  "dev.mutakt.compiler.ExternalInlineIdentityTest": {
+    "cases": 2,
+    "seconds": 5.255
+  },
+  "dev.mutakt.compiler.FallbackGateReductionTest": {
+    "cases": 2,
+    "seconds": 0.004
+  },
+  "dev.mutakt.compiler.FlagReachabilityTest": {
+    "cases": 1,
+    "seconds": 0.267
+  },
+  "dev.mutakt.compiler.FloatingWhenTest": {
+    "cases": 1,
+    "seconds": 0.66
+  },
+  "dev.mutakt.compiler.FoldedExpressionTest": {
+    "cases": 4,
+    "seconds": 1.776
+  },
+  "dev.mutakt.compiler.FoldedReturnTest": {
+    "cases": 2,
+    "seconds": 0.49
+  },
+  "dev.mutakt.compiler.InitializerMutationTest": {
+    "cases": 4,
+    "seconds": 3.166
+  },
+  "dev.mutakt.compiler.LiteralWhenTest": {
+    "cases": 9,
+    "seconds": 6.464
+  },
+  "dev.mutakt.compiler.LogicalMutationTest": {
+    "cases": 9,
+    "seconds": 9.792
+  },
+  "dev.mutakt.compiler.MethodSizeLimitTest": {
+    "cases": 8,
+    "seconds": 51.091
+  },
+  "dev.mutakt.compiler.MixedEnumResultTest": {
+    "cases": 4,
+    "seconds": 3.225
+  },
+  "dev.mutakt.compiler.MixedPropertyWhenTest": {
+    "cases": 2,
+    "seconds": 48.154
+  },
+  "dev.mutakt.compiler.MutantCatalogPathTest": {
+    "cases": 2,
+    "seconds": 0.037
+  },
+  "dev.mutakt.compiler.MutantCatalogTest": {
+    "cases": 7,
+    "seconds": 2.308
+  },
+  "dev.mutakt.compiler.NullCheckMutationTest": {
+    "cases": 2,
+    "seconds": 0.933
+  },
+  "dev.mutakt.compiler.OperandEvaluationTest": {
+    "cases": 7,
+    "seconds": 2.833
+  },
+  "dev.mutakt.compiler.OptimizedSizeFallbackTest": {
+    "cases": 4,
+    "seconds": 23.043
+  },
+  "dev.mutakt.compiler.OversizedFallbackReferencesTest": {
+    "cases": 7,
+    "seconds": 22.008
+  },
+  "dev.mutakt.compiler.PartialEnumWhenTest": {
+    "cases": 2,
+    "seconds": 142.152
+  },
+  "dev.mutakt.compiler.PluginLoadTest": {
+    "cases": 1,
+    "seconds": 0.324
+  },
+  "dev.mutakt.compiler.ReachabilityTest": {
+    "cases": 5,
+    "seconds": 2.66
+  },
+  "dev.mutakt.compiler.ReachabilityWitnessTest": {
+    "cases": 1,
+    "seconds": 19.093
+  },
+  "dev.mutakt.compiler.ReturnMutationTest": {
+    "cases": 10,
+    "seconds": 3.161
+  },
+  "dev.mutakt.compiler.ScopeRecordTest": {
+    "cases": 4,
+    "seconds": 1.565
+  },
+  "dev.mutakt.compiler.SkippedMethodNestedCodeTest": {
+    "cases": 1,
+    "seconds": 0.712
+  },
+  "dev.mutakt.compiler.SmartCastControlFlowTest": {
+    "cases": 9,
+    "seconds": 9.172
+  },
+  "dev.mutakt.compiler.SmartCastEqualityTest": {
+    "cases": 6,
+    "seconds": 4.047
+  },
+  "dev.mutakt.compiler.SuppressTest": {
+    "cases": 6,
+    "seconds": 1.942
+  },
+  "dev.mutakt.compiler.SuspendExternalContinuationTest": {
+    "cases": 2,
+    "seconds": 1.46
+  },
+  "dev.mutakt.compiler.SuspendInlineArgumentTest": {
+    "cases": 4,
+    "seconds": 6.061
+  },
+  "dev.mutakt.compiler.SuspendReturnAbiTest": {
+    "cases": 6,
+    "seconds": 3.148
+  },
+  "dev.mutakt.compiler.SuspendReturnHolderTest": {
+    "cases": 6,
+    "seconds": 10.862
+  },
+  "dev.mutakt.compiler.SwitchKeyMutationTest": {
+    "cases": 3,
+    "seconds": 1.255
+  },
+  "dev.mutakt.compiler.UnitCallMutationTest": {
+    "cases": 7,
+    "seconds": 1.905
+  },
+  "dev.mutakt.compiler.WhenGuardSourceTest": {
+    "cases": 1,
+    "seconds": 0.678
+  },
+  "dev.mutakt.compiler.WhenMutationTest": {
+    "cases": 4,
+    "seconds": 1.068
+  }
+}

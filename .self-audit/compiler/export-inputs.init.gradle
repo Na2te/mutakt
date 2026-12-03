@@ -1,0 +1,45 @@
+import groovy.json.JsonOutput
+
+gradle.beforeProject { project ->
+    if (project.path != ':compiler-plugin') return
+    project.pluginManager.withPlugin('io.github.na2te.mutakt') {
+        def mutate = project.tasks.named('mutate')
+        project.tasks.register('exportCompilerAuditInputs') {
+            dependsOn(project.tasks.named('testClasses'))
+            dependsOn(project.tasks.named('mutaktClasses'))
+            doLast {
+                def task = mutate.get()
+                if (task.runsGradleTest.get() || !task.testTaskEnabled.get() || task.testDryRun.get()) {
+                    throw new GradleException('The compiler lane requires the project\'s enabled direct JVM test task')
+                }
+                def args = task.testJvmArgs.get()
+                if (args.any { it.startsWith('-javaagent:') } || !task.testEnvironment.get().isEmpty() || !task.removedTestEnvironment.get().isEmpty()) {
+                    throw new GradleException('A new agent or environment override needs parity review before this audit')
+                }
+                def type = task.getClass()
+                while (type && type.name != 'dev.mutakt.gradle.MutateTask') type = type.superclass
+                if (!type) throw new GradleException('Could not identify the packaged mutation task')
+                // Use the same Gradle candidate-class scan as mutate, including its anonymous-class rule.
+                def scan = type.getDeclaredMethod('testClassNames')
+                scan.setAccessible(true)
+                def classes = scan.invoke(task)
+                def result = [
+                    root: project.rootDir.absolutePath, cwd: task.testWorkingDir.get().absolutePath,
+                    java: task.javaLauncher.get().executablePath.asFile.absolutePath,
+                    gradleHome: task.gradleUserHome.get().absolutePath, catalog: task.catalog.get().asFile.absolutePath,
+                    classpath: (task.testClasspath.files + task.runnerClasspath.files).collect { it.absolutePath },
+                    runnerClasspath: task.runnerClasspath.files.collect { it.absolutePath }, jvmArgs: args,
+                    classNames: classes, selectionArgs: task.testFilterArgs.get(), repeats: task.failureRepeats.get(),
+                    floor: task.timeoutFloorMillis.orNull, emptyIsFailure: task.failOnEmptyDiscovery.get(),
+                    timeout: task.testTimeout.orNull?.toMillis(), logCharset: task.logCharset.get(),
+                    maxSnapshotBytes: task.snapshotMaxBytes.get(), maxSnapshotFiles: task.snapshotMaxFiles.get()
+                ]
+                def dest = new File(project.providers.gradleProperty('compilerAuditInputs').get())
+                if (!dest.absolute) throw new GradleException('compilerAuditInputs must be an absolute file path')
+                dest.parentFile.mkdirs()
+                dest.setText(JsonOutput.prettyPrint(JsonOutput.toJson(result)), 'UTF-8')
+                println "Exported packaged compiler mutation inputs for ${classes.size()} candidate classes"
+            }
+        }
+    }
+}

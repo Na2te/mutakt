@@ -1,0 +1,22 @@
+"""Pass the hosted checkout and optional retry plan to the module's test driver."""
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+module = os.environ["MODULE"]
+assert module in {"compiler", "gradle-plugin", "runner"}
+args = [sys.executable, f".self-audit/{module}/lane.py", "--workspace", ".",
+        "--output", f"audit-output/{module}", "--shard", os.environ["SHARD"], "--shards", os.environ["SHARDS"]]
+plan = os.environ.get("PLAN")
+if plan:
+    assert re.fullmatch(r"[A-Za-z0-9_-]+", plan)
+    path = Path(".self-audit/plans", plan + ".tsv").resolve(strict=True)
+    os.environ["MUTAKT_AUDIT_PENDING"] = str(path)
+suite = os.environ.get("SUITE")
+if suite:
+    assert module == "gradle-plugin" and suite in {"1","2","3","4","5","6","7","8","android"} and plan
+    args.extend(["--phase", "full", "--suite", suite, "--pending", str(path)])
+sys.exit(subprocess.call(args))

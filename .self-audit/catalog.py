@@ -11,6 +11,12 @@ MODULES = {"compiler-plugin": 1663, "gradle-plugin": 868, "runner": 912}
 FIELDS = ["id", "operator", "file", "line", "column"]
 REVISION = "f9702bc2bcb7227174caedba4bb38d2611553afd"
 VERSION = "0.2.2-SNAPSHOT"
+REVIEWED_JARS = {
+    "compiler-plugin": "524178f96c0a1c6d97ef099e77d8b30c7bdf55cb4c8c89a7cf87831421efa24a",
+    "gradle-plugin": "7ebc2002c5cd9fab03ecdd076d0c37319930672cf1ca4f9175cfaa349056434d",
+    "runner": "5238f379d370294c51aec6992ceaa1aa3ac2aae2febd26df7a7ab43ac0c2f05e",
+    "runtime": "2db284ea1bc617a440e2e041c49fb78635841474e17fe9b6bae945ff3b7157f9",
+}
 
 
 def read_table(path):
@@ -86,6 +92,8 @@ def main():
         jars = (repository / basename / VERSION).glob("*.jar")
         [jar] = [item for item in jars if item.stem.split("-")[-1].isdigit()]
         hashes[name] = hashlib.sha256(jar.read_bytes()).hexdigest()
+    if hashes != REVIEWED_JARS:
+        raise ValueError(f"Rebuilt JARs differ from reviewed candidate: {hashes}")
     summary = {"source": REVISION, "catalog": MODULES, "remapped_ids": remapped,
                "reference_sha256": hashlib.sha256(reference.read_bytes()).hexdigest(), "production_sha256": hashes}
     (args.evidence / "build.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

@@ -24,6 +24,14 @@ on:
         description: Total shard count for this module
         type: number
         default: 1
+      suite:
+        description: Optional Gradle plugin full-suite group, 1 through 8 or android
+        type: string
+        default: ''
+      plan:
+        description: Optional checked-in TSV of pending reference IDs
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -77,6 +85,11 @@ jobs:
       - name: Build the candidate and match every instrumented location
         timeout-minutes: 40
         run: python3 .self-audit/prepare.py
+      - name: Prepare Android SDK for the local unit test suite
+        if: inputs.module == 'gradle-plugin' && inputs.suite == 'android'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
       - name: Execute mutation shard
         if: inputs.phase == 'judge'
         timeout-minutes: 305
@@ -84,7 +97,9 @@ jobs:
           MODULE: ${{ inputs.module }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ inputs.shards }}
-        run: python3 ".self-audit/$MODULE/lane.py" --workspace . --output "audit-output/$MODULE" --shard "$SHARD" --shards "$SHARDS"
+          SUITE: ${{ inputs.suite }}
+          PLAN: ${{ inputs.plan }}
+        run: python3 .self-audit/execute.py
       - name: Save observations and completed verdicts
         if: always()
         timeout-minutes: 8
@@ -93,4 +108,6 @@ jobs:
           name: self-audit-${{ inputs.phase }}-${{ inputs.module }}-${{ matrix.shard }}-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 30
-          path: audit-output/
+          path: |
+            audit-output/
+            !audit-output/**/tmp/**
