@@ -81,6 +81,58 @@ gradle.rootProject { root ->
                 reports.xml.required = true
             }
             def main = module.extensions.getByType(SourceSetContainer).named('main')
+            def reportXml = module.layout.buildDirectory.file('reports/jacoco/self/coverage.xml')
+            module.pluginManager.withPlugin('java-gradle-plugin') {
+                // TestKit loads the plugin in a separate daemon. Only injected test fixtures use
+                // the instrumented copy. Published artifacts and the sample's test JVM stay ordinary.
+                def original = module.tasks.named('jar', Jar).flatMap { it.archiveFile }
+                def work = module.layout.buildDirectory.dir('self-coverage/testkit')
+                def instrumented = work.zip(original) { dir, jar -> dir.file('instrumented/' + jar.asFile.name) }
+                def antJars = module.configurations.named('jacocoAnt')
+                def instrument = module.tasks.register('instrumentSelfCoverageTestKit') {
+                    inputs.file(original).withPathSensitivity(PathSensitivity.NONE)
+                    inputs.files(antJars).withNormalizer(ClasspathNormalizer)
+                    outputs.file(instrumented)
+                    doLast {
+                        def ant = new groovy.ant.AntBuilder()
+                        ant.taskdef(name: 'instrumentPlugin', classname: 'org.jacoco.ant.InstrumentTask', classpath: antJars.get().asPath)
+                        ant.instrumentPlugin(destdir: instrumented.get().asFile.parentFile) {
+                            fileset(file: original.get().asFile)
+                        }
+                    }
+                }
+                def options = module.tasks.register('selfCoverageTestKitOptions', WriteProperties) {
+                    destinationFile.set(work.map { it.file('options/jacoco-agent.properties') })
+                    property('destfile', execution.get().asFile.absolutePath)
+                    property('append', 'true')
+                    property('dumponexit', 'false')
+                    property('sessionid', 'mutakt-testkit')
+                }
+                def metadata = module.provider { module.tasks.named('pluginUnderTestMetadata').get().pluginClasspath.files }
+                def libraries = module.files(metadata).minus(main.get().output)
+                def pluginClasspath = module.files(instrumented, work.map { it.dir('options') },
+                    root.layout.buildDirectory.file('self-coverage/agent/jacocoagent.jar'), libraries)
+                def script = root.layout.projectDirectory.file('gradle/self-coverage-testkit.init.gradle')
+                test.configure {
+                    dependsOn(instrument, options, root.tasks.named('selfCoverageAgent'))
+                    inputs.files(pluginClasspath).withNormalizer(ClasspathNormalizer)
+                    inputs.file(script).withPathSensitivity(PathSensitivity.RELATIVE)
+                    jvmArgumentProviders.add({ ["-Dmutakt.testKitCoverageClasspath=${pluginClasspath.asPath}",
+                        "-Dmutakt.testKitCoverageInit=${script.asFile.absolutePath}"] } as CommandLineArgumentProvider)
+                }
+                def witness = module.tasks.register('checkSelfCoverageTestKit') {
+                    dependsOn('selfCoverageArtifactReport')
+                    inputs.file(reportXml)
+                    doLast {
+                        def parser = new groovy.xml.XmlSlurper(false, false, true)
+                        parser.setFeature('http://apache.org/xml/features/nonvalidating/load-external-dtd', false)
+                        if (!parser.parse(reportXml.get().asFile).sessioninfo.any { it.@id.text() == 'mutakt-testkit' }) {
+                            throw new GradleException('Missing coverage from the TestKit plugin-under-test daemon')
+                        }
+                    }
+                }
+                check.configure { dependsOn(witness) }
+            }
             // Analyze each artifact independently. The shared Kotlin source is compiled for
             // different JVM targets in runner and gradle-plugin, with different JaCoCo class IDs.
             def report = module.tasks.register('selfCoverageArtifactReport', JacocoReport) {
@@ -89,7 +141,7 @@ gradle.rootProject { root ->
                 sourceSets(main.get())
                 reports.xml.required = true
                 reports.html.required = true
-                reports.xml.outputLocation = module.layout.buildDirectory.file('reports/jacoco/self/coverage.xml')
+                reports.xml.outputLocation = reportXml
                 reports.html.outputLocation = module.layout.buildDirectory.dir('reports/jacoco/self/html')
             }
             allReports.configure { dependsOn(report) }

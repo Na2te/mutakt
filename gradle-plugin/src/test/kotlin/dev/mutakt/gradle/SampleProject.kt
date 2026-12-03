@@ -75,7 +75,15 @@ class SampleProject(
         .apply {
             if (!published) {
                 withPluginClasspath()
-                if (java.lang.Boolean.getBoolean("mutakt.selfTestKit")) injectSelfMutation(dir)
+                if (java.lang.Boolean.getBoolean("mutakt.selfTestKit")) {
+                    injectSelfMutation(dir)
+                } else {
+                    System.getProperty("mutakt.testKitCoverageClasspath")?.let { classpath ->
+                        val init = requireNotNull(System.getProperty("mutakt.testKitCoverageInit"))
+                        withPluginClasspath(classpath.split(File.pathSeparator).map(::File))
+                        withArguments(arguments + listOf("--init-script", init))
+                    }
+                }
             }
         }
         .forwardOutput()

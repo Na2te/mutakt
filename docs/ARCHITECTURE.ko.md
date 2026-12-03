@@ -168,7 +168,7 @@ Kotlin Gradle 플러그인이 찾는 본체 `MutaktKotlinSupportPlugin`을 적�
 
 ## mutakt 자체 검사
 
-저장소 루트에서 다음 명령으로 네 배포 모듈의 JaCoCo 보고서를 만들고 라인·분기 커버리지를 검사한다. 모듈마다 미실행 라인과 분기가 각각 0이어야 통과한다. 보고서는 각 모듈의 `build/reports/jacoco/self/html/index.html`에 있다. PR과 `main`의 CI는 Windows·Linux·Android 테스트와 격리된 소비 프로젝트의 측정값을 합친다. 테스트가 별도의 TestKit Gradle 데몬에서 실행한 플러그인 코드 일부는 이 자료에서 빠질 수 있다.
+저장소 루트에서 다음 명령으로 네 배포 모듈의 JaCoCo 보고서를 만들고 라인·분기 커버리지를 검사한다. 모듈마다 미실행 라인과 분기가 각각 0이어야 통과한다. 보고서는 각 모듈의 `build/reports/jacoco/self/html/index.html`에 있다. PR과 `main`의 CI는 Windows·Linux·Android 테스트의 측정값을 합친다. TestKit의 `SampleProject`가 플러그인을 주입한 경우에는 빌드를 끝낼 때 해당 데몬의 실행 데이터를 기록한다. JaCoCo 검사에서 이 세션도 확인한다. 배포 JAR을 설치하는 경로는 격리된 소비 프로젝트에서 별도로 측정한다.
 
 ```sh
 ./gradlew -I gradle/self-coverage.init.gradle selfCoverageCheck --continue
@@ -181,7 +181,13 @@ Kotlin Gradle 플러그인이 찾는 본체 `MutaktKotlinSupportPlugin`을 적�
 ./gradlew -I gradle/self-mutation.init.gradle :self-reports:checkSelfMutations -Pmutakt=true -PselfMutaktReportsOnly=true -PselfMutaktVersion=0.2.2-SNAPSHOT "-PselfMutaktRepository=$PWD/build/repo"
 ```
 
-이 실행의 보고서는 `build/self-mutation/0.2.2-SNAPSHOT/reports/self-reports/mutakt/report.tsv`에 있다. `-PselfMutaktReportsOnly=true`를 빼면 실제 Kotlin 모듈의 `:compiler-plugin:compileMutaktKotlin`, `:runner:compileMutaktKotlin`, `:gradle-plugin:compileMutaktKotlin` 태스크로 전체 목록을 만들 수 있다. `runtime`의 Java 코드는 JaCoCo 검사에 포함된다.
+집계 코드의 결과는 `build/self-mutation/0.2.2-SNAPSHOT/reports/self-reports/mutakt/report.tsv`에 쓴다. 같은 로컬 도구로 세 Kotlin 모듈 전체를 검사하려면 다음 명령을 쓴다. 모듈별로 나누어 실행할 수 있다.
+
+```sh
+./gradlew -I gradle/self-mutation.init.gradle :compiler-plugin:mutate :runner:mutate :gradle-plugin:mutate -Pmutakt=true -PselfMutaktVersion=0.2.2-SNAPSHOT "-PselfMutaktRepository=$PWD/build/repo"
+```
+
+각 모듈의 결과는 `build/self-mutation/0.2.2-SNAPSHOT/modules/<모듈>/mutakt/report.tsv`에 있다. 변이 목록만 필요하면 해당 모듈의 `mutate` 대신 `compileMutaktKotlin`을 실행한다. 배포 JAR을 명시적으로 설치하는 TestKit 테스트는 그 JAR을 사용하므로 Gradle 플러그인 자체 변이를 실행하지 않을 수 있다. Java로 작성한 `runtime`은 JaCoCo로 검사한다.
 
 ## 파일
 
