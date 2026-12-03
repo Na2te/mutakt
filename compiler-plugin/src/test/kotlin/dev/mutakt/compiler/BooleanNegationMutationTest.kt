@@ -3,6 +3,8 @@ package dev.mutakt.compiler
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -43,6 +45,54 @@ class BooleanNegationMutationTest {
         }
         activeMutant = explicitCall
         assertEquals(true, loader.call("explicitCall", true))
+    }
+
+    @Test
+    fun explicitTypeCheckNegationsPreserveTheHandEditedOverloadOrRecordTheSkippedSite() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun guarded(x: Any?): Boolean { if (!(x is String)) return false; return enabled(x) }
+            fun method(x: Any?): Boolean { if ((x is String).not()) return false; return enabled(x) }
+            fun needsLength(x: Any?): Int { if (!(x is String)) return -1; return x.length }
+            fun stable(x: Any?): Boolean { if (!(x is String)) return true; return enabled(x as Any?) }
+            fun plain(flag: Boolean) = !flag
+            fun independent(x: Any?): Boolean { val result = !(x is String); return if (x is String) result && enabled(x) else result }
+        """.trimIndent()
+        val lines = source.lines()
+        fun position(function: String, token: String): Pair<Int, Int> {
+            val (line, text) = lines.withIndex().single { it.value.startsWith("fun " + function + "(") }
+            return line + 1 to text.indexOf(token) + 1
+        }
+        val catalog = File(temp, "mutants.tsv")
+        val ordinary = compile(source, enabled = false)
+        val instrumented = compile(source, catalog)
+        fun edited(line: String) = line.replace("!(x is String)", "(x is String)")
+            .replace("(x is String).not()", "(x is String)").replace("!flag", "flag")
+        val manual = compile(lines.joinToString("\n") { if (it.startsWith("fun needsLength(")) it else edited(it) }, enabled = false)
+        val incomplete = assertThrows(IllegalStateException::class.java) {
+            compile(edited(lines.single { it.startsWith("fun needsLength(") }), enabled = false)
+        }
+        assertTrue(incomplete.message.orEmpty().contains("unresolved reference 'length'", ignoreCase = true), incomplete.message)
+        val values = listOf(42, null, "x")
+        for (name in listOf("guarded", "method")) {
+            assertEquals(listOf(false, false, true), values.map { ordinary.outcome(name, it) })
+            assertEquals(values.map { ordinary.outcome(name, it) }, values.map { instrumented.outcome(name, it) })
+            assertEquals(listOf(false, false, false), values.map { manual.outcome(name, it) })
+        }
+        val negations = MutantCatalog.read(catalog).filter { it.operator == "RemoveBooleanNegation" }
+        val allowed = listOf("stable", "plain", "independent")
+        assertEquals(allowed.map { position(it, "!") }, negations.map { it.line to it.column })
+        for ((name, mutant) in allowed.zip(negations)) {
+            val inputs = if (name == "plain") listOf(false, true) else values
+            activeMutant = NO_MUTANT
+            assertEquals(inputs.map { ordinary.outcome(name, it) }, inputs.map { instrumented.outcome(name, it) })
+            activeMutant = mutant.id
+            assertEquals(inputs.map { manual.outcome(name, it) }, inputs.map { instrumented.outcome(name, it) })
+        }
+        val scope = File(temp, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "smart_cast_skipped" && it[3] == "RemoveBooleanNegation" }
+        val excluded = listOf(position("guarded", "!"), position("method", "not"), position("needsLength", "!"))
+        assertEquals(excluded, scope.map { it[2].toInt() to it[4].substringAfter("column=").toInt() }.sortedBy { it.first })
     }
 
     @Test

@@ -174,14 +174,18 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
     /** Work on the original IR while the operands and the compiler's implicit casts are still intact. */
     fun changesSmartCast(expression: IrExpression): Boolean = expression in flowDependent
 
-    private data class Guard(val path: ValuePath, val type: IrType, val links: List<IrWhen>)
+    private data class Guard(val path: ValuePath, val type: IrType, val links: List<IrExpression>)
 
     /** A true conjunction or false disjunction establishes both operand facts. An edit to a
      * link of that guard can invalidate the proof; a later, independent logical edit cannot. */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
-    private fun collectGuards(condition: IrExpression, truth: Boolean, into: ArrayDeque<Guard>, links: MutableList<IrWhen> = mutableListOf()) {
+    private fun collectGuards(condition: IrExpression, truth: Boolean, into: ArrayDeque<Guard>, links: MutableList<IrExpression> = mutableListOf()) {
         if (condition is IrCall && condition.symbol == builtIns.booleanNotSymbol) {
+            // An explicit ! can be removed. A synthetic negation (for example !=) only flips the guard.
+            val removable = RemoveBooleanNegation.targets(condition, builtIns)
+            if (removable) links.add(condition)
             condition.arguments[0]?.let { collectGuards(it, !truth, into, links) }
+            if (removable) links.removeAt(links.lastIndex)
             return
         }
         if (condition is IrWhen) {
@@ -275,8 +279,12 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
                     if (lastDependentRead(operands.left) > ends.getValue(operands.left) ||
                         lastDependentRead(operands.right) > end) flowDependent += expression
                 }
-                is IrCall -> if (RemoveUnitCall.targets(expression, builtIns) &&
-                    expression.arguments.any { lastDependentRead(it) > end } && expression.mayHaveContract()) flowDependent += expression
+                is IrCall -> {
+                    val negation = RemoveBooleanNegation.targets(expression, builtIns)
+                    if ((negation || RemoveUnitCall.targets(expression, builtIns)) &&
+                        expression.arguments.any { lastDependentRead(it) > end } &&
+                        (negation || expression.mayHaveContract())) flowDependent += expression
+                }
             }
         }
     }

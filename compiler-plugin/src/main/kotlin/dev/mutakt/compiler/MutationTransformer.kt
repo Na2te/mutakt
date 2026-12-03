@@ -1491,21 +1491,19 @@ class MutationTransformer(
     /** 변이할 호출인지. [isCandidatePoint]이고 크기 상한 때문에 건너뛰기로 하지 않은 것. */
     private fun isMutationPoint(call: IrCall): Boolean = isCandidatePoint(call) && call !in skippedSites && !readsSmartCast(call)
 
-    /**
-     * [call]이 [SmartCasts]가 찾은 값을 읽는 `==`인지. 뒤집으면 널이 아니라고 컴파일한 코드에 `null`이 들어가 손으로 고친
-     * 소스와 다르게 동작할 수 있어 NegateEquality를 만들지 않고 [recordSmartCast]로 남김.
-     */
-    private fun readsSmartCast(call: IrCall): Boolean =
-        (RemoveUnitCall in operators && smartCasts.changesSmartCast(call)) ||
-        (((NegateEquality in operators && NegateEquality.targets(call, context.irBuiltIns)) ||
-            (RemoveBooleanNegation in operators && RemoveBooleanNegation.targets(call, context.irBuiltIns))) &&
-            call.arguments.any { smartCasts.castedAt(it) })
+    /** 손으로 고친 소스에서 이 호출 뒤의 스마트 캐스트나 그에 따른 오버로드 선택이 달라질 수 있는지. */
+    private fun readsSmartCast(call: IrCall): Boolean = when {
+        RemoveBooleanNegation.targets(call, context.irBuiltIns) -> RemoveBooleanNegation in operators &&
+            (smartCasts.changesSmartCast(call) || call.arguments.any(smartCasts::castedAt))
+        NegateEquality.targets(call, context.irBuiltIns) -> NegateEquality in operators && call.arguments.any(smartCasts::castedAt)
+        else -> RemoveUnitCall in operators && smartCasts.changesSmartCast(call)
+    }
 
     /** [readsSmartCast]로 뺀 비교를 [scope]에 `smart_cast_skipped`로 남김. 같은 소스 자리는 한 번만. */
     private fun recordSmartCast(call: IrCall) {
         val operator = when {
-            smartCasts.changesSmartCast(call) -> RemoveUnitCall
             RemoveBooleanNegation.targets(call, context.irBuiltIns) -> RemoveBooleanNegation
+            smartCasts.changesSmartCast(call) -> RemoveUnitCall
             else -> NegateEquality
         }
         recordSmartCast(call, operator.toString())
