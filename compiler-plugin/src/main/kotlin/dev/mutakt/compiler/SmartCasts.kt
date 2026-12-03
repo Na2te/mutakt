@@ -1,8 +1,5 @@
 package dev.mutakt.compiler
 
-import org.jetbrains.kotlin.fir.backend.FirMetadataSource
-import org.jetbrains.kotlin.fir.declarations.FirContractDescriptionOwner
-import org.jetbrains.kotlin.fir.lazy.AbstractFir2IrLazyDeclaration
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.IrStatement
@@ -25,6 +22,7 @@ import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.IrWhen
+import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrType
@@ -43,6 +41,7 @@ import org.jetbrains.kotlin.ir.util.isSubtypeOfClass
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
+import org.jetbrains.kotlin.name.ClassId
 
 /**
  * 파일 안에서 널이 될 수 있는 값을 스마트 캐스트로 널이 아닌 타입으로 바꿔 쓴 자리.
@@ -55,7 +54,7 @@ import org.jetbrains.kotlin.ir.visitors.acceptVoid
  * 다만 `null`도 그대로 다루는 두 쓰임은 셈하지 않음. 참조 타입으로 캐스트한 값을 `?.`·`?:`의 임시 변수에 담는 것
  * (`s?.length`)과 문자열 템플릿에 넣는 것(`"in:$s"`)임. 기본형·값 클래스로의 캐스트는 언박싱이라 늘 셈.
  */
-internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
+internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns, findClass: (ClassId) -> IrClassSymbol?) {
     private val casted = mutableSetOf<StablePath>()
     private val typeNarrowed = mutableSetOf<StablePath>()
     private val castDependencies = HashMap<IrVariable, Boolean>()
@@ -166,10 +165,11 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
         if (narrowingReads.isNotEmpty()) file.acceptVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
             // Include captures in local declarations, but keep separate methods' reads of the same property independent.
-            override fun visitFunction(declaration: IrFunction) = indexControlFlow(declaration, narrowingReads)
-            override fun visitField(declaration: IrField) = indexControlFlow(declaration, narrowingReads)
-            override fun visitAnonymousInitializer(declaration: IrAnonymousInitializer) = indexControlFlow(declaration, narrowingReads)
+            override fun visitFunction(declaration: IrFunction) = indexControlFlow(declaration, narrowingReads, types)
+            override fun visitField(declaration: IrField) = indexControlFlow(declaration, narrowingReads, types)
+            override fun visitAnonymousInitializer(declaration: IrAnonymousInitializer) = indexControlFlow(declaration, narrowingReads, types)
         })
+        indexGainedSmartCasts(file, builtIns, ::receiverPath, flowDependent, findClass)
     }
 
     /** Work on the original IR while the operands and the compiler's implicit casts are still intact. */
@@ -234,10 +234,7 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
      * Unknown metadata must leave a possibly contract-bearing call eligible for the safety check. */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun IrCall.mayHaveContract(): Boolean {
-        val function = symbol.owner
-        val fir = (function.metadata as? FirMetadataSource.Function)?.fir
-            ?: (function as? AbstractFir2IrLazyDeclaration<*>)?.fir
-        val owner = fir as? FirContractDescriptionOwner ?: return true
+        val owner = firContractOwner() ?: return true
         return owner.contractDescription != null
     }
 
@@ -245,16 +242,30 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
     private fun IrCall.canRefineArguments(): Boolean = symbol == builtIns.booleanNotSymbol ||
         symbol == builtIns.eqeqSymbol || symbol == builtIns.eqeqeqSymbol || mayHaveContract()
 
+    /** Comparisons and negation narrow a value through their Boolean result. Merely
+     * evaluating them and passing their result to an ordinary call establishes no fact. */
+    private fun IrCall.canRefineOnReturn(): Boolean = when {
+        origin == IrStatementOrigin.EXCLEXCL -> true
+        symbol == builtIns.booleanNotSymbol || symbol == builtIns.eqeqSymbol || symbol == builtIns.eqeqeqSymbol -> false
+        else -> mayHaveContract()
+    }
+
+    private data class Position(val end: Int, val parent: IrExpression?)
+
     @OptIn(UnsafeDuringIrConstructionAPI::class)
-    private fun indexControlFlow(root: IrElement, narrowingReads: Map<IrTypeOperatorCall, StablePath>) {
-        val ends = linkedMapOf<IrExpression, Int>()
+    private fun indexControlFlow(root: IrElement, narrowingReads: Map<IrTypeOperatorCall, StablePath>, types: IrTypeSystemContextImpl) {
+        val positions = linkedMapOf<IrExpression, Position>()
         val lastRead = mutableMapOf<StablePath, Int>()
         root.acceptVoid(object : IrVisitorVoid() {
+            private var parent: IrExpression? = null
             override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
             override fun visitExpression(expression: IrExpression) {
+                val enclosing = parent
+                parent = expression
                 expression.acceptChildrenVoid(this)
-                val end = ends.size + 1
-                ends[expression] = end
+                parent = enclosing
+                val end = positions.size + 1
+                positions[expression] = Position(end, enclosing)
                 if (expression is IrTypeOperatorCall) narrowingReads[expression]?.let { lastRead[it] = end }
             }
         })
@@ -286,14 +297,39 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
                 maxOf(direct, indirect)
             }
         }
-        for ((expression, end) in ends) {
+        // Changing short-circuit evaluation can skip a successful !!, checked cast, contract
+        // or guard clause even when it sits inside an ordinary call's receiver or argument.
+        // Flipping an already evaluated Boolean with ! or == still evaluates these checks.
+        val checkedDuringEvaluation = mutableMapOf<IrExpression, Int>()
+        for ((expression, position) in positions) {
+            val end = position.end
+            val checked = when (expression) {
+                is IrCall -> {
+                    val read = expression.arguments.maxOfOrNull(::lastDependentRead) ?: 0
+                    if (read > end && expression.canRefineOnReturn()) read else 0
+                }
+                is IrTypeOperatorCall -> if (expression.operator == IrTypeOperator.CAST &&
+                    !expression.argument.type.isSubtypeOf(expression.typeOperand, types)) lastDependentRead(expression.argument) else 0
+                is IrWhen -> if (expression.branches.any { it.result.type.isNothing() })
+                    expression.branches.maxOfOrNull { lastDependentRead(it.condition) } ?: 0 else 0
+                else -> 0
+            }
+            val nested = maxOf(checked, checkedDuringEvaluation[expression] ?: 0)
+            if (nested > 0) {
+                checkedDuringEvaluation[expression] = nested
+                position.parent?.let { parent ->
+                    checkedDuringEvaluation[parent] = maxOf(nested, checkedDuringEvaluation[parent] ?: 0)
+                }
+            }
             when (expression) {
                 is IrWhen -> {
                     val operands = ReplaceLogical.operands(expression) ?: continue
                     // The left operand can refine the RHS. Either operand can refine subsequent
                     // code, including a then branch or the continuation after an early return.
-                    if (lastDependentRead(operands.left) > ends.getValue(operands.left) ||
-                        lastDependentRead(operands.right) > end) flowDependent += expression
+                    if (lastDependentRead(operands.left) > positions.getValue(operands.left).end ||
+                        maxOf(lastDependentRead(operands.right), checkedDuringEvaluation[operands.right] ?: 0) > end) {
+                        flowDependent += expression
+                    }
                 }
                 is IrCall -> {
                     val predicate = RemoveBooleanNegation.targets(expression, builtIns) ||
@@ -347,7 +383,7 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
     }
 
     /** 스마트 캐스트가 걸릴 수 있는 값의 경로. 변수, 그리고 그 위에서 읽은 프로퍼티·필드·`object`임. */
-    private sealed interface StablePath
+    internal sealed interface StablePath
     private data class ValuePath(val symbol: IrSymbol) : StablePath
     private data class MemberPath(val member: IrSymbol, val receivers: List<StablePath?>) : StablePath
 

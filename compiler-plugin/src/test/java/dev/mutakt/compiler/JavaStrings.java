@@ -19,5 +19,21 @@ public final class JavaStrings {
         return false;
     }
 
+    public static boolean checked(@NotNull String key) {
+        return true;
+    }
+
+    public static boolean checked(Object key) {
+        return false;
+    }
+
+    public static boolean serial(java.io.Serializable key) {
+        return true;
+    }
+
+    public static boolean serial(Object key) {
+        return false;
+    }
+
     public static void observe(Object key) {}
 }

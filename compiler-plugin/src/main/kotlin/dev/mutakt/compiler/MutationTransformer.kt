@@ -276,10 +276,11 @@ class MutationTransformer(
                 super.visitCall(expression)
             }
         })
-        smartCasts = SmartCasts(declaration, context.irBuiltIns)
+        val finder = context.finderForSource(declaration)
+        smartCasts = SmartCasts(declaration, context.irBuiltIns, finder::findClass)
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
-        val runtime = context.finderForSource(declaration).findClass(MUTANT_SWITCH)
+        val runtime = finder.findClass(MUTANT_SWITCH)
         isMutantActive = runtime?.functions?.singleOrNull { it.owner.name == IS_MUTANT_ACTIVE }
             ?: error("mutakt: mutakt-runtime must be on the compile classpath and match the compiler plugin version (missing $GENERATED_GATE_NAME)")
         selectSuspendResult = runtime.functions.singleOrNull { it.owner.name.asString() == "selectSuspendResult" }
