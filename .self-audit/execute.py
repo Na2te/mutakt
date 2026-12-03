@@ -17,6 +17,21 @@ if plan:
     os.environ["MUTAKT_AUDIT_PENDING"] = str(path)
 suite = os.environ.get("SUITE")
 phase = os.environ.get("PHASE", "judge")
+if phase == "inventory":
+    assert module == "compiler" and not plan and not suite
+    import json
+    import time
+    sys.path.insert(0, str(Path(".self-audit/compiler").resolve()))
+    from lane import export
+    from judge import read_inputs
+    from platform_inventory import inventory
+    output = Path("audit-output/compiler-inventory").resolve()
+    output.mkdir(exist_ok=True)
+    end = time.monotonic() + 3600
+    cfg, _, _ = read_inputs(export(Path.cwd(), output, None, end))
+    suites = json.loads(Path(".self-audit/compiler/tests.json").read_text(encoding="utf-8"))
+    print(json.dumps(inventory(cfg, suites, output / "original", end, all_tests=True)), flush=True)
+    sys.exit(0)
 if phase == "windows-coverage":
     assert os.name == "nt" and not suite and not plan
     sys.exit(subprocess.call([sys.executable, ".self-audit/windows_coverage.py"]))
