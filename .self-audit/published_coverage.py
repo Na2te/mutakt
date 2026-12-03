@@ -55,11 +55,13 @@ for path in sorted(data.glob('*.json')):
     assert row['session'] == 'mutakt-published-daemon' and Path(row['source']).suffix == '.jar'
     blob = (data / row['exec']).read_bytes()
     assert 0 < row['bytes'] == len(blob)
-    receipts.append({**row,'sha256':hashlib.sha256(blob).hexdigest()})
+    loaded_sha = hashlib.sha256(Path(row['source']).read_bytes()).hexdigest()
+    receipts.append({**row,'sha256':hashlib.sha256(blob).hexdigest(),'loadedJarSHA256':loaded_sha})
 published = root / 'build/repo/io/github/na2te/mutakt-gradle-plugin/0.2.2-SNAPSHOT'
 [jar] = [p for p in published.glob('*.jar') if p.stem.split('-')[-1].isdigit()]
 pin = json.loads((root/'audit-output/build.json').read_text(encoding='utf-8'))['production_sha256']['gradle-plugin']
 assert hashlib.sha256(jar.read_bytes()).hexdigest() == pin
+assert all(r['loadedJarSHA256'] == pin for r in receipts)
 (out/'result.json').write_text(json.dumps({'exit':code, 'tests':tests,'publishedSHA256':pin,
                                           'daemonObservations':receipts},indent=2)+'\n',encoding='utf-8')
 assert code == 0 and len(tests) == expected and set(tests.values()) == {'passed'} and receipts, (code, Counter(tests.values()), len(receipts))
