@@ -1,0 +1,90 @@
+import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
+import org.gradle.api.tasks.compile.JavaCompile
+
+// Only Gradle writes the test-worker XML. This script and the Gradle daemon never receive an active mutant.
+def props = gradle.startParameter.projectProperties
+if (!props.runnerAuditPlan && !props.containsKey('runnerAuditSingle')) return
+def plan = props.runnerAuditPlan ? new File(props.runnerAuditPlan) : null
+def destination = new File(props.runnerAuditOutput)
+if ((plan && !plan.isAbsolute()) || !destination.isAbsolute()) throw new GradleException('Use absolute audit paths')
+def rows = plan ? plan.readLines('UTF-8').drop(1).findAll { it }.collect { it.split('\t', -1) } : []
+gradle.beforeProject { project ->
+    if (project.path != ':runner') return
+    project.afterEvaluate {
+        Test standard = project.tasks.named('test', Test).get()
+        if (!(standard.options instanceof JUnitPlatformOptions)) throw new GradleException('runner requires JUnit Platform')
+        def toolkit = props.runnerAuditTools ? new File(props.runnerAuditTools) : null
+        def compiled = null
+        if (toolkit) {
+            def toolClasses = project.layout.buildDirectory.dir('mutakt-audit/witness')
+            compiled = project.tasks.register('compileExternalMutaktAuditWitness', JavaCompile) {
+                source = project.files(new File(toolkit,'AuditWitness.java'))
+                classpath = project.configurations.getByName('testRuntimeClasspath')
+                options.release.set(11)
+                destinationDirectory.set(toolClasses)
+            }
+        }
+        def wire = { Test task, String selected, File out ->
+            task.systemProperty('mutakt.selfRunner','true')
+            task.systemProperty('mutakt.mutant',selected)
+            task.environment('MUTAKT_MUTANT',selected)
+            if (toolkit) {
+                task.dependsOn(compiled)
+                task.classpath = task.classpath + project.files(compiled.flatMap { it.destinationDirectory }, new File(toolkit,'resources'))
+                task.systemProperty('mutakt.audit.attestation',new File(out,'runtime.tsv').absolutePath)
+            }
+        }
+        if (props.containsKey('runnerAuditSingle')) {
+            wire(standard,props.runnerAuditSingle,destination)
+            standard.reports.junitXml.required.set(true)
+            standard.reports.junitXml.outputLocation.set(new File(destination,'xml'))
+            standard.reports.html.required.set(false)
+            return
+        }
+        def all = []
+        for (def row : rows) {
+            def (label, selected, classes) = row
+            if (!(label ==~ /[A-Za-z0-9]+/) || (selected && !(selected ==~ /:runner#[0-9]+/))) {
+                throw new GradleException('Bad audit row: '+row)
+            }
+            def previous = all ? all.last() : null
+            def output = new File(destination, label)
+            def job = project.tasks.register('mutaktAudit' + label, Test) { task ->
+                def options = standard.options
+                // Use the project's configured worker and real worker classpath (including forked-fixture support).
+                standard.copyTo(task)
+                task.javaLauncher.set(standard.javaLauncher)
+                task.classpath = standard.classpath
+                task.testClassesDirs = standard.testClassesDirs
+                task.includes = standard.includes
+                task.excludes = standard.excludes
+                task.scanForTestClasses = standard.scanForTestClasses
+                task.failFast = false
+                task.useJUnitPlatform {
+                    options.includeEngines.each { engine -> includeEngines(engine) }
+                    options.excludeEngines.each { engine -> excludeEngines(engine) }
+                    options.includeTags.each { tag -> includeTags(tag) }
+                    options.excludeTags.each { tag -> excludeTags(tag) }
+                }
+                standard.filter.includePatterns.each { task.filter.includeTestsMatching(it) }
+                standard.filter.excludePatterns.each { task.filter.excludeTestsMatching(it) }
+                if (classes) classes.split(',').each { task.filter.includeTestsMatching(it) }
+                wire(task,selected,output)
+                task.ignoreFailures = true
+                task.maxParallelForks = 1
+                task.forkEvery = standard.forkEvery
+                task.reports.junitXml.required.set(true)
+                task.reports.junitXml.outputLocation.set(new File(output,'xml'))
+                task.reports.html.required.set(false)
+                task.binaryResultsDirectory.set(project.layout.buildDirectory.dir('mutakt-audit/binary/'+label))
+                task.outputs.upToDateWhen { false }
+                task.outputs.doNotCacheIf('Each worker must execute with its one selection') { true }
+                task.dependsOn(standard.taskDependencies.getDependencies(standard))
+                if (previous) task.mustRunAfter(previous)
+            }
+            all.add(job)
+        }
+        project.tasks.register('mutaktAuditBatch') { dependsOn(all) }
+    }
+}
