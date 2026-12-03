@@ -403,16 +403,25 @@ class ForkedTestsTest {
             import java.util.Base64;
             import java.nio.charset.StandardCharsets;
             class ArgProbe {
+                static void printValue(String value) {
+                    System.out.println(Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8)));
+                }
                 public static void main(String[] args) {
-                    for (String arg : args) System.out.println(Base64.getEncoder().encodeToString(arg.getBytes(StandardCharsets.UTF_8)));
+                    printValue("-Dmutakt.probe=" + System.getProperty("mutakt.probe"));
+                    for (String arg : args) printValue(arg);
                 }
             }
         """.trimIndent())
         val content = buildString {
+            // Split the first quoted escape across two 4096-byte reads by the launcher.
+            val property = "\"-Dmutakt.probe=first"
+            append(" ".repeat(4095 - property.length))
+            append(property)
+            append("\\nsecond\\rthird\\tfourth\\flast\"\n")
             append("ArgProbe.java\n-Djava.io.tmpdir=scratch#cache\r\n")
             append("\"-Dquoted=scratch#cache\" standalone # comment\n")
             append("prefix'KEPT'unquoted#comment\nNEXT\n\"\" next\n")
-            append(" ".repeat(4092 - length))
+            append(" ".repeat(8192 - 4 - length))
             append("longToken#comment across the read boundary\nnextToken\n")
             append("\"a\\\n   b\" trailing#comment")
         }
@@ -422,7 +431,9 @@ class ForkedTestsTest {
         val output = process.inputStream.bufferedReader().readLines()
         assertEquals(0, process.waitFor(), output.toString())
         val actual = output.map { String(java.util.Base64.getDecoder().decode(it), Charsets.UTF_8) }
-        assertEquals(actual, expandJavaArgumentFiles(listOf("@${file.name}"), dir).drop(1))
+        assertEquals("-Dmutakt.probe=first\nsecond\rthird\tfourth\u000clast", actual.first())
+        val expected = listOf(actual.first(), "ArgProbe.java") + actual.drop(1)
+        assertEquals(expected, expandJavaArgumentFiles(listOf("@${file.name}"), dir))
     }
 
     @Test
