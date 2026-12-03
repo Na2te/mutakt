@@ -24,6 +24,8 @@ import java.util.zip.ZipOutputStream
 /** AGP가 만들고 Robolectric이 읽는 설정의 클래스패스 안 이름. */
 private const val TEST_CONFIG = "com/android/tools/test_config.properties"
 
+private fun File.realPath() = toPath().toRealPath()
+
 class ClasspathSnapshotTest {
     @Test
     fun `directories and jars outside the dependency store are copied in classpath order`(@TempDir dir: File) {
@@ -34,7 +36,8 @@ class ClasspathSnapshotTest {
 
         val mapped = snapshot.map(listOf(classes, resources, jar))
         assertEquals(3, mapped.size)
-        mapped.forEach { assertTrue(it.startsWith(File(dir, "work/cp")), "$it is not a copy") }
+        val copyRoot = File(dir, "work/cp").realPath()
+        mapped.forEach { assertTrue(it.realPath().startsWith(copyRoot), "$it is not a copy") }
         assertEquals("A", File(mapped[0], "a/A.class").readText())
         assertEquals("x=1", File(mapped[1], "app.properties").readText())
         assertEquals("lib.jar", mapped[2].name)
@@ -61,8 +64,9 @@ class ClasspathSnapshotTest {
 
         val mapped = take(dir, inputs, gradleHome = home).map(inputs)
 
-        assertEquals(verified.canonicalFile, mapped[0].canonicalFile, "a verified store artifact was copied")
-        mapped.drop(1).forEach { assertTrue(it.startsWith(File(dir, "work/cp")), "$it was not copied") }
+        assertEquals(verified.realPath(), mapped[0].realPath(), "a verified store artifact was copied")
+        val copyRoot = File(dir, "work/cp").realPath()
+        mapped.drop(1).forEach { assertTrue(it.realPath().startsWith(copyRoot), "$it was not copied") }
     }
 
     @Test
@@ -174,7 +178,7 @@ class ClasspathSnapshotTest {
             val snapshot = ClasspathSnapshot.take(listOf(classes), File(dir, "work/cp"), null, warn = warnings::add)
 
             val copy = snapshot.map(listOf(classes)).single()
-            assertFalse(copy.startsWith(File(dir, "work/cp/0")), "$copy is in the directory that could not be deleted")
+            assertFalse(copy.realPath().startsWith(File(dir, "work/cp/0").realPath()), "$copy is in the directory that could not be deleted")
             assertEquals("A", File(copy, "a/A.class").readText())
             assertTrue(stale.exists(), "the held file was deleted")
             val path = File(dir, "work/cp/0").absolutePath
@@ -204,7 +208,7 @@ class ClasspathSnapshotTest {
             }
 
             val copy = snapshot.map(listOf(classes)).single()
-            assertFalse(copy.startsWith(File(dir, "work/cp/0")), "$copy is in the directory that could not be deleted")
+            assertFalse(copy.realPath().startsWith(File(dir, "work/cp/0").realPath()), "$copy is in the directory that could not be deleted")
             assertEquals("new", File(copy, "a/A.class").readText())
             held?.close()
             held = null
@@ -306,7 +310,7 @@ class ClasspathSnapshotTest {
             .let { File(it, "m-1.0.jar") }
 
         take(dir, listOf(stored), gradleHome = home).use { snapshot ->
-            assertEquals(listOf(stored.canonicalFile), snapshot.map(listOf(stored)).map { it.canonicalFile })
+            assertEquals(stored.realPath(), snapshot.map(listOf(stored)).single().realPath())
         }
     }
 
@@ -332,11 +336,11 @@ class ClasspathSnapshotTest {
         val mapped = snapshot.mapJavaAgents(args)
 
         val copy = File(mapped[1].removePrefix("-javaagent:").substringBefore('='))
-        assertTrue(copy.canonicalFile.startsWith(File(dir, "work/cp").canonicalFile), "${mapped[1]} is not a copy")
+        assertTrue(copy.realPath().startsWith(File(dir, "work/cp").realPath()), "${mapped[1]} is not a copy")
         assertEquals("agent.jar", copy.name)
         assertTrue(copy.readBytes().contentEquals(built.readBytes()))
         assertEquals(args[1].substringAfter('='), mapped[1].substringAfter('='), "the agent options changed")
-        assertEquals(stored.canonicalFile, File(mapped[2].removePrefix("-javaagent:")).canonicalFile, "a store agent was copied")
+        assertEquals(stored.realPath(), File(mapped[2].removePrefix("-javaagent:")).realPath(), "a store agent was copied")
         // 다른 인자와 테스트 JVM이 띄우지 못하는 에이전트(없음·디렉터리·빈 경로)는 그대로 둠. 디렉터리를 복사하지도 않음.
         assertEquals(listOf(args[0]) + args.drop(3), listOf(mapped[0]) + mapped.drop(3))
         assertEquals(listOf("0"), File(dir, "work/cp").listFiles()!!.single().list()!!.toList())
@@ -390,8 +394,8 @@ class ClasspathSnapshotTest {
         val copied = Properties().apply { File(snapshot.map(listOf(configDir)).single(), TEST_CONFIG).inputStream().use(::load) }
 
         for (key in listOf("android_merged_manifest", "android_merged_assets", "android_resource_apk")) {
-            val copy = File(copied.getProperty(key)).canonicalFile
-            assertTrue(copy.startsWith(File(dir, "work/cp").canonicalFile), "$key is not a copy: $copy")
+            val copy = File(copied.getProperty(key))
+            assertTrue(copy.realPath().startsWith(File(dir, "work/cp").realPath()), "$key is not a copy: $copy")
         }
         assertEquals("<manifest/>", File(copied.getProperty("android_merged_manifest")).readText())
         assertEquals("asset", File(copied.getProperty("android_merged_assets"), "a.txt").readText())
@@ -425,8 +429,8 @@ class ClasspathSnapshotTest {
             Properties().apply { zip.getInputStream(zip.getEntry(TEST_CONFIG)).use(::load) }
         }
 
-        val apkCopy = File(copied.getProperty("android_resource_apk")).canonicalFile
-        assertTrue(apkCopy.startsWith(File(dir, "work/cp").canonicalFile), "the resource APK is not a copy: $apkCopy")
+        val apkCopy = File(copied.getProperty("android_resource_apk"))
+        assertTrue(apkCopy.realPath().startsWith(File(dir, "work/cp").realPath()), "the resource APK is not a copy: $apkCopy")
         assertEquals("apk", apkCopy.readText())
         // 없는 경로, 상대 경로와 URL은 그대로 둠.
         assertEquals(values - "android_resource_apk", (copied.stringPropertyNames() - "android_resource_apk").associateWith { copied.getProperty(it) })
@@ -450,8 +454,8 @@ class ClasspathSnapshotTest {
         val snapshot = ClasspathSnapshot.take(listOf(configDir), File(dir, "work/cp"), null, rootDir = project)
         val copied = Properties().apply { File(snapshot.map(listOf(configDir)).single(), TEST_CONFIG).inputStream().use(::load) }
 
-        val manifest = File(copied.getProperty("android_merged_manifest")).canonicalFile
-        assertTrue(manifest.startsWith(File(dir, "work/cp").canonicalFile), "the manifest is not a copy: $manifest")
+        val manifest = File(copied.getProperty("android_merged_manifest"))
+        assertTrue(manifest.realPath().startsWith(File(dir, "work/cp").realPath()), "the manifest is not a copy: $manifest")
         assertEquals("<manifest/>", manifest.readText())
         snapshot.close()
     }
