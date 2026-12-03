@@ -334,14 +334,22 @@ class SmartCastControlFlowTest {
             import kotlin.contracts.*
             @OptIn(ExperimentalContracts::class)
             fun isText(x: Any?): Boolean { contract { returns(true) implies (x is String) }; return x is String }
+            @OptIn(ExperimentalContracts::class)
+            fun findText(x: Any?): String? { contract { returnsNotNull() implies (x is String) }; return x as? String }
+            @OptIn(ExperimentalContracts::class)
+            fun nullForText(x: Any?): String? { contract { returns(null) implies (x is String) }; return if (x is String) null else "other" }
+            fun findOrdinary(x: Any?) = x as? String
             fun looksLikeText(x: Any?): Boolean = x is String
             fun unaryType(x: Any?, f: Boolean) = if (!(x is String)) enabled(x) else false
             fun unaryContract(x: Any?, f: Boolean) = if (!isText(x)) enabled(x) else false
             fun equalityType(x: Any?, f: Boolean) = if ((x is String) == false) enabled(x) else false
             fun equalityContract(x: Any?, f: Boolean) = if (isText(x) == false) enabled(x) else false
             fun logicalContract(x: Any?, f: Boolean) = if (f || isText(x)) enabled(x) else false
+            fun nonNullResult(x: Any?, f: Boolean) = if (f || findText(x) != null) enabled(x) else false
+            fun nullResult(x: Any?, f: Boolean) = if (f || nullForText(x) == null) enabled(x) else false
             fun widened(x: Any?, f: Boolean) = if (!isText(x)) enabled(x as Any?) else true
             fun ordinary(x: Any?, f: Boolean) = if (f || looksLikeText(x)) enabled(x) else true
+            fun ordinaryResult(x: Any?, f: Boolean) = if (f || findOrdinary(x) != null) enabled(x) else true
         """.trimIndent()
         val catalog = File(dir, "sites.tsv")
         val original = compile(source, enabled = false)
@@ -351,7 +359,7 @@ class SmartCastControlFlowTest {
         val operators = listOf(
             Triple("RemoveBooleanNegation", "!", listOf("unaryType", "unaryContract")),
             Triple("NegateEquality", "==", listOf("equalityType", "equalityContract")),
-            Triple("ReplaceLogical", "||", listOf("logicalContract")),
+            Triple("ReplaceLogical", "||", listOf("logicalContract", "nonNullResult", "nullResult")),
         )
         for ((operator, token, functions) in operators) {
             for (name in functions) {
@@ -363,7 +371,11 @@ class SmartCastControlFlowTest {
             assertEquals(emptySet<Pair<Int, Int>>(), mutants.filter { it.operator == operator }.map { it.line to it.column }.intersect(expected.toSet()), operator)
             assertEquals(expected, skipped(operator).filter { it in expected }, operator)
         }
-        for ((name, operator, token) in listOf(Triple("widened", "RemoveBooleanNegation", "!"), Triple("ordinary", "ReplaceLogical", "||"))) {
+        for ((name, operator, token) in listOf(
+            Triple("widened", "RemoveBooleanNegation", "!"),
+            Triple("ordinary", "ReplaceLogical", "||"),
+            Triple("ordinaryResult", "ReplaceLogical", "||"),
+        )) {
             val position = source.position("fun $name(", token)
             val mutant = mutants.single { it.operator == operator && (it.line to it.column) == position }
             fun results(loader: ClassLoader) = listOf(null, 42, "x").flatMap { x -> listOf(true, false).map { loader.outcome(name, x, it) } }
@@ -409,6 +421,28 @@ class SmartCastControlFlowTest {
         assertEquals(false, changed.outcome("logical", 42))
         select("ReplaceLogical", source.position("class Logical", "||"))
         assertEquals(changed.outcome("logical", 42), instrumented.outcome("logical", 42))
+    }
+
+    @Test
+    fun aLongChainOfIndependentTypeChecksKeepsEveryLogicalMutation() {
+        val variables = (0 until 400).map { "v$it" }
+        val source = buildString {
+            appendLine("fun all(values: Array<Any?>): Boolean {")
+            variables.forEachIndexed { index, name -> appendLine("    val $name = values[$index]") }
+            appendLine("    return " + variables.joinToString(" && ") { "$it is String" })
+            appendLine("}")
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val instrumented = compile(source, catalog)
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(variables.size - 1, logical.size)
+        assertEquals(emptyList<Pair<Int, Int>>(), skipped("ReplaceLogical"))
+        val values = Array<Any?>(variables.size) { "text" }
+        assertEquals(true, instrumented.call("all", values))
+        values[0] = null
+        assertEquals(false, instrumented.call("all", values))
+        activeMutant = logical.minBy { it.column }.id
+        assertEquals(true, instrumented.call("all", values))
     }
 
     @Test

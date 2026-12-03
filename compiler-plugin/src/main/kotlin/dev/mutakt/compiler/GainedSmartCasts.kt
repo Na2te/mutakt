@@ -58,6 +58,8 @@ import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.name.ClassId
+import java.util.BitSet
+import java.util.PriorityQueue
 
 /** A source edit can introduce a smart cast where the original IR has no cast to inspect.
  * For example, in `if (flag || x is String) f(x)`, changing OR to AND lets FIR resolve
@@ -69,7 +71,9 @@ internal fun indexGainedSmartCasts(
     changes: MutableSet<IrExpression>,
     findClass: (ClassId) -> IrClassSymbol?,
 ) {
-    file.acceptVoid(GainedSmartCasts(builtIns, pathOf, changes, findClass))
+    val index = GainedSmartCasts(builtIns, pathOf, changes, findClass)
+    file.acceptVoid(index)
+    index.analyze()
 }
 
 /** A dependency uses lazy FIR-to-IR declarations; a declaration in this compilation has source metadata. */
@@ -88,18 +92,32 @@ private class GainedSmartCasts(
     private val findClass: (ClassId) -> IrClassSymbol?,
 ) : IrVisitorVoid() {
     private data class Fact(val path: SmartCasts.StablePath, val type: IrType)
-    private data class Flow(val yes: Set<Fact> = emptySet(), val no: Set<Fact> = emptySet()) {
+    // Published bit sets are immutable. Each bit represents a fact with at least one call
+    // where the original argument type did not already establish that fact.
+    private data class Flow(val yes: BitSet = EMPTY, val no: BitSet = EMPTY) {
         fun at(truth: Boolean) = if (truth) yes else no
         fun reversed() = Flow(no, yes)
     }
-    private data class Choices(val original: Flow = Flow(), val edits: Map<IrExpression, Flow> = emptyMap())
     private data class Read(val position: Int, val type: IrType)
+    private data class Branch(val truth: Boolean, val region: IntRange)
+    private data class Original(val flow: Flow, val order: Int)
+    private companion object { val EMPTY = BitSet() }
 
     private val types = IrTypeSystemContextImpl(builtIns)
-    private val choices = hashMapOf<IrExpression, Choices>()
     private val ranges = hashMapOf<IrElement, IntRange>()
     private val reads = hashMapOf<SmartCasts.StablePath, MutableList<Read>>()
+    private val readPositions = mutableListOf<Int>()
+    private val factIds = hashMapOf<Fact, Int>()
+    private val factReads = mutableListOf<IntArray>()
     private val contracts = hashMapOf<IrSimpleFunctionSymbol, List<ConeConditionalEffectDeclaration>>()
+    private val branches = linkedMapOf<IrExpression, MutableList<Branch>>()
+    private val rightOperand = hashMapOf<IrExpression, Pair<IrExpression, Branch>>()
+    private val originals = hashMapOf<IrExpression, Original>()
+    private val parents = hashMapOf<IrExpression, MutableSet<IrExpression>>()
+    private val sites = mutableSetOf<IrExpression>()
+    private val changedFlows = hashMapOf<IrExpression, Flow>()
+    private var currentParent: IrExpression? = null
+    private var selected: IrExpression? = null
     private var position = 0
 
     override fun visitElement(element: IrElement) {
@@ -128,19 +146,16 @@ private class GainedSmartCasts(
                 indexArgument(if (element is IrSpreadElement) element.expression else element as? IrExpression, at)
             }
         } else {
-            pathOf(value)?.let { reads.getOrPut(it, ::mutableListOf).add(Read(at, value.type)) }
+            pathOf(value)?.let {
+                reads.getOrPut(it, ::mutableListOf).add(Read(at, value.type))
+                if (readPositions.lastOrNull() != at) readPositions += at
+            }
         }
     }
 
     private fun inspectWhen(expression: IrWhen) {
         ReplaceLogical.operands(expression)?.let { logical ->
-            val left = condition(logical.left)
-            val rhs = ranges.getValue(logical.right)
-            val evaluateRight = !logical.isOr
-            inspectGain(expression, left.original.at(evaluateRight), left.original.at(!evaluateRight), rhs)
-            inspectBranch(logical.left, evaluateRight, rhs)
-            // Memoize bottom-up, including when a long chain is only used as a return value.
-            condition(expression)
+            inspectBranch(logical.left, !logical.isOr, ranges.getValue(logical.right), expression)
             return
         }
         if (expression.origin != IrStatementOrigin.IF && expression.origin != IrStatementOrigin.WHEN) return
@@ -175,45 +190,88 @@ private class GainedSmartCasts(
         }
     }
 
-    private fun inspectBranch(guard: IrExpression, truth: Boolean, region: IntRange) {
-        val options = condition(guard)
-        for ((site, edited) in options.edits) inspectGain(site, options.original.at(truth), edited.at(truth), region)
+    private fun inspectBranch(guard: IrExpression, truth: Boolean, region: IntRange, flip: IrExpression? = null) {
+        val first = readPositions.binarySearch(region.first).let { if (it < 0) it.inv() else it }
+        if (first == readPositions.size || readPositions[first] > region.last) return
+        val branch = Branch(truth, region)
+        branches.getOrPut(guard, ::mutableListOf).add(branch)
+        if (flip != null) rightOperand[flip] = guard to branch
     }
 
-    private fun inspectGain(site: IrExpression, original: Set<Fact>, edited: Set<Fact>, region: IntRange) {
-        if (site in changes) return
-        for (fact in edited) {
-            if (fact in original) continue
-            val uses = reads[fact.path] ?: continue
-            // Uses are recorded in preorder, so unrelated methods and branches need no scan.
-            var i = uses.binarySearch { if (it.position < region.first) -1 else 1 }.inv()
-            while (i < uses.size && uses[i].position <= region.last) {
-                val type = uses[i++].type
-                // FIR can also intersect two unrelated interfaces. The argument is already
-                // protected only when its actual type at the call implies the gained fact.
-                if (!type.isSubtypeOf(fact.type, types)) {
+    fun analyze() {
+        for (guard in branches.keys) condition(guard)
+        if (factReads.isEmpty()) return
+        // Keep the original condition graph, then propagate one edit at a time. A shared
+        // Boolean alias can affect both inputs, so process children before their parents.
+        // Prefixes of a long chain never retain every other prefix's hypothetical results.
+        for (site in sites + rightOperand.keys) {
+            if (site in changes) continue
+            val rhs = rightOperand[site]
+            if (rhs != null) {
+                val original = originals.getValue(rhs.first).flow
+                if (gains(original.at(rhs.second.truth), original.at(!rhs.second.truth), rhs.second.region)) {
                     changes += site
-                    return
+                    continue
                 }
             }
+            if (site !in originals) continue
+            selected = site
+            val pending = PriorityQueue<IrExpression>(compareBy { originals.getValue(it).order })
+            val scheduled = mutableSetOf(site)
+            pending += site
+            while (pending.isNotEmpty()) {
+                val node = pending.remove()
+                val edited = evaluate(node)
+                val original = originals.getValue(node).flow
+                if (original == edited) continue
+                changedFlows[node] = edited
+                if (branches[node].orEmpty().any { gains(original.at(it.truth), edited.at(it.truth), it.region) }) {
+                    changes += site
+                    break
+                }
+                for (parent in parents[node].orEmpty()) if (scheduled.add(parent)) pending += parent
+            }
+            changedFlows.clear()
         }
     }
 
-    private fun condition(value: IrExpression): Choices = choices.getOrPut(value) {
+    private fun gains(original: BitSet, edited: BitSet, region: IntRange): Boolean {
+        var id = edited.nextSetBit(0)
+        while (id >= 0) {
+            if (!original[id]) {
+                val positions = factReads[id]
+                val first = positions.binarySearch(region.first).let { if (it < 0) it.inv() else it }
+                if (first < positions.size && positions[first] <= region.last) return true
+            }
+            id = edited.nextSetBit(id + 1)
+        }
+        return false
+    }
+
+    private fun condition(value: IrExpression): Flow {
+        if (selected != null) return changedFlows[value] ?: originals.getValue(value).flow
+        currentParent?.let { parents.getOrPut(value, ::mutableSetOf).add(it) }
+        originals[value]?.let { return it.flow }
+        val enclosing = currentParent
+        currentParent = value
+        val result = evaluate(value)
+        currentParent = enclosing
+        originals[value] = Original(result, originals.size)
+        return result
+    }
+
+    private fun editedHere(value: IrExpression): Boolean {
+        if (selected == null) sites += value
+        return selected === value
+    }
+
+    private fun evaluate(value: IrExpression): Flow =
         when (value) {
             is IrWhen -> ReplaceLogical.operands(value)?.let { logical ->
                 val left = condition(logical.left)
                 val right = condition(logical.right)
-                val original = combine(left.original, right.original, logical.isOr)
-                val edits = mutableMapOf<IrExpression, Flow>()
-                fun record(site: IrExpression, edited: Flow) { if (edited != original) edits[site] = edited }
-                record(value, combine(left.original, right.original, !logical.isOr))
-                for ((site, edited) in left.edits) record(site, combine(edited, right.edits[site] ?: right.original, logical.isOr))
-                for ((site, edited) in right.edits) {
-                    if (site !in left.edits) record(site, combine(left.original, edited, logical.isOr))
-                }
-                Choices(original, edits)
-            } ?: Choices()
+                combine(left, right, logical.isOr != editedHere(value))
+            } ?: Flow()
             is IrTypeOperatorCall -> when (value.operator) {
                 IrTypeOperator.INSTANCEOF, IrTypeOperator.NOT_INSTANCEOF -> {
                     val test = instanceCheck(value.argument, value.typeOperand)
@@ -221,24 +279,22 @@ private class GainedSmartCasts(
                 }
                 IrTypeOperator.CAST -> withEvaluation(value.argument, Flow().adding(fact(value.argument, value.typeOperand)))
                 IrTypeOperator.IMPLICIT_CAST, IrTypeOperator.IMPLICIT_NOTNULL -> condition(value.argument)
-                else -> Choices()
+                else -> Flow()
             }
             is IrGetValue -> {
                 val variable = value.symbol.owner as? IrVariable
-                if (variable != null && !variable.isVar && value.type.isBoolean()) variable.initializer?.let(::condition) ?: Choices()
-                else Choices()
+                if (variable != null && !variable.isVar && value.type.isBoolean()) variable.initializer?.let(::condition) ?: Flow()
+                else Flow()
             }
             is IrCall -> call(value)
-            else -> Choices()
+            else -> Flow()
         }
-    }
 
-    private fun call(value: IrCall): Choices {
+    private fun call(value: IrCall): Flow {
         val first = value.arguments.firstOrNull()
         if (value.symbol == builtIns.booleanNotSymbol && first != null) {
             val operand = condition(first)
-            val result = operand.reversed()
-            return if (RemoveBooleanNegation.targets(value, builtIns)) result.withEdit(value, operand.original) else result
+            return if (RemoveBooleanNegation.targets(value, builtIns) && editedHere(value)) operand else operand.reversed()
         }
         if (value.symbol == builtIns.eqeqSymbol || value.symbol == builtIns.eqeqeqSymbol) {
             val second = value.arguments.getOrNull(1)
@@ -256,21 +312,21 @@ private class GainedSmartCasts(
                             // Matching true or false proves the result wasn't null. A mismatch
                             // can be the opposite Boolean or null, so neither one is guaranteed.
                             val notNull = nullCheck(predicate).no
-                            Choices(Flow(yes = matches.original.yes + notNull),
-                                matches.edits.mapValues { Flow(yes = it.value.yes + notNull) })
+                            Flow(yes = matches.yes + notNull)
                         } else matches
                     }
                     nullable != null -> withEvaluation(nullable, nullCheck(nullable))
                     else -> null
                 }
-                if (equality != null) return if (value.symbol == builtIns.eqeqSymbol) equality.withEdit(value, equality.original.reversed()) else equality
+                if (equality != null) return if (value.symbol == builtIns.eqeqSymbol && editedHere(value)) equality.reversed() else equality
             }
         }
         // A successfully evaluated !! or explicit cast can refine an argument even when the
         // enclosing predicate is an ordinary function, e.g. flag || x!!.isNotEmpty().
-        val guaranteed = value.arguments.filterNotNull().flatMapTo(mutableSetOf()) { guaranteed(it) }
+        var guaranteed = EMPTY
+        for (argument in value.arguments) if (argument != null) guaranteed += guaranteed(argument)
         if (value.origin == IrStatementOrigin.EXCLEXCL && first != null) guaranteed += nullCheck(first).no
-        return Choices(contractFlow(value).adding(guaranteed))
+        return contractFlow(value).adding(guaranteed)
     }
 
     private fun instanceCheck(argument: IrExpression, type: IrType): Flow {
@@ -281,7 +337,7 @@ private class GainedSmartCasts(
 
     private fun nullCheck(argument: IrExpression): Flow {
         val contract = if (argument is IrCall) contractFlow(argument, testNull = true) else Flow()
-        val knownNull = if (argument.type.isNullable()) fact(argument, builtIns.nothingNType) else emptySet()
+        val knownNull = if (argument.type.isNullable()) fact(argument, builtIns.nothingNType) else EMPTY
         return Flow(contract.yes + knownNull, contract.no + fact(argument, argument.type.makeNotNull()))
     }
 
@@ -314,7 +370,7 @@ private class GainedSmartCasts(
         is ConeLogicalNot -> contractCondition(call, predicate.arg).reversed()
         is ConeBinaryLogicExpression -> combine(contractCondition(call, predicate.left), contractCondition(call, predicate.right),
             predicate.kind == LogicOperationKind.OR)
-        is ConeBooleanValueParameterReference -> call.contractArgument(predicate.parameterIndex)?.let { condition(it).original } ?: Flow()
+        is ConeBooleanValueParameterReference -> call.contractArgument(predicate.parameterIndex)?.let(::condition) ?: Flow()
         is ConeIsNullPredicate -> call.contractArgument(predicate.arg.parameterIndex)?.let {
             val test = nullCheck(it)
             if (predicate.isNegated) test.reversed() else test
@@ -352,16 +408,31 @@ private class GainedSmartCasts(
         return parameter?.let { arguments[it.indexInParameters] }
     }
 
-    private fun fact(value: IrExpression, type: IrType): Set<Fact> =
-        pathOf(value)?.let { setOf(Fact(it, type)) } ?: emptySet()
+    private fun fact(value: IrExpression, type: IrType): BitSet {
+        val path = pathOf(value) ?: return EMPTY
+        val uses = reads[path] ?: return EMPTY
+        val id = factIds.getOrPut(Fact(path, type)) {
+            // FIR can intersect unrelated interfaces. Only an argument whose original type
+            // already implies this fact is protected against that change in resolution.
+            val positions = uses.filterNot { it.type.isSubtypeOf(type, types) }.map { it.position }.toIntArray()
+            if (positions.isEmpty()) -1 else factReads.size.also { factReads += positions }
+        }
+        return if (id < 0) EMPTY else BitSet().apply { set(id) }
+    }
 
-    private fun guaranteed(value: IrExpression): Set<Fact> = condition(value).original.let { it.yes intersect it.no }
-
-    private fun withEvaluation(value: IrExpression, flow: Flow) = Choices(flow.adding(guaranteed(value)))
-    private fun Flow.adding(both: Set<Fact>) = Flow(yes + both, no + both)
-    private fun Choices.reversed() = Choices(original.reversed(), edits.mapValues { it.value.reversed() })
-    private fun Choices.withEdit(site: IrExpression, edited: Flow) =
-        if (original == edited) this else Choices(original, edits + (site to edited))
+    private fun guaranteed(value: IrExpression): BitSet = condition(value).let { it.yes intersect it.no }
+    private fun withEvaluation(value: IrExpression, flow: Flow) = flow.adding(guaranteed(value))
+    private fun Flow.adding(both: BitSet) = Flow(yes + both, no + both)
+    private operator fun BitSet.plus(other: BitSet): BitSet = when {
+        isEmpty -> other
+        other.isEmpty || this === other -> this
+        else -> (clone() as BitSet).also { it.or(other) }
+    }
+    private infix fun BitSet.intersect(other: BitSet): BitSet = when {
+        isEmpty || other.isEmpty -> EMPTY
+        this === other -> this
+        else -> (clone() as BitSet).also { it.and(other) }
+    }
 
     /** At a short-circuit join only facts present on both ways to obtain that result survive. */
     private fun combine(left: Flow, right: Flow, or: Boolean): Flow = if (or) {
