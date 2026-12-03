@@ -401,6 +401,52 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun compoundContractOnlyExcludesALogicalEditWhenItChangesOverloadResolution() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            import kotlin.contracts.*
+            @Suppress("mutakt") @OptIn(ExperimentalContracts::class)
+            fun both(value: Any?, permit: Boolean): Boolean {
+                contract { returns(true) implies (value is String && permit) }
+                return value is String && permit
+            }
+            @Suppress("mutakt") @OptIn(ExperimentalContracts::class)
+            fun either(value: Any?, permit: Boolean): Boolean {
+                contract { returns(true) implies (value is String || permit) }
+                return value is String || permit
+            }
+            fun byBoth(value: Any?, gate: Boolean, permit: Boolean) = if (gate || both(value, permit)) enabled(value) else true
+            fun byEither(value: Any?, gate: Boolean, permit: Boolean) = if (gate || either(value, permit)) enabled(value) else true
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val original = compile(source, enabled = false)
+        val instrumented = compile(source, catalog)
+        val editedBoth = compile(source.replace("gate || both", "gate && both"), enabled = false)
+        val editedEither = compile(source.replace("gate || either", "gate && either"), enabled = false)
+
+        assertEquals(false, original.call("byBoth", "text", true, true))
+        assertEquals(false, instrumented.call("byBoth", "text", true, true))
+        assertEquals(true, editedBoth.call("byBoth", "text", true, true))
+
+        val bothSite = source.position("fun byBoth", "||")
+        val eitherSite = source.position("fun byEither", "||")
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(listOf(eitherSite), logical.map { it.line to it.column })
+        assertEquals(listOf(bothSite), skipped("ReplaceLogical"))
+
+        fun eitherResults(loader: ClassLoader) = listOf(null, 42, "text").flatMap { value ->
+            listOf(false, true).flatMap { gate ->
+                listOf(false, true).map { permit -> loader.call("byEither", value, gate, permit) }
+            }
+        }
+        assertEquals(eitherResults(original), eitherResults(instrumented))
+        assertEquals(false, original.call("byEither", null, false, true))
+        assertEquals(true, editedEither.call("byEither", null, false, true))
+        activeMutant = logical.single().id
+        assertEquals(eitherResults(editedEither), eitherResults(instrumented))
+    }
+
+    @Test
     fun classInitializersAndFollowingFieldsPreserveEachSeparatelyCompiledSourceEdit() {
         val source = """
             import java.util.Objects
