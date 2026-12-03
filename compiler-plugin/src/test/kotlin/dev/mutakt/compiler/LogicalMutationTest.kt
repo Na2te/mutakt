@@ -3,6 +3,7 @@ package dev.mutakt.compiler
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -127,15 +128,21 @@ class LogicalMutationTest {
     }
 
     @Test
-    fun `a smart cast in the right operand fails only in the mutant that evaluates it`() {
-        val loader = compile("""
-            fun text(x: Any): Any = try { x is String && x.startsWith("a") } catch (e: ClassCastException) { "CCE" }
-        """)
+    fun `a logical edit that loses the required member receiver is excluded`() {
+        val source = """fun text(x: Any): Any = x is String && x.startsWith("a")"""
+        val failure = assertThrows(IllegalStateException::class.java) {
+            compile(source.replace("&&", "||"), enabled = false)
+        }
+        assertTrue("startsWith" in failure.message.orEmpty(), failure.message)
+        val catalog = File(temp, "mutants.tsv")
+        val loader = compile(source, catalog)
         assertEquals(false, loader.call("text", 1))
         assertEquals(true, loader.call("text", "abc"))
-        activeMutant = "#0"
-        assertEquals("CCE", loader.call("text", 1))
-        assertEquals(true, loader.call("text", "abc"))
+        assertTrue(MutantCatalog.read(catalog).none { it.operator == "ReplaceLogical" })
+        val skip = File(temp, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .single { it[0] == "smart_cast_skipped" && it[3] == "ReplaceLogical" }
+        assertEquals("1", skip[2])
+        assertEquals("column=${source.indexOf("&&") + 1}", skip[4])
     }
 
     @Test

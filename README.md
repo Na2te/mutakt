@@ -107,6 +107,8 @@ Remove-Item Env:MUTAKT_MUTANT
 
 mutakt changes comparisons (`>=` → `>`), equality, Boolean logic, arithmetic and return values, and can remove calls that return `Unit`. To exclude a function, use `@Suppress("mutakt")`. To exclude a whole file, use `@file:Suppress("mutakt")`. Check `build/mutakt/catalog/scope.tsv` in the source module for skipped code (on Android, look under the variant).
 
+A `smart_cast_skipped` entry marks a site where the original condition or call can affect a Kotlin smart cast. The score excludes that site from its denominator.
+
 ### Parallel runs (opt-in)
 
 The default is one mutant at a time. With `mutakt { maxParallelForks.set(2) }`, two copies of the same suite can run at once. Use separate files, ports and databases for each copy. Keep the default if your tests share them.

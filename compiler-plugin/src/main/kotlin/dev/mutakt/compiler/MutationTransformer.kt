@@ -717,7 +717,9 @@ class MutationTransformer(
         markGeneratedComparisons(expression)
         val literal = literalWhens[expression]
         if (literal == null) {
-            val joins = enumGuardJoins.remove(expression).orEmpty().filter { it !in skippedSites && it !in unreachable }
+            val joins = enumGuardJoins.remove(expression).orEmpty().filter {
+                it !in skippedSites && it !in unreachable && !smartCasts.changesSmartCast(it)
+            }
             val owner = owners.lastOrNull()
             if (joins.isEmpty() || owner == null) return transformOrdinaryBlock(expression)
             return DeclarationIrBuilder(context, owner, expression.startOffset, expression.endOffset).irBlock(resultType = expression.type) {
@@ -747,7 +749,7 @@ class MutationTransformer(
                 ids += id
             }
             for (join in literal.joinsByBranch.getOrNull(index).orEmpty()) {
-                if (join !in skippedSites) {
+                if (join !in skippedSites && !skipLogicalSmartCast(join)) {
                     val id = mutantIndex(join, ReplaceLogical.toString(), call = null)
                     if (join !in unreachable) joins[join] = id
                 }
@@ -1414,7 +1416,14 @@ class MutationTransformer(
      */
     private fun logicalOperands(expression: IrWhen): ReplaceLogical.Operands? {
         if (expression.startOffset == UNDEFINED_OFFSET || expression in generatedComparisons || expression in skippedSites) return null
+        if (skipLogicalSmartCast(expression)) return null
         return ReplaceLogical.operands(expression)
+    }
+
+    private fun skipLogicalSmartCast(expression: IrWhen): Boolean {
+        if (!smartCasts.changesSmartCast(expression)) return false
+        recordSmartCast(expression, ReplaceLogical.toString())
+        return true
     }
 
     /**
@@ -1487,16 +1496,26 @@ class MutationTransformer(
      * 소스와 다르게 동작할 수 있어 NegateEquality를 만들지 않고 [recordSmartCast]로 남김.
      */
     private fun readsSmartCast(call: IrCall): Boolean =
-        ((NegateEquality in operators && NegateEquality.targets(call, context.irBuiltIns)) ||
+        (RemoveUnitCall in operators && smartCasts.changesSmartCast(call)) ||
+        (((NegateEquality in operators && NegateEquality.targets(call, context.irBuiltIns)) ||
             (RemoveBooleanNegation in operators && RemoveBooleanNegation.targets(call, context.irBuiltIns))) &&
-            call.arguments.any { smartCasts.castedAt(it) }
+            call.arguments.any { smartCasts.castedAt(it) })
 
     /** [readsSmartCast]로 뺀 비교를 [scope]에 `smart_cast_skipped`로 남김. 같은 소스 자리는 한 번만. */
     private fun recordSmartCast(call: IrCall) {
-        if (call.startOffset == UNDEFINED_OFFSET) return
-        val name = if (RemoveBooleanNegation.targets(call, context.irBuiltIns)) RemoveBooleanNegation.toString() else NegateEquality.toString()
-        if (!smartCastRecords.add(SourceMutation(file.fileEntry.name, call.startOffset, call.endOffset, name, call.symbol))) return
-        val position = pointPosition(call, name)
+        val operator = when {
+            smartCasts.changesSmartCast(call) -> RemoveUnitCall
+            RemoveBooleanNegation.targets(call, context.irBuiltIns) -> RemoveBooleanNegation
+            else -> NegateEquality
+        }
+        recordSmartCast(call, operator.toString())
+    }
+
+    private fun recordSmartCast(expression: IrExpression, name: String) {
+        if (expression.startOffset == UNDEFINED_OFFSET) return
+        val point = SourceMutation(file.fileEntry.name, expression.startOffset, expression.endOffset, name, (expression as? IrCall)?.symbol)
+        if (!smartCastRecords.add(point)) return
+        val position = pointPosition(expression, name)
         val column = file.fileEntry.getColumnNumber(position) + 1
         scope.add("smart_cast_skipped", file.fileEntry.name, lineOf(position), name, "column=$column")
     }

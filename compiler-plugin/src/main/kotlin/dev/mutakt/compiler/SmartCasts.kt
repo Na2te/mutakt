@@ -1,8 +1,14 @@
 package dev.mutakt.compiler
 
+import org.jetbrains.kotlin.fir.backend.FirMetadataSource
+import org.jetbrains.kotlin.fir.declarations.FirContractDescriptionOwner
+import org.jetbrains.kotlin.fir.lazy.AbstractFir2IrLazyDeclaration
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.IrBuiltIns
+import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer
+import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrFile
+import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlock
@@ -19,11 +25,16 @@ import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.types.IrTypeSystemContextImpl
 import org.jetbrains.kotlin.ir.types.classOrNull
 import org.jetbrains.kotlin.ir.types.getClass
 import org.jetbrains.kotlin.ir.types.isBoolean
 import org.jetbrains.kotlin.ir.types.isPrimitiveType
+import org.jetbrains.kotlin.ir.types.makeNotNull
+import org.jetbrains.kotlin.ir.util.isElseBranch
+import org.jetbrains.kotlin.ir.util.isNullConst
 import org.jetbrains.kotlin.ir.util.isNullable
+import org.jetbrains.kotlin.ir.util.isSubtypeOf
 import org.jetbrains.kotlin.ir.util.isSubtypeOfClass
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
@@ -44,12 +55,17 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
     private val casted = mutableSetOf<StablePath>()
     private val typeNarrowed = mutableSetOf<StablePath>()
     private val castDependencies = HashMap<IrVariable, Boolean>()
+    private val flowDependent = mutableSetOf<IrExpression>()
 
     /** `val` 별칭마다 한 번 구한 [path]. 앞 값을 여러 번 담는 별칭 사슬도 변수마다 한 번만 따라감. */
     private val aliasPaths = HashMap<IrVariable, StablePath?>()
 
     init {
+        val narrowingReads = mutableMapOf<IrTypeOperatorCall, StablePath>()
+        val widened = mutableSetOf<IrTypeOperatorCall>()
+        val types = IrTypeSystemContextImpl(builtIns)
         val tolerated = mutableSetOf<IrTypeOperatorCall>()
+        val guards = ArrayDeque<Guard>()
         // `?.`·`?:`가 만든 임시 변수. `null`이 아닐 때 고르는 갈래에서만 이 변수를 캐스트함.
         val temporaries = mutableSetOf<IrSymbol>()
         fun tolerate(value: IrExpression?) {
@@ -59,6 +75,22 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
         }
         file.acceptVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+
+            override fun visitWhen(expression: IrWhen) {
+                if (expression.origin != IrStatementOrigin.IF && expression.origin != IrStatementOrigin.WHEN) {
+                    return super.visitWhen(expression)
+                }
+                var preceding: Guard? = null
+                for (branch in expression.branches) {
+                    branch.condition.acceptVoid(this)
+                    val test = independentGuard(branch.condition)
+                    val proof = if (isElseBranch(branch)) preceding?.takeUnless { it.whenTrue } else test?.takeIf { it.whenTrue }
+                    if (proof != null) guards.addLast(proof)
+                    branch.result.acceptVoid(this)
+                    if (proof != null) guards.removeLast()
+                    preceding = test
+                }
+            }
 
             override fun visitBlock(expression: IrBlock) {
                 // `?.`·`?:`는 `{ val tmp = 왼쪽; when { tmp == null -> ...; else -> ... } }`라 `null`이면 `tmp`를 쓰지 않음.
@@ -77,6 +109,15 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
             }
 
             override fun visitTypeOperator(expression: IrTypeOperatorCall) {
+                // An explicit upcast chooses the same overload with or without the guard. FIR
+                // still wraps the argument in an implicit cast even though the JVM needs neither.
+                if (expression.operator == IrTypeOperator.CAST) {
+                    val inner = expression.argument as? IrTypeOperatorCall
+                    if (inner?.operator == IrTypeOperator.IMPLICIT_CAST && inner.type.isReference() &&
+                        inner.argument.type.isReference() && inner.argument.type.isSubtypeOf(expression.typeOperand, types)) {
+                        widened += inner
+                    }
+                }
                 if (expression.operator == IrTypeOperator.IMPLICIT_CAST &&
                     (expression.argument as? IrGetValue)?.symbol.let { it == null || it !in temporaries }
                 ) {
@@ -87,11 +128,122 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
                     if (nullCheck || typeCheck) path(expression.argument)?.let { path ->
                         if (nullCheck) casted += path
                         if (typeCheck) typeNarrowed += path
+                        val independentlyGuarded = guards.any { it.path == path && it.type.isSubtypeOf(expression.type, types) }
+                        if (expression !in widened && !independentlyGuarded) narrowingReads[expression] = path
                     }
                 }
                 super.visitTypeOperator(expression)
             }
         })
+        if (narrowingReads.isNotEmpty()) file.acceptVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+            // Include captures in local declarations, but keep separate methods' reads of the same property independent.
+            override fun visitFunction(declaration: IrFunction) = indexControlFlow(declaration, narrowingReads)
+            override fun visitField(declaration: IrField) = indexControlFlow(declaration, narrowingReads)
+            override fun visitAnonymousInitializer(declaration: IrAnonymousInitializer) = indexControlFlow(declaration, narrowingReads)
+        })
+    }
+
+    /** Work on the original IR while the operands and the compiler's implicit casts are still intact. */
+    fun changesSmartCast(expression: IrExpression): Boolean = expression in flowDependent
+
+    private data class Guard(val path: ValuePath, val type: IrType, val whenTrue: Boolean)
+
+    /** An independent check of an immutable local still dominates its branch after either edit. */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun independentGuard(condition: IrExpression): Guard? {
+        if (condition is IrCall && condition.symbol == builtIns.booleanNotSymbol) {
+            return condition.arguments[0]?.let(::independentGuard)?.let { it.copy(whenTrue = !it.whenTrue) }
+        }
+        val value: IrExpression
+        val type: IrType
+        val whenTrue: Boolean
+        when {
+            condition is IrTypeOperatorCall &&
+                (condition.operator == IrTypeOperator.INSTANCEOF || condition.operator == IrTypeOperator.NOT_INSTANCEOF) -> {
+                value = condition.argument
+                type = condition.typeOperand
+                whenTrue = condition.operator == IrTypeOperator.INSTANCEOF
+            }
+            condition is IrCall && condition.symbol == builtIns.eqeqSymbol -> {
+                val left = condition.arguments[0] ?: return null
+                val right = condition.arguments[1] ?: return null
+                value = if (left.isNullConst()) right else if (right.isNullConst()) left else return null
+                type = value.type.makeNotNull()
+                whenTrue = false
+            }
+            else -> return null
+        }
+        val path = path(value) as? ValuePath ?: return null
+        if ((path.symbol.owner as? IrVariable)?.isVar == true) return null
+        return Guard(path, type, whenTrue)
+    }
+
+    /** Local declarations carry FIR metadata; dependencies are lazy FIR-to-IR declarations.
+     * Unknown metadata must leave a possibly contract-bearing call eligible for the safety check. */
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun IrCall.mayHaveContract(): Boolean {
+        val function = symbol.owner
+        val fir = (function.metadata as? FirMetadataSource.Function)?.fir
+            ?: (function as? AbstractFir2IrLazyDeclaration<*>)?.fir
+        val owner = fir as? FirContractDescriptionOwner ?: return true
+        return owner.contractDescription != null
+    }
+
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun indexControlFlow(root: IrElement, narrowingReads: Map<IrTypeOperatorCall, StablePath>) {
+        val ends = linkedMapOf<IrExpression, Int>()
+        val lastRead = mutableMapOf<StablePath, Int>()
+        root.acceptVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+            override fun visitExpression(expression: IrExpression) {
+                expression.acceptChildrenVoid(this)
+                val end = ends.size + 1
+                ends[expression] = end
+                if (expression is IrTypeOperatorCall) narrowingReads[expression]?.let { lastRead[it] = end }
+            }
+        })
+        if (lastRead.isEmpty()) return
+
+        // A condition or contract can refine a stable argument (including a receiver), a Boolean
+        // alias, or the receiver of a safe call. Cache overlapping operands in long logical chains.
+        val dependencies = mutableMapOf<IrExpression, Int>()
+        fun lastDependentRead(value: IrExpression?): Int {
+            if (value == null) return 0
+            return dependencies.getOrPut(value) {
+                val direct = lastRead[path(value)] ?: 0
+                val indirect = when (value) {
+                    is IrGetValue -> (value.symbol.owner as? IrVariable)?.takeUnless { it.isVar }
+                        ?.initializer?.let(::lastDependentRead) ?: 0
+                    is IrTypeOperatorCall -> lastDependentRead(value.argument)
+                    is IrCall -> if (value.type.isBoolean() || value.origin == IrStatementOrigin.EXCLEXCL) {
+                        value.arguments.maxOfOrNull(::lastDependentRead) ?: 0
+                    } else 0
+                    is IrWhen -> value.branches.maxOfOrNull {
+                        maxOf(lastDependentRead(it.condition), lastDependentRead(it.result))
+                    } ?: 0
+                    is IrBlock -> {
+                        val receiver = (value.statements.firstOrNull() as? IrVariable)?.initializer
+                        maxOf(lastDependentRead(receiver), lastDependentRead(value.statements.lastOrNull() as? IrExpression))
+                    }
+                    else -> 0
+                }
+                maxOf(direct, indirect)
+            }
+        }
+        for ((expression, end) in ends) {
+            when (expression) {
+                is IrWhen -> {
+                    val operands = ReplaceLogical.operands(expression) ?: continue
+                    // The left operand can refine the RHS. Either operand can refine subsequent
+                    // code, including a then branch or the continuation after an early return.
+                    if (lastDependentRead(operands.left) > ends.getValue(operands.left) ||
+                        lastDependentRead(operands.right) > end) flowDependent += expression
+                }
+                is IrCall -> if (RemoveUnitCall.targets(expression, builtIns) &&
+                    expression.arguments.any { lastDependentRead(it) > end } && expression.mayHaveContract()) flowDependent += expression
+            }
+        }
     }
 
     /**
