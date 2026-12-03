@@ -13,10 +13,13 @@ on:
       self_coverage:
         description: Measure all suites and require zero missed lines and branches
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
+
+env:
+  MUTAKT_SELF_COVERAGE: ${{ github.event_name != 'workflow_dispatch' || inputs.self_coverage }}
 
 # 같은 브랜치에 새로 푸시하면 이전 실행은 취소함.
 concurrency:
@@ -35,9 +38,9 @@ jobs:
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v6
       - name: Verify Windows paths and process cleanup
-        run: ./gradlew.bat ${{ inputs.self_coverage && '-I gradle/self-coverage.init.gradle' || '' }} :gradle-plugin:test --tests dev.mutakt.gradle.IsolationTest :runner:test --tests dev.mutakt.runner.ForkedTestsTest --stacktrace
+        run: ./gradlew.bat ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }} :gradle-plugin:test --tests dev.mutakt.gradle.IsolationTest :runner:test --tests dev.mutakt.runner.ForkedTestsTest --stacktrace
       - uses: actions/upload-artifact@v7
-        if: inputs.self_coverage
+        if: env.MUTAKT_SELF_COVERAGE == 'true'
         with:
           name: coverage-windows
           if-no-files-found: error
@@ -64,10 +67,10 @@ jobs:
             17
             21
       - uses: gradle/actions/setup-gradle@v6
-      - run: ./gradlew ${{ inputs.self_coverage && '-I gradle/self-coverage.init.gradle' || '' }} build -x :gradle-plugin:test --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_11_X64
+      - run: ./gradlew ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }} build -x :gradle-plugin:test --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_11_X64
         timeout-minutes: 70
       - uses: actions/upload-artifact@v7
-        if: inputs.self_coverage
+        if: env.MUTAKT_SELF_COVERAGE == 'true'
         with:
           name: coverage-build
           if-no-files-found: error
@@ -105,10 +108,10 @@ jobs:
       - name: Run Gradle plugin tests
         env:
           TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-        run: ./gradlew ${{ inputs.self_coverage && '-I gradle/self-coverage.init.gradle' || '' }} :gradle-plugin:test "-PmutaktCiTestShard=$TEST_SHARD" --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_11_X64
+        run: ./gradlew ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }} :gradle-plugin:test "-PmutaktCiTestShard=$TEST_SHARD" --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_11_X64
         timeout-minutes: 150
       - uses: actions/upload-artifact@v7
-        if: inputs.self_coverage
+        if: env.MUTAKT_SELF_COVERAGE == 'true'
         with:
           name: coverage-gradle-${{ matrix.shard }}
           if-no-files-found: error
@@ -146,11 +149,11 @@ jobs:
           node scripts/release-smoke.mjs prepare "$RUNNER_TEMP/mutakt-install"
           "$RUNNER_TEMP/mutakt-install/gradlew" -p "$RUNNER_TEMP/mutakt-install" test jar -PmutaktVersion=0.0.0-ci "-PmutaktRepository=file://$GITHUB_WORKSPACE/build/release-repository" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
       - name: Prepare coverage for the isolated consumer JVMs
-        if: inputs.self_coverage
+        if: env.MUTAKT_SELF_COVERAGE == 'true'
         run: ./gradlew -I gradle/self-coverage.init.gradle selfCoverageAgent
       - name: Verify mutation testing in the isolated installation
         env:
-          COLLECT_COVERAGE: ${{ inputs.self_coverage }}
+          COLLECT_COVERAGE: ${{ env.MUTAKT_SELF_COVERAGE }}
         run: |
           args=()
           if [[ "$COLLECT_COVERAGE" == true ]]; then
@@ -161,7 +164,7 @@ jobs:
           "$RUNNER_TEMP/mutakt-install/gradlew" -p "$RUNNER_TEMP/mutakt-install" mutate jar -Pmutakt=true -PmutaktVersion=0.0.0-ci "-PmutaktRepository=file://$GITHUB_WORKSPACE/build/release-repository" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64 "${args[@]}"
           node scripts/release-smoke.mjs verify "$RUNNER_TEMP/mutakt-install"
       - uses: actions/upload-artifact@v7
-        if: inputs.self_coverage
+        if: env.MUTAKT_SELF_COVERAGE == 'true'
         with:
           name: coverage-consumer
           if-no-files-found: error
@@ -202,9 +205,9 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
           test -f "$ANDROID_HOME/platforms/android-36/android.jar"
       - name: Verify Android variants and artifact isolation
-        run: ./gradlew ${{ inputs.self_coverage && '-I gradle/self-coverage.init.gradle' || '' }} :gradle-plugin:test -PandroidTests=true --tests dev.mutakt.gradle.AndroidMutationTest --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
+        run: ./gradlew ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }} :gradle-plugin:test -PandroidTests=true --tests dev.mutakt.gradle.AndroidMutationTest --stacktrace -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
       - uses: actions/upload-artifact@v7
-        if: inputs.self_coverage
+        if: env.MUTAKT_SELF_COVERAGE == 'true'
         with:
           name: coverage-android
           if-no-files-found: error
@@ -217,7 +220,7 @@ jobs:
 
   self-coverage:
     name: Require 100% line and branch coverage
-    if: inputs.self_coverage
+    if: github.event_name != 'workflow_dispatch' || inputs.self_coverage
     needs: [build, windows, gradle-plugin-tests, android, release]
     runs-on: ubuntu-latest
     permissions:
