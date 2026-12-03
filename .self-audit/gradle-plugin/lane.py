@@ -27,6 +27,8 @@ DIGESTS = ("sha512", "sha256", "sha1", "md5")
 INFRA = ("MUTAKT_SELF_AUDIT_OBSERVATION_FAILED", "OutOfMemoryError", "DaemonDisappearedException",
          "Gradle build daemon disappeared unexpectedly", "No space left on device",
          "Could not resolve all artifacts", "Could not resolve all files for configuration",
+         "Received status code 429 from server", "Received status code 502 from server",
+         "Received status code 503 from server", "Received status code 504 from server",
          "org.junit.jupiter.api.extension.TimeoutException", "java.util.concurrent.TimeoutException",
          "Gradle Test Executor finished with non-zero exit value")
 
