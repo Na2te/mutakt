@@ -193,6 +193,8 @@ class Audit:
                    "-I", str(self.work / "gradle/self-mutation.init.gradle"), "-I", str(TOOLS / "runner-audit.init.gradle"),
                    "-PselfMutaktVersion=" + VERSION, "-PselfMutaktRepository=" + str(self.work / "build/repo"),
                    "-Pmutakt=true", "-PrunnerAuditTools=" + str(TOOLS), "-PrunnerAuditOutput=" + str(folder), *args]
+        if os.name == "nt" and env.get("MUTAKT_AUDIT_JAVA_TMP"):
+            command[1:1] = ["-I", str(TOOLS.parent / "windows-temp.init.gradle")]
         start = time.monotonic()
         print("Gradle", folder.name, *args[-2:], flush=True)
         with (folder / "gradle.log").open("wb") as log:

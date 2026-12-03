@@ -24,10 +24,17 @@ if phase == "oracle":
     assert module == "gradle-plugin" and not suite and not plan
     sys.exit(subprocess.call([sys.executable, ".self-audit/hand_edits.py"]))
 if phase in {"retry", "windows-retry"}:
-    assert plan and not suite and module in {"runner","compiler"}
+    assert plan and not suite
     if phase == "windows-retry":
         assert os.name == "nt"
-    args.extend(["--phase", "full"] if module == "runner" else ["--mode","full"])
+        temp_root = (Path(os.environ["RUNNER_TEMP"]) / "mutakt-test-temp").resolve()
+        temp_root.mkdir(exist_ok=True)
+        os.environ["MUTAKT_AUDIT_JAVA_TMP"] = str(temp_root)
+    if module == "gradle-plugin":
+        assert phase == "windows-retry"
+        args.extend(["--phase", "full", "--suite", "windows", "--pending", str(path)])
+    else:
+        args.extend(["--phase", "full"] if module == "runner" else ["--mode", "full"])
 if phase == "profile":
     assert module == "gradle-plugin" and not suite
     args.extend(["--phase", "profile"])

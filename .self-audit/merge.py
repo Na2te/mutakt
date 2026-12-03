@@ -47,7 +47,7 @@ def classify(entries):
     final = {entry["verdict"] for entry in entries if entry["verdict"] in RESULTS}
     groups = {entry["group"] for entry in entries if entry.get("group")}
     if GROUPS <= groups:
-        reached = any(entry["verdict"] == "SUITE_PASSED_REACHED" for entry in entries if entry.get("group"))
+        reached = any(entry["verdict"] == "SUITE_PASSED_REACHED" for entry in entries if entry.get("group") in GROUPS)
         final.add("SURVIVED" if reached else "NO_COVERAGE")
     if not final:
         return "PENDING"
@@ -106,7 +106,10 @@ def main():
         native = [e for e in entries if e["platform"] == "Windows"]
         rows.append({**original, "verdict": classify(linux), "observations": len(linux)})
         if native:
-            windows.append({**original, "linux":classify(linux), "windows":classify(native), "observations":len(native)})
+            native_state = classify(native)
+            if native_state == "PENDING" and any(e.get("group") == "windows" for e in native):
+                native_state = "WINDOWS_CHECKS_PASSED"
+            windows.append({**original, "linux":classify(linux), "windows":native_state, "observations":len(native)})
     write_table(args.output / "results.tsv", FIELDS + ["verdict","observations"], rows)
     write_table(args.output / "windows-results.tsv", FIELDS + ["linux","windows","observations"], windows)
     write_table(args.output / "pending.tsv", FIELDS, [

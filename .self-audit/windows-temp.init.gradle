@@ -1,0 +1,12 @@
+import org.gradle.api.tasks.testing.Test
+
+def tempRoot = System.getenv('MUTAKT_AUDIT_JAVA_TMP')
+if (tempRoot) {
+    def testTemp = new File(tempRoot)
+    if (!testTemp.isDirectory()) throw new GradleException("Missing test temp directory $testTemp")
+    gradle.beforeProject { project ->
+        project.tasks.withType(Test).configureEach {
+            systemProperty('java.io.tmpdir', testTemp.absolutePath)
+        }
+    }
+}
