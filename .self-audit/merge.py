@@ -44,7 +44,7 @@ def checked_group(archive, table, row, proof):
 
 
 def classify(entries):
-    final = {entry["verdict"] for entry in entries if entry["verdict"] in RESULTS}
+    final = {entry["verdict"] for entry in entries if entry["verdict"] in RESULTS and not entry.get("invalid_neutral")}
     groups = {entry["group"] for entry in entries if entry.get("group")}
     if GROUPS <= groups:
         reached = any(entry["verdict"] == "SUITE_PASSED_REACHED" for entry in entries if entry.get("group") in GROUPS)
@@ -94,6 +94,15 @@ def main():
                     "platform": prov.get("platform", "Linux"),
                     "file": path.relative_to(args.artifacts).as_posix(), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()
                 }
+                if id_.startswith(":gradle-plugin#") and row["verdict"] == "UNRESOLVED" and row["basis"] == "measurement failed":
+                    error = json.loads(path.read_text(encoding="utf-8"))
+                    message = error["error"]
+                    if message.startswith("invalid baseline. See "):
+                        assert all(error["source_site"][k] == row[k] for k in FIELDS + ["active_id"])
+                        neutral_file = proof_path(archive, table, message.removeprefix("invalid baseline. See "))
+                        neutral = json.loads(neutral_file.read_text(encoding="utf-8"))
+                        assert neutral["selection"] == "off" and (not neutral["valid"] or neutral["exit"] != 0)
+                        entry["invalid_neutral"] = neutral_file.relative_to(args.artifacts).as_posix()
                 if row["verdict"] in PASSED:
                     entry["group"] = checked_group(archive, table, row, path)
                 observations[id_].append(entry)
