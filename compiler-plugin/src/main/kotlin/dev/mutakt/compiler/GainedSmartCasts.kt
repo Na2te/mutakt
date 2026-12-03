@@ -21,6 +21,7 @@ import org.jetbrains.kotlin.fir.types.isMarkedNullable
 import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.IrStatement
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrVariable
@@ -33,8 +34,10 @@ import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrReturnableBlock
 import org.jetbrains.kotlin.ir.expressions.IrSpreadElement
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrTry
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.IrVararg
@@ -57,7 +60,10 @@ import org.jetbrains.kotlin.ir.util.isSubtypeOf
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
+import org.jetbrains.kotlin.lexer.KotlinLexer
+import org.jetbrains.kotlin.lexer.KtTokens
 import org.jetbrains.kotlin.name.ClassId
+import org.jetbrains.kotlin.text
 import java.util.BitSet
 import java.util.PriorityQueue
 
@@ -71,7 +77,7 @@ internal fun indexGainedSmartCasts(
     changes: MutableSet<IrExpression>,
     findClass: (ClassId) -> IrClassSymbol?,
 ) {
-    val index = GainedSmartCasts(builtIns, pathOf, changes, findClass)
+    val index = GainedSmartCasts(file, builtIns, pathOf, changes, findClass)
     file.acceptVoid(index)
     index.analyze()
 }
@@ -86,6 +92,7 @@ internal fun IrCall.firContractOwner(): FirContractDescriptionOwner? {
 
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 private class GainedSmartCasts(
+    file: IrFile,
     private val builtIns: IrBuiltIns,
     private val pathOf: (IrExpression) -> SmartCasts.StablePath?,
     private val changes: MutableSet<IrExpression>,
@@ -99,12 +106,15 @@ private class GainedSmartCasts(
         fun reversed() = Flow(no, yes)
     }
     private data class Read(val position: Int, val type: IrType)
-    private data class Branch(val truth: Boolean, val region: IntRange)
+    private data class Branch(val truth: Boolean?, val region: IntRange)
     private data class Original(val flow: Flow, val order: Int)
     private companion object { val EMPTY = BitSet() }
 
     private val types = IrTypeSystemContextImpl(builtIns)
     private val ranges = hashMapOf<IrElement, IntRange>()
+    private val argumentPaths = hashMapOf<IrExpression, SmartCasts.StablePath>()
+    private val indexedArguments = mutableSetOf<IrExpression>()
+    private val sourceText by lazy(LazyThreadSafetyMode.NONE) { (file.metadata as? FirMetadataSource.File)?.fir?.source.text }
     private val reads = hashMapOf<SmartCasts.StablePath, MutableList<Read>>()
     private val readPositions = mutableListOf<Int>()
     private val factIds = hashMapOf<Fact, Int>()
@@ -126,8 +136,8 @@ private class GainedSmartCasts(
             is IrFunctionAccessExpression -> if (element !is IrCall || (
                 element.origin != IrStatementOrigin.EXCLEXCL && element.symbol != builtIns.booleanNotSymbol &&
                     element.symbol != builtIns.eqeqSymbol && element.symbol != builtIns.eqeqeqSymbol
-                )) element.arguments.forEach { indexArgument(it, start) }
-            is IrGetField -> indexArgument(element.receiver, start)
+                )) element.arguments.forEach(::indexArgument)
+            is IrGetField -> indexArgument(element.receiver)
         }
         element.acceptChildrenVoid(this)
         ranges[element] = start..position
@@ -139,18 +149,61 @@ private class GainedSmartCasts(
         }
     }
 
-    private fun indexArgument(value: IrExpression?, at: Int) {
-        if (value == null) return
-        if (value is IrVararg) {
-            for (element in value.elements) {
-                indexArgument(if (element is IrSpreadElement) element.expression else element as? IrExpression, at)
-            }
-        } else {
-            pathOf(value)?.let {
-                reads.getOrPut(it, ::mutableListOf).add(Read(at, value.type))
-                if (readPositions.lastOrNull() != at) readPositions += at
+    /** The result of a selection contributes to overload resolution, including the temporary
+     * holding the successful left operand of an Elvis. Its selector and discarded statements
+     * do not. Record each result at its own position so its enclosing guard applies there. */
+    private fun indexArgument(value: IrExpression?) {
+        if (value == null || value.type.isNothing() || !indexedArguments.add(value)) return
+        val variable = (value as? IrGetValue)?.symbol?.owner as? IrVariable
+        if (variable != null && variable.origin == IrDeclarationOrigin.DEFINED) {
+            val initializer = variable.initializer
+            if ((initializer is IrContainerExpression || initializer is IrWhen || initializer is IrTry || initializer is IrGetValue) &&
+                hasInferredType(variable, initializer)) {
+                // Both val and var get their inferred declaration type at the initializer.
+                // Following that position does not equate the value of a var with a later read.
+                indexArgument(initializer)
             }
         }
+        pathOf(value)?.let {
+            argumentPaths[value] = it
+            return
+        }
+        when (value) {
+            is IrVararg -> for (element in value.elements) {
+                indexArgument(if (element is IrSpreadElement) element.expression else element as? IrExpression)
+            }
+            is IrWhen -> if (ReplaceLogical.operands(value) == null) value.branches.forEach { indexArgument(it.result) }
+            is IrContainerExpression -> if (value !is IrReturnableBlock) indexArgument(value.statements.lastOrNull() as? IrExpression)
+            is IrTry -> {
+                indexArgument(value.tryResult)
+                value.catches.forEach { indexArgument(it.result) }
+            }
+            // An explicit cast fixes the argument type written in source. Only an implicit
+            // wrapper around a compound result can reveal additional contributing paths.
+            is IrTypeOperatorCall -> if (value.operator == IrTypeOperator.IMPLICIT_CAST) indexArgument(value.argument)
+        }
+    }
+
+    /** The IR type alone cannot distinguish `val key: Any = x ?: ""` from the same inferred local.
+     * Local IR variables have no FIR metadata. Inspect the declaration in the compiler's source
+     * buffer, using Kotlin tokens so comments, backticked names and annotations keep their syntax. */
+    private fun hasInferredType(variable: IrVariable, initializer: IrExpression): Boolean {
+        val text = sourceText ?: return true
+        val start = variable.startOffset
+        val end = initializer.startOffset
+        if (start < 0 || end !in start..text.length) return true
+        val lexer = KotlinLexer()
+        lexer.start(text, start, end, 0)
+        var declaration = false
+        while (lexer.tokenType != null) {
+            when (lexer.tokenType) {
+                KtTokens.VAL_KEYWORD, KtTokens.VAR_KEYWORD -> declaration = true
+                KtTokens.COLON -> if (declaration) return false
+                KtTokens.EQ -> if (declaration) return true
+            }
+            lexer.advance()
+        }
+        return true
     }
 
     private fun inspectWhen(expression: IrWhen) {
@@ -174,6 +227,8 @@ private class GainedSmartCasts(
         for (i in 0 until statements.lastIndex) {
             val statement = statements[i]
             val after = ranges.getValue(statements[i + 1]).first..end
+            val evaluated = if (statement is IrVariable) statement.initializer else statement as? IrExpression
+            if (evaluated != null && !evaluated.type.isNothing()) inspectBranch(evaluated, null, after)
             when (statement) {
                 is IrWhen -> {
                     if (statement.origin != IrStatementOrigin.IF || statement.branches.size !in 1..2) continue
@@ -190,15 +245,29 @@ private class GainedSmartCasts(
         }
     }
 
-    private fun inspectBranch(guard: IrExpression, truth: Boolean, region: IntRange, flip: IrExpression? = null) {
-        val first = readPositions.binarySearch(region.first).let { if (it < 0) it.inv() else it }
-        if (first == readPositions.size || readPositions[first] > region.last) return
+    private fun inspectBranch(guard: IrExpression, truth: Boolean?, region: IntRange, flip: IrExpression? = null) {
         val branch = Branch(truth, region)
         branches.getOrPut(guard, ::mutableListOf).add(branch)
         if (flip != null) rightOperand[flip] = guard to branch
     }
 
     fun analyze() {
+        // A call can depend on a val whose initializer was visited before the call. Index all
+        // value contributions at their original offsets before discarding unrelated regions.
+        for ((value, path) in argumentPaths) {
+            val at = ranges[value]?.first ?: continue
+            reads.getOrPut(path, ::mutableListOf).add(Read(at, value.type))
+            readPositions += at
+        }
+        readPositions.sort()
+        reads.values.forEach { it.sortBy(Read::position) }
+        fun unread(branch: Branch): Boolean {
+            val first = readPositions.binarySearch(branch.region.first).let { if (it < 0) it.inv() else it }
+            return first == readPositions.size || readPositions[first] > branch.region.last
+        }
+        branches.values.forEach { it.removeAll(::unread) }
+        branches.entries.removeAll { it.value.isEmpty() }
+        rightOperand.entries.removeAll { unread(it.value.second) }
         for (guard in branches.keys) condition(guard)
         if (factReads.isEmpty()) return
         // Keep the original condition graph, then propagate one edit at a time. A shared
@@ -209,7 +278,8 @@ private class GainedSmartCasts(
             val rhs = rightOperand[site]
             if (rhs != null) {
                 val original = originals.getValue(rhs.first).flow
-                if (gains(original.at(rhs.second.truth), original.at(!rhs.second.truth), rhs.second.region)) {
+                val truth = requireNotNull(rhs.second.truth)
+                if (gains(original.at(truth), original.at(!truth), rhs.second.region)) {
                     changes += site
                     continue
                 }
@@ -225,7 +295,7 @@ private class GainedSmartCasts(
                 val original = originals.getValue(node).flow
                 if (original == edited) continue
                 changedFlows[node] = edited
-                if (branches[node].orEmpty().any { gains(original.at(it.truth), edited.at(it.truth), it.region) }) {
+                if (branches[node].orEmpty().any { gains(original.observed(it), edited.observed(it), it.region) }) {
                     changes += site
                     break
                 }
@@ -234,6 +304,10 @@ private class GainedSmartCasts(
             changedFlows.clear()
         }
     }
+
+    /** A call such as require(predicate) proves the predicate on *every* normal return.
+     * Ignoring a Boolean result is sufficient only for facts common to both outcomes. */
+    private fun Flow.observed(branch: Branch): BitSet = branch.truth?.let(::at) ?: (yes intersect no)
 
     private fun gains(original: BitSet, edited: BitSet, region: IntRange): Boolean {
         var id = edited.nextSetBit(0)
@@ -279,6 +353,7 @@ private class GainedSmartCasts(
                 }
                 IrTypeOperator.CAST -> withEvaluation(value.argument, Flow().adding(fact(value.argument, value.typeOperand)))
                 IrTypeOperator.IMPLICIT_CAST, IrTypeOperator.IMPLICIT_NOTNULL -> condition(value.argument)
+                IrTypeOperator.IMPLICIT_COERCION_TO_UNIT -> Flow().adding(guaranteed(value.argument))
                 else -> Flow()
             }
             is IrGetValue -> {
