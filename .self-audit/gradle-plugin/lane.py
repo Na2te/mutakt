@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -12,7 +13,9 @@ import subprocess
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from zipfile import ZipFile
 import profiles
+import identities
 
 
 PREFIX = "dev.mutakt.gradle."
@@ -38,6 +41,8 @@ UNIT = ["KotlinVersionCheckTest", "GradleVersionCheckTest", "TestJavaVersionChec
           "a locked report*", "changing destinations*")]]
 GROUPS = {"unit": UNIT, "injected": ["RuntimeDependencyTest.the mutation runtime stays out*"],
           "published": ["PublishedPluginTest.a project taking mutakt by id and version*"]}
+WINDOWS = ["IsolationTest", "MutateLockFilesTest", "MutationOutputsTest.a locked report fails withdrawal*",
+           "RunMetadataTest.paths outside the project are not recorded*"]
 
 
 def digest(data):
@@ -158,12 +163,19 @@ class Lane:
         record_dir.mkdir(parents=True)
         repo, jar, hits, result = self.materialize(index, slot)
         xml_dir = self.work / slot / "xml"
+        classes = self.work / slot / "classes"
+        # Real plugin-under-test metadata exposes class/resource directories. Some tests intentionally
+        # filter out dependency JARs to build an isolated plugin loader of their own.
+        with ZipFile(jar) as packaged:
+            packaged.extractall(classes)
         args = [self.wrapper, "-I", str(HERE / "overlay.init.gradle"), ":gradle-plugin:test", "--rerun", "--no-build-cache",
                 "--no-configuration-cache", "--max-workers=2", "--console=plain",
                 "-x", "publishAllPublicationsToLocalRepository",
                 "-Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_11_X64",
-                f"-PauditPluginJar={jar}", f"-PauditPluginRepo={repo}", f"-PauditTestXml={xml_dir}",
+                f"-PauditPluginClasses={classes}", f"-PauditPluginRepo={repo}", f"-PauditTestXml={xml_dir}",
                 f"-PauditMetadata={self.work / slot / 'metadata'}"]
+        if os.name == "nt" and os.environ.get("MUTAKT_AUDIT_JAVA_TMP"):
+            args.extend(["-I", str(HERE.parent / "windows-temp.init.gradle")])
         if suite == "android":
             args += ["-PandroidTests=true"]
         elif suite and suite.isdecimal():
@@ -178,10 +190,8 @@ class Lane:
                                     timeout=max(1, self.time_left())).returncode
             except subprocess.TimeoutExpired:
                 rc = 124
-        result.update(command=args, exit=rc, seconds=round(time.monotonic() - start, 2), selection=str(index))
-        labels = set()
-        failures = {}
-        skipped = []
+        result.update(command=args, exit=rc, seconds=round(time.monotonic() - start, 2), selection=str(index), host=platform.system())
+        xml_rows = []
         infra = rc == 124
         for report in sorted(xml_dir.glob("TEST-*.xml")):
             data = report.read_bytes()
@@ -193,18 +203,31 @@ class Lane:
                 infra = True
                 continue
             for case in root.iter("testcase"):
-                name = case.attrib["classname"] + "|" + case.attrib["name"]
-                if name in labels:
-                    infra = True
-                labels.add(name)
+                row = {"class": case.attrib["classname"], "name": case.attrib["name"]}
                 failed = list(case.findall("failure")) + list(case.findall("error"))
                 if failed:
                     element = failed[0]
                     details = (element.get("message", "") + "\n" + (element.text or ""))
-                    failures[name] = {"type": element.get("type", ""), "details": details[:2000]}
+                    row.update(status="FAILURE", failure={"type": element.get("type", ""), "details": details[:2000]})
                     infra |= any(token in details for token in INFRA)
                 elif case.find("skipped") is not None:
-                    skipped.append(name)
+                    row["status"] = "SKIPPED"
+                else:
+                    row["status"] = "SUCCESS"
+                xml_rows.append(row)
+        try:
+            identified, collisions = identities.resolve(xml_rows, self.work / slot / "test-identities.jsonl")
+            if collisions:
+                dump(record_dir / "display-name-collisions.json", collisions)
+        except (ValueError, OSError) as error:
+            identified = []
+            infra = True
+            result["identity_error"] = str(error)
+        labels = {key for key, _ in identified}
+        failures = {key: row["failure"] for key, row in identified if row["status"] == "FAILURE"}
+        skipped = [key for key, row in identified if row["status"] == "SKIPPED"]
+        if len(labels) != len(identified):
+            infra = True
         with log_path.open("rb") as raw, gzip.open(record_dir / "gradle.log.gz", "wb") as gz:
             shutil.copyfileobj(raw, gz)
         log_path.unlink()
@@ -238,13 +261,19 @@ class Lane:
                 missing = sorted(expected - actual)
                 if missing:
                     raise RuntimeError(f"full-suite baseline missing test classes in {suite}: {missing}")
+                if suite == "windows":
+                    ran = set(result["cases"]) - set(result["skipped"])
+                    required = ("MutateLockFilesTest|a held lock file cannot be deleted", "MutationOutputsTest|a locked report fails withdrawal",
+                                "RunMetadataTest|paths outside the project are not recorded")
+                    if any(not any(key.startswith(PREFIX + prefix) for key in ran) for prefix in required):
+                        raise RuntimeError("missing native Windows locking or path observation")
         return self.controls[group]
 
     def expected_classes(self, suite):
         if suite == "android":
             return {PREFIX + "AndroidMutationTest"}
         if suite == "windows":
-            return {PREFIX + "IsolationTest"}
+            return {PREFIX + pattern.split(".", 1)[0] for pattern in WINDOWS}
         result = set()
         source_dir = self.root / "gradle-plugin/src/test/kotlin/dev/mutakt/gradle"
         for path in source_dir.glob("*Test.kt"):
@@ -349,6 +378,8 @@ def main():
     opt = parser.parse_args()
     if not 0 <= opt.shard < opt.shards or (opt.phase == "full") != (opt.suite is not None):
         parser.error("require a valid zero-based shard and exactly one --suite for --phase full")
+    if opt.suite == "windows" and os.name != "nt":
+        parser.error("--suite windows needs a native Windows runner")
     if opt.phase == "targeted" and (not opt.profiles or opt.target_offset < 0 or opt.max_targets < 1):
         parser.error("targeted requires --profiles PATH and a valid offset/maximum")
     lane = Lane(opt)
@@ -364,7 +395,7 @@ def main():
         r for r in rows if module_index(r["id"]) % opt.shards == opt.shard]
     groups = [(name, patterns, None) for name, patterns in GROUPS.items()]
     if opt.phase == "full":
-        tests = {"android": ["AndroidMutationTest"], "windows": ["IsolationTest"]}.get(opt.suite, [])
+        tests = {"android": ["AndroidMutationTest"], "windows": WINDOWS}.get(opt.suite, [])
         groups = [("full-" + opt.suite, tests, opt.suite)]
     results = []
     output = lane.out / "verdicts.tsv"

@@ -1,11 +1,12 @@
 // Every normal route to the plugin under test receives the same immutable, test-only JAR.
 // The test task still owns ordinary test discovery, JDKs, baselines and Gradle TestKit.
 import org.gradle.process.CommandLineArgumentProvider
+import groovy.json.JsonOutput
 
 gradle.projectsEvaluated {
     def module = gradle.rootProject.project(':gradle-plugin')
     def arguments = gradle.startParameter.projectProperties
-    def jar = new File(arguments['auditPluginJar'])
+    def classes = new File(arguments['auditPluginClasses'])
     def repo = new File(arguments['auditPluginRepo'])
     def report = new File(arguments['auditTestXml'])
     def metadataDir = new File(arguments['auditMetadata'])
@@ -16,19 +17,36 @@ gradle.projectsEvaluated {
                     new File(module.layout.buildDirectory.get().asFile, 'classes/kotlin/main'),
                     new File(module.layout.buildDirectory.get().asFile, 'resources/main')] as Set
     def original = originalMetadata.getProperty('implementation-classpath').split(java.util.regex.Pattern.quote(File.pathSeparator)).collect { new File(it) }
-    assert original.any { ordinary.contains(it) } && jar.isFile() && repo.isDirectory()
-    def modified = [jar] + original.findAll { !ordinary.contains(it) }
+    assert original.any { ordinary.contains(it) } && new File(classes, 'dev/mutakt/gradle/MutaktGradlePlugin.class').isFile() && repo.isDirectory()
+    def modified = [classes] + original.findAll { !ordinary.contains(it) }
     def metadata = new Properties()
     metadata.setProperty('implementation-classpath', modified.collect { it.path }.join(File.pathSeparator))
     metadataDir.mkdirs()
     new File(metadataDir, 'plugin-under-test-metadata.properties').withOutputStream { metadata.store(it, null) }
     module.tasks.named('test').configure { task ->
-        task.classpath = module.files(metadataDir, jar) + task.classpath.filter { !ordinary.contains(it) && it != baseMetadata }
+        task.classpath = module.files(metadataDir, classes) + task.classpath.filter { !ordinary.contains(it) && it != baseMetadata }
         task.systemProperty('mutakt.repo', repo.absolutePath)
-        task.jvmArgumentProviders.add({ ["-Dmutakt.plugin=${jar.absolutePath}"] } as CommandLineArgumentProvider)
+        task.jvmArgumentProviders.add({ ["-Dmutakt.plugin=${classes.absolutePath}"] } as CommandLineArgumentProvider)
         task.reports.junitXml.outputLocation.set(report)
         task.reports.junitXml.includeSystemOutLog.set(false)
         task.reports.junitXml.includeSystemErrLog.set(false)
         task.reports.html.required.set(false)
+        // Gradle's XML uses a display name. Two parameterized methods can both yield "[1] false".
+        // Match the logical descriptor path used by mutakt's existing Gradle test observer.
+        def identities = new File(report.parentFile, 'test-identities.jsonl')
+        def writes = new Object()
+        task.afterTest { descriptor, result ->
+            def parents = []
+            for (def node = descriptor.parent; node != null && node.parent != null; node = node.parent) {
+                if (node.parent.parent == null && node.className == null) continue
+                if (node.name == descriptor.className) continue
+                parents.add(0, node.name)
+            }
+            def failure = result.exceptions ? result.exceptions[0] : null
+            def entry = [className: descriptor.className, name: descriptor.name, displayName: descriptor.displayName,
+                parents: parents, status: result.resultType.name(), errorType: failure?.class?.name,
+                message: failure?.message?.take(2000)]
+            synchronized (writes) { identities.append(JsonOutput.toJson(entry) + '\n', 'UTF-8') }
+        }
     }
 }
