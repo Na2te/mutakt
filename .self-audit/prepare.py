@@ -4,6 +4,7 @@ import json
 import os
 import platform
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -22,15 +23,27 @@ wrapper = str(root / ("gradlew.bat" if os.name == "nt" else "gradlew"))
 
 def run(label, command):
     started = time.monotonic()
-    with (work / (label + ".log")).open("w", encoding="utf-8") as log:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-        for line in process.stdout:
-            print(line, end="", flush=True)
-            log.write(line)
-        result = process.wait()
-    print(f"{label} took {time.monotonic() - started:.1f}s", flush=True)
-    if result:
-        sys.exit(result)
+    for attempt in range(1, 4):
+        path = work / (label + ".log")
+        if attempt > 1:
+            path.replace(work / f"{label}-attempt-{attempt-1}.log")
+        repository_failure = False
+        with path.open("w", encoding="utf-8") as log:
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                log.write(line)
+                if re.search(r"Received status code (429|502|503|504) from server", line):
+                    repository_failure = True
+            result = process.wait()
+        if not result:
+            print(f"{label} took {time.monotonic() - started:.1f}s", flush=True)
+            return
+        if not repository_failure or attempt == 3:
+            sys.exit(result)
+        wait = 15 * attempt + os.getpid() % 13
+        print(f"Repository temporarily refused an artifact request. Retrying {label} in {wait}s.", flush=True)
+        time.sleep(wait)
 
 
 options = ["--console=plain", "--max-workers=2", "--stacktrace",
