@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 
@@ -85,7 +86,7 @@ class Lane:
         suffix = opt.suite or "candidate"
         self.receipts = self.out / "evidence" / suffix
         scratch = Path(os.environ.get("MUTAKT_AUDIT_SCRATCH", self.root / ".gradle/self-mutation-audit"))
-        self.work = scratch / f"{opt.shard}-{opt.shards}-{suffix}"
+        self.work = scratch / digest(f"{opt.shard}-{opt.shards}-{suffix}".encode())[:8]
         self.work.mkdir(parents=True, exist_ok=True)
         self.compiled = self.work / "tools"
         self.compiled.mkdir(exist_ok=True)
@@ -96,7 +97,6 @@ class Lane:
         self.deadline = time.monotonic() + opt.budget_minutes * 60
         self.java_home = Path(os.environ.get("GRADLE_USER_HOME", Path.home() / ".gradle"))
         self.controls = {}
-        self.cache = {}
 
     def time_left(self):
         return self.deadline - time.monotonic()
@@ -152,8 +152,8 @@ class Lane:
 
     def test(self, index, label, patterns, suite=None):
         # A retry uses new physical paths. Existing XML, Maven resolution and gate witnesses cannot leak into it.
-        slot = f"{label}-{time.time_ns()}"
-        record_dir = self.receipts / slot
+        slot = Path(tempfile.mkdtemp(prefix="r", dir=self.work)).name
+        record_dir = self.receipts / f"{label}-{slot}"
         record_dir.mkdir(parents=True)
         repo, jar, hits, result = self.materialize(index, slot)
         xml_dir = self.work / slot / "xml"
@@ -216,7 +216,10 @@ class Lane:
         result["path"] = (record_dir / "result.json").relative_to(self.out.parent.parent).as_posix()
         dump(record_dir / "result.json", result)
         # Recreate each immutable JAR from the recorded candidate bytes when needed. Only transient files owned by this run.
-        shutil.rmtree(self.work / slot)
+        transient = (self.work / slot).resolve()
+        if transient.parent != self.work.resolve() or not transient.name.startswith("r"):
+            raise ValueError("unsafe transient directory " + str(transient))
+        shutil.rmtree(transient)
         print(f"{label}: exit {rc}, {len(labels)} cases, {len(failures)} failures, {len(result['reached'])} gates in {result['seconds']}s", flush=True)
         return result
 
@@ -228,7 +231,31 @@ class Lane:
                 raise RuntimeError("invalid baseline. See " + result["path"])
             if group in GROUPS and not result["reached"]:
                 raise RuntimeError("zero plugin gates in " + group + " baseline")
+            if self.opt.phase == "full":
+                expected = self.expected_classes(suite)
+                actual = {case.split("|", 1)[0].split("$", 1)[0] for case in result["cases"]}
+                missing = sorted(expected - actual)
+                if missing:
+                    raise RuntimeError(f"full-suite baseline missing test classes in {suite}: {missing}")
         return self.controls[group]
+
+    def expected_classes(self, suite):
+        if suite == "android":
+            return {PREFIX + "AndroidMutationTest"}
+        if suite == "windows":
+            return {PREFIX + "IsolationTest"}
+        result = set()
+        source_dir = self.root / "gradle-plugin/src/test/kotlin/dev/mutakt/gradle"
+        for path in source_dir.glob("*Test.kt"):
+            if path.stem == "AndroidMutationTest":
+                continue
+            # Mirrors the production CI Test task's floorMod(Java String.hashCode(), 8) + 1.
+            value = 0
+            for ch in ("dev/mutakt/gradle/" + path.stem):
+                value = (31 * value + ord(ch)) & 0xffffffff
+            if value % 8 + 1 == int(suite):
+                result.add(PREFIX + path.stem)
+        return result
 
     def narrower(self, raw_case):
         cls, display = raw_case.split("|", 1)

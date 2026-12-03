@@ -238,6 +238,18 @@ class Audit:
         if len(raw) != MODULE_COUNT or actual != expected:
             raise ValueError("Local native catalogue diverged from bootstrap sites and activation IDs")
 
+    def calibration(self):
+        site = next(r for r in read_table(self.work / "audit-output/catalog.tsv") if r["id"] == ":runner#759")
+        if (Path(site["file"]).name, site["operator"], site["line"], site["column"]) != (
+                "TestResultFile.kt", "ReplaceLogical", "40", "26"):
+            raise ValueError("Calibration site changed")
+        classes = [PKG + "TestResultFileTest"]
+        active, _ = self.batch([("Calibration", site["active_id"], classes)], "activation-control")["Calibration"]
+        expected = {classes[0] + "#invalid counts and incomplete evidence cannot publish a success or failure(File)":
+                    ["failed", ["java.lang.IndexOutOfBoundsException"]]}
+        if not self.compatible(active, scope(self.baseline, classes)) or failed_cases(active) != expected:
+            raise ValueError("The known failing #759 full-suite control did not reproduce in this workspace")
+
     def batch(self, specs, label):
         folder = self.next_dir(label)
         plan = folder / "plan.tsv"
@@ -334,6 +346,7 @@ class Audit:
             raise ValueError(f"Unexpected original neutral test inventory; missing {sorted(expected - self.baseline.keys())}, "
                              f"additional {sorted(self.baseline.keys() - expected)}; see {self.baseline_path}")
         self.verify_sites()
+        self.calibration()
         if self.phase != "full":
             for offset in range(0, len(self.rows), batch_size):
                 self.scan(self.rows[offset:offset + batch_size])
