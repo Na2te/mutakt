@@ -20,14 +20,13 @@ class JUnit4SelectionTest {
         val classes = compile(dir)
         val names = File(dir, "names.txt").apply { writeText("AnswerTest\nOptionalAdapter\n") }
         val work = File(dir, "work").apply { mkdirs() }
-        val tests = ForkedTests(
-            java = File(ProcessHandle.current().info().command().get()),
-            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File) + classes,
+        val tests = runnerFixtureProcess(
+            workDir = work,
+            extraClasspath = listOf(classes),
             jvmArgs = listOfNotNull(System.getProperty("mutakt.testCoverageAgent")),
             testRunArgs = listOf(
                 "--test-class-names-file", names.path, "--test-framework", "junit4", "--include-engines", "junit-vintage",
             ),
-            workDir = work, rootDir = work,
         )
         // 고치기 전에는 OptionalAdapter의 메서드를 리플렉션으로 읽다가 NoClassDefFoundError로 테스트 JVM이 끝났음.
         val result = tests.run("junit4", 60_000)

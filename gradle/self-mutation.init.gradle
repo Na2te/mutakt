@@ -51,7 +51,12 @@ gradle.beforeProject { project ->
             project.pluginManager.apply('io.github.na2te.mutakt')
             // The runner contains TestRunMain itself. Use Gradle's test observer so
             // a mutant cannot change the outer process that records its verdict.
-            if (project.path == ':runner') project.extensions.getByName('mutakt').testExecution.set('gradle')
+            if (project.path == ':runner') {
+                project.extensions.getByName('mutakt').testExecution.set('gradle')
+                if (arguments['mutakt'] == 'true') {
+                    project.tasks.named('test').configure { systemProperty('mutakt.selfRunner', 'true') }
+                }
+            }
             if (project.path == ':gradle-plugin' && arguments['mutakt'] == 'true') {
                 project.tasks.named('test').configure { systemProperty('mutakt.selfTestKit', 'true') }
                 project.tasks.named('mutate').configure {

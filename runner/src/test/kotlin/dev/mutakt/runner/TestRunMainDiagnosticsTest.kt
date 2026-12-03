@@ -1,5 +1,6 @@
 package dev.mutakt.runner
 
+import dev.mutakt.runtime.MutantSwitch
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -14,6 +15,7 @@ import java.io.PrintStream
 class ReplacesOutputBeforeFailure {
     @Test
     fun fail() {
+        check(MutantSwitch.getActiveMutant() == System.getProperty(MutantSwitch.MUTANT_PROPERTY))
         System.setOut(PrintStream(ByteArrayOutputStream()))
         System.clearProperty("mutakt.mutant")
         throw AssertionError("failure after replacing System.out")
@@ -30,12 +32,10 @@ class TestRunMainDiagnosticsTest {
     fun `ordinary mutant failures keep the test identity exception class and test line only`(@TempDir dir: File) {
         val testClass = ReplacesOutputBeforeFailure::class.java.name
         val names = File(dir, "names.txt").apply { writeText(testClass) }
-        val tests = ForkedTests(
-            java = File(ProcessHandle.current().info().command().get()),
-            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+        val tests = runnerFixtureProcess(
+            workDir = dir,
             jvmArgs = listOf("-Dmutakt.test.replaceOutput=true"),
             testRunArgs = listOf("--test-class-names-file", names.path),
-            workDir = dir, rootDir = dir,
         )
         val failed = tests.run(":#0", 30_000) as RunResult.Finished
         assertEquals(1, failed.failed)
@@ -50,12 +50,10 @@ class TestRunMainDiagnosticsTest {
     @Test
     fun `an abrupt JVM exit keeps the last running test for diagnosis`(@TempDir dir: File) {
         val names = File(dir, "names.txt").apply { writeText(HaltsDuringTest::class.java.name) }
-        val tests = ForkedTests(
-            java = File(ProcessHandle.current().info().command().get()),
-            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+        val tests = runnerFixtureProcess(
+            workDir = dir,
             jvmArgs = listOf("-Dmutakt.test.halt=true"),
             testRunArgs = listOf("--test-class-names-file", names.path),
-            workDir = dir, rootDir = dir,
         )
         assertEquals(RunResult.Crashed(23), tests.run("halt", 30_000))
         val diagnostics = tests.testsRunningWhenInterrupted("halt")
@@ -66,13 +64,10 @@ class TestRunMainDiagnosticsTest {
     @Test
     fun `failure diagnostics use the original output even if a test replaces System out`(@TempDir dir: File) {
         val names = File(dir, "names.txt").apply { writeText(ReplacesOutputBeforeFailure::class.java.name) }
-        val tests = ForkedTests(
-            java = File(ProcessHandle.current().info().command().get()),
-            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+        val tests = runnerFixtureProcess(
+            workDir = dir,
             jvmArgs = listOf("-Dmutakt.test.replaceOutput=true"),
             testRunArgs = listOf("--test-class-names-file", names.path),
-            workDir = dir,
-            rootDir = dir,
         )
 
         val result = tests.run(NO_MUTANT, 30_000) as RunResult.Finished

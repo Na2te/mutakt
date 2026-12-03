@@ -254,13 +254,11 @@ class FailureIdentityTest {
     private fun failedTests(dir: File, testClass: Class<*>, vararg properties: Pair<String, String>): List<String> {
         val work = File(dir, UUID.randomUUID().toString()).apply { mkdirs() }
         val names = File(work, "names.txt").apply { writeText(testClass.name) }
-        val tests = ForkedTests(
-            java = File(ProcessHandle.current().info().command().get()),
-            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+        val tests = runnerFixtureProcess(
+            workDir = work,
             jvmArgs = listOfNotNull(System.getProperty("mutakt.testCoverageAgent")) +
                 properties.map { (name, value) -> "-D$name=$value" },
             testRunArgs = listOf("--test-class-names-file", names.path),
-            workDir = work, rootDir = work,
         )
         val result = tests.run("identity", 60_000)
         assertTrue(result is RunResult.Finished && result.failed > 0, result.toString())
