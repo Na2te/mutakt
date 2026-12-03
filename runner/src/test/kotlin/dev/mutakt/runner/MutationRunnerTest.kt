@@ -9,6 +9,7 @@ import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.util.Collections
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
@@ -650,6 +651,32 @@ class MutationRunnerTest {
     }
 
     @Test
+    fun `heartbeat waiters are released when the run returns or throws`(@TempDir dir: File) {
+        for (abort in listOf(false, true)) {
+            val waiting = ArrayBlockingQueue<CountDownLatch>(1)
+            val signals = mutableListOf<CountDownLatch>()
+            val failure = IllegalStateException("test run aborted")
+            val runner = MutationRunner(
+                awaitHeartbeat = { finished, _ -> waiting.offer(finished) },
+                runTests = { mutant, _ ->
+                    // The waiter registers before the run ends. Its completion can then be checked synchronously.
+                    val signal = checkNotNull(waiting.poll(10, TimeUnit.SECONDS)) { "heartbeat waiter did not start" }
+                    assertEquals(1L, signal.count, "heartbeat waiter was released before the run ended")
+                    signals += signal
+                    if (abort && mutant != NO_MUTANT) throw failure
+                    passing
+                },
+            )
+            val report = dir.resolve("heartbeat-$abort.tsv")
+            if (abort) assertEquals(failure, assertThrows<IllegalStateException> { runner.run(mutants.take(1), report) })
+            else runner.run(mutants.take(1), report)
+
+            assertEquals(2, signals.size)
+            assertTrue(signals.all { it.count == 0L }, "heartbeat waiters still pending after the run")
+        }
+    }
+
+    @Test
     fun `a long run is reported every interval while short runs stay quiet`(@TempDir dir: File) {
         val lines = Collections.synchronizedList(mutableListOf<String>())
         val reported = Semaphore(0)
@@ -754,6 +781,39 @@ class MutationRunnerTest {
         assertEquals(List(4) { Status.SURVIVED }, MutationReport.read(report).map { it.status })
         assertEquals(listOf<Long?>(8_000, 125_000), calls.filter { it.first == "#1" }.map { it.second })
         assertEquals(4, warnings.count { "did not finish within" in it }, warnings.toString())
+    }
+
+    @Test
+    fun `the monotonic clock origin does not change a slow mutant's time limit or verdict`(@TempDir dir: File) {
+        for (origin in listOf(0L, TimeUnit.DAYS.toMillis(1))) {
+            val clock = RunClock()
+            clock.spend(origin, null)
+            val calls = mutableListOf<Pair<String, Long?>>()
+            val report = dir.resolve("origin-$origin.tsv")
+            clocked(clock, calls, duration = { mutant, _ -> if (mutant == NO_MUTANT) 1_000 else 20_000 })
+                .run(mutants.take(1), report)
+
+            assertEquals(Status.TIMED_OUT, MutationReport.read(report).single().status, "clock origin $origin")
+            assertEquals(8_000L, calls.first { it.first != NO_MUTANT }.second, "clock origin $origin")
+        }
+    }
+
+    @Test
+    fun `a repeat exactly four times as long as its following control confirms a timeout`(@TempDir dir: File) {
+        // The first repeat gets 16,000 ms. The second gets 29,000 or 29,006 ms
+        // depending on the preceding control. Both controls have to meet the ratio.
+        val scenarios = listOf(
+            listOf(1_000L, 4_000L, 7_250L) to Status.TIMED_OUT,
+            listOf(1_000L, 4_001L, 7_252L) to Status.UNSTABLE,
+        )
+        for ((controls, expected) in scenarios) {
+            val report = dir.resolve("$expected.tsv")
+            clocked(RunClock(), duration = { mutant, index ->
+                if (mutant == NO_MUTANT) controls.getOrElse(index - 2) { controls.last() } else NEVER_MILLIS
+            }).run(mutants.take(1), report)
+
+            assertEquals(expected, MutationReport.read(report).single().status)
+        }
     }
 
     @Test
