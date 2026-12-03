@@ -10,6 +10,7 @@ import time
 from freeze import HERE
 from full_witness import run as witness
 from judge import judge, read_inputs, sha
+from platform_inventory import inventory
 from process import logged
 
 
@@ -106,6 +107,38 @@ def raw_failed_ids(directory):
     return set(row[6:])
 
 
+def measured_tests(profile_path,suites,manifest,sites):
+    if not profile_path.exists():
+        return {}
+    data=json.loads(profile_path.read_text(encoding='utf-8'))
+    if (data['source']!='f9702bc2bcb7227174caedba4bb38d2611553afd' or
+        data['compiler_sha256']!=manifest['compilerSha256'] or
+        data['catalog_sha256']!=manifest['normalizedCatalogSHA256']):
+        raise ValueError('The test profile belongs to a different compiler or source catalog')
+    ids={int(r[0].split('#')[1]) for r in sites}
+    reached={}
+    for short,record in data['test_inventory'].items():
+        name='dev.mutakt.compiler.'+short
+        visited=record['visited']
+        expected_skip=int(data['measured_on']=='Linux' and name=='dev.mutakt.compiler.ExcludedSourcesTest')
+        if (name not in suites or record['passed']+expected_skip!=suites[name]['cases'] or record['skipped']!=expected_skip
+            or record['failed'] or record['seconds']<=0):
+            raise ValueError(f'Incomplete clean profile for an original suite: {name}')
+        if len(visited)!=len(set(visited)) or not set(visited)<=ids:
+            raise ValueError(f'Invalid visited sites in {name}')
+        reached[name]=set(visited)
+    if set(reached)!=set(suites):
+        raise ValueError('The profile must include every genuine original suite')
+    result={}
+    for id_,shorts in data['quick_suites'].items():
+        number=int(id_)
+        names=['dev.mutakt.compiler.'+name for name in shorts]
+        if number not in ids or not names or len(names)!=len(set(names)) or not all(number in reached.get(name,()) for name in names):
+            raise ValueError(f'Quick suite was not observed reaching {id_}')
+        result[':compiler-plugin#'+id_]=names
+    return result
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--workspace',type=Path,required=True)
@@ -145,10 +178,27 @@ def main():
         sites = sites[args.shard::args.shards]
     else:
         sites = [r for r in sites if int(r['id'].split('#')[1]) % args.shards == args.shard]
+    host_inventory=None
+    if sites:
+        # Shard zero archives every actual Jupiter unique ID. Other workers check the single
+        # platform-conditioned class before spending time on their unmodified full-suite controls.
+        host_inventory=inventory(cfg,suites,next_attempt(shard,'platform'),deadline,all_tests=args.shard==0)
+        all_cases=host_inventory['expected_passed']
+    profile_path=HERE/'gate-profile.json'
+    measured=measured_tests(profile_path,suites,manifest,fixed)
+    def quick_for(row):
+        return measured.get(row['id']) or selected_tests(row,suites)
     plan={'source':'f9702bc2bcb7227174caedba4bb38d2611553afd','frozen_compiler_catalog':manifest['normalizedCatalogSHA256'],
           'coordinator_build':json.loads(Path(cfg['binding']['build']).read_text()) if 'binding' in cfg else None,
           'shard':args.shard,'shards':args.shards,'mode':args.mode,'expected_full_tests':all_cases,
-          'production_sites':[dict(r,quick_tests=selected_tests(r,suites)) for r in sites]}
+          'production_sites':[dict(r,quick_tests=quick_for(r)) for r in sites]}
+    if host_inventory:
+        plan['original_tests']=host_inventory['original_tests']
+        plan['platform_conditional_ids']=host_inventory['excluded_sources']
+        plan['platform_skipped_ids']=host_inventory['skipped_ids']
+    if measured:
+        plan['gate_profile_sha256']=sha(profile_path)
+        plan['profile_selected_ids']=[r['id'] for r in sites if r['id'] in measured]
     fingerprint=hashlib.sha256(json.dumps(plan,sort_keys=True).encode()).hexdigest()
     plan_path=shard/'plan.json'
     if plan_path.exists() and json.loads(plan_path.read_text(encoding='utf-8'))!=plan:
@@ -206,7 +256,7 @@ def main():
             if baseline is not None:
                 quick=attempt/'targeted'
                 try:
-                    rec=judge(inputs,quick,[n],selected_tests(r,suites),deadline=deadline)
+                    rec=judge(inputs,quick,[n],quick_for(r),deadline=deadline)
                     checked['targeted']=str(quick.relative_to(shard))
                     if rec['verdicts'][r['id']]=='KILLED':
                         expected=raw_failed_ids(quick)
