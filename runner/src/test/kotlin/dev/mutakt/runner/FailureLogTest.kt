@@ -13,20 +13,27 @@ class FailureLogTest {
     fun `only accepted identities get details with escaped fields and ambiguous nested labels`(@TempDir dir: File) {
         val escaped = "Test#two\\trows"
         val failure = AssertionError("raw secret").also {
-            it.stackTrace = arrayOf(StackTraceElement("Test", "supplied name", "/secret/path.kt", 24))
+            it.stackTrace = arrayOf(
+                StackTraceElement("TestHarness", "assertResult", "/secret/helper.kt", 8),
+                StackTraceElement("Test", "nativeCheck", null, -2),
+                StackTraceElement("Test", "supplied name", "/secret/path.kt", 24),
+            )
         }
         FailureDetails().apply {
             record(escaped, "java.lang.AssertionError", failure, "Test")
+            record(escaped, "java.lang.IllegalStateException", null, "Test")
+            record("Other", "java.lang.AssertionError", failure, "OtherTest")
             record("ignored", "unverified/exception", failure, "Test")
             write(dir) { it == escaped }
         }
         val id = NO_STABLE_IDENTITY + "Test#two\trows"
         val log = FailureLog()
-        log.record(":module#7", 2, listOf(id, "Missing"), dir)
+        log.record(":module#7", 2, listOf(id, "Other", "Missing"), dir)
         val output = File(dir, "out")
         log.write(output)
         assertEquals(listOf(
             listOf("failure", ":module#7", "2", escapeField(id), "java.lang.AssertionError", "Test:24"),
+            listOf("failure", ":module#7", "2", "Other", "java.lang.AssertionError", "unknown"),
             listOf("failure", ":module#7", "2", "Missing", "unknown", "unknown"),
         ), output.readLines().drop(1).map { it.split('\t') })
         assertFalse("secret" in output.readText())
