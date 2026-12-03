@@ -5,6 +5,7 @@ import org.jetbrains.kotlin.fir.declarations.FirContractDescriptionOwner
 import org.jetbrains.kotlin.fir.lazy.AbstractFir2IrLazyDeclaration
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.IrBuiltIns
+import org.jetbrains.kotlin.ir.IrStatement
 import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer
 import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrFile
@@ -12,6 +13,7 @@ import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlock
+import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetField
@@ -29,6 +31,7 @@ import org.jetbrains.kotlin.ir.types.IrTypeSystemContextImpl
 import org.jetbrains.kotlin.ir.types.classOrNull
 import org.jetbrains.kotlin.ir.types.getClass
 import org.jetbrains.kotlin.ir.types.isBoolean
+import org.jetbrains.kotlin.ir.types.isNothing
 import org.jetbrains.kotlin.ir.types.isPrimitiveType
 import org.jetbrains.kotlin.ir.types.makeNotNull
 import org.jetbrains.kotlin.ir.util.isElseBranch
@@ -76,19 +79,40 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
         file.acceptVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
 
+            private fun visitStatements(statements: List<IrStatement>) {
+                val prior = guards.size
+                for (statement in statements) {
+                    statement.acceptVoid(this)
+                    // On the path past a guard clause, the test must have selected its other branch.
+                    val guard = statement as? IrWhen ?: continue
+                    if (guard.origin != IrStatementOrigin.IF || guard.branches.size !in 1..2) continue
+                    val first = guard.branches.first()
+                    val second = guard.branches.getOrNull(1)
+                    if (second != null && !isElseBranch(second)) continue
+                    val trueExits = first.result.type.isNothing()
+                    val falseExits = second?.result?.type?.isNothing() == true
+                    if (trueExits == falseExits) continue
+                    collectGuards(first.condition, falseExits, guards)
+                }
+                while (guards.size > prior) guards.removeLast()
+            }
+
+            override fun visitBlockBody(body: IrBlockBody) = visitStatements(body.statements)
+
             override fun visitWhen(expression: IrWhen) {
                 if (expression.origin != IrStatementOrigin.IF && expression.origin != IrStatementOrigin.WHEN) {
                     return super.visitWhen(expression)
                 }
-                var preceding: Guard? = null
+                var preceding: IrExpression? = null
                 for (branch in expression.branches) {
                     branch.condition.acceptVoid(this)
-                    val test = independentGuard(branch.condition)
-                    val proof = if (isElseBranch(branch)) preceding?.takeUnless { it.whenTrue } else test?.takeIf { it.whenTrue }
-                    if (proof != null) guards.addLast(proof)
+                    val prior = guards.size
+                    if (isElseBranch(branch)) {
+                        preceding?.let { collectGuards(it, false, guards) }
+                    } else collectGuards(branch.condition, true, guards)
                     branch.result.acceptVoid(this)
-                    if (proof != null) guards.removeLast()
-                    preceding = test
+                    while (guards.size > prior) guards.removeLast()
+                    preceding = branch.condition
                 }
             }
 
@@ -100,7 +124,7 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
                     tolerate(temporary?.initializer)
                     temporary?.let { temporaries += it.symbol }
                 }
-                super.visitBlock(expression)
+                visitStatements(expression.statements)
             }
 
             override fun visitStringConcatenation(expression: IrStringConcatenation) {
@@ -128,8 +152,11 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
                     if (nullCheck || typeCheck) path(expression.argument)?.let { path ->
                         if (nullCheck) casted += path
                         if (typeCheck) typeNarrowed += path
-                        val independentlyGuarded = guards.any { it.path == path && it.type.isSubtypeOf(expression.type, types) }
-                        if (expression !in widened && !independentlyGuarded) narrowingReads[expression] = path
+                        if (expression !in widened) {
+                            val proof = guards.filter { it.path == path && it.type.isSubtypeOf(expression.type, types) }
+                                .minByOrNull { it.links.size }
+                            if (proof == null) narrowingReads[expression] = path else flowDependent.addAll(proof.links)
+                        }
                     }
                 }
                 super.visitTypeOperator(expression)
@@ -147,36 +174,44 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns) {
     /** Work on the original IR while the operands and the compiler's implicit casts are still intact. */
     fun changesSmartCast(expression: IrExpression): Boolean = expression in flowDependent
 
-    private data class Guard(val path: ValuePath, val type: IrType, val whenTrue: Boolean)
+    private data class Guard(val path: ValuePath, val type: IrType, val links: List<IrWhen>)
 
-    /** An independent check of an immutable local still dominates its branch after either edit. */
+    /** A true conjunction or false disjunction establishes both operand facts. An edit to a
+     * link of that guard can invalidate the proof; a later, independent logical edit cannot. */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
-    private fun independentGuard(condition: IrExpression): Guard? {
+    private fun collectGuards(condition: IrExpression, truth: Boolean, into: ArrayDeque<Guard>, links: MutableList<IrWhen> = mutableListOf()) {
         if (condition is IrCall && condition.symbol == builtIns.booleanNotSymbol) {
-            return condition.arguments[0]?.let(::independentGuard)?.let { it.copy(whenTrue = !it.whenTrue) }
+            condition.arguments[0]?.let { collectGuards(it, !truth, into, links) }
+            return
+        }
+        if (condition is IrWhen) {
+            val operands = ReplaceLogical.operands(condition) ?: return
+            if (operands.isOr == truth) return
+            links.add(condition)
+            collectGuards(operands.left, truth, into, links)
+            collectGuards(operands.right, truth, into, links)
+            links.removeAt(links.lastIndex)
+            return
         }
         val value: IrExpression
         val type: IrType
-        val whenTrue: Boolean
         when {
             condition is IrTypeOperatorCall &&
                 (condition.operator == IrTypeOperator.INSTANCEOF || condition.operator == IrTypeOperator.NOT_INSTANCEOF) -> {
+                if ((condition.operator == IrTypeOperator.INSTANCEOF) != truth) return
                 value = condition.argument
                 type = condition.typeOperand
-                whenTrue = condition.operator == IrTypeOperator.INSTANCEOF
             }
-            condition is IrCall && condition.symbol == builtIns.eqeqSymbol -> {
-                val left = condition.arguments[0] ?: return null
-                val right = condition.arguments[1] ?: return null
-                value = if (left.isNullConst()) right else if (right.isNullConst()) left else return null
+            !truth && condition is IrCall && condition.symbol == builtIns.eqeqSymbol -> {
+                val left = condition.arguments[0] ?: return
+                val right = condition.arguments[1] ?: return
+                value = if (left.isNullConst()) right else if (right.isNullConst()) left else return
                 type = value.type.makeNotNull()
-                whenTrue = false
             }
-            else -> return null
+            else -> return
         }
-        val path = path(value) as? ValuePath ?: return null
-        if ((path.symbol.owner as? IrVariable)?.isVar == true) return null
-        return Guard(path, type, whenTrue)
+        val path = path(value) as? ValuePath ?: return
+        if ((path.symbol.owner as? IrVariable)?.isVar != true) into.addLast(Guard(path, type, links.toList()))
     }
 
     /** Local declarations carry FIR metadata; dependencies are lazy FIR-to-IR declarations.

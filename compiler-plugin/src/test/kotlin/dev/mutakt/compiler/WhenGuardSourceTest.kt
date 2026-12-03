@@ -17,7 +17,8 @@ import java.lang.reflect.InvocationTargetException
 /**
  * `when`의 `else if` 조건에 사용자가 직접 쓴 `&&`·`||`와 enum 키 중복·guard가 소스 기원대로 변이되는지 봄.
  *
- * 직접 쓴 연산자는 ReplaceLogical 하나를 받고, 켜면 그 연산자만 바꾼 Kotlin과 같아야 함. 쉼표 키(`1, 2`)와 `1 if guard`로
+ * 직접 쓴 논리 연산자를 바꾼 Kotlin과 변이체의 동작을 비교함. 스마트 캐스트가 사라져 컴파일할 수 없는 `cast`의 변경은 제외함.
+ * 쉼표 키(`1, 2`)와 `1 if guard`로
  * 컴파일러가 이은 연결은 받지 않음. 모든 ID를 끈 빌드는 일반 빌드와 값·예외·부작용·switch와 `ordinal()` 읽기가 같아야 함.
  */
 class WhenGuardSourceTest {
@@ -141,7 +142,7 @@ class WhenGuardSourceTest {
         val failedEdit = assertThrows(IllegalStateException::class.java) {
             compile(text("cast").replace("&&", "||"), enabled = false)
         }
-        assertTrue("length" in failedEdit.message.orEmpty(), failedEdit.message)
+        assertTrue(failedEdit.message.orEmpty().contains("unresolved reference 'length'", ignoreCase = true), failedEdit.message)
         val skip = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
             .single { it[0] == "smart_cast_skipped" && it[2] == lineOf("cast").toString() && it[3] == "ReplaceLogical" }
         assertEquals("column=${text("cast").indexOf("&&") + 1}", skip[4])

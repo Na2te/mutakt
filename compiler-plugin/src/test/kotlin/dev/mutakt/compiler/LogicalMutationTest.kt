@@ -133,7 +133,7 @@ class LogicalMutationTest {
         val failure = assertThrows(IllegalStateException::class.java) {
             compile(source.replace("&&", "||"), enabled = false)
         }
-        assertTrue("startsWith" in failure.message.orEmpty(), failure.message)
+        assertTrue(failure.message.orEmpty().contains("unresolved reference 'startsWith'", ignoreCase = true), failure.message)
         val catalog = File(temp, "mutants.tsv")
         val loader = compile(source, catalog)
         assertEquals(false, loader.call("text", 1))

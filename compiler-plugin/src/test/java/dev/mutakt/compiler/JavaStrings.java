@@ -2,7 +2,7 @@ package dev.mutakt.compiler;
 
 import org.jetbrains.annotations.NotNull;
 
-/** Java member calls and overloads used by the Kotlin compiler tests. */
+/** Kotlin 테스트 소스에서 호출하는 Java 오버로드와 널을 돌려주는 `@NotNull` 메서드. */
 public final class JavaStrings {
     private JavaStrings() {
     }

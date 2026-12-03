@@ -103,6 +103,11 @@ class SmartCastControlFlowTest {
             fun independent(x: Any?, flag: Boolean): Boolean { if (x !is String) return false; return flag && enabled(x) }
             @Suppress("mutakt") fun predicate(x: Any?) = x == null
             fun checkedAgain(x: Any?): Boolean { if (!predicate(x) && x !is String) return false; if (x is String) return enabled(x); return false }
+            fun afterNullExit(x: String?, flag: Boolean): Int { if (x == null) return 0; return if (x.isNotEmpty() && flag) x.length else -1 }
+            fun composite(a: String?, b: String?, flag: Boolean): Int {
+                if (a == null || b == null) return 0
+                return if (a.hashCode() != 0 && flag) b.hashCode() else -1
+            }
             fun onlyNonNull(x: Any?): Boolean { if (x != null) return x is String && enabled(x); return false }
             fun reassigned(x: Any?, replacement: Any?): Boolean { var key = x; if (key is String) { key = replacement; return key is String && enabled(key) }; return false }
         """.trimIndent()
@@ -121,7 +126,9 @@ class SmartCastControlFlowTest {
         val stable = source.position("fun stable", "&&")
         val independent = source.position("fun independent", "&&")
         val checkedAgain = source.position("fun checkedAgain", "&&")
-        assertEquals(listOf(stable, independent, checkedAgain), mutants.map { it.line to it.column })
+        val afterNullExit = source.position("fun afterNullExit", "&&")
+        val afterComposite = source.position("a.hashCode()", "&&")
+        assertEquals(listOf(stable, independent, checkedAgain, afterNullExit, afterComposite), mutants.map { it.line to it.column })
         activeMutant = mutants.single { it.line == stable.first }.id
         assertEquals(stableResults(manual), stableResults(instrumented))
         activeMutant = mutants.single { it.line == independent.first }.id
@@ -131,12 +138,102 @@ class SmartCastControlFlowTest {
         assertEquals(true, original.call("checkedAgain", "x"))
         assertEquals(false, manual.call("checkedAgain", "x"))
         assertEquals(manual.call("checkedAgain", "x"), instrumented.call("checkedAgain", "x"))
+        activeMutant = mutants.single { it.line == afterNullExit.first }.id
+        assertEquals(-1, original.call("afterNullExit", "abc", false))
+        assertEquals(3, manual.call("afterNullExit", "abc", false))
+        assertEquals(manual.call("afterNullExit", "abc", false), instrumented.call("afterNullExit", "abc", false))
+        val guardEdit = compile(source.replace("a == null || b == null", "a == null && b == null"), enabled = false)
+        assertEquals(0, original.outcome("composite", null, "b", true))
+        assertEquals(-1, guardEdit.outcome("composite", null, "b", true))
+        activeMutant = mutants.single { it.line == afterComposite.first }.id
+        assertEquals(-1, original.outcome("composite", "a", "b", false))
+        assertEquals("b".hashCode(), manual.outcome("composite", "a", "b", false))
+        assertEquals(manual.outcome("composite", "a", "b", false), instrumented.outcome("composite", "a", "b", false))
         val affected = listOf(
             "narrowed" to "&&", "inverse" to "||", "inBranch" to "&&", "fromRight" to "&&", "afterExit" to "||",
             "inLoop" to "&&", "property" to "&&", "whenGuard" to "&&",
             "onlyNonNull" to "&&", "reassigned" to "&&",
         )
-        assertEquals(affected.map { (name, op) -> source.position("fun " + name, op) }, skipped("ReplaceLogical"))
+        val expectedSkips = affected.map { (name, op) -> source.position("fun " + name, op) } +
+            source.position("a == null || b == null", "||")
+        assertEquals(expectedSkips.sortedBy { it.first }, skipped("ReplaceLogical"))
+    }
+
+    @Test
+    fun classInitializersAndFollowingFieldsPreserveEachSeparatelyCompiledSourceEdit() {
+        val source = """
+            import java.util.Objects
+            import kotlin.contracts.*
+            import dev.mutakt.compiler.JavaStrings
+            @OptIn(ExperimentalContracts::class)
+            fun requireKey(key: String?) { contract { returns() implies (key != null) }; Objects.requireNonNull(key, "explicit") }
+            class Holder(key: String?) { init { requireKey(key) }; val hash = key.hashCode() }
+            class Logical(key: Any?, flag: Boolean) { init { if (key !is String || flag) error("bad") }; val on = JavaStrings.enabled(key) }
+            @Suppress("mutakt") fun holder(key: String?) = Holder(key).hash
+            @Suppress("mutakt") fun logical(key: Any?) = Logical(key, false).on
+        """.trimIndent()
+        val plain = compile(source, enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val instrumented = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        fun select(operator: String, position: Pair<Int, Int>) {
+            activeMutant = mutants.single { it.operator == operator && it.line == position.first && it.column == position.second }.id
+        }
+
+        assertEquals(Thrown(NullPointerException::class.java, "explicit"), plain.outcome("holder", null))
+        assertEquals(plain.outcome("holder", null), instrumented.outcome("holder", null))
+        assertEquals(Thrown(IllegalStateException::class.java, "bad"), plain.outcome("logical", 42))
+        assertEquals(plain.outcome("logical", 42), instrumented.outcome("logical", 42))
+
+        val removed = compile(source.replace("init { requireKey(key) }", "init { Unit }"), enabled = false)
+        assertEquals(0, removed.outcome("holder", null))
+        select("RemoveUnitCall", source.position("class Holder", "requireKey"))
+        assertEquals(removed.outcome("holder", null), instrumented.outcome("holder", null))
+
+        val changed = compile(source.replace("key !is String || flag", "key !is String && flag"), enabled = false)
+        assertEquals(false, changed.outcome("logical", 42))
+        select("ReplaceLogical", source.position("class Logical", "||"))
+        assertEquals(changed.outcome("logical", 42), instrumented.outcome("logical", 42))
+    }
+
+    @Test
+    fun longLogicalChainsWithNarrowingInTheSameMethodKeepTheirIndependentOperators() {
+        val size = 400
+        val values = (0 until size).map { "a[$it]" }
+        val and = values.joinToString(" && ")
+        val or = values.joinToString(" || ")
+        val source = """
+            fun all(a: BooleanArray, key: String?): Boolean {
+                val result = $and
+                return if (key != null && key.hashCode() == 0) false else result
+            }
+            fun any(a: BooleanArray, key: String?): Boolean {
+                val result = $or
+                return if (key != null && key.hashCode() == 0) false else result
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val plain = compile(source, enabled = false)
+        val instrumented = compile(source, catalog)
+        val edited = compile(source.replace(and, "(a[0] || a[1]) && " + values.drop(2).joinToString(" && "))
+            .replace(or, "(a[0] && a[1]) || " + values.drop(2).joinToString(" || ")), enabled = false)
+        val mutants = MutantCatalog.read(catalog)
+        val guards = source.lines().withIndex().filter { "key != null &&" in it.value }
+            .map { (line, text) -> line + 1 to text.indexOf("&&") + 1 }
+        assertEquals(guards, skipped("ReplaceLogical"))
+        for ((name, expression, input) in listOf(
+            Triple("all", and, BooleanArray(size) { it != 0 }), Triple("any", or, BooleanArray(size) { it == 0 }),
+        )) {
+            val operator = if (name == "all") "&&" else "||"
+            val first = source.position(expression, operator)
+            val id = mutants.single { it.operator == "ReplaceLogical" && it.line == first.first && it.column == first.second }.id
+            activeMutant = NO_MUTANT
+            assertEquals(name == "any", plain.call(name, input, null))
+            assertEquals(plain.call(name, input, null), instrumented.call(name, input, null))
+            activeMutant = id
+            assertEquals(name == "all", edited.call(name, input, null))
+            assertEquals(edited.call(name, input, null), instrumented.call(name, input, null))
+        }
     }
 
     @Test
