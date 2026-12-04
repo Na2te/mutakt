@@ -90,6 +90,7 @@ class FoldedExpressionTest {
         val dollar = '$'
         val shapes = listOf(
             "\"v${dollar}{1 + 1}\"" to listOf("\"v${dollar}{1 - 1}\""),
+            "\"v${dollar}{10 + 2 + 3}\"" to listOf("\"v${dollar}{10 - 2 + 3}\"", "\"v${dollar}{10 + 2 - 3}\""),
             "\"v\" + (1 + 1)" to listOf("\"v\" + (1 - 1)"),
             "\"v${dollar}{1 < 2}\"" to listOf("\"v${dollar}{1 >= 2}\""),
             "\"v${dollar}{1 < 1}\"" to listOf("\"v${dollar}{1 >= 1}\"", "\"v${dollar}{1 <= 1}\""),
