@@ -324,6 +324,8 @@ class SmartCastControlFlowTest {
             fun afterConditionContract(x: Any?, f: Boolean): Boolean { require(f || x is String); return enabled(x) }
             fun contractInBranch(x: Any?, f: Boolean) = if (f) { require(f || x is String); enabled(x) } else false
             fun elvisArgument(x: Any?, f: Boolean) = if (f || x is String) enabled(x ?: "") else false
+            fun tryArgument(x: Any?, f: Boolean) = if (f || x is String) enabled(try { x } catch (_: IllegalStateException) { "" }) else false
+            fun catchArgument(x: Any?, f: Boolean) = if (f || x is String) enabled(try { error("catch") } catch (_: IllegalStateException) { x }) else false
             fun inferredElvisLocal(x: Any?, f: Boolean): Boolean { return if (f || x is String) { val value = x ?: ""; enabled(value) } else false }
             fun inferredElvisVar(x: Any?, f: Boolean): Boolean { return if (f || x is String) { var value = x ?: ""; enabled(value) } else false }
             fun platformOverload(x: String?, f: Boolean) = if (f || x!!.isNotEmpty()) enabled(x) else false
@@ -337,6 +339,7 @@ class SmartCastControlFlowTest {
             fun widenedContract(x: Any?, f: Boolean): Boolean { require(f || x is String); return enabled(x as Any?) }
             fun widenedContractInBranch(x: Any?, f: Boolean) = if (f) { require(f || x is String); enabled(x as Any?) } else false
             fun widenedElvis(x: Any?, f: Boolean) = if (f || x is String) enabled((x ?: "") as Any?) else true
+            fun widenedTry(x: Any?, f: Boolean) = if (f || x is String) enabled(try { x as Any? } catch (_: IllegalStateException) { "" }) else false
             fun nullableElvisLocal(x: Any?, f: Boolean): Boolean { return if (f || x is String) { val value: Any? = x ?: ""; enabled(value) } else true }
             fun nonNullElvisLocal(x: Any?, f: Boolean): Boolean { return if (f || x is String) { val value: Any = x ?: ""; enabled(value) } else true }
             fun widenedElvisRead(x: Any?, f: Boolean): Boolean { return if (f || x is String) { val value = x ?: ""; enabled(value as Any?) } else true }
@@ -352,7 +355,7 @@ class SmartCastControlFlowTest {
         }, enabled = false)
         val narrowedBranches = listOf("fromRight", "fromLeft", "notNullOverload", "booleanAlias", "valueAlias", "member", "whenBranch",
             "intersect", "receiverContract", "extensionOverload", "stdlibContract", "afterConditionContract", "contractInBranch",
-            "elvisArgument", "inferredElvisLocal", "inferredElvisVar")
+            "elvisArgument", "tryArgument", "catchArgument", "inferredElvisLocal", "inferredElvisVar")
         for (name in narrowedBranches) {
             assertEquals(false, original.outcome(name, "x", true), name)
             assertEquals(false, instrumented.outcome(name, "x", true), name)
@@ -380,7 +383,7 @@ class SmartCastControlFlowTest {
 
         val inputs = listOf(null, "", "x")
         val healthy = listOf("widenedType", "widenedRhs", "widenedNullable", "widenedElse", "widenedAlias", "widenedIntersection", "widenedNullFact",
-            "widenedContract", "widenedContractInBranch", "widenedElvis", "nullableElvisLocal", "nonNullElvisLocal", "widenedElvisRead",
+            "widenedContract", "widenedContractInBranch", "widenedElvis", "widenedTry", "nullableElvisLocal", "nonNullElvisLocal", "widenedElvisRead",
             "nullableElvisVar", "nonNullElvisVar", "widenedElvisVarRead")
         // The unannotated Java overload already accepts String?. Only the explicit widenings
         // guarantee that recompiling the edit must use Object regardless of available overloads.
