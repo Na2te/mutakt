@@ -19,6 +19,7 @@ enclosed_test = "only the Enclosed runner owns its static JUnit 4 member classes
 tags_test = "nested Jupiter tests obey tag filters without Vintage on the classpath"
 missing_test = "missing class diagnostics count names beyond the first five"
 foreign_details = "foreign failure details require binary class names and positive source lines"
+gradle_launcher = "the nested command selects the Gradle launcher among distribution libraries"
 specs = {
     15: ("ClasspathSnapshot","ClasspathSnapshotTest",missing_test,"NegateComparison","missing.size > 5","missing.size <= 5"),
     16: ("ClasspathSnapshot","ClasspathSnapshotTest",missing_test,"ConditionalBoundary","missing.size > 5","missing.size >= 5"),
@@ -61,6 +62,12 @@ specs = {
           "ConditionalBoundary","path.length < 260","path.length <= 260"),
     396: ("MainKt","MainTest","a failed direct baseline reports the Gradle test settings to check",
           "ZeroReturn","return 1","return 0"),
+    247: ("GradleTestCommand", "GradleTestCommandTest", "whether the task timeout is cleared reaches the nested build through its properties",
+          "RemoveUnitCall", "putAll(settings)", "Unit"),
+    250: ("GradleTestCommand", "GradleTestCommandTest", gradle_launcher, "ReplaceLogical", " && ", " || "),
+    251: ("GradleTestCommand", "GradleTestCommandTest", gradle_launcher, "NegateEquality",
+          'it.extension == "jar"', 'it.extension != "jar"'),
+    252: ("GradleTestCommand", "GradleTestCommandTest", gradle_launcher, "ReplaceLogical", " && ", " || "),
     791: ("TestRunMain","TestRunMainDiagnosticsTest","a helper class and an empty dynamic factory produce distinct discovery results",
           "NegateEquality","summary.testsFoundCount == 0L","summary.testsFoundCount != 0L"),
     792: ("TestRunMain","TestRunMainDiagnosticsTest","an engine failing before it registers tests reports its failure",
@@ -220,6 +227,11 @@ for index in opt.ids:
             if index in (115,120): assert (fields["expected"],fields["actual"])==("65536","39")
             if index in (117,118,124): assert int(fields["expected"])<128 and int(fields["actual"])>65536 and "ambiguity prefix" in fields["message"]
             if index==182: assert "Expected java.lang.IllegalStateException to be thrown, but nothing was thrown" in fields["message"]
+            if index==247: assert (fields["expected"],fields["actual"])==(":test","null")
+            if index in (250,252):
+                assert "Expected java.util.NoSuchElementException to be thrown, but nothing was thrown" in fields["message"]
+            if index==251:
+                assert "Unexpected exception thrown" in fields["message"] and "NoSuchElementException" in fields["message"]
             if index in (230,231): assert os.name=="nt" and (fields["expected"],fields["actual"])==("0","1") and "260-character argument file" in fields["message"]
             if index==396: assert (fields["expected"],fields["actual"])==("1","0") and "tests fail without any mutant" in fields["message"]
             if index in (791,794,796,798):
