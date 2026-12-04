@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import tempfile
 from catalog import REVISION, VERSION, REVIEWED_JARS, read_table
@@ -15,8 +16,16 @@ test_revision = "0adf358cfa8c3a871dd5a754ad2efabbf7ee75b6"
 specs = {
     60: ("ClasspathSnapshot","ClasspathSnapshotTest","classpath copies preserve POSIX permissions on standalone and nested files",
          "RemoveUnitCall","copyPermissions(source, copy)","Unit"),
+    62: ("ClasspathSnapshot","ClasspathSnapshotTest","a link inside a classpath directory stops the copy without following it",
+         "ReplaceLogical","attributes.isSymbolicLink || attributes.isOther","attributes.isSymbolicLink && attributes.isOther"),
     116: ("FailureDetails","FailureLogTest","per-attempt and per-task byte limits hold with parallel retries and multibyte IDs",
           "ReplaceArithmetic","bytes += row.size","bytes -= row.size"),
+    118: ("FailureDetails","FailureLogTest","marking the last failure ambiguous cannot push the file past its byte limit",
+          "ReplaceArithmetic","DIAGNOSTIC_ATTEMPT_BYTES - written","DIAGNOSTIC_ATTEMPT_BYTES + written"),
+    230: ("ForkedTestsKt","ForkedTestsTest","the Java launcher can read argument files at the Windows path length boundary",
+          "NegateComparison","path.length < 260","path.length >= 260"),
+    231: ("ForkedTestsKt","ForkedTestsTest","the Java launcher can read argument files at the Windows path length boundary",
+          "ConditionalBoundary","path.length < 260","path.length <= 260"),
     396: ("MainKt","MainTest","a failed direct baseline reports the Gradle test settings to check",
           "ZeroReturn","return 1","return 0")
 }
@@ -24,9 +33,12 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--source",type=Path,default=Path.cwd())
 parser.add_argument("--tests",type=Path)
 parser.add_argument("--repository",type=Path)
+parser.add_argument("--test-revision",default=test_revision)
 parser.add_argument("--output",type=Path,default=Path("audit-output/strengthened-runner"))
-parser.add_argument("--ids",type=int,nargs="+",default=sorted(specs))
+parser.add_argument("--ids",type=int,nargs="+",default=[60,116,396])
 opt = parser.parse_args()
+test_revision=opt.test_revision
+assert re.fullmatch(r"[0-9a-f]{40}",test_revision)
 root = opt.source.resolve()
 testroot = opt.tests.resolve() if opt.tests else Path(tempfile.mkdtemp(prefix="mutakt-runner-tests-",dir=os.environ.get("RUNNER_TEMP")))
 out = opt.output.resolve()
@@ -117,7 +129,10 @@ for index in opt.ids:
         if select or stage=="source":
             assert code==1 and fields["outcome"]=="0/1" and fields["exception"]=="org.opentest4j.AssertionFailedError",fields
             if index==60: assert "OWNER_EXECUTE" in fields["expected"] and "OWNER_EXECUTE" not in fields["actual"]
+            if index==62: assert os.name=="nt" and "Expected dev.mutakt.runner.SnapshotException to be thrown, but nothing was thrown" in fields["message"]
             if index==116: assert 0<int(fields["expected"])<80 and fields["actual"]=="80" and "per-attempt limit" in fields["message"]
+            if index==118: assert int(fields["expected"])<128 and int(fields["actual"])>65536 and "ambiguity prefix" in fields["message"]
+            if index in (230,231): assert os.name=="nt" and (fields["expected"],fields["actual"])==("0","1") and "260-character argument file" in fields["message"]
             if index==396: assert (fields["expected"],fields["actual"])==("1","0") and "tests fail without any mutant" in fields["message"]
         else:
             assert code==0 and fields["outcome"]=="1/0" and "exception" not in fields,fields

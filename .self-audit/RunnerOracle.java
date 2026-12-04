@@ -35,8 +35,8 @@ class RunnerOracle {
             System.out.println("exception=" + failure.getException().getClass().getName());
             if (failure.getException() instanceof AssertionFailedError) {
                 var error = (AssertionFailedError) failure.getException();
-                System.out.println("expected=" + printable(error.getExpected().getValue()));
-                System.out.println("actual=" + printable(error.getActual().getValue()));
+                System.out.println("expected=" + (error.isExpectedDefined() ? printable(error.getExpected().getValue()) : "<undefined>"));
+                System.out.println("actual=" + (error.isActualDefined() ? printable(error.getActual().getValue()) : "<undefined>"));
                 System.out.println("message=" + error.getMessage().replace('\r', ' ').replace('\n', ' '));
             }
         }
