@@ -113,6 +113,9 @@ def cases_at(directory, selection, classes_dir):
         raise ValueError("No completed Gradle JUnit tests")
     details = {"selection": selection, "attestation": attest, "xmlSha256": hashes,
                "results": evidence, "counts": dict(Counter(v[0] for v in evidence.values()))}
+    if classes_dir.is_file():
+        from pinned import evidence as gate_evidence
+        details["pinnedRunnerGates"] = gate_evidence(directory, selection)
     write_json(directory / "observation.json", details)
     return evidence
 
@@ -193,7 +196,7 @@ class Audit:
                    "-Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_11_X64",
                    "-I", str(self.work / "gradle/self-mutation.init.gradle"), "-I", str(TOOLS / "runner-audit.init.gradle"),
                    "-PselfMutaktVersion=" + VERSION, "-PselfMutaktRepository=" + str(self.work / "build/repo"),
-                   "-Pmutakt=true", "-PrunnerAuditTools=" + str(TOOLS), "-PrunnerAuditOutput=" + str(folder), *args]
+                   "-Pmutakt=true", "-PrunnerAuditPinned=true", "-PrunnerAuditTools=" + str(TOOLS), "-PrunnerAuditOutput=" + str(folder), *args]
         if os.name == "nt" and env.get("MUTAKT_AUDIT_JAVA_TMP"):
             command[1:1] = ["-I", str(TOOLS.parent / "windows-temp.init.gradle")]
         start = time.monotonic()
@@ -218,8 +221,11 @@ class Audit:
 
     def full(self, selection, label):
         folder = self.next_dir(label)
+        self.pinned.build(folder, selection)
         code = self.gradle(folder, ["-PrunnerAuditSingle=" + selection, ":runner:test", "--rerun"])
-        observed = cases_at(folder, selection, self.classes_dir)
+        observed = cases_at(folder, selection, folder/"runner-fixed.jar")
+        from pinned import evidence as gate_evidence
+        gate_evidence(folder,selection,require_supervisor=True)
         if code != (1 if failed_cases(observed) else 0):
             raise ValueError(f"Unexpected original Gradle exit {code} in {folder.name}")
         return observed, folder
@@ -255,6 +261,8 @@ class Audit:
 
     def batch(self, specs, label):
         folder = self.next_dir(label)
+        for name, selected, _ in specs:
+            self.pinned.build(folder/name,selected)
         plan = folder / "plan.tsv"
         write_table(plan, ["stage", "selection", "testClasses"], [
             {"stage": name, "selection": selected, "testClasses": ",".join(classes)}
@@ -262,13 +270,18 @@ class Audit:
         code = self.gradle(folder, ["-PrunnerAuditPlan=" + str(plan), ":runner:mutaktAuditBatch"])
         if code:
             raise ValueError(f"Gradle failed independently of ordinary test failures in {folder.name} (exit {code})")
-        return {name: (cases_at(folder / name, selected, self.classes_dir), folder / name)
+        return {name: (cases_at(folder / name, selected, folder/name/"runner-fixed.jar"), folder / name)
                 for name, selected, _ in specs}
 
     def claim(self, row, verdict, basis, paths):
         identifier = row["id"]
         proof = self.run / ("judgment-" + identifier.split("#")[1] + ".json")
+        snapshots = [json.loads((p/"observation.json").read_text(encoding="utf-8")) for p in paths]
+        if verdict == "KILLED" and not all(s["pinnedRunnerGates"]["hit"] for s in snapshots if s["selection"]):
+            self.pending[identifier] = "failing assertion without the selected runner gate being reached"
+            return
         write_json(proof, {**row, "verdict": verdict, "basis": basis, "source": REVISION,
+                           "runnerSelection":"embedded-constant",
                            "compilerSha256": COMPILER_SHA, "platform": platform.platform(), "evidence": [
                                {"observation": (p / "observation.json").relative_to(self.out).as_posix(),
                                 "sha256": sha(p / "observation.json")} for p in paths]})
@@ -342,6 +355,8 @@ class Audit:
             self.checkpoint("complete")
             return
         self.checkpoint("starting")
+        from pinned import Artifacts
+        self.pinned = Artifacts(self.work, self.work/"build/repo", self.work/"build/runner-audit-tools"/self.run.name)
         self.baseline, self.baseline_path = self.full("", "original-neutral")
         expected = baseline_inventory()
         if self.baseline.keys() != expected or failed_cases(self.baseline) or not any(

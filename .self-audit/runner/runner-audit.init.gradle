@@ -9,6 +9,21 @@ def plan = props.runnerAuditPlan ? new File(props.runnerAuditPlan) : null
 def destination = new File(props.runnerAuditOutput)
 if ((plan && !plan.isAbsolute()) || !destination.isAbsolute()) throw new GradleException('Use absolute audit paths')
 def rows = plan ? plan.readLines('UTF-8').drop(1).findAll { it }.collect { it.split('\t', -1) } : []
+if (props.runnerAuditPinned == 'true') {
+    // mutakt prepends its generated directory in project configuration. Replace it after every Test is configured.
+    gradle.taskGraph.whenReady { graph ->
+        graph.allTasks.findAll { it instanceof Test && it.extensions.extraProperties.has('runnerAuditFixedJar') }.each { task ->
+            File fixed = task.extensions.extraProperties.get('runnerAuditFixedJar')
+            def production = 'dev/mutakt/runner/MutationRunner.class'
+            def dependencies = task.classpath.filter { file ->
+                if (file.directory) return !new File(file,production).isFile()
+                if (!file.name.endsWith('.jar') || !file.isFile()) return true
+                new java.util.jar.JarFile(file).withCloseable { jar -> jar.getEntry(production) == null }
+            }
+            task.classpath = task.project.files(fixed) + dependencies
+        }
+    }
+}
 gradle.beforeProject { project ->
     if (project.path != ':runner') return
     project.afterEvaluate {
@@ -26,6 +41,12 @@ gradle.beforeProject { project ->
             }
         }
         def wire = { Test task, String selected, File out ->
+            if (props.runnerAuditPinned == 'true') {
+                def fixed = new File(out, 'runner-fixed.jar')
+                if (!fixed.isFile()) throw new GradleException("Missing pinned runner for " + out)
+                task.extensions.extraProperties.set('runnerAuditFixedJar',fixed)
+                task.inputs.file(fixed)
+            }
             task.systemProperty('mutakt.selfRunner','true')
             task.systemProperty('mutakt.mutant',selected)
             task.environment('MUTAKT_MUTANT',selected)

@@ -10,9 +10,9 @@ import org.objectweb.asm.tree.*;
  * Fail closed if the compiler emits an unknown call or a non-literal module/index.
  */
 public class FreezeGeneratedGates {
-    static final String MODULE = ":gradle-plugin";
+    static String MODULE = ":gradle-plugin";
     static final String RUNTIME = "dev/mutakt/runtime/MutantSwitch";
-    static final String PROBE = "dev/mutakt/selfaudit/PluginGateObservation";
+    static String PROBE = "dev/mutakt/selfaudit/PluginGateObservation";
     static final SortedSet<Integer> observed = new TreeSet<>();
     static int sites, moduleChecks;
 
@@ -47,7 +47,7 @@ public class FreezeGeneratedGates {
                     active = selected == index;
                     sites++;
                     method.instructions.insertBefore(insn, new InsnNode(Opcodes.POP2));
-                    if (selected < 0 || active) {
+                    if (active || (selected < 0 && MODULE.equals(":gradle-plugin"))) {
                         method.instructions.insertBefore(insn, new LdcInsnNode(index));
                         method.instructions.insertBefore(insn, new LdcInsnNode(observations));
                         method.instructions.insertBefore(insn, new MethodInsnNode(Opcodes.INVOKESTATIC, PROBE, "hit", "(ILjava/lang/String;)V", false));
@@ -66,6 +66,16 @@ public class FreezeGeneratedGates {
                 method.instructions.set(insn, new InsnNode(active ? Opcodes.ICONST_1 : Opcodes.ICONST_0));
                 changed = true;
             }
+            if (MODULE.equals(":runner") && nameIsRunnerMain(cls, method)) {
+                var start = new InsnList();
+                start.add(new LdcInsnNode(selected));
+                start.add(new LdcInsnNode(observations));
+                start.add(new LdcInsnNode(cls.name));
+                start.add(new MethodInsnNode(Opcodes.INVOKESTATIC, PROBE, "started", "(ILjava/lang/String;Ljava/lang/String;)V", false));
+                method.instructions.insert(start);
+                method.maxStack = Math.max(3, method.maxStack);
+                changed = true;
+            }
         }
         if (!changed) return bytes;
         // Both choices still produce the same boolean stack shape as the compiler's gate.
@@ -74,7 +84,16 @@ public class FreezeGeneratedGates {
         return writer.toByteArray();
     }
 
+    static boolean nameIsRunnerMain(ClassNode cls, MethodNode method) {
+        return cls.name.startsWith("dev/mutakt/runner/") && method.name.equals("main") &&
+               method.desc.equals("([Ljava/lang/String;)V") && (method.access & Opcodes.ACC_STATIC) != 0;
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args.length == 8 && args[7].equals(":runner")) {
+            MODULE = args[7];
+            PROBE = "dev/mutakt/selfaudit/RunnerGateObservation";
+        } else if (args.length != 7) throw new IllegalArgumentException("unexpected gate freezer arguments");
         Path generated = Path.of(args[1]);
         Set<Integer> catalog = new TreeSet<>();
         var lines = Files.readAllLines(Path.of(args[2]));
@@ -99,11 +118,13 @@ public class FreezeGeneratedGates {
             for (var file : paths.filter(Files::isRegularFile).toList()) {
                 String name = generated.relativize(file).toString().replace('\\','/');
                 byte[] data = Files.readAllBytes(file);
-                files.put(name, name.endsWith(".class") ? freeze(data, selected, observations) : data);
+                files.put(name, name.endsWith(".class") ? freeze(data, selected, MODULE.equals(":runner") ? "" : observations) : data);
             }
         }
         if (!observed.equals(catalog)) throw new IllegalStateException("gates and catalog differ: " + observed.size() + " vs " + catalog.size());
         if (files.put(PROBE + ".class", Files.readAllBytes(Path.of(args[6]))) != null) throw new IllegalStateException("probe already exists");
+        if (MODULE.equals(":runner") && files.put("META-INF/mutakt-runner-audit-path", observations.getBytes(java.nio.charset.StandardCharsets.UTF_8)) != null)
+            throw new IllegalStateException("runner already contains an audit binding");
         try (var output = new JarOutputStream(Files.newOutputStream(Path.of(args[4])))) {
             for (var file : files.entrySet()) {
                 var entry = new JarEntry(file.getKey());
