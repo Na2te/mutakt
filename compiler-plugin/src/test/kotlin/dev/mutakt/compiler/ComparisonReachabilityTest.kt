@@ -12,6 +12,62 @@ class ComparisonReachabilityTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
+    fun `sixteen disjoint integer ranges retain the holes left by early returns`(@TempDir dir: File) {
+        val source = buildString {
+            for (holes in listOf(14, 15)) {
+                appendLine("fun after$holes(x: Int, marker: Int): Int {")
+                for (key in 2..(2 * holes) step 2) appendLine("    if (x == $key) return -1")
+                appendLine("    if (x == 2) return marker + 11")
+                appendLine("    return marker + 12")
+                appendLine("}")
+            }
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val measured = compile(source, catalog)
+        val unreachable = source.lines().mapIndexedNotNull { i, line -> (i + 1).takeIf { "return marker + 11" in line } }
+        val reachable = source.lines().mapIndexedNotNull { i, line -> (i + 1).takeIf { "return marker + 12" in line } }
+        val sites = MutantCatalog.read(catalog)
+        for (operator in listOf("ZeroReturn", "ReplaceArithmetic")) {
+            assertEquals(emptyList<Int>(), sites.filter { it.operator == operator && it.line in unreachable }.map { it.line })
+        }
+        val additions = sites.filter { it.operator == "ReplaceArithmetic" }.sortedBy { it.line }
+        assertEquals(reachable, additions.map { it.line })
+        for ((index, name) in listOf("after14", "after15").withIndex()) {
+            activeMutant = NO_MUTANT
+            assertEquals(-1, measured.call(name, 2, 7))
+            assertEquals(19, measured.call(name, 3, 7))
+            activeMutant = additions[index].id
+            assertEquals(-1, measured.call(name, 2, 7))
+            assertEquals(-5, measured.call(name, 3, 7))
+        }
+    }
+
+    @Test
+    fun `a finally block preserves both single-point and wider range intersections`(@TempDir dir: File) {
+        val source = """
+            fun meetingAtOne(x: Int, marker: Int): Int {
+                try { if (x < 3) return -1 } finally { if (x > 3) return -2 }
+                return marker + 11
+            }
+            fun meetingAcrossThree(x: Int, marker: Int): Int {
+                try { if (x < 2) return -1 } finally { if (x > 4) return -2 }
+                return marker + 12
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val measured = compile(source, catalog)
+        val hand = compile(source.replace("marker +", "marker -"), enabled = false)
+        val tails = MutantCatalog.read(catalog).filter { it.line == 3 || it.line == 7 }
+        for (operator in listOf("ZeroReturn", "ReplaceArithmetic")) {
+            assertEquals(listOf(3, 7), tails.filter { it.operator == operator }.map { it.line }.sorted())
+        }
+        for ((line, name) in listOf(3 to "meetingAtOne", 7 to "meetingAcrossThree")) {
+            activeMutant = tails.single { it.line == line && it.operator == "ReplaceArithmetic" }.id
+            for (x in 1..5) assertEquals(hand.call(name, x, 7), measured.call(name, x, 7), "$name($x)")
+        }
+    }
+
+    @Test
     fun `pair comparisons preserve reachable arms at the largest ordered value and at NaN`(@TempDir dir: File) {
         val source = """
             fun longMax(x: Long, y: Long, marker: Int): Int {
