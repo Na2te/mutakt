@@ -91,6 +91,19 @@ class MainTest {
     }
 
     @Test
+    fun `a failed direct baseline reports the Gradle test settings to check`(@TempDir dir: File) {
+        val marker = File(dir, "fail-control").apply { createNewFile() }
+        val args = runnerArgs(dir, marker)
+        File(dir, "test-class-names.txt").writeText(RecoveringControlTest::class.java.name)
+
+        val diagnostic = rejectedRun(dir, args)
+        assertTrue("tests fail without any mutant" in diagnostic, diagnostic)
+        assertTrue("check its forkEvery, maxParallelForks, doFirst and doLast" in diagnostic,
+            "the direct baseline failure did not identify the Gradle test settings to check")
+        assertFalse(File(dir, "report.tsv").exists())
+    }
+
+    @Test
     fun `standalone runner protects a catalog that looks like a previous crash log`(@TempDir dir: File) {
         val args = runnerArgs(dir, File(dir, "started")).toMutableList()
         val catalog = File(dir, "crashes/" + "a".repeat(64) + ".log").apply {

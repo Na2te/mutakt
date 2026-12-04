@@ -869,7 +869,7 @@ class ForkedTestsTest {
         assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("publish-late", PUBLISH_LATE_LIMIT_MILLIS))
         // 끝내 옮기지 못한 결과는 잠깐 기다린 뒤 틀린 결과임.
         val stuck = tests.run("staged-then-hang", 5_000)
-        assertTrue(stuck is RunResult.InvalidResult, stuck.toString())
+        assertEquals(RunResult.InvalidResult("test result publication did not finish"), stuck)
     }
 
     @Test
