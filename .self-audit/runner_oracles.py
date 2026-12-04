@@ -56,7 +56,9 @@ specs = {
     797: ("TestRunMain","TestRunMainDiagnosticsTest","an engine failing before it registers tests reports its failure",
           "ReplaceLogical",discovery_prefix,"(" + discovery_prefix.replace("&& summary.containersAbortedCount","|| summary.containersAbortedCount") + ")"),
     798: ("TestRunMain","TestRunMainDiagnosticsTest","a helper class and an empty dynamic factory produce distinct discovery results",
-          "ReplaceLogical","summary.containersAbortedCount == 0L &&","summary.containersAbortedCount == 0L ||")
+          "ReplaceLogical","summary.containersAbortedCount == 0L &&","summary.containersAbortedCount == 0L ||"),
+    800: ("TestRunMain","TestRunMainDiagnosticsTest","a passing test JVM lets a short shutdown hook finish",
+          "RemoveUnitCall","Thread.sleep(SHUTDOWN_LIMIT_MILLIS)","Unit")
 }
 parser = argparse.ArgumentParser()
 parser.add_argument("--source",type=Path,default=Path.cwd())
@@ -181,6 +183,8 @@ for index in opt.ids:
                 assert (fields["expected"],fields["actual"]) == ((empty,missing) if index==798 else (missing,empty))
             if index in (792,793,797):
                 assert (fields["expected"],fields["actual"])==("Finished(succeeded=0, failed=1, failedTests=[[engine:startup-failure]])","NoTestsDiscovered")
+            if index==800:
+                assert (fields["expected"],fields["actual"])==("finished","null")
         else:
             assert code==0 and fields["outcome"]=="1/0" and "exception" not in fields,fields
         raw_hash=hashlib.sha256(log.read_bytes()).hexdigest()
