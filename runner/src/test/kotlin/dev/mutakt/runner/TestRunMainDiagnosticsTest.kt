@@ -39,7 +39,33 @@ class EmptyDiscoveryFactory {
     @TestFactory fun cases() = emptyList<DynamicTest>()
 }
 
+private const val SHUTDOWN_MARKER = "mutakt.test.shutdownMarker"
+
+@EnabledIfSystemProperty(named = SHUTDOWN_MARKER, matches = ".+")
+class WritesOnShutdown {
+    @Test fun registerHook() {
+        val marker = File(System.getProperty(SHUTDOWN_MARKER))
+        Runtime.getRuntime().addShutdownHook(Thread {
+            Thread.sleep(400)
+            marker.writeText("finished")
+        })
+    }
+}
+
 class TestRunMainDiagnosticsTest {
+    @Test
+    fun `a passing test JVM lets a short shutdown hook finish`(@TempDir dir: File) {
+        val marker = File(dir, "hook.txt")
+        val names = File(dir, "names.txt").apply { writeText(WritesOnShutdown::class.java.name) }
+        val tests = runnerFixtureProcess(
+            workDir = dir,
+            jvmArgs = listOf("-D$SHUTDOWN_MARKER=${marker.absolutePath}"),
+            testRunArgs = listOf("--test-class-names-file", names.path, "--include-engines", "junit-jupiter"),
+        )
+        assertEquals(RunResult.Finished(1, 0), tests.run(NO_MUTANT, 30_000))
+        assertEquals("finished", marker.takeIf { it.isFile }?.readText())
+    }
+
     class StartupFailureEngine : TestEngine {
         override fun getId() = "startup-failure"
 
