@@ -12,6 +12,41 @@ class ComparisonReachabilityTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
+    fun `a comparison with a literal NaN cannot reach its true branch`(@TempDir dir: File) {
+        val source = """
+            const val NAN = Double.NaN
+            fun greater(x: Double, marker: Int): Int {
+                if (x > NAN) return marker + 11
+                return marker + 12
+            }
+            fun atMost(x: Double, marker: Int): Int {
+                val nan = NAN
+                if (nan <= x) return marker + 13
+                return marker + 14
+            }
+            fun equal(x: Float, marker: Int): Int {
+                if (x == Float.NaN) return marker + 15
+                return marker + 16
+            }
+            fun finite(x: Double, marker: Int): Int {
+                if (x > 1.0) return marker + 17
+                return marker + 18
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        val sums = MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }.map { it.line }
+        val live = listOf(12, 14, 16, 17, 18).map { term -> source.lines().indexOfFirst { it.endsWith("marker + $term") } + 1 }
+        assertEquals(live, sums.sorted())
+
+        assertEquals(12, compiled.call("greater", Double.POSITIVE_INFINITY, 0))
+        assertEquals(14, compiled.call("atMost", Double.NEGATIVE_INFINITY, 0))
+        assertEquals(16, compiled.call("equal", Float.NaN, 0))
+        assertEquals(17, compiled.call("finite", 2.0, 0))
+        assertEquals(18, compiled.call("finite", 1.0, 0))
+    }
+
+    @Test
     fun `composed orderings include exactly the outcomes possible for three IEEE operands`() {
         fun compare(a: Double, b: Double) = when {
             a < b -> OrderMask.LESS
