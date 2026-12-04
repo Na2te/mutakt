@@ -447,6 +447,44 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun aReifiedContractUsesTheTypeArgumentOfTheCheckedValue() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            import kotlin.contracts.*
+            @Suppress("mutakt") @OptIn(ExperimentalContracts::class)
+            inline fun <reified K, reified V> entryMatches(key: Any?, value: Any?): Boolean {
+                contract { returns(true) implies (value is V) }
+                return key is K && value is V
+            }
+            fun stringValue(value: Any?, gate: Boolean) = if (gate || entryMatches<Any?, String>("key", value)) enabled(value) else true
+            fun anyValue(value: Any?, gate: Boolean) = if (gate || entryMatches<String, Any?>("key", value)) enabled(value) else true
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val original = compile(source, enabled = false)
+        val instrumented = compile(source, catalog)
+        fun handEdit(types: String) = compile(source.replace("|| entryMatches<$types>", "&& entryMatches<$types>"), enabled = false)
+        val editedString = handEdit("Any?, String")
+        val editedAny = handEdit("String, Any?")
+
+        // A String key leaves the overload for value alone; a String value selects enabled(String).
+        assertEquals(false, original.call("stringValue", "text", true))
+        assertEquals(false, instrumented.call("stringValue", "text", true))
+        assertEquals(true, editedString.call("stringValue", "text", true))
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(listOf(source.position("fun anyValue(", "||")), logical.map { it.line to it.column })
+        assertEquals(listOf(source.position("fun stringValue(", "||")), skipped("ReplaceLogical"))
+
+        fun outcomes(loader: ClassLoader) = listOf(null, "text", 42).flatMap { value ->
+            listOf(false, true).map { gate -> loader.call("anyValue", value, gate) }
+        }
+        assertEquals(outcomes(original), outcomes(instrumented))
+        assertEquals(false, original.call("anyValue", null, false))
+        assertEquals(true, editedAny.call("anyValue", null, false))
+        activeMutant = logical.single().id
+        assertEquals(outcomes(editedAny), outcomes(instrumented))
+    }
+
+    @Test
     fun classInitializersAndFollowingFieldsPreserveEachSeparatelyCompiledSourceEdit() {
         val source = """
             import java.util.Objects
