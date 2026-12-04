@@ -188,6 +188,45 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun overloadAfterAnExplicitIfElseExitKeepsItsSourceMeaning() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            @Suppress("mutakt") fun mark() = Unit
+            fun exitsOnTrue(x: Any?, flag: Boolean): Boolean {
+                if (flag && x !is String) return false else mark()
+                return enabled(x)
+            }
+            fun exitsOnFalse(x: Any?, flag: Boolean): Boolean {
+                if (flag || x is String) mark() else return false
+                return enabled(x)
+            }
+            fun fixedType(x: Any?, flag: Boolean): Boolean {
+                if (flag || x is String) mark() else return false
+                return enabled(x as Any?)
+            }
+        """.trimIndent()
+        val original = compile(source, enabled = false)
+        val edits = source.lines().joinToString("\n") { line ->
+            if ("&&" in line) line.replace("&&", "||") else line.replace("||", "&&")
+        }
+        val hand = compile(edits, enabled = false)
+        val catalog = File(dir, "sites.tsv")
+        val instrumented = compile(source, catalog)
+        for ((name, flag) in listOf("exitsOnTrue" to false, "exitsOnFalse" to true)) {
+            assertEquals(false, original.call(name, "x", flag), name)
+            assertEquals(false, instrumented.call(name, "x", flag), name)
+            assertEquals(true, hand.call(name, "x", flag), name)
+        }
+        assertEquals(listOf(4 to 14, 8 to 14), skipped("ReplaceLogical"))
+        val logical = MutantCatalog.read(catalog).single { it.operator == "ReplaceLogical" }
+        assertEquals(12 to 14, logical.line to logical.column)
+        activeMutant = logical.id
+        for (input in listOf(null, 7, "x")) for (flag in listOf(false, true)) {
+            assertEquals(hand.call("fixedType", input, flag), instrumented.call("fixedType", input, flag))
+        }
+    }
+
+    @Test
     fun anExplicitNonNullAssertionKeepsTheLogicalEditEligible() {
         val source = """
             fun asserted(x: Int?, flag: Boolean): Int = if (flag || x != null) x!! else -1
