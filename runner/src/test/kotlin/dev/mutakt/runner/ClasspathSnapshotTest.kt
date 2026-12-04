@@ -129,6 +129,20 @@ class ClasspathSnapshotTest {
     }
 
     @Test
+    fun `standalone classpath jars count toward the file limit`(@TempDir dir: File) {
+        val jars = (1..3).map { i -> jar(File(dir, "lib$i.jar"), "entry.txt" to "library $i") }
+        val limit = SnapshotLimits(maxFiles = 2)
+        val allowed = jars.take(2)
+        take(dir, allowed, limit).use { snapshot ->
+            assertEquals(allowed.map { it.name }, snapshot.map(allowed).map { it.name })
+        }
+
+        val failure = assertThrows(SnapshotException::class.java) { take(dir, jars, limit).close() }
+        assertTrue("more than 2 files" in failure.message!! && "lib3.jar" in failure.message!!, failure.message)
+        assertFalse(File(dir, "work/cp").exists())
+    }
+
+    @Test
     fun `a classpath entry that contains the copy destination is copied without the destination`(@TempDir dir: File) {
         // 작업 디렉터리 build/tmp/mutate를 품은 build 전체가 클래스패스에 있는 경우.
         val build = File(dir, "build").apply { file("classes/A.class", "A") }
@@ -173,6 +187,23 @@ class ClasspathSnapshotTest {
         val failure = assertThrows(SnapshotException::class.java) { snapshot.requireClasses(listOf("a.ATest", "a.Gone")) }
         assertTrue("[a.Gone]" in failure.message!!, failure.message)
         snapshot.close()
+    }
+
+    @Test
+    fun `missing class diagnostics count names beyond the first five`(@TempDir dir: File) {
+        val classes = File(dir, "classes").apply { file("present/Kept.class", "present") }
+        val missing = (1..7).map { "missing.Test$it" }
+        take(dir, listOf(classes)).use { snapshot ->
+            fun diagnostic(names: List<String>): String {
+                val requested = names + "present.Kept" + names.first()
+                val failure = assertThrows(SnapshotException::class.java) { snapshot.requireClasses(requested) }
+                return failure.message!!.substringAfter("mutakt: test classes ").substringBefore(" are not in")
+            }
+
+            val firstFive = missing.take(5)
+            assertEquals(firstFive.toString(), diagnostic(firstFive))
+            assertEquals("$firstFive and 2 more", diagnostic(missing))
+        }
     }
 
     @Test
