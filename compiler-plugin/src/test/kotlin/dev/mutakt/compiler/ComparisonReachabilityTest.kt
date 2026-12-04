@@ -12,6 +12,42 @@ class ComparisonReachabilityTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
+    fun `finite extremes infinities and negative fractions keep their reachable returns`(@TempDir dir: File) {
+        fun function(type: String, lower: String, upper: String) = """
+            fun edges$type(x: $type, marker: Int): Int {
+                if (x == $type.MAX_VALUE) return marker + 1
+                if (x == $type.POSITIVE_INFINITY) return marker + 2
+                if (x == -$type.MAX_VALUE) return marker + 3
+                if (x == $type.NEGATIVE_INFINITY) return marker + 4
+                if (x > $lower && x < $upper) return marker + 5
+                return marker + 6
+            }
+        """.trimIndent()
+        val inputs = listOf(
+            "edgesFloat" to listOf(Float.MAX_VALUE, Float.POSITIVE_INFINITY, -Float.MAX_VALUE, Float.NEGATIVE_INFINITY, -1.5f, Float.NaN),
+            "edgesDouble" to listOf(Double.MAX_VALUE, Double.POSITIVE_INFINITY, -Double.MAX_VALUE, Double.NEGATIVE_INFINITY, -1.5, Double.NaN),
+        )
+        val source = function("Float", "-2f", "-1f") + "\n" + function("Double", "-2.0", "-1.0")
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        val lines = source.lines().mapIndexedNotNull { i, line -> (i + 1).takeIf { "return marker +" in line } }
+        val sites = MutantCatalog.read(catalog)
+        val sums = sites.filter { it.operator == "ReplaceArithmetic" }.sortedBy { it.line }
+        assertEquals(lines, sums.map { it.line })
+        assertEquals(lines, sites.filter { it.operator == "ZeroReturn" }.map { it.line }.sorted())
+        for ((precision, entry) in inputs.withIndex()) {
+            val (name, values) = entry
+            for ((index, value) in values.withIndex()) {
+                val term = index + 1
+                activeMutant = NO_MUTANT
+                assertEquals(7 + term, compiled.call(name, value, 7), "$name($value)")
+                activeMutant = sums[precision * values.size + index].id
+                assertEquals(7 - term, compiled.call(name, value, 7), "$name($value)")
+            }
+        }
+    }
+
+    @Test
     fun `sixteen disjoint integer ranges retain the holes left by early returns`(@TempDir dir: File) {
         val source = buildString {
             for (holes in listOf(14, 15)) {
