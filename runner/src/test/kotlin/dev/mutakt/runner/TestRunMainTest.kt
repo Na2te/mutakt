@@ -94,8 +94,8 @@ class TestRunMainTest {
     /** [testClass]를 `TestRunMain`으로 돌리는 명령. 결과 파일은 [dir]의 `result.txt`임. */
     private fun testRun(dir: File, testClass: Class<*>): List<String> {
         val names = File(dir, "names.txt").apply { writeText(testClass.name) }
-        return listOf(
-            java, "-cp", classpath,
+        return listOfNotNull(
+            java, System.getProperty("mutakt.testCoverageAgent"), "-cp", classpath,
             // JDK 18~23은 이 값이 있어야 테스트가 SecurityManager를 둘 수 있음.
             "-Djava.security.manager=allow", "-D$EXIT_TRAP_PROPERTY=$dir",
             "dev.mutakt.runner.TestRunMain", "--result", File(dir, "result.txt").path,

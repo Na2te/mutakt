@@ -16,10 +16,11 @@ internal fun runnerFixtureProcess(
     extraClasspath: List<File> = emptyList(),
 ): ForkedTests {
     val selfTest = java.lang.Boolean.getBoolean("mutakt.selfRunner")
+    val testJvmArgs = listOfNotNull(System.getProperty("mutakt.testCoverageAgent")) + jvmArgs
     return ForkedTests(
         java = File(ProcessHandle.current().info().command().get()),
         classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File) + extraClasspath,
-        jvmArgs = if (selfTest) jvmArgs + "-D$OUTER_MUTANT=${MutantSwitch.getActiveMutant()}" else jvmArgs,
+        jvmArgs = if (selfTest) testJvmArgs + "-D$OUTER_MUTANT=${MutantSwitch.getActiveMutant()}" else testJvmArgs,
         mainClass = if (selfTest) SelfTestRunnerMain::class.java.name else RUNNER_MAIN,
         testRunArgs = testRunArgs, workDir = workDir, rootDir = workDir,
     )

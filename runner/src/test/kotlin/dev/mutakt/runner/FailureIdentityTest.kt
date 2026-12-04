@@ -256,8 +256,7 @@ class FailureIdentityTest {
         val names = File(work, "names.txt").apply { writeText(testClass.name) }
         val tests = runnerFixtureProcess(
             workDir = work,
-            jvmArgs = listOfNotNull(System.getProperty("mutakt.testCoverageAgent")) +
-                properties.map { (name, value) -> "-D$name=$value" },
+            jvmArgs = properties.map { (name, value) -> "-D$name=$value" },
             testRunArgs = listOf("--test-class-names-file", names.path),
         )
         val result = tests.run("identity", 60_000)

@@ -23,7 +23,6 @@ class JUnit4SelectionTest {
         val tests = runnerFixtureProcess(
             workDir = work,
             extraClasspath = listOf(classes),
-            jvmArgs = listOfNotNull(System.getProperty("mutakt.testCoverageAgent")),
             testRunArgs = listOf(
                 "--test-class-names-file", names.path, "--test-framework", "junit4", "--include-engines", "junit-vintage",
             ),
