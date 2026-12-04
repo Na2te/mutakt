@@ -79,6 +79,7 @@ class JUnit4SelectionTest {
 
         assertTrue(selected("AnswerTest"))
         assertFalse(selected("OptionalAdapter"))
+        assertFalse(selected("AnnotatedHelper"), "a helper with annotated methods and constant fields has no JUnit tests")
         // 클래스 파일은 메서드의 타입을 풀지 않으므로, 컴파일 전용 타입을 쓰는 도우미가 있어도 `@Test`를 봄.
         assertTrue(selected("HelperTypeTest"))
         assertFalse(selected("AbstractBase"))
@@ -94,6 +95,7 @@ class JUnit4SelectionTest {
         assertFalse(selected("MissingParent"))
         // Gradle은 읽지 못한 클래스 파일을 테스트로 봄. JUnit이 그 오류를 알림.
         assertTrue(isGradleJUnit4Test("Broken") { byteArrayOf(1, 2, 3) })
+        assertTrue(selected("MissingCandidate"), "the engine must report a named candidate that disappeared")
         // Kotlin이 만든 클래스 파일.
         assertTrue(selected(VolatileVintageNames::class.java.name.replace('.', '/')))
         assertFalse(selected(FailureIdentityTest::class.java.name.replace('.', '/')))
@@ -109,6 +111,17 @@ class JUnit4SelectionTest {
             "AnswerTest.java" to "public class AnswerTest { @org.junit.Test public void verifiesAnswer() {} }",
             "OptionalAdapter.java" to
                 "public class OptionalAdapter { public static optional.OptionalFeature optionalFeature() { return null; } }",
+            "AnnotatedHelper.java" to """
+                public class AnnotatedHelper implements java.io.Serializable {
+                    private static final long serialVersionUID = 1L;
+                    public static final double SCALE = 2.5;
+
+                    @Settings(states = {Thread.State.NEW}, label = @Label("helper"))
+                    public void configure() {}
+                }
+                @interface Settings { Thread.State[] states(); Label label(); }
+                @interface Label { String value(); }
+            """,
             "HelperTypeTest.java" to """
                 public class HelperTypeTest {
                     @org.junit.Test public void passes() {}
