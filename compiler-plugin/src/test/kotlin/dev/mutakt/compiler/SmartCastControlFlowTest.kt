@@ -831,6 +831,19 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun includesTheFirstReadWhenAConditionalArgumentStartsAtThatPosition() {
+        val source = """
+            @Suppress("mutakt", "UNUSED_PARAMETER") fun take(value: Any?) = Unit
+            fun first(x: Any?, flag: Boolean) { take(if (flag) x else null) }
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        compile(source, catalog)
+        val site = MutantCatalog.read(catalog).single()
+        assertEquals("RemoveUnitCall", site.operator)
+        assertEquals(source.position("fun first(", "take("), site.line to site.column)
+    }
+
+    @Test
     fun externalContractsOnArgumentsAndReceiversAreRecognizedWithoutExcludingUnrelatedCalls() {
         val library = """
             package guards
