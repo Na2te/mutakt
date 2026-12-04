@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.abort
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
@@ -15,6 +16,8 @@ import java.io.FileInputStream
 import java.io.StringWriter
 import java.math.BigInteger
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.util.Properties
 import java.util.zip.ZipEntry
@@ -27,6 +30,24 @@ private const val TEST_CONFIG = "com/android/tools/test_config.properties"
 private fun File.realPath() = toPath().toRealPath()
 
 class ClasspathSnapshotTest {
+    @Test
+    fun `classpath copies preserve POSIX permissions on standalone and nested files`(@TempDir dir: File) {
+        assumeTrue(Files.getFileStore(dir.toPath()).supportsFileAttributeView(PosixFileAttributeView::class.java))
+        val resources = File(dir, "resources")
+        val nested = resources.file("bin/tool", "script")
+        val archive = jar(File(dir, "tools.jar"), "config" to "value")
+        val nestedPermissions = PosixFilePermissions.fromString("rwxr-x---")
+        val archivePermissions = PosixFilePermissions.fromString("r-x------")
+        Files.setPosixFilePermissions(nested.toPath(), nestedPermissions)
+        Files.setPosixFilePermissions(archive.toPath(), archivePermissions)
+
+        take(dir, listOf(resources, archive)).use { snapshot ->
+            val (resourceCopy, archiveCopy) = snapshot.map(listOf(resources, archive))
+            assertEquals(nestedPermissions, Files.getPosixFilePermissions(File(resourceCopy, "bin/tool").toPath()))
+            assertEquals(archivePermissions, Files.getPosixFilePermissions(archiveCopy.toPath()))
+        }
+    }
+
     @Test
     fun `directories and jars outside the dependency store are copied in classpath order`(@TempDir dir: File) {
         val classes = File(dir, "build/classes").apply { file("a/A.class", "A") }

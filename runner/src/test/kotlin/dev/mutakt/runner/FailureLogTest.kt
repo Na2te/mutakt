@@ -42,11 +42,17 @@ class FailureLogTest {
     @Test
     fun `per-attempt and per-task byte limits hold with parallel retries and multibyte IDs`(@TempDir dir: File) {
         val ids = (1..80).map { "검".repeat(650) + it }
+        var ambiguityLookups = 0
         FailureDetails().apply {
             ids.forEach { record(escapeField(it), "java.lang.AssertionError", null, null) }
-            write(dir)
+            write(dir) {
+                ambiguityLookups++
+                false
+            }
         }
-        assertTrue(File(dir, "assertions.tsv").length() in 60_000..DIAGNOSTIC_ATTEMPT_BYTES.toLong())
+        val details = File(dir, "assertions.tsv")
+        assertTrue(details.length() in 60_000..DIAGNOSTIC_ATTEMPT_BYTES.toLong())
+        assertEquals(details.readLines().size, ambiguityLookups, "retained failure IDs beyond the per-attempt limit")
         val log = FailureLog()
         val pool = Executors.newFixedThreadPool(4)
         try {
