@@ -14,6 +14,37 @@ import java.io.File
  */
 class MethodSizeLimitTest {
     @Test
+    fun `the size limit accounts for the number of edits on each return`(@TempDir dir: File) {
+        val source = buildString {
+            appendLine("class Box(val value: Int)")
+            appendLine("fun opaque(x: Int): Box {")
+            appendLine("    val sink = StringBuilder()")
+            repeat(501) { appendLine("    sink.append(x + 1)") }
+            appendLine("    return Box(x)")
+            appendLine("}")
+            appendLine("fun boolean(x: Int, flag: Boolean): Boolean {")
+            appendLine("    val sink = StringBuilder()")
+            repeat(499) { appendLine("    sink.append(x + 1)") }
+            appendLine("    return flag")
+            appendLine("}")
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        assertEquals(true, compiled.call("boolean", 1, true))
+        assertEquals(false, compiled.call("boolean", 1, false))
+        val lines = source.lines()
+        val opaqueAddition = lines.indexOfFirst { "return Box(x)" in it } // line before the 1-based return
+        val booleanReturn = lines.indexOfFirst { "return flag" in it } + 1
+        val scope = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+        fun rows(kind: String, method: String) = scope.filter { it[0] == kind && it[3] == "function $method" }
+            .map { it[2] to it[4] }
+        assertEquals(listOf(opaqueAddition.toString() to "reason=size_limit;end_line=$opaqueAddition"), rows("skipped_range", "opaque"))
+        assertEquals(listOf(booleanReturn.toString() to "reason=size_limit;end_line=$booleanReturn"), rows("skipped_range", "boolean"))
+        assertEquals(listOf("mutated=499;points=501;first_skipped_line=$booleanReturn"), rows("size_limit", "boolean").map { it.second })
+        assertEquals(emptyList<String>(), MutantCatalog.read(catalog).filter { it.line == booleanReturn }.map { it.operator })
+    }
+
+    @Test
     fun `a function over the limit mutates its first points and reports where skipping starts`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         val output = StringBuilder()

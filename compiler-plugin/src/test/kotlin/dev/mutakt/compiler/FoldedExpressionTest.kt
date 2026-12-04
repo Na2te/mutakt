@@ -194,11 +194,14 @@ class FoldedExpressionTest {
     @Test
     fun `large folded expressions keep the original and record the omitted sites`(@TempDir dir: File) {
         val dollar = '$'
-        val body = List(160) { "${dollar}{1 + 1}" }.joinToString("")
+        val body = List(160) { "${dollar}{\n1 + 1}" }.joinToString("")
         val catalog = File(dir, "large.tsv")
         val compiled = compile("fun text() = \"$body\"", catalog, arguments = listOf("-Werror"))
         assertSame("2".repeat(160).intern(), compiled.call("text"))
         assertTrue(MutantCatalog.read(catalog).isEmpty())
-        assertTrue(File(dir, SCOPE_FILE_NAME).readText().contains("constant expression\tmutated=0;points=160"))
+        val scope = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it[3] == "constant expression" }
+        assertEquals("mutated=0;points=160;first_skipped_line=2", scope.single { it[0] == "size_limit" }[4])
+        val ranges = scope.filter { it[0] == "skipped_range" }.map { it[2] to it[4] }
+        assertEquals(listOf("2" to "reason=size_limit;end_line=161"), ranges)
     }
 }

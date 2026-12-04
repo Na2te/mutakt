@@ -10,6 +10,26 @@ import java.io.File
 /** 컴파일러가 변이 범위를 카탈로그 옆 `scope.tsv`에 남기는지 봄. */
 class ScopeRecordTest {
     @Test
+    fun `a suppressed literal when subject records its declaration and source range`(@TempDir dir: File) {
+        val source = """
+            fun subject(x: Int) = when (@Suppress("mutakt") val code = x + 1) {
+                2 -> 7
+                3 -> 8
+                else -> -1
+            }
+            fun plain(x: Int) = when (val code = x + 1) { 2 -> 7; 3 -> 8; else -> -1 }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        for (x in 0..3) assertEquals(compiled.call("plain", x), compiled.call("subject", x))
+        val scope = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it[3] == "variable code" }
+        assertEquals(listOf("suppressed", "skipped_range"), scope.map { it[0] })
+        assertEquals(listOf("1", "1"), scope.map { it[2] })
+        assertEquals("reason=suppressed;column=49;end_line=1;end_column=64", scope.last()[4])
+        assertEquals(listOf(6), MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }.map { it.line })
+    }
+
+    @Test
     fun `scope file lists operators, sources, suppressed and size-limited code`(@TempDir dir: File) {
         val catalog = File(dir, "catalog/mutants.tsv")
         val scope = File(dir, "catalog/$SCOPE_FILE_NAME")
