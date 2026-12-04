@@ -16,6 +16,7 @@ class FailureLogTest {
             it.stackTrace = arrayOf(
                 StackTraceElement("TestHarness", "assertResult", "/secret/helper.kt", 8),
                 StackTraceElement("Test", "nativeCheck", null, -2),
+                StackTraceElement("Test", "generatedCheck", "Test.kt", 0),
                 StackTraceElement("Test", "supplied name", "/secret/path.kt", 24),
             )
         }
