@@ -196,6 +196,11 @@ object FakeTestRun {
                 File(result.parentFile, CLASSPATH_CHECK).writeText("ok")
                 result.writeText("1 0")
             }
+            "emit-class" -> {
+                val target = Path.of(System.getProperty("fixture.class.output"))
+                FakeRunIdChild::class.java.getResourceAsStream("FakeRunIdChild.class")!!.use { Files.copy(it, target) }
+                result.writeText("1 0")
+            }
             else -> result.writeText("2 0")
         }
     }
@@ -775,6 +780,23 @@ class ForkedTestsTest {
         assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("classpath-kept", 30_000))
         val failure = assertThrows(IllegalStateException::class.java) { tests.run("classpath-defeated", 30_000) }
         assertTrue("did not run on the classpath copy" in failure.message!! && "live/build/classes" in failure.message!!, failure.message)
+    }
+
+    @Test
+    fun `a passing test JVM that changes the classpath invalidates its own result`(@TempDir dir: File) {
+        val classes = File(dir, "classes")
+        val output = File(classes, "dev/mutakt/runner/FakeRunIdChild.class")
+        output.parentFile.mkdirs()
+        val tests = ForkedTests(
+            java = File(ProcessHandle.current().info().command().get()),
+            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File) + classes,
+            jvmArgs = listOf("-Dfixture.class.output=${output.absolutePath}"),
+            mainClass = FakeTestRun::class.java.name, rootDir = dir, workDir = dir,
+        )
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("classpath-kept", 30_000))
+        val failure = assertThrows(IllegalStateException::class.java) { tests.run("emit-class", 30_000) }
+        assertTrue(output.isFile)
+        assertTrue(output.path in failure.message.orEmpty(), failure.message)
     }
 
     @Test
