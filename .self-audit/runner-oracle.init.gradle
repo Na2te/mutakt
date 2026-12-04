@@ -1,0 +1,17 @@
+import groovy.json.JsonOutput
+
+gradle.beforeProject { project ->
+    if (project.path != ':runner') return
+    project.pluginManager.withPlugin('org.jetbrains.kotlin.jvm') {
+        project.tasks.register('exportRunnerOracle') {
+            dependsOn('testClasses')
+            doLast {
+                def test = project.tasks.named('test').get()
+                def data = [classpath: test.classpath.files*.absolutePath,
+                            java: test.javaLauncher.get().executablePath.asFile.absolutePath,
+                            gradleHome: project.gradle.gradleUserHomeDir.absolutePath]
+                new File(project.providers.gradleProperty('runnerOracleInputs').get()).setText(JsonOutput.toJson(data), 'UTF-8')
+            }
+        }
+    }
+}

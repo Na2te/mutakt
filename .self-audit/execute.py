@@ -17,6 +17,9 @@ if plan:
     os.environ["MUTAKT_AUDIT_PENDING"] = str(path)
 suite = os.environ.get("SUITE")
 phase = os.environ.get("PHASE", "judge")
+if phase == "runner-oracle":
+    assert module == "runner" and not suite and not plan and os.environ["SHARDS"] == "1"
+    sys.exit(subprocess.call([sys.executable, ".self-audit/runner_oracles.py"]))
 if phase == "lock-timeout":
     assert module == "gradle-plugin" and not suite and not plan and os.environ["SHARDS"] == "1"
     subprocess.run([sys.executable, ".self-audit/lock_timeout.py"],check=True)

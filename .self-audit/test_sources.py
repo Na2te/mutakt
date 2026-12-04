@@ -31,8 +31,8 @@ def tracked(root, revision):
     return files
 
 
-def snapshot(root, checkout=True):
-    files = tracked(root, REVISION)
+def snapshot(root, checkout=True, revision=REVISION):
+    files = tracked(root, revision)
     if checkout:
         test_roots = {str(name.split("/src/test/", 1)[0]) + "/src/test" for name in files}
         actual = {entry.relative_to(root).as_posix() for source in test_roots
@@ -55,11 +55,11 @@ def snapshot(root, checkout=True):
                 raise ValueError(f"Expected a regular test source at {path}")
             physical = target.read_bytes()
             if physical != original and (b"\0" in original or physical.replace(b"\r\n", b"\n") != original):
-                raise ValueError(f"Test contents differ from {REVISION}: {path}")
+                raise ValueError(f"Test contents differ from {revision}: {path}")
             row["checkout_sha256"] = digest(physical)
         rows.append(row)
     canonical = "".join(f"{r['source_sha256']}  {r['path']}\n" for r in rows).encode("utf-8")
-    return {"source_revision": REVISION, "source_sha256": digest(canonical), "files": rows}
+    return {"source_revision": revision, "source_sha256": digest(canonical), "files": rows}
 
 
 def record(workspace, destination):

@@ -1,0 +1,133 @@
+"""Compare a frozen, single selected site with an ordinary build of its one source edit."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import tempfile
+from catalog import REVISION, VERSION, REVIEWED_JARS, read_table
+from test_sources import snapshot
+
+tools = Path(__file__).resolve().parent
+test_revision = "0adf358cfa8c3a871dd5a754ad2efabbf7ee75b6"
+specs = {
+    60: ("ClasspathSnapshot","ClasspathSnapshotTest","classpath copies preserve POSIX permissions on standalone and nested files",
+         "RemoveUnitCall","copyPermissions(source, copy)","Unit"),
+    116: ("FailureDetails","FailureLogTest","per-attempt and per-task byte limits hold with parallel retries and multibyte IDs",
+          "ReplaceArithmetic","bytes += row.size","bytes -= row.size"),
+    396: ("MainKt","MainTest","a failed direct baseline reports the Gradle test settings to check",
+          "ZeroReturn","return 1","return 0")
+}
+parser = argparse.ArgumentParser()
+parser.add_argument("--source",type=Path,default=Path.cwd())
+parser.add_argument("--tests",type=Path)
+parser.add_argument("--repository",type=Path)
+parser.add_argument("--output",type=Path,default=Path("audit-output/strengthened-runner"))
+parser.add_argument("--ids",type=int,nargs="+",default=sorted(specs))
+opt = parser.parse_args()
+root = opt.source.resolve()
+testroot = opt.tests.resolve() if opt.tests else Path(tempfile.mkdtemp(prefix="mutakt-runner-tests-",dir=os.environ.get("RUNNER_TEMP")))
+out = opt.output.resolve()
+out.mkdir(parents=True,exist_ok=True)
+if not opt.tests:
+    subprocess.run(["git","worktree","add","--detach",str(testroot),test_revision],cwd=root,check=True)
+assert subprocess.check_output(["git","rev-parse","HEAD"],cwd=testroot,text=True).strip()==test_revision
+subprocess.run(["git","diff","--quiet",REVISION,test_revision,"--",":(glob)**/src/main/**"],cwd=root,check=True)
+test_snapshot=snapshot(testroot,revision=test_revision)
+(out/"test-sources.json").write_text(json.dumps(test_snapshot,indent=2),encoding="utf-8")
+env=dict(os.environ)
+for key in ("_JAVA_OPTIONS","JAVA_TOOL_OPTIONS","JDK_JAVA_OPTIONS","MUTAKT_MUTANT"):
+    env.pop(key,None)
+def run(args,log,cwd=testroot,active="",timeout=420):
+    with log.open("wb") as stream:
+        return subprocess.run(list(map(str,args)),cwd=cwd,env=dict(env,MUTAKT_MUTANT=active),
+                              stdout=stream,stderr=subprocess.STDOUT,timeout=timeout).returncode
+wrapper=testroot/("gradlew.bat" if os.name=="nt" else "gradlew")
+registry="-Dorg.gradle.daemon.registry.base="+str(out/"daemon")
+env["GRADLE_OPTS"]=registry
+opts=[registry,"--console=plain","--max-workers=2","--no-build-cache","-Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_11_X64"]
+if os.name=="nt":
+    opts.append("--offline")
+assert run([wrapper,*opts,"-I",tools/"runner-oracle.init.gradle","-PrunnerOracleInputs="+str(out/"inputs.json"),
+            ":runner:exportRunnerOracle"],out/"gradle.log")==0
+cfg=json.loads((out/"inputs.json").read_text(encoding="utf-8"))
+repository=(opt.repository or root/"build/repo").resolve()
+def published(module):
+    name="mutakt-"+module
+    file,=[p for p in (repository/"io/github/na2te"/name/VERSION).glob("*.jar") if p.stem.split("-")[-1].isdigit()]
+    assert hashlib.sha256(file.read_bytes()).hexdigest()==REVIEWED_JARS[module]
+    return file
+regular,runtime=published("runner"),published("runtime")
+module=root/f"build/self-mutation/{VERSION}/modules/runner"
+instrumented=module/"classes/kotlin/mutakt"
+catalog=read_table(module/"mutakt/catalog/mutants.tsv")
+reference={r["id"]:r for r in read_table(tools/"reference.tsv")}
+java=Path(cfg["java"])
+def cp(items): return os.pathsep.join(map(str,items))
+def jar(group,artifact,version):
+    stores=[Path(cfg["gradleHome"])/"caches/modules-2"]
+    if os.getenv("GRADLE_RO_DEP_CACHE"): stores.append(Path(os.environ["GRADLE_RO_DEP_CACHE"]))
+    return next(f for store in stores for f in (store/"files-2.1"/group/artifact/version).glob(f"*/{artifact}-{version}.jar"))
+kotlin=[jar("org.jetbrains.kotlin",name,"2.4.21") for name in
+        ("kotlin-stdlib","kotlin-compiler-embeddable","kotlin-build-tools-api","kotlin-daemon-embeddable","kotlin-script-runtime")]
+kotlin += [jar("org.jetbrains","annotations","13.0"),jar("org.jetbrains.kotlin","kotlin-reflect","1.6.10"),
+           jar("org.jetbrains.kotlinx","kotlinx-coroutines-core-jvm","1.8.0")]
+driver=out/"driver"
+driver.mkdir(exist_ok=True)
+deps=[regular,runtime,*cfg["classpath"]]
+assert run([java.with_name("javac.exe" if os.name=="nt" else "javac"),"--release","11","-cp",cp(deps),
+            "-d",driver,tools/"RunnerOracle.java"],out/"javac.log")==0
+for index in opt.ids:
+    clazz,test,method,operator,old,new=specs[index]
+    base_id=f":runner#{index}"
+    row=reference[base_id]
+    assert row["operator"]==operator
+    match,=[r for r in catalog if r["operator"]==operator and r["line"]==row["line"] and r["column"]==row["column"]
+            and Path(r["file"]).resolve()==(root/row["file"]).resolve()]
+    active=match["id"]
+    folder=out/str(index)
+    hand=folder/"hand"
+    hand.mkdir(parents=True,exist_ok=True)
+    physical=root/row["file"]
+    original=physical.read_text(encoding="utf-8")
+    committed=subprocess.check_output(["git","show",REVISION+":"+row["file"]],cwd=root).decode("utf-8")
+    assert original==committed
+    lines=original.splitlines(keepends=True)
+    line=int(row["line"])-1
+    assert lines[line].count(old)==1
+    lines[line]=lines[line].replace(old,new)
+    edit=hand/physical.name
+    edit.write_text("".join(lines),encoding="utf-8")
+    assert run([java,"-Xmx384m","-cp",cp(kotlin),"org.jetbrains.kotlin.cli.jvm.K2JVMCompiler","-no-stdlib","-no-reflect",
+                "-module-name","runner","-jvm-target","11","-classpath",cp(deps),"-Xfriend-paths="+str(regular),
+                "-d",hand,edit],folder/"compile.log")==0
+    results=[]
+    test_class="dev.mutakt.runner."+test
+    for stage,location,select in (("ordinary",regular,""),("before",instrumented,""),("active",instrumented,active),
+            ("control",instrumented,""),("repeat1",instrumented,active),("repeat2",instrumented,active),
+            ("after",instrumented,""),("source",hand,"")):
+        log=folder/(stage+".log")
+        code=run([java,"-Xmx256m","-XX:ActiveProcessorCount=2","-Dmutakt.mutant="+select,"-cp",
+                  cp([driver,location,*deps]),"RunnerOracle",test_class,method,"dev.mutakt.runner."+clazz],log,active=select,timeout=100)
+        fields=dict(line.split("=",1) for line in log.read_text(encoding="utf-8").splitlines() if "=" in line)
+        assert Path(fields["production"]).samefile(location) and fields["selection"]==select
+        assert Path(fields["tests"]).samefile(testroot/"runner/build/classes/kotlin/test")
+        if select or stage=="source":
+            assert code==1 and fields["outcome"]=="0/1" and fields["exception"]=="org.opentest4j.AssertionFailedError",fields
+            if index==60: assert "OWNER_EXECUTE" in fields["expected"] and "OWNER_EXECUTE" not in fields["actual"]
+            if index==116: assert 0<int(fields["expected"])<80 and fields["actual"]=="80" and "per-attempt limit" in fields["message"]
+            if index==396: assert (fields["expected"],fields["actual"])==("1","0") and "tests fail without any mutant" in fields["message"]
+        else:
+            assert code==0 and fields["outcome"]=="1/0" and "exception" not in fields,fields
+        raw_hash=hashlib.sha256(log.read_bytes()).hexdigest()
+        results.append({"stage":stage,"exit":code,"rawSHA256":raw_hash,**{k:v for k,v in fields.items() if k!="message"}})
+    assert len({(r["id"],r["expected"],r["actual"]) for r in results if r["exit"]})==1
+    proof={"site":row,"activeID":active,"source":REVISION,"sourceSHA256":hashlib.sha256(committed.encode()).hexdigest(),
+           "edit":{"original":old,"replacement":new,"sha256":hashlib.sha256(edit.read_bytes()).hexdigest()},
+           "testRevision":test_revision,"testSourcesSHA256":test_snapshot["source_sha256"],
+           "testClassSHA256":hashlib.sha256((Path(results[0]["tests"])/Path(*test_class.split(".")).with_suffix(".class")).read_bytes()).hexdigest(),
+           "tests":method,"platform":platform.system(),"results":results}
+    (folder/"comparison.json").write_text(json.dumps(proof,indent=2)+"\n",encoding="utf-8")
+    print(base_id,results[-1]["expected"],results[-1]["actual"],flush=True)
