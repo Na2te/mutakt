@@ -149,20 +149,23 @@ private class GainedSmartCasts(
         }
     }
 
-    /** The result of a selection contributes to overload resolution, including the temporary
-     * holding the successful left operand of an Elvis. Its selector and discarded statements
-     * do not. Record each result at its own position so its enclosing guard applies there. */
+    /** The result of a selection contributes to overload resolution. Record each contributing
+     * expression at its own position so facts from its enclosing guard apply there. */
     private fun indexArgument(value: IrExpression?) {
         if (value == null || value.type.isNothing() || !indexedArguments.add(value)) return
-        val variable = (value as? IrGetValue)?.symbol?.owner as? IrVariable
-        if (variable != null && variable.origin == IrDeclarationOrigin.DEFINED) {
-            val initializer = variable.initializer
-            if ((initializer is IrContainerExpression || initializer is IrWhen || initializer is IrTry || initializer is IrGetValue) &&
-                hasInferredType(variable, initializer)) {
-                // Both val and var get their inferred declaration type at the initializer.
-                // Following that position does not equate the value of a var with a later read.
-                indexArgument(initializer)
+        var read = value
+        while (read is IrTypeOperatorCall && read.operator == IrTypeOperator.IMPLICIT_CAST) read = read.argument
+        val variable = (read as? IrGetValue)?.symbol?.owner as? IrVariable
+        val initializer = variable?.initializer
+        if (initializer is IrContainerExpression || initializer is IrWhen || initializer is IrTry || initializer is IrGetValue) {
+            // Elvis and safe calls save their receiver in an inferred compiler temporary.
+            // A source local can also infer its type here, including a subject declared in when.
+            val inferred = when (variable.origin) {
+                IrDeclarationOrigin.IR_TEMPORARY_VARIABLE -> !variable.isVar
+                IrDeclarationOrigin.DEFINED -> hasInferredType(variable, initializer)
+                else -> false
             }
+            if (inferred) indexArgument(initializer)
         }
         pathOf(value)?.let {
             argumentPaths[value] = it

@@ -30,6 +30,70 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun logicalEditsPreserveOverloadResolutionForCompoundElvisOperands() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun branch(x: Any?, flag: Boolean, useX: Boolean) = if (flag || x is String) enabled((if (useX) x else null) ?: "") else false
+            fun caught(x: Any?, flag: Boolean, useX: Boolean) = if (flag || x is String) enabled((try { if (useX) x else null } catch (_: Exception) { "" }) ?: "") else false
+            fun inferred(x: Any?, flag: Boolean, useX: Boolean): Boolean { if (flag || x is String) { val part = if (useX) x else null; return enabled(part ?: "") }; return false }
+            fun typed(x: Any?, flag: Boolean, useX: Boolean): Boolean { if (flag || x is String) { val part: Any? = if (useX) x else null; return enabled(part ?: "") }; return false }
+            fun widened(x: Any?, flag: Boolean, useX: Boolean) = if (flag || x is String) enabled(((if (useX) x else null) ?: "") as Any) else false
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("branch", "caught", "inferred"), stable = listOf("typed", "widened"),
+            distinguishingInput = "x", otherInputs = listOf(null, 7), originalResult = false, narrowedResult = true,
+        )
+    }
+
+    @Test
+    fun logicalEditsPreserveTheTypeOfCompoundSafeCallReceiversAndWhenSubjects() {
+        val source = """
+            import dev.mutakt.compiler.JavaFieldFixture as Box
+            fun safe(x: Box?, flag: Boolean, take: Boolean) = if (flag || x is Box.Child) (if (take) x else null)?.number ?: -1 else -1
+            fun inferred(x: Box?, flag: Boolean, take: Boolean): Int { if (flag || x is Box.Child) { val receiver = if (take) x else null; return receiver?.number ?: -1 }; return -1 }
+            fun subject(x: Box?, flag: Boolean, take: Boolean) = if (flag || x is Box.Child) when (val key = if (take) x else null) { null -> -1; else -> key.number } else -1
+            fun typed(x: Box?, flag: Boolean, take: Boolean): Int { if (flag || x is Box.Child) { val receiver: Box? = if (take) x else null; return receiver?.number ?: -1 }; return -1 }
+            fun written(x: Box?, flag: Boolean, take: Boolean) = if (flag || x is Box.Child) when (val key: Box? = if (take) x else null) { null -> -1; else -> key.number } else -1
+            fun before(x: Box?, flag: Boolean, take: Boolean): Int { val key = if (take) x else null; return if (flag || x is Box.Child) key?.number ?: -1 else -1 }
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("safe", "inferred", "subject"), stable = listOf("typed", "written", "before"),
+            distinguishingInput = JavaFieldFixture.Child(), otherInputs = listOf(null, JavaFieldFixture(3)),
+            originalResult = 7, narrowedResult = 11,
+        )
+    }
+
+    private fun checkCompoundSelections(
+        source: String, affected: List<String>, stable: List<String>, distinguishingInput: Any, otherInputs: List<Any?>,
+        originalResult: Any, narrowedResult: Any,
+    ) {
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        // Each function has one logical operator and calls none of the other sample functions.
+        val edited = compile(source.replace("||", "&&"), enabled = false)
+        val instrumented = compile(source, catalog)
+        for (name in affected + stable) {
+            assertEquals(originalResult, original.call(name, distinguishingInput, true, true), name)
+            val expected = if (name in affected) narrowedResult else originalResult
+            assertEquals(expected, edited.call(name, distinguishingInput, true, true), name)
+        }
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }.associateBy { it.line to it.column }
+        assertEquals(affected.map { source.position("fun $it(", "||") }, skipped("ReplaceLogical"))
+        assertEquals(stable.map { source.position("fun $it(", "||") }.toSet(), logical.keys)
+        for (name in affected + stable) {
+            fun outcomes(loader: ClassLoader) = (otherInputs + distinguishingInput).flatMap { value ->
+                listOf(false, true).flatMap { flag -> listOf(false, true).map { take -> loader.call(name, value, flag, take) } }
+            }
+            activeMutant = NO_MUTANT
+            assertEquals(outcomes(original), outcomes(instrumented), name)
+            if (name in stable) {
+                activeMutant = logical.getValue(source.position("fun $name(", "||")).id
+                assertEquals(outcomes(edited), outcomes(instrumented), name)
+            }
+        }
+    }
+
+    @Test
     fun logicalEditsPreserveTheOwnerOfAHiddenJavaField() {
         val source = """
             import dev.mutakt.compiler.JavaFieldFixture
