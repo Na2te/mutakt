@@ -7,6 +7,7 @@ import org.junit.platform.launcher.TestExecutionListener
 import org.junit.platform.launcher.TestIdentifier
 import org.junit.platform.launcher.TestPlan
 import java.io.File
+import java.lang.reflect.Modifier
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption.CREATE
@@ -184,6 +185,23 @@ private class VintageRowPositions(siblings: Set<TestIdentifier>) {
     }
 }
 
+/** A runner that inherits Parameterized's implementation still assigns one child per parameter set. */
+private fun Class<*>.usesStandardParameterRows(): Boolean {
+    val parameterized = Class.forName("org.junit.runners.Parameterized", false, classLoader)
+    if (this == parameterized) return true
+    if (!parameterized.isAssignableFrom(this)) return false
+
+    // A subclass can supply its own descriptors or emit different events through a JUnit hook.
+    // Additional helper methods do not override those hooks.
+    val junitMethods = generateSequence(parameterized) { it.superclass }.takeWhile { it != Any::class.java }
+        .flatMap { it.declaredMethods.asSequence() }
+        .filter { !Modifier.isPrivate(it.modifiers) && !Modifier.isStatic(it.modifiers) }
+        .map { it.name to it.parameterTypes.toList() }.toSet()
+    return generateSequence(this) { it.superclass }.takeWhile { it != parameterized }
+        .flatMap { it.declaredMethods.asSequence() }
+        .none { (it.name to it.parameterTypes.toList()) in junitMethods }
+}
+
 /** [test]가 Vintage의 `Parameterized` 묶음 안에 있으면 묶음 이름을 순서로 바꾼 unique ID. 아니면 null. */
 private fun stableVintageId(
     test: TestIdentifier,
@@ -210,7 +228,7 @@ private fun stableVintageId(
             // A custom runner can give real test groups bracketed names and reorder them between launches.
             val source = parent.source.orElse(null) as? ClassSource
             val parameterized = source != null && source.className == segments[k - 1].value &&
-                source.getJavaClass().junit4Runner()?.name == "org.junit.runners.Parameterized"
+                source.getJavaClass().junit4Runner()?.usesStandardParameterRows() == true
             positions[parent] = if (parameterized) VintageRowPositions(plan.getChildren(parent)) else null
         }
         val rows = positions[parent] ?: continue

@@ -64,7 +64,7 @@ class VolatileJupiterNames {
 
 /** JUnit 4 `Parameterized`는 매개변수 묶음의 이름이 unique ID에 들어감. */
 @RunWith(Parameterized::class)
-class VolatileVintageNames(private val index: Int, @Suppress("unused") private val label: String) {
+open class VolatileVintageNames(private val index: Int, @Suppress("unused") private val label: String) {
     @org.junit.Test
     fun verify() {
         assumeTrue(System.getProperty(FAILING_PROPERTY) != null)
@@ -85,6 +85,22 @@ class VolatileVintageSuite
 
 @RunWith(NamedVintageGroupRunner::class)
 class NamedVintageGroups
+
+class InheritedVintageNames(index: Int, label: String) : VolatileVintageNames(index, label)
+
+class DelegatingParameterRunner(type: Class<*>) : Parameterized(type)
+
+@RunWith(DelegatingParameterRunner::class)
+class DelegatingVintageNames(index: Int, label: String) : VolatileVintageNames(index, label)
+
+class CustomGroupParameterRunner(type: Class<*>) : Parameterized(type) {
+    private val groups = NamedVintageGroupRunner(type)
+    override fun getDescription(): Description = groups.description
+    override fun run(notifier: RunNotifier) = groups.run(notifier)
+}
+
+@RunWith(CustomGroupParameterRunner::class)
+class CustomParameterGroups(index: Int, label: String) : VolatileVintageNames(index, label)
 
 class NamedVintageGroupRunner(type: Class<*>) : Runner() {
     private val root = Description.createSuiteDescription(type)
@@ -202,6 +218,20 @@ class FailureIdentityTest {
         val name = VolatileVintageNames::class.java.name
         assertTrue(failure.startsWith("[engine:junit-vintage]/[runner:${VolatileVintageSuite::class.java.name}]/"), failure)
         assertTrue(failure.endsWith("/[test:%5B#1%5D]/[test:verify%5B#1%5D($name)]"), failure)
+    }
+
+    @Test
+    fun `inherited Parameterized runners keep row positions while custom descriptions keep their group names`(@TempDir dir: File) {
+        for (owner in listOf(InheritedVintageNames::class.java, DelegatingVintageNames::class.java)) {
+            val runner = UniqueId.forEngine("junit-vintage").append("runner", owner.name)
+            val expected = runner.append("test", "[#1]").append("test", "verify[#1](${owner.name})")
+            assertEquals(listOf(expected.toString()), failedTests(dir, owner, failing = 1))
+        }
+        val owner = CustomParameterGroups::class.java
+        val expected = UniqueId.forEngine("junit-vintage").append("runner", owner.name).append("test", "[Alpha]")
+        val actual = failedTests(dir, owner, "mutakt.test.failingGroup" to "Alpha",
+            "mutakt.test.reverseGroups" to "true", "mutakt.test.failGroupSetup" to "true")
+        assertEquals(listOf(expected.toString()), actual)
     }
 
     @Test
