@@ -4,7 +4,9 @@ import dev.mutakt.runtime.MutantSwitch
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.DynamicTest
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.TestFactory
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
 import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayOutputStream
@@ -27,7 +29,24 @@ class HaltsDuringTest {
     @Test fun halt() = Runtime.getRuntime().halt(23)
 }
 
+class EmptyDiscoveryFactory {
+    @TestFactory fun cases() = emptyList<DynamicTest>()
+}
+
 class TestRunMainDiagnosticsTest {
+    @Test
+    fun `a helper class and an empty dynamic factory produce distinct discovery results`(@TempDir dir: File) {
+        val names = File(dir, "names.txt")
+        val tests = runnerFixtureProcess(
+            workDir = dir,
+            testRunArgs = listOf("--test-class-names-file", names.path, "--include-engines", "junit-jupiter"),
+        )
+        names.writeText(FakeRunIdChild::class.java.name)
+        assertEquals(RunResult.NoTestsDiscovered, tests.run(NO_MUTANT, 30_000))
+        names.writeText(EmptyDiscoveryFactory::class.java.name)
+        assertEquals(RunResult.Finished(succeeded = 0, failed = 0), tests.run(NO_MUTANT, 30_000))
+    }
+
     @Test
     fun `ordinary mutant failures keep the test identity exception class and test line only`(@TempDir dir: File) {
         val testClass = ReplacesOutputBeforeFailure::class.java.name
