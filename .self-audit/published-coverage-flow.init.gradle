@@ -16,6 +16,7 @@ abstract class WritePublishedPluginCoverage implements FlowAction<WritePublished
     interface Parameters extends FlowParameters {
         @Input Property<String> getDirectory()
         @Input Property<String> getPluginSource()
+        @Input Property<String> getPluginDigest()
         @Input Property<String> getVersion()
     }
 
@@ -30,6 +31,7 @@ abstract class WritePublishedPluginCoverage implements FlowAction<WritePublished
         def path = Files.createTempFile(new File(parameters.directory.get()).toPath(), 'daemon-', '.exec')
         Files.write(path, bytes)
         def receipt = [session: session, gradle: parameters.version.get(), source: parameters.pluginSource.get(),
+                       loadedJarSHA256: parameters.pluginDigest.get(),
                        pid: ProcessHandle.current().pid(), exec: path.fileName.toString(), bytes: bytes.length]
         Files.writeString(path.resolveSibling(path.fileName.toString() + '.json'), JsonOutput.toJson(receipt), StandardOpenOption.CREATE_NEW)
     }
@@ -40,11 +42,16 @@ gradle.beforeProject { project ->
     project.pluginManager.withPlugin('io.github.na2te.mutakt') {
         def type = project.plugins.getPlugin('io.github.na2te.mutakt').class.classLoader.loadClass('dev.mutakt.gradle.MutaktGradlePlugin')
         def archive = new File(type.protectionDomain.codeSource.location.toURI())
-        if (!archive.isFile() || !archive.name.endsWith('.jar')) throw new GradleException("Expected installed plugin JAR, found $archive")
+        if (!archive.isFile() || !archive.name.endsWith('.jar')) {
+            if (Boolean.getBoolean('mutakt.audit.coverage.installedOnly')) return
+            throw new GradleException("Expected installed plugin JAR, found $archive")
+        }
         def version = gradle.gradleVersion
+        def digest = java.security.MessageDigest.getInstance('SHA-256').digest(archive.bytes).encodeHex().toString()
         project.objects.newInstance(PublishedPluginCoverageScope).scope.always(WritePublishedPluginCoverage) { spec ->
             spec.parameters.directory.set(project.providers.systemProperty('mutakt.audit.coverage.directory'))
             spec.parameters.pluginSource.set(archive.absolutePath)
+            spec.parameters.pluginDigest.set(digest)
             spec.parameters.version.set(version)
         }
     }
