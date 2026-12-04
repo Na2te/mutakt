@@ -15,6 +15,8 @@ tools = Path(__file__).resolve().parent
 test_revision = "0adf358cfa8c3a871dd5a754ad2efabbf7ee75b6"
 discovery_prefix = ("summary.testsFoundCount == 0L && summary.totalFailureCount == 0L &&\n"
                     "        summary.containersSkippedCount == 0L && summary.containersAbortedCount == 0L")
+enclosed_test = "only the Enclosed runner owns its static JUnit 4 member classes"
+tags_test = "nested Jupiter tests obey tag filters without Vintage on the classpath"
 specs = {
     60: ("ClasspathSnapshot","ClasspathSnapshotTest","classpath copies preserve POSIX permissions on standalone and nested files",
          "RemoveUnitCall","copyPermissions(source, copy)","Unit"),
@@ -58,7 +60,15 @@ specs = {
     798: ("TestRunMain","TestRunMainDiagnosticsTest","a helper class and an empty dynamic factory produce distinct discovery results",
           "ReplaceLogical","summary.containersAbortedCount == 0L &&","summary.containersAbortedCount == 0L ||"),
     800: ("TestRunMain","TestRunMainDiagnosticsTest","a passing test JVM lets a short shutdown hook finish",
-          "RemoveUnitCall","Thread.sleep(SHUTDOWN_LIMIT_MILLIS)","Unit")
+          "RemoveUnitCall","Thread.sleep(SHUTDOWN_LIMIT_MILLIS)","Unit"),
+    807: ("TestRunMain","JUnit4SelectionTest",enclosed_test,"RemoveBooleanNegation","!Modifier.isStatic","Modifier.isStatic"),
+    809: ("TestRunMain","JUnit4SelectionTest",enclosed_test,"FalseReturn"," = try {"," = (try {"),
+    810: ("TestRunMain","JUnit4SelectionTest",tags_test,"TrueReturn","return false","return true"),
+    811: ("TestRunMain","JUnit4SelectionTest",enclosed_test,"TrueReturn","?: return false","?: return true"),
+    812: ("TestRunMain","JUnit4SelectionTest",enclosed_test,"NegateEquality","runner.name ==","runner.name !="),
+    813: ("TestRunMain","JUnit4SelectionTest",enclosed_test,"TrueReturn",'return runner.name == "org.junit.experimental.runners.Enclosed"',
+          'return (runner.name == "org.junit.experimental.runners.Enclosed").let { true }'),
+    815: ("TestRunMain","JUnit4SelectionTest",tags_test,"NullReturn","options[name]?.split(',')","(options[name]?.split(',')).let { null as List<String>? }"),
 }
 parser = argparse.ArgumentParser()
 parser.add_argument("--source",type=Path,default=Path.cwd())
@@ -148,6 +158,11 @@ for index in opt.ids:
     else:
         assert lines[line].count(old)==1
         lines[line]=lines[line].replace(old,new)
+        if index==809:
+            assert lines[line].startswith("private fun runsOnlyThroughEnclosingClass(")
+            end=lines.index("} catch (e: LinkageError) {\n",line)+2
+            assert lines[end-1:end+1]==["    false\n","}\n"]
+            lines[end]="}).let { false }\n"
         hand_source="".join(lines)
     edit=hand/physical.name
     edit.write_text(hand_source,encoding="utf-8")
@@ -185,6 +200,16 @@ for index in opt.ids:
                 assert (fields["expected"],fields["actual"])==("Finished(succeeded=0, failed=1, failedTests=[[engine:startup-failure]])","NoTestsDiscovered")
             if index==800:
                 assert (fields["expected"],fields["actual"])==("finished","null")
+            if index in (807,809,810,811,812,813,815):
+                empty="NoTestsDiscovered"
+                one="Finished(succeeded=1, failed=0, failedTests=[])"
+                two="Finished(succeeded=2, failed=0, failedTests=[])"
+                if index==815:
+                    assert fields["expected"]==one and fields["actual"].startswith("Finished(succeeded=1, failed=2,")
+                    assert all(name in fields["actual"] for name in ("slow()","untagged()"))
+                else:
+                    assert (fields["expected"],fields["actual"])=={807:(two,empty),809:(empty,one),810:(one,empty),
+                        811:(two,one),812:(empty,one),813:(two,one)}[index]
         else:
             assert code==0 and fields["outcome"]=="1/0" and "exception" not in fields,fields
         raw_hash=hashlib.sha256(log.read_bytes()).hexdigest()
