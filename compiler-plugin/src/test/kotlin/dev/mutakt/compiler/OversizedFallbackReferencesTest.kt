@@ -128,15 +128,26 @@ class OversizedFallbackReferencesTest {
 
     @Test
     fun `a restored method still needs its synthetic field when the name has no dollar sign`(@TempDir dir: File) {
-        fun source(field: String) = "@field:JvmSynthetic @JvmField val $field = StringBuilder(\"cached\").toString()\n" +
-            big("", "$field + total")
+        checkMissingMember(dir, "field SourceKt.cache") { field ->
+            "@field:JvmSynthetic @JvmField val $field = StringBuilder(\"cached\").toString()\n" +
+                "@JvmField val unrelated: String = \"unused\"\n" + big("", "$field + total")
+        }
+    }
 
+    @Test
+    fun `a restored method requires the synthetic method it calls`(@TempDir dir: File) {
+        checkMissingMember(dir, "method SourceKt.cache()Ljava/lang/String;") { name ->
+            "@JvmSynthetic fun $name(): String = \"cached\"\n" + big("", "$name() + total")
+        }
+    }
+
+    private fun checkMissingMember(dir: File, member: String, source: (String) -> String) {
         val original = source("cache")
         val built = build(original)
         val restored = mutate(built, original, File(dir, "same.tsv"))
         assertEquals(built.original.call("big", 2), restored.call("big", 2))
         val message = refused(built, source("replacement"), dir, withCatalog = true)
-        assertTrue("field SourceKt.cache" in message, message)
+        assertTrue(member in message, message)
     }
 
     @Test
