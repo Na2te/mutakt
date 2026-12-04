@@ -15,6 +15,7 @@ import org.junit.platform.engine.TestDescriptor
 import org.junit.platform.engine.UniqueId
 import org.junit.platform.engine.discovery.DiscoverySelectors.selectClass
 import org.junit.platform.engine.support.descriptor.AbstractTestDescriptor
+import org.junit.platform.engine.support.descriptor.EngineDescriptor
 import org.junit.platform.launcher.EngineFilter
 import org.junit.platform.launcher.TestIdentifier
 import org.junit.platform.launcher.TestPlan
@@ -160,6 +161,28 @@ class FailureIdentityTest {
         val name = VolatileVintageNames::class.java.name
         assertTrue(failure.startsWith("[engine:junit-vintage]/[runner:${VolatileVintageSuite::class.java.name}]/"), failure)
         assertTrue(failure.endsWith("/[test:%5B#1%5D]/[test:verify%5B#1%5D($name)]"), failure)
+    }
+
+    @Test
+    fun `only complete brackets identify a Vintage parameter row`() {
+        val engine = EngineDescriptor(UniqueId.forEngine("junit-vintage"), "Vintage")
+        fun TestDescriptor.child(kind: String, label: String, descriptorType: TestDescriptor.Type): TestDescriptor =
+            object : AbstractTestDescriptor(uniqueId.append(kind, label), label) {
+                override fun getType() = descriptorType
+            }.also(::addChild)
+
+        val runner = engine.child("runner", "Rows", TestDescriptor.Type.CONTAINER)
+        val labels = listOf("closing]", "[opening", "[]", "[named]", "plain")
+        val tests = labels.map { label ->
+            runner.child("test", label, TestDescriptor.Type.CONTAINER).child("test", "verify(Rows)", TestDescriptor.Type.TEST)
+        }
+        val request = LauncherDiscoveryRequestBuilder.request().filters(EngineFilter.includeEngines("junit-vintage")).build()
+        val plan = TestPlan.from(true, listOf(engine), request.configurationParameters, request.outputDirectoryCreator)
+        val identities = FailureIdentities().apply { testPlanExecutionStarted(plan) }
+        val expected = listOf("closing]", "[opening", "[#2]", "[#3]", "plain").map { label ->
+            runner.uniqueId.append("test", label).append("test", "verify(Rows)").toString()
+        }
+        assertEquals(expected, tests.map { identities.of(TestIdentifier.from(it)) })
     }
 
     @Test
