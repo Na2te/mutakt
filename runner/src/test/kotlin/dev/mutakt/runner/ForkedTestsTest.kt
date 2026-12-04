@@ -454,6 +454,21 @@ class ForkedTestsTest {
     }
 
     @Test
+    fun `argument file expansion preserves the last word at end of file`(@TempDir dir: File) {
+        val file = File(dir, "jvm.args")
+        fun expand(text: String): List<String> {
+            file.writeText(text, nativeCharset)
+            return expandJavaArgumentFiles(listOf("@${file.name}"), dir)
+        }
+
+        assertEquals(listOf("-Dprobe=open value"), expand("\"-Dprobe=open value"))
+        assertEquals(0, expand("\"\"").size)
+        assertEquals(listOf(""), expand("\"\" "))
+        assertEquals(emptyList<String>(), expand("first\"quoted\"tail#comment"))
+        assertEquals(emptyList<String>(), expand("\"unfinished\\"))
+    }
+
+    @Test
     fun `the temp directory property ends with a separator for code that appends a filename`(@TempDir dir: File) {
         runTmpDir(dir)
         val path = File(dir, "seen-tmpdir.txt").readText()
