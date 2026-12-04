@@ -234,6 +234,32 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun `a smart cast can change which vararg overload is called`() {
+        val source = """
+            fun pick(vararg values: Any?) = false
+            fun pick(vararg values: String) = true
+            fun narrowed(x: Any?, flag: Boolean) = if (flag || x is String) pick(x, "fixed") else false
+            fun widened(x: Any?, flag: Boolean) = if (flag || x is String) pick(x as Any?, "fixed") else true
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        val measured = compile(source, catalog)
+        val edited = compile(source.replace("||", "&&"), enabled = false)
+        assertEquals(false, original.call("narrowed", "text", true))
+        assertEquals(false, measured.call("narrowed", "text", true))
+        assertEquals(true, edited.call("narrowed", "text", true))
+        assertEquals(listOf(source.position("fun narrowed", "||")), skipped("ReplaceLogical"))
+        val kept = MutantCatalog.read(catalog).single { it.operator == "ReplaceLogical" }
+        assertEquals(source.position("fun widened", "||"), kept.line to kept.column)
+        for (value in listOf(null, 42, "text")) for (flag in listOf(false, true)) {
+            activeMutant = NO_MUTANT
+            assertEquals(original.call("widened", value, flag), measured.call("widened", value, flag))
+            activeMutant = kept.id
+            assertEquals(edited.call("widened", value, flag), measured.call("widened", value, flag))
+        }
+    }
+
+    @Test
     fun newlyAvailableSmartCastsCanChangeJavaOverloadsInTheBranchAndTheRightOperand() {
         val source = """
             import dev.mutakt.compiler.JavaStrings.enabled
