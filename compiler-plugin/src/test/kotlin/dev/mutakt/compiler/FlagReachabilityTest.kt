@@ -187,6 +187,37 @@ class FlagReachabilityTest {
     }
 
     @Test
+    fun `more specific writes preserve the condition shared by every write to a flag`(@TempDir dir: File) {
+        val parameters = ('a'..'k').joinToString { "$it: Boolean" }
+        val sample = buildString {
+            appendLine("fun flags($parameters, marker: Int): Int {")
+            appendLine("    var seen = 0")
+            appendLine("    if (a || b) seen = 1")
+            for (extra in 'c'..'k') appendLine("    if ((a || b) && $extra) seen = 2")
+            appendLine("    if (seen > 0) {")
+            appendLine("        if (!a && !b) return marker + 11")
+            appendLine("        return marker + 12")
+            appendLine("    }")
+            appendLine("    return marker + 13")
+            appendLine("}")
+        }
+        val plain = compile(sample, enabled = false)
+        val hand = compile(sample.replace("marker + 11", "marker - 11"), enabled = false)
+        val catalog = File(dir, "flags.tsv")
+        val measured = compile(sample, catalog)
+        for (mask in 0 until (1 shl 11)) {
+            val flags = Array(11) { bit -> mask and (1 shl bit) != 0 }
+            val expected = if (flags[0] || flags[1]) 12 else 13
+            assertEquals(expected, plain.call("flags", *flags, 0))
+            assertEquals(expected, hand.call("flags", *flags, 0))
+            assertEquals(expected, measured.call("flags", *flags, 0))
+        }
+        val additions = MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }
+        val lines = sample.lines()
+        assertEquals(listOf("return marker + 12", "return marker + 13"), additions.map { lines[it.line - 1].trim() })
+    }
+
+    @Test
     fun `matching an assignment at two writes preserves the reachable Boolean combinations`(@TempDir dir: File) {
         val sample = """
             fun overlap(a: Boolean, b: Boolean, marker: Int): Int {

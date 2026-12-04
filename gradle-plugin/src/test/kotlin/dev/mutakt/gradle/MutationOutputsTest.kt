@@ -146,6 +146,33 @@ class MutationOutputsTest {
     }
 
     @Test
+    fun `an unreadable or malformed fork record prevents reuse until a valid record replaces it`(@TempDir dir: File) {
+        NestedInputRecords(dir).use { records ->
+            val worker = File(records.directory, "worker")
+            assertTrue(worker.mkdir())
+            assertNull(records.merge())
+            assertTrue(worker.delete())
+
+            worker.writeText("=1\ninput=\\u12G4\n")
+            assertNull(records.merge())
+
+            worker.writeText("=1\nrelative.jar=${"a".repeat(64)}\n")
+            assertNull(records.merge())
+
+            worker.writeText("=1\n")
+            assertEquals(emptyMap<String, String>(), records.merge())
+        }
+        assertTrue(dir.listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun `closing unused fork records does not require a working directory`(@TempDir dir: File) {
+        val work = File(dir, "unused")
+        NestedInputRecords(work).close()
+        assertFalse(work.exists())
+    }
+
+    @Test
     fun `invalid options and a missing catalog withdraw the last completion and permit a retry`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/A.kt", "fun number(n: Int): Int = n")
