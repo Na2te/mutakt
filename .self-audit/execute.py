@@ -17,6 +17,10 @@ if plan:
     os.environ["MUTAKT_AUDIT_PENDING"] = str(path)
 suite = os.environ.get("SUITE")
 phase = os.environ.get("PHASE", "judge")
+if phase == "cross-discovery":
+    assert module == "runner" and not suite and not plan and os.environ["SHARDS"] == "3"
+    site = (791, 796, 798)[int(os.environ["SHARD"])]
+    sys.exit(subprocess.call([sys.executable, ".self-audit/cross/suite.py", "--sites", str(site)]))
 if phase == "runner-oracle":
     assert module == "runner" and not suite and os.environ["SHARDS"] == "1"
     oracle = [sys.executable, ".self-audit/runner_oracles.py"]

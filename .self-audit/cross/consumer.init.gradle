@@ -1,0 +1,11 @@
+gradle.projectsEvaluated {
+    def config = gradle.startParameter.projectProperties
+    def project = gradle.rootProject.project(':gradle-plugin')
+    project.tasks.named('test').configure {
+        classpath += project.files(config.crossListener)
+        systemProperty('mutakt.repo',config.crossRepo)
+        systemProperty('org.gradle.testkit.dir',config.crossKit)
+        systemProperty('mutakt.cross.invocations',config.crossInvocations)
+        environment('GRADLE_RO_DEP_CACHE',config.crossReadCache)
+    }
+}
