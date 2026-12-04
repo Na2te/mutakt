@@ -947,6 +947,27 @@ class ForkedTestsTest {
         assertEquals("""\\?\UNC\$rest""", launcherPath(File("""\\$rest""")))
     }
 
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `the Java launcher can read argument files at the Windows path length boundary`(@TempDir dir: File) {
+        val parent = dir.toPath().toRealPath()
+        for (length in listOf(259, 260)) {
+            val nameLength = length - parent.toString().length - 1
+            if (nameLength !in 1..255) abort<Unit>("the temporary directory cannot hold an argument file at length $length")
+            val args = parent.resolve("a".repeat(nameLength))
+            Files.writeString(args, "-version\n")
+            val output = File(dir, "launcher-$length.log")
+            val java = ProcessHandle.current().info().command().get()
+            val process = ProcessBuilder(java, "@${launcherPath(args.toFile())}")
+                .redirectErrorStream(true).redirectOutput(output).start()
+            try {
+                assertTrue(process.waitFor(20, TimeUnit.SECONDS))
+                assertEquals(0, process.exitValue(), "Java could not read the $length-character argument file")
+                assertTrue("version" in output.readText(), "Java did not process the argument file")
+            } finally { if (process.isAlive) process.destroyForcibly().waitFor() }
+        }
+    }
+
     /** [dir]에서 한 번 돌리고 그 실행이 받은 임시 디렉터리를 돌려줌. 그 디렉터리는 실행이 끝나면 지워져야 함. */
     private fun runTmpDir(dir: File, vararg jvmArgs: String): File {
         val tests = forkedTests(dir, jvmArgs = jvmArgs.toList())

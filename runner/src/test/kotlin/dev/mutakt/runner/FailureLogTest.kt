@@ -91,6 +91,24 @@ class FailureLogTest {
     }
 
     @Test
+    fun `marking the last failure ambiguous cannot push the file past its byte limit`(@TempDir dir: File) {
+        val suffix = "\tjava.lang.AssertionError\tunknown\n"
+        val first = "first$suffix"
+        val lastId = "x".repeat(DIAGNOSTIC_ATTEMPT_BYTES - first.length - suffix.length)
+        val unambiguous = File(dir, "unambiguous").apply { mkdir() }
+        FailureDetails().apply {
+            record("first", "java.lang.AssertionError", null, null)
+            record(lastId, "java.lang.AssertionError", null, null)
+            write(unambiguous)
+            write(dir) { it == lastId }
+        }
+        assertEquals(DIAGNOSTIC_ATTEMPT_BYTES.toLong(), File(unambiguous, "assertions.tsv").length())
+        val details = File(dir, "assertions.tsv")
+        assertEquals(first.length.toLong(), details.length(), "the ambiguity prefix must fit in the remaining bytes")
+        assertEquals(first, details.readText())
+    }
+
+    @Test
     fun `oversized and foreign details cannot invent evidence`(@TempDir dir: File) {
         val bytes = File(dir, "assertions.tsv")
         bytes.writeText("id\tjava.lang.AssertionError\tunknown\n" + "x".repeat(DIAGNOSTIC_ATTEMPT_BYTES))
