@@ -30,6 +30,58 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun logicalEditsPreserveTheOwnerOfAHiddenJavaField() {
+        val source = """
+            import dev.mutakt.compiler.JavaFieldFixture
+            fun narrowed(x: JavaFieldFixture, flag: Boolean) = if (flag || x is JavaFieldFixture.Child) x.number else -1
+            fun widened(x: JavaFieldFixture, flag: Boolean) = if (flag || x is JavaFieldFixture.Child) (x as JavaFieldFixture).number else -1
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        val edited = compile(source.replace("||", "&&"), enabled = false)
+        val instrumented = compile(source, catalog)
+        val child = JavaFieldFixture.Child()
+        assertEquals(7, original.call("narrowed", child, true))
+        assertEquals(11, edited.call("narrowed", child, true))
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(listOf(source.position("fun narrowed", "||")), skipped("ReplaceLogical"))
+        assertEquals(listOf(source.position("fun widened", "||")), logical.map { it.line to it.column })
+        for (input in listOf(JavaFieldFixture(3), child)) for (flag in listOf(false, true)) {
+            activeMutant = NO_MUTANT
+            for (name in listOf("narrowed", "widened")) {
+                assertEquals(original.call(name, input, flag), instrumented.call(name, input, flag))
+            }
+            activeMutant = logical.single().id
+            assertEquals(edited.call("widened", input, flag), instrumented.call("widened", input, flag))
+        }
+    }
+
+    @Test
+    fun anExplicitNonNullAssertionKeepsTheLogicalEditEligible() {
+        val source = """
+            fun asserted(x: Int?, flag: Boolean): Int = if (flag || x != null) x!! else -1
+            fun widened(x: Int?, flag: Boolean): Int = if (flag || x != null) (x as Int?)!! else -1
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        val edited = compile(source.replace("||", "&&"), enabled = false)
+        val instrumented = compile(source, catalog)
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+            .associateBy { it.line to it.column }
+        val functions = listOf("asserted", "widened")
+        assertEquals(functions.map { source.position("fun $it", "||") }.toSet(), logical.keys)
+        for (name in functions) {
+            fun outcomes(loader: ClassLoader) = listOf(null, 0, 3).flatMap { value ->
+                listOf(false, true).map { flag -> loader.outcome(name, value, flag) }
+            }
+            activeMutant = NO_MUTANT
+            assertEquals(outcomes(original), outcomes(instrumented), name)
+            activeMutant = logical.getValue(source.position("fun $name", "||")).id
+            assertEquals(outcomes(edited), outcomes(instrumented), name)
+        }
+    }
+
+    @Test
     fun theFiveIndependentSitesRemainAndAllThreeSmartCastSitesAreAccountedFor() {
         val source = """
             import java.util.Objects
