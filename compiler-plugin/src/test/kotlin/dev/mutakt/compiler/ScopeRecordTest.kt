@@ -3,12 +3,30 @@ package dev.mutakt.compiler
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.jetbrains.kotlin.config.KotlinCompilerVersion
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.security.MessageDigest
+import java.util.HexFormat
 
 /** 컴파일러가 변이 범위를 카탈로그 옆 `scope.tsv`에 남기는지 봄. */
 class ScopeRecordTest {
+    @Test
+    fun manifestIdentifiesBothFilesFromTheLatestCompilation(@TempDir dir: File) {
+        val catalog = dir.resolve("mutants.tsv")
+        val scope = dir.resolve("scope.tsv")
+        val manifest = dir.resolve("scope.sha256")
+        manifest.writeText("stale\n")
+        fun digest(file: File) = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(file.readBytes()))
+
+        for (source in listOf("fun add(value: Int) = value + 1", "fun allowed() = false")) {
+            compile(source, catalog)
+            val expected = listOf("catalog\t${digest(catalog)}", "scope\t${digest(scope)}")
+            assertTrue(manifest.readLines() == expected, "The manifest must identify the current catalog and scope")
+        }
+    }
+
     @Test
     fun `literal string switches retain the reasons for omitted smart cast comparisons`(@TempDir dir: File) {
         val source = """
