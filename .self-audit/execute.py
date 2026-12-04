@@ -18,8 +18,17 @@ if plan:
 suite = os.environ.get("SUITE")
 phase = os.environ.get("PHASE", "judge")
 if phase == "runner-oracle":
-    assert module == "runner" and not suite and not plan and os.environ["SHARDS"] == "1"
-    sys.exit(subprocess.call([sys.executable, ".self-audit/runner_oracles.py"]))
+    assert module == "runner" and not suite and os.environ["SHARDS"] == "1"
+    oracle = [sys.executable, ".self-audit/runner_oracles.py"]
+    if plan:
+        from catalog import read_table
+        sites = read_table(path)
+        revision, = {site["testRevision"] for site in sites}
+        assert re.fullmatch(r"[0-9a-f]{40}", revision)
+        ids = [site["id"] for site in sites]
+        assert len(ids) == len(set(ids)) and all(re.fullmatch(r":runner#[0-9]+", id_) for id_ in ids)
+        oracle += ["--test-revision", revision, "--ids", *[id_.split("#")[1] for id_ in ids]]
+    sys.exit(subprocess.call(oracle))
 if phase == "lock-timeout":
     assert module == "gradle-plugin" and not suite and not plan and os.environ["SHARDS"] == "1"
     subprocess.run([sys.executable, ".self-audit/lock_timeout.py"],check=True)
