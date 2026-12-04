@@ -1,5 +1,6 @@
 package dev.mutakt.runner
 
+import org.junit.jupiter.api.Assertions.assertDoesNotThrow
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
@@ -77,11 +78,12 @@ class ClasspathSnapshotTest {
                 .let { File(it, "m-1.0.jar") }
         }
         val wrongHash = jar(File(store, "g/m/2.0/${"a".repeat(40)}/m-2.0.jar"), "m/M.class" to "M2")
+        val invalidHash = jar(File(store, "g/m/2.1/not-a-digest/m-2.1.jar"), "m/M.class" to "M21")
         val wrongDepth = jar(File(store, "g/m/3.0/m-3.0.jar"), "m/M.class" to "M3")
         // 변환 결과처럼 같은 캐시 안에 있어도 내용 주소 저장소가 아닌 곳은 복사함.
         val transformed = jar(File(home, "caches/transforms-4/abc/transformed/t.jar"), "t/T.class" to "T")
         val cacheDir = File(home, "caches/9.8.2/kotlin-dsl/classes").apply { file("k/K.class", "K") }
-        val inputs = listOf(verified, wrongHash, wrongDepth, transformed, cacheDir)
+        val inputs = listOf(verified, wrongHash, invalidHash, wrongDepth, transformed, cacheDir)
 
         val mapped = take(dir, inputs, gradleHome = home).map(inputs)
 
@@ -126,6 +128,13 @@ class ClasspathSnapshotTest {
         assertTrue("more than 150 bytes" in bytes.message!! && "snapshotMaxBytes" in bytes.message!!, bytes.message)
         assertFalse(File(dir, "work/cp").exists())
         assertEquals(3, File(classes, "a").list()!!.size, "the originals were changed")
+
+        assertDoesNotThrow {
+            take(dir, listOf(classes), SnapshotLimits(maxFiles = 3, maxBytes = 300)).use { snapshot ->
+                val copy = snapshot.map(listOf(classes)).single()
+                for (i in 0..2) assertEquals("x".repeat(100), File(copy, "a/A$i.class").readText())
+            }
+        }
     }
 
     @Test

@@ -191,6 +191,21 @@ class FailureLogTest {
     }
 
     @Test
+    fun `assertion details are accepted up to the per-attempt byte limit`(@TempDir dir: File) {
+        val details = File(dir, "assertions.tsv")
+        val log = FailureLog()
+        for (delta in -1..1) {
+            val size = DIAGNOSTIC_ATTEMPT_BYTES + delta
+            details.writeText("id\tpkg.Problem\tpkg.Test:7\n".padEnd(size, 'x'))
+            log.record(":#1", delta + 2, listOf("id"), dir)
+        }
+        val report = File(dir, "failures.tsv")
+        log.write(report)
+        val exceptions = report.readLines().drop(1).map { it.split('\t')[4] }
+        assertEquals(listOf("pkg.Problem", "pkg.Problem", "unknown"), exceptions)
+    }
+
+    @Test
     fun `oversized and foreign details cannot invent evidence`(@TempDir dir: File) {
         val bytes = File(dir, "assertions.tsv")
         bytes.writeText("id\tjava.lang.AssertionError\tunknown\n" + "x".repeat(DIAGNOSTIC_ATTEMPT_BYTES))
