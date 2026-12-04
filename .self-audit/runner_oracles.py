@@ -18,6 +18,7 @@ discovery_prefix = ("summary.testsFoundCount == 0L && summary.totalFailureCount 
 enclosed_test = "only the Enclosed runner owns its static JUnit 4 member classes"
 tags_test = "nested Jupiter tests obey tag filters without Vintage on the classpath"
 missing_test = "missing class diagnostics count names beyond the first five"
+foreign_details = "foreign failure details require binary class names and positive source lines"
 specs = {
     15: ("ClasspathSnapshot","ClasspathSnapshotTest",missing_test,"NegateComparison","missing.size > 5","missing.size <= 5"),
     16: ("ClasspathSnapshot","ClasspathSnapshotTest",missing_test,"ConditionalBoundary","missing.size > 5","missing.size >= 5"),
@@ -30,6 +31,16 @@ specs = {
          "NegateEquality","dir != root","dir == root"),
     62: ("ClasspathSnapshot","ClasspathSnapshotTest","a link inside a classpath directory stops the copy without following it",
          "ReplaceLogical","attributes.isSymbolicLink || attributes.isOther","attributes.isSymbolicLink && attributes.isOther"),
+    105: ("FailureDetails", "FailureLogTest", "a full detail buffer skips the next throwable without reading its stack",
+          "ReplaceArithmetic", "DIAGNOSTIC_ATTEMPT_BYTES - bytes", "DIAGNOSTIC_ATTEMPT_BYTES + bytes"),
+    125: ("FailureLogKt", "FailureLogTest", foreign_details, "ReplaceLogical",
+          "part.isNotEmpty() && part.first().isJavaIdentifierStart()", "(part.isNotEmpty() || part.first().isJavaIdentifierStart())"),
+    135: ("FailureLog", "FailureLogTest", "a full failure log reserves space for its truncation marker", "ReplaceArithmetic",
+          "contents.size() - TRUNCATED.size", "contents.size() + TRUNCATED.size"),
+    141: ("FailureLog", "FailureLogTest", "a failure row that exactly fills its attempt budget is retained",
+          "ConditionalBoundary", "row.size <= available", "row.size < available"),
+    154: ("FailureLog", "FailureLogTest", foreign_details, "ConditionalBoundary",
+          ".toIntOrNull() ?: 0) > 0", ".toIntOrNull() ?: 0) >= 0"),
     115: ("FailureDetails","FailureLogTest","marking the last failure ambiguous cannot push the file past its byte limit",
           "ConditionalBoundary","row.size <= DIAGNOSTIC_ATTEMPT_BYTES","row.size < DIAGNOSTIC_ATTEMPT_BYTES"),
     116: ("FailureDetails","FailureLogTest","per-attempt and per-task byte limits hold with parallel retries and multibyte IDs",
@@ -197,6 +208,15 @@ for index in opt.ids:
             if index==60: assert "OWNER_EXECUTE" in fields["expected"] and "OWNER_EXECUTE" not in fields["actual"]
             if index in (61,62): assert os.name=="nt" and "Expected dev.mutakt.runner.SnapshotException to be thrown, but nothing was thrown" in fields["message"]
             if index==116: assert 0<int(fields["expected"])<80 and fields["actual"]=="80" and "per-attempt limit" in fields["message"]
+            if index in (105,125,135,141,154):
+                expected = {
+                    105: ("0", "1"), 125: ("unknown,unknown", "pkg.3Problem,pkg.Test:9"),
+                    135: ("true", "false"), 141: ("65535,65536", "65535"),
+                    154: ("unknown,unknown", "pkg.Problem,pkg.Test:0")
+                }
+                assert (fields["expected"], fields["actual"]) == expected[index], fields
+                if index == 135:
+                    assert "bytes=1048577" in fields["message"]
             if index in (115,120): assert (fields["expected"],fields["actual"])==("65536","39")
             if index in (117,118,124): assert int(fields["expected"])<128 and int(fields["actual"])>65536 and "ambiguity prefix" in fields["message"]
             if index==182: assert "Expected java.lang.IllegalStateException to be thrown, but nothing was thrown" in fields["message"]
