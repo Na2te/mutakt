@@ -109,6 +109,88 @@ class FailureLogTest {
     }
 
     @Test
+    fun `a full detail buffer skips the next throwable without reading its stack`(@TempDir dir: File) {
+        val suffix = "\tunknown\tunknown\n"
+        val first = "x".repeat(DIAGNOSTIC_ATTEMPT_BYTES - suffix.length)
+        var stackReads = 0
+        val exception = object : RuntimeException() {
+            override fun getStackTrace(): Array<StackTraceElement> {
+                stackReads++
+                return emptyArray()
+            }
+        }
+        FailureDetails().apply {
+            record(first, null, null, null)
+            record("overflow", "java.lang.RuntimeException", exception, "ExampleTest")
+            write(dir)
+        }
+        assertEquals(DIAGNOSTIC_ATTEMPT_BYTES.toLong(), File(dir, "assertions.tsv").length())
+        assertEquals(0, stackReads)
+    }
+
+    @Test
+    fun `foreign failure details require binary class names and positive source lines`(@TempDir dir: File) {
+        val supplied = mapOf(
+            "valid" to "pkg.Problem\tpkg.Test:9",
+            "digit" to "pkg.3Problem\tpkg.Test:9",
+            "zero" to "pkg.Problem\tpkg.Test:0",
+            "noLine" to "pkg.Problem\tpkg.Test:invalid",
+        )
+        File(dir, "assertions.tsv").writeText(supplied.entries.joinToString("\n") { (id, detail) -> "$id\t$detail" })
+        val file = File(dir, "failures.tsv")
+        FailureLog().apply {
+            record(":#1", 1, supplied.keys.toList(), dir)
+            write(file)
+        }
+        val details = file.readLines().drop(1).associate { row ->
+            val fields = row.split('\t')
+            fields[3] to fields.drop(4)
+        }
+        assertEquals(supplied.keys, details.keys)
+        assertEquals(listOf("pkg.Problem", "pkg.Test:9"), details.getValue("valid"))
+        for (id in supplied.keys - "valid") {
+            assertEquals(listOf("unknown", "unknown"), details.getValue(id), id)
+        }
+    }
+
+    private fun FailureLog.recordSizedRow(bytes: Int, mutant: String, dir: File) {
+        val emptyRow = "failure\t$mutant\t1\t\tunknown\tunknown\n"
+        record(mutant, 1, listOf("x".repeat(bytes - emptyRow.length)), dir)
+    }
+
+    @Test
+    fun `a failure row that exactly fills its attempt budget is retained`(@TempDir dir: File) {
+        val file = File(dir, "failures.tsv")
+        val sizes = listOf(DIAGNOSTIC_ATTEMPT_BYTES - 1, DIAGNOSTIC_ATTEMPT_BYTES, DIAGNOSTIC_ATTEMPT_BYTES + 1)
+        FailureLog().apply {
+            sizes.forEachIndexed { i, size -> recordSizedRow(size, ":#$i", dir) }
+            write(file)
+        }
+        val rows = file.readLines().drop(1)
+        assertEquals("truncated\t\t\t\t\t", rows.last())
+        assertEquals(sizes.take(2), rows.dropLast(1).map { it.toByteArray().size + 1 })
+    }
+
+    @Test
+    fun `a full failure log reserves space for its truncation marker`(@TempDir dir: File) {
+        val header = "record\tmutant\tattempt\ttest_id\texception\ttest_frame\n"
+        val marker = "truncated\t\t\t\t\t\n"
+        val fullRows = FAILURE_LOG_BYTES / DIAGNOSTIC_ATTEMPT_BYTES - 1
+        val remaining = FAILURE_LOG_BYTES - header.length - marker.length - fullRows * DIAGNOSTIC_ATTEMPT_BYTES
+        val file = File(dir, "failures.tsv")
+        FailureLog().apply {
+            repeat(fullRows) { i -> recordSizedRow(DIAGNOSTIC_ATTEMPT_BYTES, ":#$i", dir) }
+            recordSizedRow(remaining + 1, ":#last", dir)
+            recordSizedRow(DIAGNOSTIC_ATTEMPT_BYTES + 1, ":#oversized", dir)
+            write(file)
+        }
+        assertTrue(file.length() <= FAILURE_LOG_BYTES, "bytes=${file.length()}")
+        val rows = file.readLines()
+        assertEquals(fullRows, rows.size - 2)
+        assertEquals(marker.trimEnd('\n'), rows.last())
+    }
+
+    @Test
     fun `oversized and foreign details cannot invent evidence`(@TempDir dir: File) {
         val bytes = File(dir, "assertions.tsv")
         bytes.writeText("id\tjava.lang.AssertionError\tunknown\n" + "x".repeat(DIAGNOSTIC_ATTEMPT_BYTES))
