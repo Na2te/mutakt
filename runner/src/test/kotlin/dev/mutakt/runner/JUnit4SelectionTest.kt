@@ -1,5 +1,6 @@
 package dev.mutakt.runner
 
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -15,6 +16,39 @@ import javax.tools.ToolProvider
  * 컴파일한 뒤 클래스 파일을 지워 흉내 냄.
  */
 class JUnit4SelectionTest {
+    @Test
+    fun `only the Enclosed runner owns its static JUnit 4 member classes`(@TempDir dir: File) {
+        val names = File(dir, "names.txt")
+        val tests = runnerFixtureProcess(
+            workDir = dir,
+            extraClasspath = listOf(compile(dir)),
+            testRunArgs = listOf("--test-class-names-file", names.path, "--include-engines", "junit-vintage"),
+        )
+        names.writeText("EnclosedGroup\$Member")
+        assertEquals(RunResult.NoTestsDiscovered, tests.run(NO_MUTANT, 30_000))
+
+        names.writeText("Outer\$StaticNested\nOtherRunnerGroup\$Member")
+        assertEquals(RunResult.Finished(2, 0), tests.run(NO_MUTANT, 30_000))
+    }
+
+    @Test
+    fun `nested Jupiter tests obey tag filters without Vintage on the classpath`(@TempDir dir: File) {
+        val vintageUrl = Class.forName("org.junit.vintage.engine.VintageTestEngine").protectionDomain.codeSource.location
+        val vintage = File(vintageUrl.toURI()).canonicalFile
+        val classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File)
+        val names = File(dir, "names.txt").apply { writeText("Outer\$Tagged") }
+        val tests = runnerFixtureProcess(
+            workDir = dir,
+            runtimeClasspath = classpath.filterNot { it.canonicalFile == vintage },
+            extraClasspath = listOf(compile(dir)),
+            testRunArgs = listOf(
+                "--test-class-names-file", names.path, "--include-engines", "junit-jupiter",
+                "--include-tags", "fast,platform", "--exclude-tags", "slow",
+            ),
+        )
+        assertEquals(RunResult.Finished(1, 0), tests.run(NO_MUTANT, 30_000))
+    }
+
     @Test
     fun `a helper whose method returns a compile-only type does not stop the direct run`(@TempDir dir: File) {
         val classes = compile(dir)
@@ -92,6 +126,28 @@ class JUnit4SelectionTest {
                 public class Outer {
                     public static class StaticNested { @org.junit.Test public void nested() {} }
                     public class Inner { @org.junit.Test public void inner() {} }
+                    public static class Tagged {
+                        @org.junit.jupiter.api.Test @org.junit.jupiter.api.Tag("fast") void included() {
+                            org.junit.jupiter.api.Assertions.assertThrows(ClassNotFoundException.class,
+                                () -> Class.forName("org.junit.vintage.engine.VintageTestEngine"));
+                        }
+                        @org.junit.jupiter.api.Test @org.junit.jupiter.api.Tag("platform") @org.junit.jupiter.api.Tag("slow")
+                        void slow() { throw new AssertionError("excluded tag ran"); }
+                        @org.junit.jupiter.api.Test void untagged() { throw new AssertionError("untagged test ran"); }
+                    }
+                }
+            """,
+            "EnclosedGroup.java" to """
+                @org.junit.runner.RunWith(org.junit.experimental.runners.Enclosed.class)
+                public class EnclosedGroup {
+                    public static class Member { @org.junit.Test public void nested() {} }
+                }
+            """,
+            "OtherRunnerGroup.java" to """
+                @org.junit.runner.RunWith(org.junit.runners.Suite.class)
+                @org.junit.runners.Suite.SuiteClasses({})
+                public class OtherRunnerGroup {
+                    public static class Member { @org.junit.Test public void nested() {} }
                 }
             """,
             "MissingParent.java" to "public class MissingParent extends Missing {}",
