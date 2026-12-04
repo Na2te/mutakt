@@ -19,6 +19,33 @@ import java.io.File
 class MixedEnumResultTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
+    @Test
+    fun `an enum comparison in a dispatch result identifies the subject on either side`(@TempDir dir: File) {
+        val source = """
+            enum class E { A, B, C }
+            class Holder(val key: E)
+            @Suppress("mutakt", "NOTHING_TO_INLINE") inline fun holder() = Holder(E.B)
+            fun reverse(e: E, another: E): Int = when (val s = e) {
+                holder().key -> if (E.A == s) 4 else 7
+                else -> if (E.A == another) 11 else 14
+            }
+            fun forward(e: E, another: E): Int = when (val s = e) {
+                holder().key -> if (s == E.A) 4 else 7
+                else -> if (another == E.A) 11 else 14
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        compile(source, catalog)
+
+        // The inline receiver keeps the subject comparisons in Kotlin's original dispatch.
+        // The comparisons with a different parameter are still eligible in either operand order.
+        val expected = source.lines().mapIndexedNotNull { index, line ->
+            if ("else -> if" in line) index + 1 to line.indexOf("==") + 1 else null
+        }
+        val comparisons = MutantCatalog.read(catalog).filter { it.operator == "NegateEquality" }
+        assertEquals(expected, comparisons.map { it.line to it.column })
+    }
+
     private val source = """
         enum class E { A, B, C }
         var n = 0

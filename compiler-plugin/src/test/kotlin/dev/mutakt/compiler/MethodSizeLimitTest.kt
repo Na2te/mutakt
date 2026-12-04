@@ -77,6 +77,26 @@ class MethodSizeLimitTest {
     }
 
     @Test
+    fun `a suppressed local initializer leaves the last comparison within the method budget`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val source = buildString {
+            appendLine("var sink = 0")
+            appendLine("fun count(x: Int) {")
+            appendLine("    @Suppress(\"mutakt\") val skip = x < -1")
+            appendLine("    if (skip) sink++")
+            repeat(500) { appendLine("    if (x < $it) sink++") }
+            appendLine("}")
+        }
+        compile(source, catalog)
+
+        val sites = MutantCatalog.read(catalog)
+        val last = source.lines().indexOfFirst { "x < 499" in it } + 1
+        assertEquals(listOf("NegateComparison", "ConditionalBoundary"), sites.filter { it.line == last }.map { it.operator })
+        assertEquals(1_000, sites.size)
+        assertFalse(File(dir, SCOPE_FILE_NAME).useLines { lines -> lines.any { it.startsWith("size_limit\t") } })
+    }
+
+    @Test
     fun `initializers that run in one constructor or static initializer are counted together`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         val output = StringBuilder()
