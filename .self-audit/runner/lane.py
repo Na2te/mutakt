@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import subprocess
+import sys
 import tempfile
 import time
 from collections import Counter
@@ -375,6 +376,7 @@ def main():
         parser.error("Invalid shard, budget or batch size")
     work = args.workspace.resolve(strict=True)
     output = args.output.resolve()
+    subprocess.run([sys.executable, TOOLS.parent / "test_sources.py", work, output / "test-sources.json"], check=True)
     rows = select_rows(work / "audit-output/catalog.tsv", args.pending, args.shard, args.shards)
     audit = Audit(work, output, args.shard, args.shards, rows, time.monotonic() + args.budget_minutes * 60, args.phase)
     try:

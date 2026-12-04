@@ -10,6 +10,7 @@ import sys
 import time
 
 from catalog import REVISION, VERSION
+from test_sources import record
 
 root = Path.cwd()
 work = root / "audit-output"
@@ -18,6 +19,7 @@ changes = subprocess.check_output(
     ["git", "diff", "--name-only", REVISION, "HEAD"], text=True
 ).splitlines()
 assert all(path.startswith(".self-audit/") or path == ".github/workflows/ci.yml" for path in changes), changes
+test_digest = record(root, work / "test-sources.json")
 wrapper = str(root / ("gradlew.bat" if os.name == "nt" else "gradlew"))
 
 
@@ -57,5 +59,6 @@ run("verify-sites", [sys.executable, ".self-audit/catalog.py", "verify", str(roo
                      f"build/self-mutation/{VERSION}/modules", str(work)])
 provenance = {key: os.getenv("GITHUB_" + key) for key in ("SHA", "RUN_ID", "RUN_ATTEMPT")}
 provenance["source_revision"] = REVISION
+provenance["test_sources_sha256"] = test_digest
 provenance["platform"] = platform.system()
 (work / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")

@@ -4,6 +4,8 @@ import csv
 import hashlib
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 import time
 
@@ -156,6 +158,7 @@ def main():
     deadline=started+args.wall_minutes*60
     ws=args.workspace.resolve()
     output=args.output.resolve()
+    subprocess.run([sys.executable,HERE.parent/"test_sources.py",ws,output/"test-sources.json"],check=True)
     shard=output/f'shard-{args.shard}'
     shard.mkdir(exist_ok=True,parents=True)
     inputs=export(ws,shard,args.inputs,deadline)

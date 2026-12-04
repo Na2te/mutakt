@@ -5,8 +5,11 @@ from collections import Counter, defaultdict
 from pathlib import Path
 import hashlib
 import json
+import re
+import subprocess
 
 from catalog import FIELDS, MODULES, REVIEWED_JARS, REVISION, read_table, write_table
+from test_sources import snapshot, tracked
 
 RESULTS = {"KILLED", "TIMED_OUT", "SURVIVED", "CRASHED", "UNSTABLE", "UNRESOLVED"}
 GROUPS = set(map(str, range(1, 9))) | {"android"}
@@ -67,6 +70,11 @@ def main():
     observations = defaultdict(list)
     archived = set()
     files = []
+    repo = Path(__file__).resolve().parents[1]
+    canonical = snapshot(repo, checkout=False)
+    reference_files = tracked(repo, REVISION)
+    revisions = {}
+    test_evidence = {}
     for provenance_file in sorted(args.artifacts.rglob("provenance.json")):
         archive = provenance_file.parent
         if not (archive / "build.json").is_file():
@@ -76,9 +84,29 @@ def main():
         assert prov["source_revision"] == build["source"] == REVISION and build["catalog"] == MODULES
         assert build["production_sha256"] == REVIEWED_JARS
         assert build["reference_sha256"] == hashlib.sha256(reference.read_bytes()).hexdigest()
+        sha = prov["SHA"]
+        assert re.fullmatch("[0-9a-f]{40}",sha)
+        if sha not in revisions:
+            assert tracked(repo, sha) == reference_files, f"{sha} changed original test inputs"
+            revisions[sha] = subprocess.run(["git","cat-file","-e",sha+":.self-audit/test_sources.py"],
+                                            cwd=repo,stderr=subprocess.DEVNULL).returncode == 0
+        archive_name = archive.relative_to(args.artifacts).as_posix()
+        if revisions[sha]:
+            receipt = json.loads((archive/"test-sources.json").read_text(encoding="utf-8"))
+            assert prov["test_sources_sha256"] == receipt["source_sha256"] == canonical["source_sha256"]
+            assert receipt["source_revision"] == REVISION
+            assert [{k:row[k] for k in ("path","source_sha256")} for row in receipt["files"]] == canonical["files"]
+            assert all(re.fullmatch("[0-9a-f]{64}",row["checkout_sha256"]) for row in receipt["files"])
+        test_evidence[archive_name] = {
+            "checkoutCommit": sha, "sourceSha256": canonical["source_sha256"],
+            "verification": "working-tree bytes and Git blobs" if revisions[sha] else "committed Git blobs"
+        }
         mapping = {r["id"]: r for r in read_table(archive / "catalog.tsv")}
         assert mapping.keys() == originals.keys()
         for table in sorted(archive.rglob("verdicts.tsv")):
+            if revisions[sha]:
+                module_dir = archive / table.relative_to(archive).parts[0]
+                assert json.loads((module_dir/"test-sources.json").read_text(encoding="utf-8")) == receipt
             assert table not in archived
             archived.add(table)
             for row in read_table(table):
@@ -125,6 +153,8 @@ def main():
         {k:row[k] for k in FIELDS} for row in rows if row["verdict"] in {"PENDING", "CONFLICT", "UNRESOLVED", "CRASHED","UNSTABLE"}])
     states = {module: dict(Counter(r["verdict"] for r in rows if r["id"].startswith(f":{module}#"))) for module in MODULES}
     report = {"source": REVISION, "by_module": states, "archives": files, "evidence": observations}
+    (args.output/"test-sources.json").write_text(json.dumps({"source":REVISION,"files":len(reference_files),
+            "sourceSha256":canonical["source_sha256"],"archives":test_evidence},indent=2)+"\n",encoding="utf-8")
     (args.output / "evidence.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(states))
 

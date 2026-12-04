@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -384,6 +385,8 @@ def main():
         parser.error("--suite windows needs a native Windows runner")
     if opt.phase == "targeted" and (not opt.profiles or opt.target_offset < 0 or opt.max_targets < 1):
         parser.error("targeted requires --profiles PATH and a valid offset/maximum")
+    subprocess.run([sys.executable, HERE.parent / "test_sources.py", opt.workspace,
+                    opt.output / "test-sources.json"], check=True)
     lane = Lane(opt)
     rows = [r for r in table(lane.audit / "catalog.tsv") if r["id"].startswith(":gradle-plugin#")]
     assert len(rows) == 868 and len({r["active_id"] for r in rows}) == 868
