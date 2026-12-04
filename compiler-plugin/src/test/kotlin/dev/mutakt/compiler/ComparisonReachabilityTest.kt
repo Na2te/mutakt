@@ -12,6 +12,53 @@ class ComparisonReachabilityTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
+    fun `pair comparisons preserve reachable arms at the largest ordered value and at NaN`(@TempDir dir: File) {
+        val source = """
+            fun longMax(x: Long, y: Long, marker: Int): Int {
+                if (x == Long.MAX_VALUE && x > y) return marker + 11
+                return marker + 12
+            }
+            fun infinity(x: Double, y: Double, marker: Int): Int {
+                if (x == Double.POSITIVE_INFINITY && x > y) return marker + 13
+                return marker + 14
+            }
+            fun unordered(x: Double, y: Double, marker: Int): Int {
+                if (x == x || y != 1.0) return marker + 15
+                if (x != y) return marker + 16
+                return marker + 17
+            }
+            fun finite(x: Double, y: Double, marker: Int): Int {
+                if (x != 1.0 || y != 1.0) return marker + 18
+                if (x != y) return marker + 19
+                return marker + 20
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val plain = compile(source, enabled = false)
+        val measured = compile(source, catalog)
+        val edited = compile(source.replace("marker +", "marker -"), enabled = false)
+        data class Witness(val name: String, val x: Number, val y: Number, val result: Int)
+        val infinity = Double.POSITIVE_INFINITY
+        val witnesses = listOf(
+            Witness("longMax", Long.MAX_VALUE, 0L, 11), Witness("longMax", Long.MAX_VALUE, Long.MAX_VALUE, 12),
+            Witness("infinity", infinity, 0.0, 13), Witness("infinity", infinity, infinity, 14),
+            Witness("unordered", 1.0, 1.0, 15), Witness("unordered", Double.NaN, 1.0, 16),
+            Witness("finite", Double.NaN, 1.0, 18), Witness("finite", 1.0, 1.0, 20),
+        )
+        fun line(result: Int) = source.lines().indexOfFirst { it.endsWith("marker + $result") } + 1
+        val sums = MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }.associateBy { it.line }
+        assertEquals(witnesses.map { line(it.result) }.toSet(), sums.keys)
+        for ((name, x, y, result) in witnesses) {
+            activeMutant = NO_MUTANT
+            assertEquals(result, plain.call(name, x, y, 0))
+            assertEquals(result, measured.call(name, x, y, 0))
+            activeMutant = sums.getValue(line(result)).id
+            assertEquals(-result, edited.call(name, x, y, 0))
+            assertEquals(-result, measured.call(name, x, y, 0))
+        }
+    }
+
+    @Test
     fun `a comparison with a literal NaN cannot reach its true branch`(@TempDir dir: File) {
         val source = """
             const val NAN = Double.NaN

@@ -247,6 +247,54 @@ class SuspendReturnAbiTest {
     }
 
     @Test
+    fun `a suspending return containing a break to an outer loop stays in its caller`(@TempDir dir: File) {
+        val src = """
+            import kotlin.coroutines.*
+            @Suppress("mutakt") suspend fun step(i: Int, trace: MutableList<Int>, pending: MutableList<Continuation<Int>>): Int {
+                trace.add(i)
+                return suspendCoroutine { pending.add(it) }
+            }
+            suspend fun jump(stop: Boolean, trace: MutableList<Int>, pending: MutableList<Continuation<Int>>): Int {
+                outer@ while (true) {
+                    return try {
+                        var i = 0
+                        while (i < 2) {
+                            if (stop) break@outer
+                            i += step(i, trace, pending)
+                        }
+                        step(7, trace, pending)
+                    } finally { trace.add(-1) }
+                }
+                return 9
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val original = compile(src, enabled = false)
+        val measured = compile(src, catalog)
+        val edit = src.replace("return try {", "try {").replace("} finally { trace.add(-1) }", "} finally { trace.add(-1) }; return 0")
+        val hand = compile(edit, enabled = false)
+        val returnLine = src.lines().indexOfFirst { "return try" in it } + 1
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it[0] == "suspend_return" }
+        assertEquals(listOf(returnLine), skipped.map { it[2].toInt() })
+        assertTrue(MutantCatalog.read(catalog).none { it.line == returnLine && it.operator == "ZeroReturn" })
+        for (loader in listOf(original, measured, hand)) {
+            val trace = mutableListOf<Int>()
+            val pending = mutableListOf<Continuation<Int>>()
+            val sink = Sink()
+            assertEquals(9, loader.call("jump", true, trace, pending, sink))
+            assertEquals(listOf(-1), trace)
+            assertTrue(pending.isEmpty())
+            trace.clear()
+            assertEquals(COROUTINE_SUSPENDED, loader.call("jump", false, trace, pending, sink))
+            for (value in listOf(1, 1, 7)) pending.removeAt(0).resumeWith(Result.success(value))
+            assertTrue(pending.isEmpty())
+            assertNull(sink.error)
+            assertEquals(if (loader === hand) 0 else 7, sink.value)
+            assertEquals(listOf(0, 1, 7, -1), trace)
+        }
+    }
+
+    @Test
     fun `a suspend operand helper preserves the enclosing functions original lambda methods`(@TempDir dir: File) {
         val src = """
             @Suppress("mutakt") suspend fun <T> leaf(values: List<T>): T = values.first()

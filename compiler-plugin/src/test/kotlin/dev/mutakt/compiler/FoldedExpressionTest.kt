@@ -39,10 +39,19 @@ class FoldedExpressionTest {
 
     @Test
     fun `folded additions count toward the method limit`(@TempDir dir: File) {
+        checkStringAdditions(dir, "\"v\" + (1 + 1)")
+    }
+
+    @Test
+    fun `additions in a string template count toward the method limit`(@TempDir dir: File) {
+        checkStringAdditions(dir, "\"v\${x + 1}\"")
+    }
+
+    private fun checkStringAdditions(dir: File, expression: String) {
         val source = buildString {
-            appendLine("fun sample(): String {")
+            appendLine("fun sample(x: Int): String {")
             appendLine("    val result = StringBuilder()")
-            repeat(501) { appendLine("    result.append(\"v\" + (1 + 1))") }
+            repeat(501) { appendLine("    result.append($expression)") }
             appendLine("    return result.toString()")
             appendLine("}")
         }
@@ -53,9 +62,9 @@ class FoldedExpressionTest {
         assertEquals((3..502).toList(), additions.map { it.line })
         val limits = File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("size_limit\t") }
         assertEquals("mutated=500;points=501;first_skipped_line=503", limits.single().substringAfterLast('\t'))
-        assertEquals("v2".repeat(501), compiled.call("sample"))
+        assertEquals("v2".repeat(501), compiled.call("sample", 1))
         activeMutant = additions.last().id
-        assertEquals("v2".repeat(499) + "v0v2", compiled.call("sample"))
+        assertEquals("v2".repeat(499) + "v0v2", compiled.call("sample", 1))
     }
 
     @Test
