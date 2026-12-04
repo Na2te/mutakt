@@ -153,20 +153,7 @@ private class GainedSmartCasts(
      * expression at its own position so facts from its enclosing guard apply there. */
     private fun indexArgument(value: IrExpression?) {
         if (value == null || value.type.isNothing() || !indexedArguments.add(value)) return
-        var read = value
-        while (read is IrTypeOperatorCall && read.operator == IrTypeOperator.IMPLICIT_CAST) read = read.argument
-        val variable = (read as? IrGetValue)?.symbol?.owner as? IrVariable
-        val initializer = variable?.initializer
-        if (initializer is IrContainerExpression || initializer is IrWhen || initializer is IrTry || initializer is IrGetValue) {
-            // Elvis and safe calls save their receiver in an inferred compiler temporary.
-            // A source local can also infer its type here, including a subject declared in when.
-            val inferred = when (variable.origin) {
-                IrDeclarationOrigin.IR_TEMPORARY_VARIABLE -> !variable.isVar
-                IrDeclarationOrigin.DEFINED -> hasInferredType(variable, initializer)
-                else -> false
-            }
-            if (inferred) indexArgument(initializer)
-        }
+        inferredInitializer(value)?.let(::indexArgument)
         pathOf(value)?.let {
             argumentPaths[value] = it
             return
@@ -185,6 +172,31 @@ private class GainedSmartCasts(
             // wrapper around a compound result can reveal additional contributing paths.
             is IrTypeOperatorCall -> if (value.operator == IrTypeOperator.IMPLICIT_CAST) indexArgument(value.argument)
         }
+    }
+
+    private fun inferredInitializer(value: IrExpression): IrExpression? {
+        fun withoutImplicitCasts(expression: IrExpression): IrExpression {
+            var result = expression
+            while (result is IrTypeOperatorCall && result.operator == IrTypeOperator.IMPLICIT_CAST) result = result.argument
+            return result
+        }
+        var read = withoutImplicitCasts(value)
+        while (read is IrGetValue) {
+            val variable = read.symbol.owner as? IrVariable ?: return null
+            val initializer = variable.initializer ?: return null
+            val result = withoutImplicitCasts(initializer)
+            val temporary = variable.origin == IrDeclarationOrigin.IR_TEMPORARY_VARIABLE && !variable.isVar
+            if (temporary && result is IrGetValue) {
+                // In x?.member, the receiver read already has the non-null type. A compiler
+                // copy of x adds no independent nullable argument to overload resolution.
+                read = result
+                continue
+            }
+            if (result !is IrContainerExpression && result !is IrWhen && result !is IrTry && result !is IrGetValue) return null
+            // Source locals (including when subjects) infer their type at the initializer.
+            return result.takeIf { temporary || variable.origin == IrDeclarationOrigin.DEFINED && hasInferredType(variable, initializer) }
+        }
+        return null
     }
 
     /** The IR type alone cannot distinguish `val key: Any = x ?: ""` from the same inferred local.

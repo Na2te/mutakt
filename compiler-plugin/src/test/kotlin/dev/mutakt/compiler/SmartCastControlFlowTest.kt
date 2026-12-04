@@ -55,9 +55,13 @@ class SmartCastControlFlowTest {
             fun typed(x: Box?, flag: Boolean, take: Boolean): Int { if (flag || x is Box.Child) { val receiver: Box? = if (take) x else null; return receiver?.number ?: -1 }; return -1 }
             fun written(x: Box?, flag: Boolean, take: Boolean) = if (flag || x is Box.Child) when (val key: Box? = if (take) x else null) { null -> -1; else -> key.number } else -1
             fun before(x: Box?, flag: Boolean, take: Boolean): Int { val key = if (take) x else null; return if (flag || x is Box.Child) key?.number ?: -1 else -1 }
+            fun directSubtype(x: Box?, flag: Boolean, take: Boolean) = if (flag || x is Box.Child) x?.number ?: -1 else -1
+            fun declaredAlias(x: Box?, flag: Boolean, take: Boolean): Int { if (flag || x is Box.Child) { val first = x; val next = first; return next?.number ?: -1 }; return -1 }
+            fun directNonNull(x: Box?, flag: Boolean, take: Boolean) = if (flag || x != null) x?.number ?: -1 else -1
         """.trimIndent()
         checkCompoundSelections(
-            source, affected = listOf("safe", "inferred", "subject"), stable = listOf("typed", "written", "before"),
+            source, affected = listOf("safe", "inferred", "subject", "directSubtype", "declaredAlias"),
+            stable = listOf("typed", "written", "before", "directNonNull"),
             distinguishingInput = JavaFieldFixture.Child(), otherInputs = listOf(null, JavaFieldFixture(3)),
             originalResult = 7, narrowedResult = 11,
         )
