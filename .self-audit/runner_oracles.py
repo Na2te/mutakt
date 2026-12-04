@@ -20,6 +20,7 @@ tags_test = "nested Jupiter tests obey tag filters without Vintage on the classp
 missing_test = "missing class diagnostics count names beyond the first five"
 foreign_details = "foreign failure details require binary class names and positive source lines"
 gradle_launcher = "the nested command selects the Gradle launcher among distribution libraries"
+junit4_selection = "JUnit 4 classes are selected from their class files like Gradle"
 specs = {
     15: ("ClasspathSnapshot","ClasspathSnapshotTest",missing_test,"NegateComparison","missing.size > 5","missing.size <= 5"),
     16: ("ClasspathSnapshot","ClasspathSnapshotTest",missing_test,"ConditionalBoundary","missing.size > 5","missing.size >= 5"),
@@ -78,6 +79,16 @@ specs = {
     251: ("GradleTestCommand", "GradleTestCommandTest", gradle_launcher, "NegateEquality",
           'it.extension == "jar"', 'it.extension != "jar"'),
     252: ("GradleTestCommand", "GradleTestCommandTest", gradle_launcher, "ReplaceLogical", " && ", " || "),
+    253: ("JUnit4ClassFilesKt","JUnit4SelectionTest",junit4_selection,"FalseReturn",
+          "classFile(internalName) ?: return true","classFile(internalName) ?: return false"),
+    287: ("JUnit4ClassFilesKt","JUnit4SelectionTest",junit4_selection,"NegateEquality","5, 6 ->","5, !in 6..6 ->"),
+    292: ("JUnit4ClassFilesKt","JUnit4SelectionTest",junit4_selection,"RemoveUnitCall",
+          "input.skipFully(2 * input.readUnsignedShort())","2 * input.readUnsignedShort()"),
+    293: ("JUnit4ClassFilesKt","JUnit4SelectionTest",junit4_selection,"RemoveUnitCall","skipMember(input)","Unit"),
+    314: ("JUnit4ClassFilesKt","JUnit4SelectionTest",junit4_selection,"RemoveUnitCall","input.skipFully(6)","Unit"),
+    315: ("JUnit4ClassFilesKt","JUnit4SelectionTest",junit4_selection,"RemoveUnitCall","input.skipFully(2)","Unit"),
+    316: ("JUnit4ClassFilesKt","JUnit4SelectionTest",junit4_selection,"RemoveUnitCall","input.skipFully(input.readInt())","input.readInt()"),
+    332: ("JUnit4ClassFilesKt","JUnit4SelectionTest",junit4_selection,"RemoveUnitCall","input.skipFully(4)","Unit"),
     791: ("TestRunMain","TestRunMainDiagnosticsTest","a helper class and an empty dynamic factory produce distinct discovery results",
           "NegateEquality","summary.testsFoundCount == 0L","summary.testsFoundCount != 0L"),
     792: ("TestRunMain","TestRunMainDiagnosticsTest","an engine failing before it registers tests reports its failure",
@@ -248,6 +259,11 @@ for index in opt.ids:
             if index in (117,118,124): assert int(fields["expected"])<128 and int(fields["actual"])>65536 and "ambiguity prefix" in fields["message"]
             if index==182: assert "Expected java.lang.IllegalStateException to be thrown, but nothing was thrown" in fields["message"]
             if index==247: assert (fields["expected"],fields["actual"])==(":test","null")
+            if index in (253,287,292,293,314,315,316,332):
+                before,changed=("true","false") if index==253 else ("false","true")
+                assert (fields["expected"],fields["actual"])==(before,changed)
+                assertion="named candidate that disappeared" if index==253 else "helper with annotated methods"
+                assert assertion in fields["message"]
             if index in (250,252):
                 assert "Expected java.util.NoSuchElementException to be thrown, but nothing was thrown" in fields["message"]
             if index==251:
