@@ -5,11 +5,13 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import java.io.File
 import java.lang.reflect.InvocationTargetException
 
-/** [name]을 불러 돌려준 값, 던졌으면 예외 클래스의 이름. 변이체와 손으로 고친 코드를 예외까지 견줌. */
+internal data class Thrown(val type: Class<out Throwable>, val message: String?)
+
+/** [name]을 불러 돌려준 값, 던졌으면 예외 타입과 메시지. */
 fun ClassLoader.outcome(name: String, vararg args: Any?): Any? = try {
     call(name, *args)
 } catch (e: InvocationTargetException) {
-    e.cause!!::class.java.simpleName
+    e.targetException.run { Thrown(javaClass, message) }
 }
 
 /**

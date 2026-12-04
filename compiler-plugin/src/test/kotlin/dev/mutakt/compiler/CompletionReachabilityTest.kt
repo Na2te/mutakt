@@ -71,6 +71,10 @@ class CompletionReachabilityTest {
             if (x < y) return if (x == 7) "TAG" else "dead" // @finallyLive
             return "ge"
         }
+        fun rangeAfterFinally(x: Int, y: Int): String {
+            try { if (x >= y) return "greater or equal" } finally { if (x < 0) return "negative" }
+            return if (x == 7) "TAG" else "other" // @rangeAfterFinally
+        }
         fun loopLive(x: Int, y: Int): String {
             while (x > y) return "greater"
             if (x < y) return if (x == 7) "TAG" else "dead" // @loopLive
@@ -300,7 +304,7 @@ class CompletionReachabilityTest {
     ) + unguarded
     private val guarded = dead - unguarded.toSet()
     private val live = listOf(
-        "nothingLive", "finallyLive", "loopLive", "doWhileLive", "catchLive", "finallyThrowsLive",
+        "nothingLive", "finallyLive", "rangeAfterFinally", "loopLive", "doWhileLive", "catchLive", "finallyThrowsLive",
         "breakLive", "continueLive", "mutableLive", "freshLive", "doContinueLive",
         "normalCleanup", "competingLive", "caughtBreakLive", "mutableFinallyLive", "deferredLive",
         "finallyArgLive", "loopExitLive", "lazyLive", "declLive", "conditionalArgLive", "shortConditionLive",

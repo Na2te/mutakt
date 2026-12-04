@@ -1,0 +1,70 @@
+// Load the tool as a consumer would, from an already built artifact. The build being
+// tested must never overwrite the repository that supplied its compiler and runner.
+def arguments = gradle.startParameter.projectProperties
+def toolVersion = arguments['selfMutaktVersion']
+if (!toolVersion || !(toolVersion ==~ /[A-Za-z0-9][A-Za-z0-9._+-]*/)) {
+    throw new GradleException('Specify the version of the published or locally built tool with -PselfMutaktVersion=VERSION')
+}
+def reportsOnly = arguments['selfMutaktReportsOnly'] == 'true'
+
+gradle.settingsEvaluated { settings ->
+    def bootstrap = arguments['selfMutaktRepository']
+    if (bootstrap) {
+        def repository = new File(bootstrap)
+        if (!repository.absolute || !repository.isDirectory()) {
+            throw new GradleException('selfMutaktRepository must be an absolute path to a local Maven repository')
+        }
+        settings.dependencyResolutionManagement.repositories.exclusiveContent {
+            forRepository { settings.dependencyResolutionManagement.repositories.maven { url = repository.toURI() } }
+            filter { includeGroup('io.github.na2te') }
+        }
+    }
+    if (reportsOnly) {
+        settings.include(':self-reports')
+        settings.project(':self-reports').projectDir = new File(settings.rootDir, 'gradle/self-reports')
+    }
+}
+
+gradle.beforeProject { project ->
+    def root = project.rootProject
+    def output = new File(root.projectDir, "build/self-mutation/${toolVersion}/${reportsOnly ? 'reports' : 'modules'}")
+    project.layout.buildDirectory.fileValue(project == root ? output : new File(output, project.name))
+    if (project == root) {
+        project.buildscript.repositories {
+            if (arguments['selfMutaktRepository']) {
+                exclusiveContent {
+                    forRepository { maven { url = new File(arguments['selfMutaktRepository']).toURI() } }
+                    filter { includeGroup('io.github.na2te') }
+                }
+            }
+            mavenCentral()
+        }
+        project.buildscript.dependencies.add('classpath', "io.github.na2te:mutakt-gradle-plugin:${toolVersion}")
+    }
+    // The plugin's TestKit test task declares the JARs of all three fixture dependencies.
+    // mutakt realizes that task at the end of the plugin project's configuration.
+    if (!reportsOnly && project.path == ':gradle-plugin') {
+        [':runtime', ':compiler-plugin', ':runner'].each { project.evaluationDependsOn(it) }
+    }
+    if (!reportsOnly || project.path == ':self-reports') {
+        project.pluginManager.withPlugin('org.jetbrains.kotlin.jvm') {
+            project.pluginManager.apply('io.github.na2te.mutakt')
+            // The runner contains TestRunMain itself. Use Gradle's test observer so
+            // a mutant cannot change the outer process that records its verdict.
+            if (project.path == ':runner') {
+                project.extensions.getByName('mutakt').testExecution.set('gradle')
+                if (arguments['mutakt'] == 'true') {
+                    project.tasks.named('test').configure { systemProperty('mutakt.selfRunner', 'true') }
+                }
+            }
+            if (project.path == ':gradle-plugin' && arguments['mutakt'] == 'true') {
+                project.tasks.named('test').configure { systemProperty('mutakt.selfTestKit', 'true') }
+                project.tasks.named('mutate').configure {
+                    doFirst {
+                        logger.warn('Self-test scope: TestKit projects loading a published plugin still exercise its ordinary JAR. Read the full module score with this gap in mind.')
+                    }
+                }
+            }
+        }
+    }
+}

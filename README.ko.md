@@ -107,6 +107,8 @@ Remove-Item Env:MUTAKT_MUTANT
 
 비교식(`>=` → `>`), 동등성 비교, 논리식, 산술식, 반환값을 바꾸거나 `Unit`을 반환하는 호출을 제거합니다. 함수 하나를 제외하려면 `@Suppress("mutakt")`, 파일 전체를 제외하려면 `@file:Suppress("mutakt")`를 붙이세요. 빠진 코드와 이유는 소스 모듈의 `build/mutakt/catalog/scope.tsv`에서 볼 수 있습니다. Android에서는 해당 빌드 변형 폴더 아래에 있습니다.
 
+`smart_cast_skipped`는 원래 조건이나 호출이 Kotlin의 스마트 캐스트에 영향을 줄 수 있어 제외한 위치입니다. 이 위치는 점수의 분모에서도 빠집니다.
+
 ### 병렬 실행
 
 기본값은 한 번에 변이체 하나입니다. `mutakt { maxParallelForks.set(2) }`로 설정하면 같은 테스트가 두 곳에서 동시에 실행될 수 있습니다. 각 실행에 별도 파일, 포트, 데이터베이스를 할당할 수 있을 때 사용하세요.

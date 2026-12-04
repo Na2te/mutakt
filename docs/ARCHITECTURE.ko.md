@@ -1,6 +1,6 @@
 # mutakt 구조
 
-mutakt 0.2.1이 변이를 만들고 테스트 결과를 판정하는 과정을 설명한다. 설치 방법과 실행 예제는 [한국어 사용 가이드](../README.ko.md)에서 볼 수 있다.
+mutakt가 변이를 만들고 테스트 결과를 판정하는 과정을 설명한다. 설치 방법과 실행 예제는 [한국어 사용 가이드](../README.ko.md)에서 볼 수 있다.
 
 ## 뮤테이션 테스트란
 
@@ -84,6 +84,7 @@ Gradle 태스크 실행  Gradle → 러너 JVM → 별도 Gradle 빌드 → Test
 | 모든 변이체를 한 번에 컴파일 (mutant schemata) | 변이체마다 다시 컴파일하면 너무 느림. 한 번 컴파일하고 테스트 JVM을 띄울 때 켤 변이체 번호를 넘김. Android 로컬 단위 테스트는 variant별 테스트용 변이 클래스를 사용함. 기기 테스트 실행 설계는 `ANDROID.md`에 있음 |
 | `when`의 분기 판정 | 지원하는 키는 소스에 나타난 비교마다 `NegateEquality`를 하나씩 부여함. 한 분기에 묶인 키와 반복되는 키도 각각 선택할 수 있음. 원래 키 평가 순서와 guard를 보존하며, 선택한 비교만 뒤집음. [변이 범위와 제외 방법](../README.ko.md#어떤-코드를-바꾸나) |
 | 상수 접힘과 카탈로그 | 컴파일러가 접을 수 있는 식은 원본과 각 소스 변형을 따로 접어 문자열의 참조 동일성을 유지함. 컴파일 완료 후 모든 클래스에서 생성기가 넣은 스위치의 모듈과 번호를 읽어 카탈로그를 확정함. 사라진 ID는 `scope.tsv`의 `eliminated` 행에 기록함 |
+| 스마트 캐스트에 의존하는 코드 | 논리 연산자나 동등 비교를 바꾸거나 `!`·`Unit` 호출을 지우면 스마트 캐스트가 생기거나 사라져 Kotlin이 다른 함수를 선택할 수 있음. 조건의 오른쪽, 분기 안, 조기 반환 뒤에서 영향을 받는 위치를 제외함. `scope.tsv`의 `smart_cast_skipped` 행에 파일·줄·열·연산자를 기록함 |
 | IR 플러그인 실행 순서 | power-assert가 원래 피연산자로 진단을 만든 뒤 mutakt가 실행됨. 복사된 같은 소스 비교는 한 변이 ID를 공유함. serialization·Compose·atomicfu·parcelize는 mutakt 뒤에 실행돼 생성 코드에 변이도 함께 복사됨 |
 | JVM 메서드 크기 제한 | 메서드마다 소스 순서로 들어가는 만큼 변이하고 한도에서 빠진 지점은 `scope.tsv`에 기록함. 최대 500개 지점이며 원래 코드가 크면 더 줄어듦. 바이트코드 추정치가 65,535바이트를 넘으면 최적화한 코드가 들어가는지 확인하고, 크기를 확인할 수 없으면 원본 메서드를 복원함. 별도 메서드로 컴파일되는 지역 함수와 람다는 자체 한도를 가짐 |
 | `@Suppress("mutakt")`로 변이 범위 지정 | 파일·선언뿐 아니라 문장이나 식에도 적용됨. 식에서는 Kotlin 컴파일러가 해석한 애너테이션과 인수로 적용 대상을 정하므로 별칭과 컴파일 타임 문자열 상수도 쓸 수 있음. `scope.tsv`에 해당 소스 범위를 기록함 |
@@ -164,6 +165,31 @@ Kotlin Gradle 플러그인이 찾는 본체 `MutaktKotlinSupportPlugin`을 적�
 평소 빌드는 그대로 돎. `-Pmutakt=true` 빌드는 멈추고, `mutate`는 실행하면 실패하는 빈 태스크임. `mutakt { }` 확장은
 만들지 않음. 만들면 build-logic이 그 접근자를 Gradle에 든 Kotlin으로 컴파일하는데, 8.1 이하의 Kotlin은 mutakt 클래스의
 메타데이터(2.0)를 읽지 못해 멈춤.
+
+## mutakt 자체 검사
+
+저장소 루트에서 다음 명령으로 네 배포 모듈의 JaCoCo 보고서를 만들고 라인·분기 커버리지를 검사한다. 모듈마다 미실행 라인과 분기가 각각 0이어야 통과한다. 보고서는 각 모듈의 `build/reports/jacoco/self/html/index.html`에 있다.
+
+PR과 `main`의 CI는 Windows·Linux·Android 테스트의 측정값을 합친다. TestKit의 `SampleProject`가 플러그인을 주입하면 빌드가 끝날 때 해당 데몬의 실행 데이터를 기록하고 JaCoCo 검사에서 이 세션을 확인한다. 배포 JAR은 JVM 소비 프로젝트와 Android 라이브러리 예제에 각각 설치해 측정한다. Android 예제의 실행 데이터에는 변이 빌드를 구성하는 `createAndroidMutants` 함수가 실행된 기록이 있어야 한다.
+
+```sh
+./gradlew -I gradle/self-coverage.init.gradle selfCoverageCheck --continue
+```
+
+보고서 집계 코드에는 현재 소스로 만든 mutakt를 직접 실행할 수 있다. 아래 버전은 `gradle.properties`의 개발 버전이다. 첫 명령으로 로컬 Maven 저장소에 도구를 준비하고, 두 번째 명령으로 실제 집계 코드와 해당 단위 테스트를 실행한다. Windows에서는 `./gradlew` 대신 `.\gradlew.bat`를 쓴다.
+
+```sh
+./gradlew publishAllPublicationsToLocalRepository
+./gradlew -I gradle/self-mutation.init.gradle :self-reports:checkSelfMutations -Pmutakt=true -PselfMutaktReportsOnly=true -PselfMutaktVersion=0.2.2-SNAPSHOT "-PselfMutaktRepository=$PWD/build/repo"
+```
+
+집계 코드의 결과는 `build/self-mutation/0.2.2-SNAPSHOT/reports/self-reports/mutakt/report.tsv`에 쓴다. 같은 로컬 도구로 세 Kotlin 모듈 전체를 검사하려면 다음 명령을 쓴다. 모듈별로 나누어 실행할 수 있다.
+
+```sh
+./gradlew -I gradle/self-mutation.init.gradle :compiler-plugin:mutate :runner:mutate :gradle-plugin:mutate -Pmutakt=true -PselfMutaktVersion=0.2.2-SNAPSHOT "-PselfMutaktRepository=$PWD/build/repo"
+```
+
+각 모듈의 결과는 `build/self-mutation/0.2.2-SNAPSHOT/modules/<모듈>/mutakt/report.tsv`에 있다. 변이 목록만 필요하면 해당 모듈의 `mutate` 대신 `compileMutaktKotlin`을 실행한다. 배포 JAR을 명시적으로 설치하는 TestKit 테스트는 그 JAR을 사용하므로 Gradle 플러그인 자체 변이를 실행하지 않을 수 있다. Java로 작성한 `runtime`은 JaCoCo로 검사한다.
 
 ## 파일
 

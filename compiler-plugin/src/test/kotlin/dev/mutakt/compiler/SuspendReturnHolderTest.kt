@@ -216,6 +216,59 @@ class SuspendReturnHolderTest {
     }
 
     @Test
+    fun aRenamedSuspendFacadeAndBothPartsOfAMultifileFacadeResumeIndependently(@TempDir dir: File) {
+        fun source(facade: String, name: String, multifile: Boolean) = buildString {
+            appendLine("@file:JvmName(\"$facade\")")
+            if (multifile) appendLine("@file:JvmMultifileClass")
+            appendLine("package facades")
+            appendLine("import dev.mutakt.compiler.holderLeaf")
+            appendLine("suspend fun $name(xs: List<Int>): Int = holderLeaf(xs)")
+        }
+        val first = source("SharedApi", "first", true)
+        val second = File(dir, "Second.kt").apply { writeText(source("SharedApi", "second", true)) }
+        val single = File(dir, "Standalone.kt").apply { writeText(source("SingleApi", "single", false)) }
+        val sources = listOf(second.path, single.path)
+        val original = compile(first, enabled = false, arguments = sources)
+        val catalog = File(dir, "facades.tsv")
+        val instrumented = compile(first, catalog, arguments = sources)
+        for (facade in listOf("facades.SharedApi", "facades.SingleApi")) {
+            assertEquals(members(original, facade), members(instrumented, facade), facade)
+        }
+        val holders = shape(outputOf(instrumented)).keys.filter { it.endsWith("\$mutakt") }.toSet()
+        assertEquals(setOf("facades/SharedApi__SourceKt\$mutakt", "facades/SharedApi__SecondKt\$mutakt", "facades/SingleApi\$mutakt"), holders)
+
+        fun resume(loader: ClassLoader, facade: String, name: String): Any? {
+            HolderProbe.reset()
+            HolderProbe.mode = 1
+            val sink = Sink()
+            val method = loader.loadClass(facade).getMethod(name, List::class.java, Continuation::class.java)
+            assertSame(COROUTINE_SUSPENDED, method.invoke(null, listOf(11), sink))
+            assertEquals(0, sink.calls)
+            requireNotNull(HolderProbe.seen).resumeWith(Result.success(73))
+            assertEquals(listOf("leaf"), HolderProbe.trace)
+            assertEquals(1, sink.calls)
+            assertEquals(null, sink.error)
+            return sink.value
+        }
+        val functions = listOf(
+            Triple("Source.kt", "facades.SharedApi", "first"),
+            Triple("Second.kt", "facades.SharedApi", "second"),
+            Triple("Standalone.kt", "facades.SingleApi", "single"),
+        )
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(List(3) { "ZeroReturn" }, mutants.map { it.operator })
+        val ids = mutants.associate { File(it.file).name to it.id }
+        assertEquals(functions.map { it.first }.toSet(), ids.keys)
+        for ((_, facade, name) in functions) assertEquals(73, resume(original, facade, name))
+        for (selected in listOf(NO_MUTANT) + ids.values) {
+            activeMutant = selected
+            for ((file, facade, name) in functions) {
+                assertEquals(if (selected == ids.getValue(file)) 0 else 73, resume(instrumented, facade, name), name)
+            }
+        }
+    }
+
+    @Test
     fun `user classes keep the members, inner classes, class files and lambda names of the plain build`() {
         for (target in listOf("1.8", "17")) for (lambdas in listOf("indy", "class")) {
             val arguments = listOf("-jvm-target", target, "-Xlambdas=$lambdas")

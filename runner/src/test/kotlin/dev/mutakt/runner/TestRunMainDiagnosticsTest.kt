@@ -1,11 +1,20 @@
 package dev.mutakt.runner
 
+import dev.mutakt.runtime.MutantSwitch
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.DynamicTest
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.TestFactory
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
 import org.junit.jupiter.api.io.TempDir
+import org.junit.platform.engine.EngineDiscoveryRequest
+import org.junit.platform.engine.ExecutionRequest
+import org.junit.platform.engine.TestEngine
+import org.junit.platform.engine.TestExecutionResult
+import org.junit.platform.engine.UniqueId
+import org.junit.platform.engine.support.descriptor.EngineDescriptor
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
@@ -14,6 +23,7 @@ import java.io.PrintStream
 class ReplacesOutputBeforeFailure {
     @Test
     fun fail() {
+        check(MutantSwitch.getActiveMutant() == System.getProperty(MutantSwitch.MUTANT_PROPERTY))
         System.setOut(PrintStream(ByteArrayOutputStream()))
         System.clearProperty("mutakt.mutant")
         throw AssertionError("failure after replacing System.out")
@@ -25,17 +35,93 @@ class HaltsDuringTest {
     @Test fun halt() = Runtime.getRuntime().halt(23)
 }
 
+class EmptyDiscoveryFactory {
+    @TestFactory fun cases() = emptyList<DynamicTest>()
+}
+
+internal fun startupFailureEngineClasspath(dir: File): File {
+    val services = File(dir, "services")
+    val provider = File(services, "META-INF/services/" + TestEngine::class.java.name)
+    provider.parentFile.mkdirs()
+    provider.writeText(TestRunMainDiagnosticsTest.StartupFailureEngine::class.java.name)
+    return services
+}
+
+private const val SHUTDOWN_MARKER = "mutakt.test.shutdownMarker"
+
+@EnabledIfSystemProperty(named = SHUTDOWN_MARKER, matches = ".+")
+class WritesOnShutdown {
+    @Test fun registerHook() {
+        val marker = File(System.getProperty(SHUTDOWN_MARKER))
+        Runtime.getRuntime().addShutdownHook(Thread {
+            Thread.sleep(400)
+            marker.writeText("finished")
+        })
+    }
+}
+
 class TestRunMainDiagnosticsTest {
+    @Test
+    fun `a passing test JVM lets a short shutdown hook finish`(@TempDir dir: File) {
+        val marker = File(dir, "hook.txt")
+        val names = File(dir, "names.txt").apply { writeText(WritesOnShutdown::class.java.name) }
+        val tests = runnerFixtureProcess(
+            workDir = dir,
+            jvmArgs = listOf("-D$SHUTDOWN_MARKER=${marker.absolutePath}"),
+            testRunArgs = listOf("--test-class-names-file", names.path, "--include-engines", "junit-jupiter"),
+        )
+        assertEquals(RunResult.Finished(1, 0), tests.run(NO_MUTANT, 30_000))
+        assertEquals("finished", marker.takeIf { it.isFile }?.readText())
+    }
+
+    class StartupFailureEngine : TestEngine {
+        override fun getId() = "startup-failure"
+
+        override fun discover(request: EngineDiscoveryRequest, uniqueId: UniqueId): EngineDescriptor =
+            object : EngineDescriptor(uniqueId, "Startup failure") {
+                override fun mayRegisterTests() = true
+            }
+
+        override fun execute(request: ExecutionRequest) {
+            val root = request.rootTestDescriptor
+            request.engineExecutionListener.executionStarted(root)
+            val failure = TestExecutionResult.failed(IllegalStateException("engine startup failed"))
+            request.engineExecutionListener.executionFinished(root, failure)
+        }
+    }
+
+    @Test
+    fun `an engine failing before it registers tests reports its failure`(@TempDir dir: File) {
+        val names = File(dir, "names.txt").apply { writeText(FakeRunIdChild::class.java.name) }
+        val tests = runnerFixtureProcess(
+            workDir = dir,
+            extraClasspath = listOf(startupFailureEngineClasspath(dir)),
+            testRunArgs = listOf("--test-class-names-file", names.path, "--include-engines", "startup-failure"),
+        )
+        assertEquals(RunResult.Finished(0, 1, listOf("[engine:startup-failure]")), tests.run(NO_MUTANT, 30_000))
+    }
+
+    @Test
+    fun `a helper class and an empty dynamic factory produce distinct discovery results`(@TempDir dir: File) {
+        val names = File(dir, "names.txt")
+        val tests = runnerFixtureProcess(
+            workDir = dir,
+            testRunArgs = listOf("--test-class-names-file", names.path, "--include-engines", "junit-jupiter"),
+        )
+        names.writeText(FakeRunIdChild::class.java.name)
+        assertEquals(RunResult.NoTestsDiscovered, tests.run(NO_MUTANT, 30_000))
+        names.writeText(EmptyDiscoveryFactory::class.java.name)
+        assertEquals(RunResult.Finished(succeeded = 0, failed = 0), tests.run(NO_MUTANT, 30_000))
+    }
+
     @Test
     fun `ordinary mutant failures keep the test identity exception class and test line only`(@TempDir dir: File) {
         val testClass = ReplacesOutputBeforeFailure::class.java.name
         val names = File(dir, "names.txt").apply { writeText(testClass) }
-        val tests = ForkedTests(
-            java = File(ProcessHandle.current().info().command().get()),
-            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+        val tests = runnerFixtureProcess(
+            workDir = dir,
             jvmArgs = listOf("-Dmutakt.test.replaceOutput=true"),
             testRunArgs = listOf("--test-class-names-file", names.path),
-            workDir = dir, rootDir = dir,
         )
         val failed = tests.run(":#0", 30_000) as RunResult.Finished
         assertEquals(1, failed.failed)
@@ -50,12 +136,10 @@ class TestRunMainDiagnosticsTest {
     @Test
     fun `an abrupt JVM exit keeps the last running test for diagnosis`(@TempDir dir: File) {
         val names = File(dir, "names.txt").apply { writeText(HaltsDuringTest::class.java.name) }
-        val tests = ForkedTests(
-            java = File(ProcessHandle.current().info().command().get()),
-            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+        val tests = runnerFixtureProcess(
+            workDir = dir,
             jvmArgs = listOf("-Dmutakt.test.halt=true"),
             testRunArgs = listOf("--test-class-names-file", names.path),
-            workDir = dir, rootDir = dir,
         )
         assertEquals(RunResult.Crashed(23), tests.run("halt", 30_000))
         val diagnostics = tests.testsRunningWhenInterrupted("halt")
@@ -66,13 +150,10 @@ class TestRunMainDiagnosticsTest {
     @Test
     fun `failure diagnostics use the original output even if a test replaces System out`(@TempDir dir: File) {
         val names = File(dir, "names.txt").apply { writeText(ReplacesOutputBeforeFailure::class.java.name) }
-        val tests = ForkedTests(
-            java = File(ProcessHandle.current().info().command().get()),
-            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+        val tests = runnerFixtureProcess(
+            workDir = dir,
             jvmArgs = listOf("-Dmutakt.test.replaceOutput=true"),
             testRunArgs = listOf("--test-class-names-file", names.path),
-            workDir = dir,
-            rootDir = dir,
         )
 
         val result = tests.run(NO_MUTANT, 30_000) as RunResult.Finished

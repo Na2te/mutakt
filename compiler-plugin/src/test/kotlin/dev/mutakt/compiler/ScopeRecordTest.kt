@@ -3,12 +3,82 @@ package dev.mutakt.compiler
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.jetbrains.kotlin.config.KotlinCompilerVersion
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.security.MessageDigest
+import java.util.HexFormat
 
 /** 컴파일러가 변이 범위를 카탈로그 옆 `scope.tsv`에 남기는지 봄. */
 class ScopeRecordTest {
+    @Test
+    fun manifestIdentifiesBothFilesFromTheLatestCompilation(@TempDir dir: File) {
+        val catalog = dir.resolve("mutants.tsv")
+        val scope = dir.resolve("scope.tsv")
+        val manifest = dir.resolve("scope.sha256")
+        manifest.writeText("stale\n")
+        fun digest(file: File) = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(file.readBytes()))
+
+        for (source in listOf("fun add(value: Int) = value + 1", "fun allowed() = false")) {
+            compile(source, catalog)
+            val expected = listOf("catalog\t${digest(catalog)}", "scope\t${digest(scope)}")
+            assertTrue(manifest.readLines() == expected, "The manifest must identify the current catalog and scope")
+        }
+    }
+
+    @Test
+    fun `literal string switches retain the reasons for omitted smart cast comparisons`(@TempDir dir: File) {
+        val source = """
+            fun bySubject(text: String?): Int = when (text) {
+                null -> 0
+                "empty" -> 1
+                "a" -> 2
+                "b" -> 3
+                else -> text.length
+            }
+            fun byCondition(text: String?): Int = when {
+                text == null -> 0
+                text == "empty" -> 1
+                text == "a" -> 2
+                text == "b" -> 3
+                else -> text.length
+            }
+            fun control(text: String?): Int = when (text) { null -> 0; "empty" -> 1; else -> 2 }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        for ((input, expected) in listOf(null to 0, "empty" to 1, "a" to 2, "b" to 3, "else" to 4)) {
+            assertEquals(expected, compiled.call("bySubject", input))
+            assertEquals(expected, compiled.call("byCondition", input))
+        }
+        val reasons = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "smart_cast_skipped" && it[3] == "NegateEquality" }
+            .map { it[2].toInt() to it[4] }
+        assertEquals((2..5).map { it to "column=5" } + (9..12).map { it to "column=10" }, reasons)
+        assertEquals(listOf(15, 15), MutantCatalog.read(catalog).filter { it.operator == "NegateEquality" }.map { it.line })
+    }
+
+    @Test
+    fun `a suppressed literal when subject records its declaration and source range`(@TempDir dir: File) {
+        val source = """
+            fun subject(x: Int) = when (@Suppress("mutakt") val code = x + 1) {
+                2 -> 7
+                3 -> 8
+                else -> -1
+            }
+            fun plain(x: Int) = when (val code = x + 1) { 2 -> 7; 3 -> 8; else -> -1 }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        for (x in 0..3) assertEquals(compiled.call("plain", x), compiled.call("subject", x))
+        val scope = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it[3] == "variable code" }
+        assertEquals(listOf("suppressed", "skipped_range"), scope.map { it[0] })
+        assertEquals(listOf("1", "1"), scope.map { it[2] })
+        assertEquals("reason=suppressed;column=49;end_line=1;end_column=64", scope.last()[4])
+        assertEquals(listOf(6), MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }.map { it.line })
+    }
+
     @Test
     fun `scope file lists operators, sources, suppressed and size-limited code`(@TempDir dir: File) {
         val catalog = File(dir, "catalog/mutants.tsv")

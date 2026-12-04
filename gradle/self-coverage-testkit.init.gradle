@@ -1,0 +1,39 @@
+import org.gradle.api.flow.FlowAction
+import org.gradle.api.flow.FlowParameters
+import org.gradle.api.flow.FlowScope
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import javax.inject.Inject
+
+abstract class TestKitCoverageFlow {
+    @Inject abstract FlowScope getFlow()
+}
+
+abstract class DumpTestKitCoverage implements FlowAction<DumpTestKitCoverage.Parameters> {
+    interface Parameters extends FlowParameters { @Input Property<Class<?>> getRuntimeType() }
+
+    @Override void execute(Parameters parameters) {
+        // This class loader owns the offline probes. Flush while the build can still load
+        // their writer. TestKit closes the plugin class loader before daemon shutdown.
+        def rt = parameters.runtimeType.get()
+        def api = rt.classLoader.loadClass('org.jacoco.agent.rt.IAgent')
+        def agent = rt.getMethod('getAgent').invoke(null)
+        if (api.getMethod('getSessionId').invoke(agent) != 'mutakt-testkit') {
+            throw new GradleException('The injected plugin did not start the configured TestKit coverage session')
+        }
+        api.getMethod('dump', Boolean.TYPE).invoke(agent, false)
+    }
+}
+
+// mutakt can forward init scripts to a separate build that runs the sample's Test task.
+// Its classpath and runtime come from the sample and it has no injected coverage plugin.
+if (gradle.parent != null || System.getProperty('mutakt.test.configuration') != null) return
+gradle.beforeProject { project ->
+    project.pluginManager.withPlugin('io.github.na2te.mutakt') {
+        def loader = project.plugins.getPlugin('io.github.na2te.mutakt').class.classLoader
+        def rt = loader.loadClass('org.jacoco.agent.rt.RT')
+        project.objects.newInstance(TestKitCoverageFlow).flow.always(DumpTestKitCoverage) { spec ->
+            spec.parameters.runtimeType.set(rt)
+        }
+    }
+}

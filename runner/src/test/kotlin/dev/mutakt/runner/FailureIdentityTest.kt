@@ -12,15 +12,22 @@ import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.MethodSource
 import org.junit.platform.engine.TestDescriptor
+import org.junit.platform.engine.TestSource
 import org.junit.platform.engine.UniqueId
 import org.junit.platform.engine.discovery.DiscoverySelectors.selectClass
 import org.junit.platform.engine.support.descriptor.AbstractTestDescriptor
+import org.junit.platform.engine.support.descriptor.ClassSource
+import org.junit.platform.engine.support.descriptor.EngineDescriptor
 import org.junit.platform.launcher.EngineFilter
 import org.junit.platform.launcher.TestIdentifier
 import org.junit.platform.launcher.TestPlan
 import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder
 import org.junit.platform.launcher.core.LauncherFactory
+import org.junit.runner.Description
 import org.junit.runner.RunWith
+import org.junit.runner.Runner
+import org.junit.runner.notification.Failure
+import org.junit.runner.notification.RunNotifier
 import org.junit.runners.Parameterized
 import org.junit.runners.Suite
 import org.testng.annotations.BeforeMethod
@@ -57,7 +64,7 @@ class VolatileJupiterNames {
 
 /** JUnit 4 `Parameterized`는 매개변수 묶음의 이름이 unique ID에 들어감. */
 @RunWith(Parameterized::class)
-class VolatileVintageNames(private val index: Int, @Suppress("unused") private val label: String) {
+open class VolatileVintageNames(private val index: Int, @Suppress("unused") private val label: String) {
     @org.junit.Test
     fun verify() {
         assumeTrue(System.getProperty(FAILING_PROPERTY) != null)
@@ -75,6 +82,57 @@ class VolatileVintageNames(private val index: Int, @Suppress("unused") private v
 @RunWith(Suite::class)
 @Suite.SuiteClasses(VolatileVintageNames::class)
 class VolatileVintageSuite
+
+@RunWith(NamedVintageGroupRunner::class)
+class NamedVintageGroups
+
+class InheritedVintageNames(index: Int, label: String) : VolatileVintageNames(index, label)
+
+class DelegatingParameterRunner(type: Class<*>) : Parameterized(type)
+
+@RunWith(DelegatingParameterRunner::class)
+class DelegatingVintageNames(index: Int, label: String) : VolatileVintageNames(index, label)
+
+class CustomGroupParameterRunner(type: Class<*>) : Parameterized(type) {
+    private val groups = NamedVintageGroupRunner(type)
+    override fun getDescription(): Description = groups.description
+    override fun run(notifier: RunNotifier) = groups.run(notifier)
+}
+
+@RunWith(CustomGroupParameterRunner::class)
+class CustomParameterGroups(index: Int, label: String) : VolatileVintageNames(index, label)
+
+class NamedVintageGroupRunner(type: Class<*>) : Runner() {
+    private val root = Description.createSuiteDescription(type)
+    private val failingGroup = System.getProperty("mutakt.test.failingGroup")
+
+    init {
+        val groups = listOf("Alpha", "Beta")
+        for (name in if (java.lang.Boolean.getBoolean("mutakt.test.reverseGroups")) groups.asReversed() else groups) {
+            val group = Description.createSuiteDescription("[$name]")
+            group.addChild(Description.createTestDescription(type.name, "verify", "$name/verify"))
+            root.addChild(group)
+        }
+    }
+
+    override fun getDescription(): Description = root
+
+    override fun run(notifier: RunNotifier) {
+        for (group in root.children) {
+            val failing = group.displayName == "[$failingGroup]"
+            notifier.fireTestSuiteStarted(group)
+            if (failing && java.lang.Boolean.getBoolean("mutakt.test.failGroupSetup")) {
+                notifier.fireTestFailure(Failure(group, AssertionError("group setup failed")))
+            } else {
+                val test = group.children.single()
+                notifier.fireTestStarted(test)
+                if (failing) notifier.fireTestFailure(Failure(test, AssertionError("test failed")))
+                notifier.fireTestFinished(test)
+            }
+            notifier.fireTestSuiteFinished(group)
+        }
+    }
+}
 
 /** 먼저 시작할 TestNG 행. */
 private const val FIRST_ROW_PROPERTY = "mutakt.test.firstRow"
@@ -160,6 +218,58 @@ class FailureIdentityTest {
         val name = VolatileVintageNames::class.java.name
         assertTrue(failure.startsWith("[engine:junit-vintage]/[runner:${VolatileVintageSuite::class.java.name}]/"), failure)
         assertTrue(failure.endsWith("/[test:%5B#1%5D]/[test:verify%5B#1%5D($name)]"), failure)
+    }
+
+    @Test
+    fun `inherited Parameterized runners keep row positions while custom descriptions keep their group names`(@TempDir dir: File) {
+        for (owner in listOf(InheritedVintageNames::class.java, DelegatingVintageNames::class.java)) {
+            val runner = UniqueId.forEngine("junit-vintage").append("runner", owner.name)
+            val expected = runner.append("test", "[#1]").append("test", "verify[#1](${owner.name})")
+            assertEquals(listOf(expected.toString()), failedTests(dir, owner, failing = 1))
+        }
+        val owner = CustomParameterGroups::class.java
+        val expected = UniqueId.forEngine("junit-vintage").append("runner", owner.name).append("test", "[Alpha]")
+        val actual = failedTests(dir, owner, "mutakt.test.failingGroup" to "Alpha",
+            "mutakt.test.reverseGroups" to "true", "mutakt.test.failGroupSetup" to "true")
+        assertEquals(listOf(expected.toString()), actual)
+    }
+
+    @Test
+    fun `only complete brackets identify a Vintage parameter row`() {
+        val owner = VolatileVintageNames::class.java
+        val engine = EngineDescriptor(UniqueId.forEngine("junit-vintage"), "Vintage")
+        fun TestDescriptor.child(kind: String, label: String, descriptorType: TestDescriptor.Type, source: TestSource? = null): TestDescriptor =
+            object : AbstractTestDescriptor(uniqueId.append(kind, label), label, source) {
+                override fun getType() = descriptorType
+            }.also(::addChild)
+
+        val runner = engine.child("runner", owner.name, TestDescriptor.Type.CONTAINER, ClassSource.from(owner))
+        val labels = listOf("closing]", "[opening", "[]", "[named]", "plain")
+        val tests = labels.map { label ->
+            runner.child("test", label, TestDescriptor.Type.CONTAINER).child("test", "verify(Rows)", TestDescriptor.Type.TEST)
+        }
+        val request = LauncherDiscoveryRequestBuilder.request().filters(EngineFilter.includeEngines("junit-vintage")).build()
+        val plan = TestPlan.from(true, listOf(engine), request.configurationParameters, request.outputDirectoryCreator)
+        val identities = FailureIdentities().apply { testPlanExecutionStarted(plan) }
+        val expected = listOf("closing]", "[opening", "[#2]", "[#3]", "plain").map { label ->
+            runner.uniqueId.append("test", label).append("test", "verify(Rows)").toString()
+        }
+        assertEquals(expected, tests.map { identities.of(TestIdentifier.from(it)) })
+    }
+
+    @Test
+    fun `custom Vintage groups retain their failure identities when execution order changes`(@TempDir dir: File) {
+        val owner = NamedVintageGroups::class.java
+        val runner = UniqueId.forEngine("junit-vintage").append("runner", owner.name)
+        for (setup in listOf(false, true)) {
+            for ((name, reversed) in listOf("Alpha" to false, "Alpha" to true, "Beta" to true)) {
+                val group = runner.append("test", "[$name]")
+                val expected = if (setup) group else group.append("test", "$name/verify")
+                val actual = failedTests(dir, owner, "mutakt.test.failingGroup" to name,
+                    "mutakt.test.reverseGroups" to reversed.toString(), "mutakt.test.failGroupSetup" to setup.toString())
+                assertEquals(listOf(expected.toString()), actual)
+            }
+        }
     }
 
     @Test
@@ -254,12 +364,10 @@ class FailureIdentityTest {
     private fun failedTests(dir: File, testClass: Class<*>, vararg properties: Pair<String, String>): List<String> {
         val work = File(dir, UUID.randomUUID().toString()).apply { mkdirs() }
         val names = File(work, "names.txt").apply { writeText(testClass.name) }
-        val tests = ForkedTests(
-            java = File(ProcessHandle.current().info().command().get()),
-            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
+        val tests = runnerFixtureProcess(
+            workDir = work,
             jvmArgs = properties.map { (name, value) -> "-D$name=$value" },
             testRunArgs = listOf("--test-class-names-file", names.path),
-            workDir = work, rootDir = work,
         )
         val result = tests.run("identity", 60_000)
         assertTrue(result is RunResult.Finished && result.failed > 0, result.toString())

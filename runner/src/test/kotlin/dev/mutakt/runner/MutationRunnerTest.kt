@@ -9,6 +9,7 @@ import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.util.Collections
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
@@ -53,6 +54,44 @@ class MutationRunnerTest {
     private val mutants = (0..3).map { Mutant("#$it", "NegateComparison", "A.kt", it + 1, 1) }
     private val passing = RunResult.Finished(succeeded = 2, failed = 0)
     private val failing = RunResult.Finished(succeeded = 1, failed = 1)
+
+    @Test
+    fun `both timeout multipliers must be positive and neither duration can be negative`() {
+        val execute = { _: String, _: Long? -> passing }
+        assertThrows<IllegalArgumentException> { MutationRunner(execute, testMaxParallelForks = 0, testFilterTimeoutMultiplier = 2) }
+        assertThrows<IllegalArgumentException> { MutationRunner(execute, testMaxParallelForks = 2, testFilterTimeoutMultiplier = 0) }
+        assertThrows<IllegalArgumentException> { MutationRunner(execute, timeoutFloorMillis = -1) }
+        assertThrows<IllegalArgumentException> { MutationRunner(execute, timeoutFloorMillis = 0, testTimeoutMillis = -1) }
+    }
+
+    @Test
+    fun `a zero test timeout is passed to the baseline`(@TempDir dir: File) {
+        val report = dir.resolve("report.tsv")
+        val limits = mutableListOf<Long?>()
+        MutationRunner(
+            runTests = { _, limit -> limits += limit; passing },
+            timeoutFloorMillis = 0, testTimeoutMillis = 0, nanoTime = { 0L },
+        ).run(mutants.take(1), report)
+        assertEquals(0L, limits.first())
+        assertEquals(Status.SURVIVED, MutationReport.read(report).single().status)
+    }
+
+    @Test
+    fun `a nested build that crashes before any test starts records the stage of the failure`(@TempDir dir: File) {
+        val crashed = RunResult.Crashed(exitCode = 23, beforeTests = true)
+        val baseline = File(dir, "baseline.tsv")
+        val failure = assertThrows<BaselineFailedException> {
+            MutationRunner({ _, _ -> crashed }).run(mutants, baseline)
+        }
+        assertTrue("before the test task started its tests" in failure.message.orEmpty())
+        assertTrue(MutationReport.read(baseline).isEmpty())
+
+        val report = File(dir, "mutant.tsv")
+        MutationRunner({ id, _ -> if (id == NO_MUTANT) passing else crashed }).run(mutants.take(1), report)
+        val row = MutationReport.read(report).single()
+        assertEquals(Status.CRASHED, row.status)
+        assertEquals(listOf("nested Gradle build ended before the test task started its tests: exit code 23"), row.killedBy)
+    }
 
     @Test
     fun `invalid results leave individual mutants unresolved and stop invalid baselines or controls`(@TempDir dir: File) {
@@ -458,6 +497,13 @@ class MutationRunnerTest {
     @Test
     fun `empty discovery is accepted only as a baseline while skipped mutant tests survive`(@TempDir dir: File) {
         val report = File(dir, "report.tsv")
+        assertThrows<NoTestClassesException> {
+            MutationRunner(runTests = { _, _ -> RunResult.NoTestClasses }).run(mutants, report)
+        }
+        val disappeared = assertThrows<IllegalStateException> {
+            MutationRunner(runTests = { id, _ -> if (id == NO_MUTANT) passing else RunResult.NoTestClasses }).run(mutants, report)
+        }
+        assertTrue("classes disappeared" in disappeared.message.orEmpty(), disappeared.message)
         assertThrows<NoTestsDiscoveredException> {
             MutationRunner(runTests = { _, _ -> RunResult.NoTestsDiscovered }).run(mutants, report)
         }
@@ -495,6 +541,8 @@ class MutationRunnerTest {
         assertEquals(listOf<Long?>(20_000), limits)
         assertTrue("did not finish within 20s" in error.message!!, error.message)
         assertTrue("The limit is the timeout of the test task (20s)" in error.message!!, error.message)
+        assertFalse("maxParallelForks" in error.message!!, error.message)
+        assertFalse("filter" in error.message!!, error.message)
         assertFalse(report.exists())
     }
 
@@ -517,6 +565,16 @@ class MutationRunnerTest {
     }
 
     @Test
+    fun `a larger budget for tests outside the Gradle filter explains the multiplier`(@TempDir dir: File) {
+        val runner = MutationRunner(
+            runTests = { _, limit -> assertEquals(60_000L, limit); RunResult.TimedOut },
+            testTimeoutMillis = 20_000, testFilterTimeoutMultiplier = 3,
+        )
+        val error = assertThrows<BaselineFailedException> { runner.run(mutants, File(dir, "report.tsv")) }
+        assertTrue("times 3 because the test filter is not applied" in error.message.orEmpty(), error.message)
+    }
+
+    @Test
     fun `no mutants means no test run and no report`(@TempDir dir: File) {
         var runs = 0
         val report = File(dir, "report.tsv")
@@ -530,14 +588,14 @@ class MutationRunnerTest {
     @Test
     fun `very large baseline time limits saturate instead of overflowing`(@TempDir dir: File) {
         val limits = mutableListOf<Long?>()
-        val runner = MutationRunner(
-            runTests = { _, limit -> limits += limit; RunResult.TimedOut },
-            testTimeoutMillis = Long.MAX_VALUE / 2 + 1,
-            testMaxParallelForks = 2,
-        )
-
-        assertThrows<IllegalStateException> { runner.run(mutants.take(1), File(dir, "report.tsv")) }
-        assertEquals(listOf(Long.MAX_VALUE), limits)
+        for (timeout in listOf(Long.MAX_VALUE / 2, Long.MAX_VALUE / 2 + 1)) {
+            val runner = MutationRunner(
+                runTests = { _, limit -> limits += limit; RunResult.TimedOut },
+                testTimeoutMillis = timeout, testMaxParallelForks = 2,
+            )
+            assertThrows<BaselineFailedException> { runner.run(mutants.take(1), File(dir, "report.tsv")) }
+        }
+        assertEquals(listOf(Long.MAX_VALUE - 1, Long.MAX_VALUE), limits)
     }
 
     @Test
@@ -602,6 +660,32 @@ class MutationRunnerTest {
             .run(mutants, File(dir, "report.tsv"))
 
         assertEquals(listOf(1 to 4, 2 to 4, 3 to 4, 4 to 4), reported)
+    }
+
+    @Test
+    fun `heartbeat waiters are released when the run returns or throws`(@TempDir dir: File) {
+        for (abort in listOf(false, true)) {
+            val waiting = ArrayBlockingQueue<CountDownLatch>(1)
+            val signals = mutableListOf<CountDownLatch>()
+            val failure = IllegalStateException("test run aborted")
+            val runner = MutationRunner(
+                awaitHeartbeat = { finished, _ -> waiting.offer(finished) },
+                runTests = { mutant, _ ->
+                    // The waiter registers before the run ends. Its completion can then be checked synchronously.
+                    val signal = checkNotNull(waiting.poll(10, TimeUnit.SECONDS)) { "heartbeat waiter did not start" }
+                    assertEquals(1L, signal.count, "heartbeat waiter was released before the run ended")
+                    signals += signal
+                    if (abort && mutant != NO_MUTANT) throw failure
+                    passing
+                },
+            )
+            val report = dir.resolve("heartbeat-$abort.tsv")
+            if (abort) assertEquals(failure, assertThrows<IllegalStateException> { runner.run(mutants.take(1), report) })
+            else runner.run(mutants.take(1), report)
+
+            assertEquals(2, signals.size)
+            assertTrue(signals.all { it.count == 0L }, "heartbeat waiters still pending after the run")
+        }
     }
 
     @Test
@@ -709,6 +793,39 @@ class MutationRunnerTest {
         assertEquals(List(4) { Status.SURVIVED }, MutationReport.read(report).map { it.status })
         assertEquals(listOf<Long?>(8_000, 125_000), calls.filter { it.first == "#1" }.map { it.second })
         assertEquals(4, warnings.count { "did not finish within" in it }, warnings.toString())
+    }
+
+    @Test
+    fun `the monotonic clock origin does not change a slow mutant's time limit or verdict`(@TempDir dir: File) {
+        for (origin in listOf(0L, TimeUnit.DAYS.toMillis(1))) {
+            val clock = RunClock()
+            clock.spend(origin, null)
+            val calls = mutableListOf<Pair<String, Long?>>()
+            val report = dir.resolve("origin-$origin.tsv")
+            clocked(clock, calls, duration = { mutant, _ -> if (mutant == NO_MUTANT) 1_000 else 20_000 })
+                .run(mutants.take(1), report)
+
+            assertEquals(Status.TIMED_OUT, MutationReport.read(report).single().status, "clock origin $origin")
+            assertEquals(8_000L, calls.first { it.first != NO_MUTANT }.second, "clock origin $origin")
+        }
+    }
+
+    @Test
+    fun `a repeat exactly four times as long as its following control confirms a timeout`(@TempDir dir: File) {
+        // The first repeat gets 16,000 ms. The second gets 29,000 or 29,006 ms
+        // depending on the preceding control. Both controls have to meet the ratio.
+        val scenarios = listOf(
+            listOf(1_000L, 4_000L, 7_250L) to Status.TIMED_OUT,
+            listOf(1_000L, 4_001L, 7_252L) to Status.UNSTABLE,
+        )
+        for ((controls, expected) in scenarios) {
+            val report = dir.resolve("$expected.tsv")
+            clocked(RunClock(), duration = { mutant, index ->
+                if (mutant == NO_MUTANT) controls.getOrElse(index - 2) { controls.last() } else NEVER_MILLIS
+            }).run(mutants.take(1), report)
+
+            assertEquals(expected, MutationReport.read(report).single().status)
+        }
     }
 
     @Test
