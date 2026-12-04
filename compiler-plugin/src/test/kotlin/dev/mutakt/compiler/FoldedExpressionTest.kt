@@ -38,6 +38,27 @@ class FoldedExpressionTest {
     }
 
     @Test
+    fun `folded additions count toward the method limit`(@TempDir dir: File) {
+        val source = buildString {
+            appendLine("fun sample(): String {")
+            appendLine("    val result = StringBuilder()")
+            repeat(501) { appendLine("    result.append(\"v\" + (1 + 1))") }
+            appendLine("    return result.toString()")
+            appendLine("}")
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        val additions = MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }
+        assertEquals(500, additions.size)
+        assertEquals((3..502).toList(), additions.map { it.line })
+        val limits = File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("size_limit\t") }
+        assertEquals("mutated=500;points=501;first_skipped_line=503", limits.single().substringAfterLast('\t'))
+        assertEquals("v2".repeat(501), compiled.call("sample"))
+        activeMutant = additions.last().id
+        assertEquals("v2".repeat(499) + "v0v2", compiled.call("sample"))
+    }
+
+    @Test
     fun `lifting constant alternatives does not publish dead arms or short circuited operands`(@TempDir dir: File) {
         val dollar = '$'
         val source = """
