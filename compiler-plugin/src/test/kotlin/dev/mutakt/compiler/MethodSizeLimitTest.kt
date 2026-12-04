@@ -178,7 +178,7 @@ class MethodSizeLimitTest {
         val catalog = File(dir, "mutants.tsv")
         val output = StringBuilder()
         val loader = compile(
-            "inline fun twice(block: (Int) -> Unit) { block(1); block(2) }\n" +
+            "inline fun twice(first: Int = 1, second: Int = 2, block: (Int) -> Unit) { block(first); block(second) }\n" +
                 "fun countAll(): Int {\nvar c = 0\n${numberedLines(300) { "twice { if (it < $it) c++ }" }}\nreturn c\n}",
             catalog,
             output = output,

@@ -274,8 +274,10 @@ class SuspendReturnAbiTest {
         val edit = src.replace("return try {", "try {").replace("} finally { trace.add(-1) }", "} finally { trace.add(-1) }; return 0")
         val hand = compile(edit, enabled = false)
         val returnLine = src.lines().indexOfFirst { "return try" in it } + 1
+        val returnColumn = src.lines()[returnLine - 1].indexOf("return try") + 1
         val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it[0] == "suspend_return" }
         assertEquals(listOf(returnLine), skipped.map { it[2].toInt() })
+        assertEquals("column=$returnColumn", skipped.single()[3])
         assertTrue(MutantCatalog.read(catalog).none { it.line == returnLine && it.operator == "ZeroReturn" })
         for (loader in listOf(original, measured, hand)) {
             val trace = mutableListOf<Int>()

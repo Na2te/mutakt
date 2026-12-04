@@ -10,6 +10,38 @@ import java.io.File
 /** 컴파일러가 변이 범위를 카탈로그 옆 `scope.tsv`에 남기는지 봄. */
 class ScopeRecordTest {
     @Test
+    fun `literal string switches retain the reasons for omitted smart cast comparisons`(@TempDir dir: File) {
+        val source = """
+            fun bySubject(text: String?): Int = when (text) {
+                null -> 0
+                "empty" -> 1
+                "a" -> 2
+                "b" -> 3
+                else -> text.length
+            }
+            fun byCondition(text: String?): Int = when {
+                text == null -> 0
+                text == "empty" -> 1
+                text == "a" -> 2
+                text == "b" -> 3
+                else -> text.length
+            }
+            fun control(text: String?): Int = when (text) { null -> 0; "empty" -> 1; else -> 2 }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        for ((input, expected) in listOf(null to 0, "empty" to 1, "a" to 2, "b" to 3, "else" to 4)) {
+            assertEquals(expected, compiled.call("bySubject", input))
+            assertEquals(expected, compiled.call("byCondition", input))
+        }
+        val reasons = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "smart_cast_skipped" && it[3] == "NegateEquality" }
+            .map { it[2].toInt() to it[4] }
+        assertEquals((2..5).map { it to "column=5" } + (9..12).map { it to "column=10" }, reasons)
+        assertEquals(listOf(15, 15), MutantCatalog.read(catalog).filter { it.operator == "NegateEquality" }.map { it.line })
+    }
+
+    @Test
     fun `a suppressed literal when subject records its declaration and source range`(@TempDir dir: File) {
         val source = """
             fun subject(x: Int) = when (@Suppress("mutakt") val code = x + 1) {
