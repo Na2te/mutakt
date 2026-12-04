@@ -32,6 +32,16 @@ specs = {
          "NegateEquality","dir != root","dir == root"),
     62: ("ClasspathSnapshot","ClasspathSnapshotTest","a link inside a classpath directory stops the copy without following it",
          "ReplaceLogical","attributes.isSymbolicLink || attributes.isOther","attributes.isSymbolicLink && attributes.isOther"),
+    83: ("ClasspathSnapshot","ClasspathSnapshotTest","only verified artifacts of the Gradle dependency store are used in place",
+         "TrueReturn","return false","return true"),
+    89: ("ClasspathSnapshot","ClasspathSnapshotTest","the byte and file limits stop the copy as it streams and leave no partial copy",
+         "ConditionalBoundary","++files > limits.maxFiles","++files >= limits.maxFiles"),
+    92: ("ClasspathSnapshot","ClasspathSnapshotTest","the byte and file limits stop the copy as it streams and leave no partial copy",
+         "ConditionalBoundary","bytes > limits.maxBytes","bytes >= limits.maxBytes"),
+    104: ("DiagnosticTail","DiagnosticTailTest","interrupted close releases the diagnostic stream and restores the interrupt",
+          "RemoveUnitCall","Thread.currentThread().interrupt()","Unit"),
+    148: ("FailureLog","FailureLogTest","assertion details are accepted up to the per-attempt byte limit",
+          "ConditionalBoundary","bytes.size > DIAGNOSTIC_ATTEMPT_BYTES","bytes.size >= DIAGNOSTIC_ATTEMPT_BYTES"),
     105: ("FailureDetails", "FailureLogTest", "a full detail buffer skips the next throwable without reading its stack",
           "ReplaceArithmetic", "DIAGNOSTIC_ATTEMPT_BYTES - bytes", "DIAGNOSTIC_ATTEMPT_BYTES + bytes"),
     125: ("FailureLogKt", "FailureLogTest", foreign_details, "ReplaceLogical",
@@ -203,7 +213,8 @@ for index in opt.ids:
         # of the sample test process's own empty mutation selection, exactly as in the original full suite.
         nested=["-Dmutakt.selfRunner=true"] if clazz=="TestRunMain" and location==instrumented else []
         code=run([java,"-Xmx256m","-XX:ActiveProcessorCount=2",*nested,"-Dmutakt.mutant="+select,"-cp",
-                  cp([driver,location,*deps]),"RunnerOracle",test_class,method,"dev.mutakt.runner."+clazz],log,active=select,timeout=100)
+                  cp([driver,location,*deps]),"RunnerOracle",test_class,method,"dev.mutakt.runner."+clazz,
+                  *(["no-args"] if index==104 else [])],log,active=select,timeout=100)
         fields=dict(line.split("=",1) for line in log.read_text(encoding="utf-8").splitlines() if "=" in line)
         assert Path(fields["production"]).samefile(location) and fields["selection"]==select
         assert Path(fields["tests"]).samefile(testroot/"runner/build/classes/kotlin/test")
@@ -213,6 +224,15 @@ for index in opt.ids:
             if index==17: assert fields["expected"].endswith(" and 2 more") and fields["actual"]==fields["expected"].removesuffix("2 more")+"12 more"
             if index==59: assert "Expected dev.mutakt.runner.SnapshotException to be thrown, but nothing was thrown" in fields["message"]
             if index==60: assert "OWNER_EXECUTE" in fields["expected"] and "OWNER_EXECUTE" not in fields["actual"]
+            if index==83:
+                assert (fields["expected"],fields["actual"])==("true","false") and "not-a-digest" in fields["message"]
+            if index in (89,92):
+                expected_limit="more than 3 files" if index==89 else "more than 300 bytes"
+                assert "Unexpected exception thrown" in fields["message"] and expected_limit in fields["message"]
+            if index==104:
+                assert (fields["expected"],fields["actual"])==("true","false") and "lost its caller's interrupt" in fields["message"]
+            if index==148:
+                assert (fields["expected"],fields["actual"])==("pkg.Problem,pkg.Problem,unknown","pkg.Problem,unknown,unknown")
             if index in (61,62): assert os.name=="nt" and "Expected dev.mutakt.runner.SnapshotException to be thrown, but nothing was thrown" in fields["message"]
             if index==116: assert 0<int(fields["expected"])<80 and fields["actual"]=="80" and "per-attempt limit" in fields["message"]
             if index in (105,125,135,141,154):

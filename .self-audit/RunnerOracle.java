@@ -24,7 +24,9 @@ class RunnerOracle {
         System.out.println("selection=" + MutantSwitch.getActiveMutant());
         System.out.println("production=" + location(args[2]));
         System.out.println("tests=" + location(args[0]));
-        var selector = DiscoverySelectors.selectMethod(args[0], args[1], "java.io.File");
+        var selector = args.length == 4 && args[3].equals("no-args")
+                ? DiscoverySelectors.selectMethod(args[0], args[1])
+                : DiscoverySelectors.selectMethod(args[0], args[1], "java.io.File");
         var request = LauncherDiscoveryRequestBuilder.request().selectors(selector).build();
         var listener = new SummaryGeneratingListener();
         LauncherFactory.create().execute(request, listener);
