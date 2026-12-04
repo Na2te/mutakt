@@ -70,6 +70,21 @@ class FailureLogTest {
     }
 
     @Test
+    fun `rejecting a row that exceeds the remaining bytes leaves room for a later failure`(@TempDir dir: File) {
+        val first = "a".repeat(DIAGNOSTIC_ATTEMPT_BYTES - 128)
+        FailureDetails().apply {
+            record(first, "java.lang.AssertionError", null, null)
+            record("검".repeat(64), "java.lang.AssertionError", null, null)
+            record("last", "java.lang.AssertionError", null, null)
+            write(dir)
+        }
+        val rows = File(dir, "assertions.tsv").readLines()
+        assertEquals(2, rows.size)
+        assertEquals(first, rows.first().substringBefore('\t'))
+        assertEquals("last\tjava.lang.AssertionError\tunknown", rows.last())
+    }
+
+    @Test
     fun `oversized and foreign details cannot invent evidence`(@TempDir dir: File) {
         val bytes = File(dir, "assertions.tsv")
         bytes.writeText("id\tjava.lang.AssertionError\tunknown\n" + "x".repeat(DIAGNOSTIC_ATTEMPT_BYTES))
