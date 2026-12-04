@@ -96,10 +96,63 @@ class MainTest {
         val args = runnerArgs(dir, marker)
         File(dir, "test-class-names.txt").writeText(RecoveringControlTest::class.java.name)
 
-        val diagnostic = rejectedRun(dir, args)
+        val diagnostic = runCli(dir, args, expectedExit = 1)
         assertTrue("tests fail without any mutant" in diagnostic, diagnostic)
         assertTrue("check its forkEvery, maxParallelForks, doFirst and doLast" in diagnostic,
             "the direct baseline failure did not identify the Gradle test settings to check")
+        assertFalse(File(dir, "report.tsv").exists())
+    }
+
+    @Test
+    fun `the CLI reports missing test classes and applies the configured empty discovery policy`(@TempDir dir: File) {
+        val empty = File(dir, "empty").apply { mkdirs() }
+        val reason = File(empty, "details/not-judged.txt")
+        val emptyArgs = runnerArgs(empty, File(empty, "started")) + listOf("--not-judged", reason.path)
+        File(empty, "test-class-names.txt").writeText("")
+        val noClasses = runCli(empty, emptyArgs, expectedExit = 0)
+        assertEquals("no test classes found, so 1 mutant is not judged", reason.readText())
+        assertTrue(reason.readText() in noClasses, noClasses)
+        assertEquals("", File(empty, "report.tsv").readText())
+
+        val helper = File(dir, "helper").apply { mkdirs() }
+        val helperReason = File(helper, "details/not-judged.txt")
+        val args = runnerArgs(helper, File(helper, "started")) + listOf("--not-judged", helperReason.path)
+        File(helper, "test-class-names.txt").writeText(FakeRunIdChild::class.java.name)
+        File(helper, "mutants.tsv").appendText(":#1\tNegateComparison\tA.kt\t2\t1\n")
+        val strict = runCli(helper, args, expectedExit = 1)
+        assertTrue("no tests were discovered, and the test task requires a match" in strict, strict)
+        assertFalse(helperReason.exists())
+        assertFalse(File(helper, "report.tsv").exists())
+
+        val allowed = runCli(helper, args + listOf("--fail-on-empty-discovery", "false"), expectedExit = 0)
+        assertEquals("no test classes with runnable tests were discovered, so 2 mutants are not judged", helperReason.readText())
+        assertTrue(helperReason.readText() in allowed, allowed)
+        assertEquals("", File(helper, "report.tsv").readText())
+    }
+
+    @Test
+    fun `allowing empty discovery still reports a failure in the engine root`(@TempDir dir: File) {
+        val reason = File(dir, "not-judged.txt")
+        val args = runnerArgs(dir, File(dir, "started")) + listOf(
+            "--include-engines", "startup-failure", "--fail-on-empty-discovery", "false", "--not-judged", reason.path,
+        )
+        File(dir, "classpath.txt").appendText("\n" + startupFailureEngineClasspath(dir).absolutePath)
+        File(dir, "test-class-names.txt").writeText(FakeRunIdChild::class.java.name)
+        val diagnostic = runCli(dir, args, expectedExit = 1)
+        assertTrue("tests fail without any mutant" in diagnostic, diagnostic)
+        assertTrue("engine startup failed" in diagnostic, diagnostic)
+        assertFalse(reason.exists())
+        assertFalse(File(dir, "report.tsv").exists())
+    }
+
+    @Test
+    fun `a selected class missing from the copy fails before the baseline and releases the snapshot`(@TempDir dir: File) {
+        val args = runnerArgs(dir, File(dir, "started"))
+        File(dir, "test-class-names.txt").writeText("sample.MissingTest")
+        val diagnostic = runCli(dir, args, expectedExit = 1)
+        assertTrue("test classes [sample.MissingTest] are not in the test classpath mutakt copied" in diagnostic, diagnostic)
+        assertFalse(File(dir, SNAPSHOT_DIR).exists())
+        assertFalse(File(dir, "baseline.log").exists())
         assertFalse(File(dir, "report.tsv").exists())
     }
 
@@ -111,7 +164,7 @@ class MainTest {
             writeText("authorized input")
         }
         args[args.indexOf("--catalog") + 1] = catalog.path
-        val diagnostic = rejectedRun(dir, args)
+        val diagnostic = runCli(dir, args, expectedExit = 1)
         assertTrue("outside the crash log directory" in diagnostic, diagnostic)
         assertEquals("authorized input", catalog.readText())
     }
@@ -128,7 +181,7 @@ class MainTest {
 
         fun rejects(log: File, digest: File, conflict: File) {
             val diagnostics = listOf("--failure-log", log.path, "--failure-log-checksum", digest.path)
-            val diagnostic = rejectedRun(dir, args + diagnostics)
+            val diagnostic = runCli(dir, args + diagnostics, expectedExit = 1)
             assertTrue("the assertion failure log requires a separate unused file: $conflict" in diagnostic, diagnostic)
             assertFalse(File(dir, "baseline.log").exists(), "the baseline started")
             assertFalse(report.exists(), "the runner wrote its report")
@@ -266,14 +319,14 @@ class MainTest {
         assertTrue(line.endsWith("... (line cut)"), line.takeLast(80))
     }
 
-    private fun rejectedRun(dir: File, args: List<String>): String {
+    private fun runCli(dir: File, args: List<String>, expectedExit: Int): String {
         val output = File(dir, "console")
         val runner = ProcessBuilder(runnerCommand(args))
             .redirectErrorStream(true).redirectOutput(output).start()
         try {
             assertTrue(runner.waitFor(30, TimeUnit.SECONDS))
             val diagnostic = output.readText()
-            assertEquals(1, runner.exitValue(), diagnostic)
+            assertEquals(expectedExit, runner.exitValue(), diagnostic)
             return diagnostic
         } finally { if (runner.isAlive) runner.destroyForcibly().waitFor() }
     }

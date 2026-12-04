@@ -39,6 +39,14 @@ class EmptyDiscoveryFactory {
     @TestFactory fun cases() = emptyList<DynamicTest>()
 }
 
+internal fun startupFailureEngineClasspath(dir: File): File {
+    val services = File(dir, "services")
+    val provider = File(services, "META-INF/services/" + TestEngine::class.java.name)
+    provider.parentFile.mkdirs()
+    provider.writeText(TestRunMainDiagnosticsTest.StartupFailureEngine::class.java.name)
+    return services
+}
+
 private const val SHUTDOWN_MARKER = "mutakt.test.shutdownMarker"
 
 @EnabledIfSystemProperty(named = SHUTDOWN_MARKER, matches = ".+")
@@ -84,14 +92,10 @@ class TestRunMainDiagnosticsTest {
 
     @Test
     fun `an engine failing before it registers tests reports its failure`(@TempDir dir: File) {
-        val services = File(dir, "services")
-        val provider = File(services, "META-INF/services/" + TestEngine::class.java.name)
-        provider.parentFile.mkdirs()
-        provider.writeText(StartupFailureEngine::class.java.name)
         val names = File(dir, "names.txt").apply { writeText(FakeRunIdChild::class.java.name) }
         val tests = runnerFixtureProcess(
             workDir = dir,
-            extraClasspath = listOf(services),
+            extraClasspath = listOf(startupFailureEngineClasspath(dir)),
             testRunArgs = listOf("--test-class-names-file", names.path, "--include-engines", "startup-failure"),
         )
         assertEquals(RunResult.Finished(0, 1, listOf("[engine:startup-failure]")), tests.run(NO_MUTANT, 30_000))
