@@ -3,6 +3,7 @@ package dev.mutakt.compiler
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -183,6 +184,59 @@ class FlagReachabilityTest {
             }
         """.trimIndent()
         checkFlagCases(dir, sample, 8) { flags -> flags.any { it } }
+    }
+
+    @Test
+    fun `matching an assignment at two writes preserves the reachable Boolean combinations`(@TempDir dir: File) {
+        val sample = """
+            fun overlap(a: Boolean, b: Boolean, marker: Int): Int {
+                var first = 0
+                var second = 0
+                if (a || b) first = 1
+                if (a || b) second = 1
+                if (first > 0 && second > 0) {
+                    if (a && !b) return marker + 11
+                    if (!a && b) return marker + 12
+                    if (a && b) return marker + 13
+                    return marker + 14
+                }
+                return marker + 15
+            }
+            fun reversed(a: Boolean, b: Boolean, marker: Int): Int {
+                var first = 0
+                var second = 0
+                if (a || b) first = 1
+                if (!a || b) second = 1
+                if (first > 0 && second > 0) {
+                    if (a && !b) return marker + 21
+                    if (!a && !b) return marker + 22
+                    if (a) return marker + 23
+                    return marker + 24
+                }
+                return marker + 25
+            }
+        """.trimIndent()
+        val plain = compile(sample, enabled = false)
+        val hand = compile(sample.replace("marker +", "marker -"), enabled = false)
+        val catalog = File(dir, "flags.tsv")
+        val measured = compile(sample, catalog)
+        val sourceLines = sample.lines()
+        val additions = MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }
+            .associateBy { sourceLines[it.line - 1].substringAfter("marker + ").toInt() }
+        val reached = mutableSetOf<Int>()
+        for (function in listOf("overlap", "reversed")) {
+            for (a in listOf(false, true)) for (b in listOf(false, true)) {
+                activeMutant = NO_MUTANT
+                val result = plain.call(function, a, b, 0) as Int
+                reached += result
+                assertEquals(result, measured.call(function, a, b, 0))
+                assertEquals(-result, hand.call(function, a, b, 0))
+                assertTrue(result in additions, "$function($a, $b) reaches marker + $result")
+                activeMutant = additions.getValue(result).id
+                assertEquals(-result, measured.call(function, a, b, 0))
+            }
+        }
+        assertEquals(reached, additions.keys)
     }
 
     private fun checkFlagCases(dir: File, sample: String, flagCount: Int, reachesBody: (List<Boolean>) -> Boolean) {

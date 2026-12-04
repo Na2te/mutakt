@@ -87,6 +87,38 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun `removing a call that records a type check preserves the later independent guard`() {
+        val source = """
+            @Suppress("mutakt") fun record(value: Boolean, trace: MutableList<Boolean>) { trace.add(value) }
+            fun measure(x: Any?, trace: MutableList<Boolean>): Int {
+                record(x is String, trace)
+                require(x is String)
+                return x.length
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val original = compile(source, enabled = false)
+        val measured = compile(source, catalog)
+        val hand = compile(source.replace("record(x is String, trace)", "Unit"), enabled = false)
+        val calls = MutantCatalog.read(catalog).filter { it.operator == "RemoveUnitCall" }
+        assertEquals(listOf(source.position("record(x", "record")), calls.map { it.line to it.column })
+        fun measure(loader: ClassLoader, input: Any?): Pair<Any?, List<Boolean>> {
+            val trace = mutableListOf<Boolean>()
+            return loader.outcome("measure", input, trace) to trace
+        }
+        for (input in listOf("ab", null)) {
+            activeMutant = NO_MUTANT
+            val ordinary = measure(original, input)
+            assertEquals(listOf(input is String), ordinary.second)
+            assertEquals(ordinary, measure(measured, input))
+            val deleted = measure(hand, input)
+            assertEquals(ordinary.first to emptyList<Boolean>(), deleted)
+            activeMutant = calls.single().id
+            assertEquals(deleted, measure(measured, input))
+        }
+    }
+
+    @Test
     fun logicalEditsCheckNarrowingInOperandsAndInTheFollowingBranches() {
         val source = """
             import dev.mutakt.compiler.JavaStrings.enabled
