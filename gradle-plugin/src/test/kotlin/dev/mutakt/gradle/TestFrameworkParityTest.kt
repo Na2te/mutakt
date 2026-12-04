@@ -38,6 +38,7 @@ class TestFrameworkParityTest {
                     static final double SCALE = 2.5;
                     @Meta(value = {@Detail("a"), @Detail("b")}, mode = java.math.RoundingMode.UP, type = String.class)
                     @org.testng.annotations.$annotation public void check() {}
+                    public Runnable callback() { return this::check; }
                 }
             """.trimIndent())
             val classes = File(dir, name).apply { mkdirs() }
