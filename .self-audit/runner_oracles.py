@@ -16,6 +16,8 @@ test_revision = "0adf358cfa8c3a871dd5a754ad2efabbf7ee75b6"
 specs = {
     60: ("ClasspathSnapshot","ClasspathSnapshotTest","classpath copies preserve POSIX permissions on standalone and nested files",
          "RemoveUnitCall","copyPermissions(source, copy)","Unit"),
+    61: ("ClasspathSnapshot","ClasspathSnapshotTest","a link inside a classpath directory stops the copy without following it",
+         "NegateEquality","dir != root","dir == root"),
     62: ("ClasspathSnapshot","ClasspathSnapshotTest","a link inside a classpath directory stops the copy without following it",
          "ReplaceLogical","attributes.isSymbolicLink || attributes.isOther","attributes.isSymbolicLink && attributes.isOther"),
     116: ("FailureDetails","FailureLogTest","per-attempt and per-task byte limits hold with parallel retries and multibyte IDs",
@@ -135,7 +137,7 @@ for index in opt.ids:
         if select or stage=="source":
             assert code==1 and fields["outcome"]=="0/1" and fields["exception"]=="org.opentest4j.AssertionFailedError",fields
             if index==60: assert "OWNER_EXECUTE" in fields["expected"] and "OWNER_EXECUTE" not in fields["actual"]
-            if index==62: assert os.name=="nt" and "Expected dev.mutakt.runner.SnapshotException to be thrown, but nothing was thrown" in fields["message"]
+            if index in (61,62): assert os.name=="nt" and "Expected dev.mutakt.runner.SnapshotException to be thrown, but nothing was thrown" in fields["message"]
             if index==116: assert 0<int(fields["expected"])<80 and fields["actual"]=="80" and "per-attempt limit" in fields["message"]
             if index in (117,118,124): assert int(fields["expected"])<128 and int(fields["actual"])>65536 and "ambiguity prefix" in fields["message"]
             if index==182: assert "Expected java.lang.IllegalStateException to be thrown, but nothing was thrown" in fields["message"]
