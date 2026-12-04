@@ -20,12 +20,16 @@ specs = {
          "NegateEquality","dir != root","dir == root"),
     62: ("ClasspathSnapshot","ClasspathSnapshotTest","a link inside a classpath directory stops the copy without following it",
          "ReplaceLogical","attributes.isSymbolicLink || attributes.isOther","attributes.isSymbolicLink && attributes.isOther"),
+    115: ("FailureDetails","FailureLogTest","marking the last failure ambiguous cannot push the file past its byte limit",
+          "ConditionalBoundary","row.size <= DIAGNOSTIC_ATTEMPT_BYTES","row.size < DIAGNOSTIC_ATTEMPT_BYTES"),
     116: ("FailureDetails","FailureLogTest","per-attempt and per-task byte limits hold with parallel retries and multibyte IDs",
           "ReplaceArithmetic","bytes += row.size","bytes -= row.size"),
     117: ("FailureDetails","FailureLogTest","marking the last failure ambiguous cannot push the file past its byte limit",
           "ReplaceArithmetic","prefix.size + row.size","prefix.size - row.size"),
     118: ("FailureDetails","FailureLogTest","marking the last failure ambiguous cannot push the file past its byte limit",
           "ReplaceArithmetic","DIAGNOSTIC_ATTEMPT_BYTES - written","DIAGNOSTIC_ATTEMPT_BYTES + written"),
+    120: ("FailureDetails","FailureLogTest","marking the last failure ambiguous cannot push the file past its byte limit",
+          "ConditionalBoundary","prefix.size + row.size <= DIAGNOSTIC_ATTEMPT_BYTES","prefix.size + row.size < DIAGNOSTIC_ATTEMPT_BYTES"),
     124: ("FailureDetails","FailureLogTest","marking the last failure ambiguous cannot push the file past its byte limit",
           "ReplaceArithmetic","written += prefix.size + row.size","written -= prefix.size + row.size"),
     182: ("ForkedTests","ForkedTestsTest","a passing test JVM that changes the classpath invalidates its own result",
@@ -148,6 +152,7 @@ for index in opt.ids:
             if index==60: assert "OWNER_EXECUTE" in fields["expected"] and "OWNER_EXECUTE" not in fields["actual"]
             if index in (61,62): assert os.name=="nt" and "Expected dev.mutakt.runner.SnapshotException to be thrown, but nothing was thrown" in fields["message"]
             if index==116: assert 0<int(fields["expected"])<80 and fields["actual"]=="80" and "per-attempt limit" in fields["message"]
+            if index in (115,120): assert (fields["expected"],fields["actual"])==("65536","39")
             if index in (117,118,124): assert int(fields["expected"])<128 and int(fields["actual"])>65536 and "ambiguity prefix" in fields["message"]
             if index==182: assert "Expected java.lang.IllegalStateException to be thrown, but nothing was thrown" in fields["message"]
             if index in (230,231): assert os.name=="nt" and (fields["expected"],fields["actual"])==("0","1") and "260-character argument file" in fields["message"]
