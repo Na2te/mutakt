@@ -45,6 +45,10 @@ object FakeTestRun {
                 println("diagnostic tail retained")
                 exitProcess(19)
             }
+            ":example#1", ":example#2", ":example#10" -> {
+                println(if (mutant == ":example#10") "message" else "0message")
+                exitProcess(19)
+            }
             "1" -> Thread.sleep(Long.MAX_VALUE)
             // 결과를 쓰고 나서 끝나지 않음. 바쁜 PC에서 종료가 늦어지는 것을 흉내 냄.
             "result-then-hang" -> {
@@ -254,6 +258,7 @@ private fun forkedTests(
     maxParallelForks: Int = 1,
     jvmArgs: List<String> = emptyList(),
     cleanupWaitMillis: Long = 1_000,
+    warn: (String) -> Unit = System.err::println,
 ) = ForkedTests(
     java = File(ProcessHandle.current().info().command().get()),
     jvmArgs = jvmArgs,
@@ -263,6 +268,7 @@ private fun forkedTests(
     maxParallelForks = maxParallelForks,
     mainClass = FakeTestRun::class.java.name,
     cleanupWaitMillis = cleanupWaitMillis,
+    warn = warn,
 )
 
 /** [link]에 [target]을 가리키는 디렉터리 링크를 만듦. Windows는 관리자 권한 없이 되는 junction, 그 밖은 심볼릭 링크. */
@@ -276,14 +282,16 @@ fun createDirectoryLink(link: File, target: File): Boolean =
 class ForkedTestsTest {
     @Test
     fun `parallel crashes share a bounded local budget and newer attempts retire stale tails`(@TempDir dir: File) {
-        val tests = forkedTests(dir, maxParallelForks = 2)
-        val ids = (0 until CRASH_LOG_LIMIT + 2).map { "capped-crash-$it" }
+        val warnings = Collections.synchronizedList(mutableListOf<String>())
+        val tests = forkedTests(dir, maxParallelForks = 2, warn = { warnings.add(it) })
+        val ids = (0 until CRASH_LOG_LIMIT + 3).map { "capped-crash-$it" }
         val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
         try {
             ids.map { id -> pool.submit<RunResult> { tests.run(id, 30_000) } }.forEach {
                 assertEquals(RunResult.Crashed(19), it.get())
             }
         } finally { pool.shutdownNow() }
+        assertEquals(1, warnings.count { "further crash output is omitted" in it })
         val folder = File(dir, "crashes")
         val tails = folder.listFiles().orEmpty()
         assertEquals(CRASH_LOG_LIMIT, tails.size)
@@ -298,6 +306,21 @@ class ForkedTestsTest {
         val keep = File(folder, "my.log").apply { writeText("keep") }
         forkedTests(dir)
         assertEquals(listOf(keep), folder.listFiles().orEmpty().toList())
+    }
+
+    @Test
+    fun `each crashed mutant retains its own output when IDs or output share a prefix`(@TempDir dir: File) {
+        val tests = forkedTests(dir)
+        val expected = mapOf(":example#1" to "0message", ":example#2" to "0message", ":example#10" to "message")
+        for (id in expected.keys) assertEquals(RunResult.Crashed(19), tests.run(id, 30_000), id)
+
+        val logs = File(dir, "crashes").listFiles().orEmpty()
+        assertEquals(expected.size, logs.size)
+        for ((id, output) in expected) {
+            val reference = tests.testsRunningWhenInterrupted(id).single()
+            val log = logs.single { reference.endsWith(it.absolutePath) }
+            assertEquals(output, log.readLines().last(), id)
+        }
     }
 
     @ParameterizedTest
