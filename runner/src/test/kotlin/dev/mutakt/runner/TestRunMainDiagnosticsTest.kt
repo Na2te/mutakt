@@ -9,6 +9,12 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestFactory
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
 import org.junit.jupiter.api.io.TempDir
+import org.junit.platform.engine.EngineDiscoveryRequest
+import org.junit.platform.engine.ExecutionRequest
+import org.junit.platform.engine.TestEngine
+import org.junit.platform.engine.TestExecutionResult
+import org.junit.platform.engine.UniqueId
+import org.junit.platform.engine.support.descriptor.EngineDescriptor
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
@@ -34,6 +40,37 @@ class EmptyDiscoveryFactory {
 }
 
 class TestRunMainDiagnosticsTest {
+    class StartupFailureEngine : TestEngine {
+        override fun getId() = "startup-failure"
+
+        override fun discover(request: EngineDiscoveryRequest, uniqueId: UniqueId): EngineDescriptor =
+            object : EngineDescriptor(uniqueId, "Startup failure") {
+                override fun mayRegisterTests() = true
+            }
+
+        override fun execute(request: ExecutionRequest) {
+            val root = request.rootTestDescriptor
+            request.engineExecutionListener.executionStarted(root)
+            val failure = TestExecutionResult.failed(IllegalStateException("engine startup failed"))
+            request.engineExecutionListener.executionFinished(root, failure)
+        }
+    }
+
+    @Test
+    fun `an engine failing before it registers tests reports its failure`(@TempDir dir: File) {
+        val services = File(dir, "services")
+        val provider = File(services, "META-INF/services/" + TestEngine::class.java.name)
+        provider.parentFile.mkdirs()
+        provider.writeText(StartupFailureEngine::class.java.name)
+        val names = File(dir, "names.txt").apply { writeText(FakeRunIdChild::class.java.name) }
+        val tests = runnerFixtureProcess(
+            workDir = dir,
+            extraClasspath = listOf(services),
+            testRunArgs = listOf("--test-class-names-file", names.path, "--include-engines", "startup-failure"),
+        )
+        assertEquals(RunResult.Finished(0, 1, listOf("[engine:startup-failure]")), tests.run(NO_MUTANT, 30_000))
+    }
+
     @Test
     fun `a helper class and an empty dynamic factory produce distinct discovery results`(@TempDir dir: File) {
         val names = File(dir, "names.txt")
