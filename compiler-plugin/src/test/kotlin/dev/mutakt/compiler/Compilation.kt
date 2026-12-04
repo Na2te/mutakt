@@ -3,7 +3,6 @@ package dev.mutakt.compiler
 import dev.mutakt.testing.IsolatedMutantRuntime
 import org.jetbrains.kotlin.cli.common.ExitCode
 import org.jetbrains.kotlin.cli.jvm.K2JVMCompiler
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
 import java.net.JarURLConnection
@@ -16,6 +15,7 @@ import java.nio.file.Path
 val compileRoot: Path = Path.of("build/tmp/compile").toAbsolutePath()
 
 private val fixtureRuntime = IsolatedMutantRuntime(MutaktCompilerPluginRegistrar::class.java.classLoader)
+private const val MAX_FAILURE_DIAGNOSTIC_BYTES = 64 * 1024
 
 // mutakt freezes classpath directories before running tests, so their names are not an identifier.
 // In a classes build the registrar's bytecode and its service descriptor are in separate roots.
@@ -67,23 +67,35 @@ fun compile(
     val classpath = System.getProperty("java.class.path").split(File.pathSeparator)
     val verification = if (arguments.any { it.startsWith("-Xverify-ir=") }) emptyList() else listOf("-Xverify-ir=error")
 
-    val log = ByteArrayOutputStream()
-    val exit = K2JVMCompiler().exec(
-        PrintStream(log),
-        src.path,
-        "-d", out.path,
-        // 표준 라이브러리는 테스트 클래스패스에 이미 있어서 컴파일러가 따로 찾지 않게 함.
-        "-no-stdlib", "-no-reflect",
-        "-classpath", (classpath + additionalClasspath.map { it.path }).joinToString(File.pathSeparator),
-        "-Xplugin=$compilerPluginPaths",
-        "-P", "plugin:$PLUGIN_ID:enabled=$enabled",
-        *catalog?.let { pluginOption("catalog", it.path) }.orEmpty(),
-        *module?.let { pluginOption("module", it) }.orEmpty(),
-        *exclude.flatMap { pluginOption("exclude", it.path).asList() }.toTypedArray(),
-        *(arguments + verification).toTypedArray(),
-    )
-    check(exit == ExitCode.OK) { "Compilation failed:\n$log" }
-    output?.append(log.toString())
+    // Invalid IR diagnostics can exceed 100 MiB. Stream them while the compiler still holds its IR.
+    val log = File(work, "compiler.log")
+    try {
+        val exit = PrintStream(log, Charsets.UTF_8).use { messages ->
+            val result = K2JVMCompiler().exec(
+                messages, src.path, "-d", out.path,
+                // 표준 라이브러리는 테스트 클래스패스에 이미 있어서 컴파일러가 따로 찾지 않게 함.
+                "-no-stdlib", "-no-reflect",
+                "-classpath", (classpath + additionalClasspath.map { it.path }).joinToString(File.pathSeparator),
+                "-Xplugin=$compilerPluginPaths",
+                "-P", "plugin:$PLUGIN_ID:enabled=$enabled",
+                *catalog?.let { pluginOption("catalog", it.path) }.orEmpty(),
+                *module?.let { pluginOption("module", it) }.orEmpty(),
+                *exclude.flatMap { pluginOption("exclude", it.path).asList() }.toTypedArray(),
+                *(arguments + verification).toTypedArray(),
+            )
+            check(!messages.checkError()) { "Could not write compiler diagnostics to $log" }
+            result
+        }
+        check(exit == ExitCode.OK) {
+            val prefix = log.inputStream().use { it.readNBytes(MAX_FAILURE_DIAGNOSTIC_BYTES) }
+            val omitted = log.length() - prefix.size
+            val suffix = if (omitted > 0) "\n[$omitted diagnostic bytes omitted]" else ""
+            "Compilation failed:\n${prefix.toString(Charsets.UTF_8)}$suffix"
+        }
+        output?.append(log.readText())
+    } finally {
+        Files.deleteIfExists(log.toPath())
+    }
     return URLClassLoader(arrayOf(out.toURI().toURL()), fixtureRuntime)
 }
 
