@@ -82,6 +82,15 @@ elif phase == "targeted":
     profiles = Path(".self-audit/plans/profiles.tsv").resolve(strict=True)
     args.extend(["--phase", "targeted", "--profiles", str(profiles)])
 if suite:
+    if phase == "judge" and module == "gradle-plugin" and suite == "all-groups":
+        groups = ("1","2","3","4","5","6","7","8","android")
+        total = int(os.environ["SHARDS"])
+        assert plan and total % len(groups) == 0
+        site_shard, group_index = divmod(int(os.environ["SHARD"]), len(groups))
+        assert 0 <= site_shard < total // len(groups)
+        args[args.index("--shard") + 1] = str(site_shard)
+        args[args.index("--shards") + 1] = str(total // len(groups))
+        suite = groups[group_index]
     assert phase == "judge" and module == "gradle-plugin" and suite in {"1","2","3","4","5","6","7","8","android"} and plan
     args.extend(["--phase", "full", "--suite", suite, "--pending", str(path)])
 sys.exit(subprocess.call(args))
