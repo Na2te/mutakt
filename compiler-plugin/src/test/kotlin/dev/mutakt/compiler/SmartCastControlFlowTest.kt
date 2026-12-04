@@ -30,6 +30,45 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun logicalEditsPreserveOverloadResolutionAfterAWhenExit() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun first(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { flag && x !is String -> return false; else -> Unit }; return enabled(x) }
+            fun implicit(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { flag && x !is String -> return false }; return enabled(x) }
+            fun several(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { flag && x !is String -> return false; stop -> return false; else -> Unit }; return enabled(x) }
+            fun later(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { stop -> return false; flag && x !is String -> return false; else -> Unit }; return enabled(x) }
+            fun onMatch(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { stop -> return false; flag || x is String -> Unit; else -> return false }; return enabled(x) }
+            fun alternative(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { stop -> Unit; flag && x !is String -> return false; else -> Unit }; return enabled(x) }
+            fun widened(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { flag && x !is String -> return false; else -> Unit }; return enabled(x as Any?) }
+        """.trimIndent()
+        val changed = source.lines().joinToString("\n") { line ->
+            if ("fun onMatch(" in line) line.replace("||", "&&") else line.replace("&&", "||")
+        }
+        val original = compile(source, enabled = false)
+        val hand = compile(changed, enabled = false)
+        val file = File(dir, "sites.tsv")
+        val instrumented = compile(source, file)
+        val affected = listOf("first", "implicit", "several", "later", "onMatch")
+        val stable = listOf("alternative", "widened")
+        fun position(name: String) = source.position("fun $name(", if (name == "onMatch") "||" else "&&")
+        val logical = MutantCatalog.read(file).filter { it.operator == "ReplaceLogical" }.associateBy { it.line to it.column }
+        for (name in affected) {
+            val flag = name == "onMatch"
+            assertEquals(false, original.call(name, "x", flag, false), name)
+            assertEquals(false, instrumented.call(name, "x", flag, false), name)
+            assertEquals(true, hand.call(name, "x", flag, false), name)
+        }
+        assertEquals(affected.map(::position), skipped("ReplaceLogical"))
+        assertEquals(stable.map(::position).toSet(), logical.keys)
+        for (name in stable) for (x in listOf(null, 27, "x")) for (flag in listOf(false, true)) for (stop in listOf(false, true)) {
+            activeMutant = NO_MUTANT
+            assertEquals(original.call(name, x, flag, stop), instrumented.call(name, x, flag, stop), name)
+            activeMutant = logical.getValue(position(name)).id
+            assertEquals(hand.call(name, x, flag, stop), instrumented.call(name, x, flag, stop), name)
+        }
+    }
+
+    @Test
     fun logicalEditsPreserveOverloadResolutionForCompoundElvisOperands() {
         val source = """
             import dev.mutakt.compiler.JavaStrings.enabled

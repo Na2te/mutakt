@@ -245,15 +245,6 @@ private class GainedSmartCasts(
             val evaluated = if (statement is IrVariable) statement.initializer else statement as? IrExpression
             if (evaluated != null && !evaluated.type.isNothing()) inspectBranch(evaluated, null, after)
             when (statement) {
-                is IrWhen -> {
-                    if (statement.origin != IrStatementOrigin.IF || statement.branches.size !in 1..2) continue
-                    val first = statement.branches.first()
-                    val other = statement.branches.getOrNull(1)
-                    if (other != null && !isElseBranch(other)) continue
-                    val trueExits = first.result.type.isNothing()
-                    val falseExits = other?.result?.type?.isNothing() == true
-                    if (trueExits != falseExits) inspectBranch(first.condition, falseExits, after)
-                }
                 is IrWhileLoop -> inspectBranch(statement.condition, false, after)
                 is IrDoWhileLoop -> inspectBranch(statement.condition, false, after)
             }
@@ -360,7 +351,7 @@ private class GainedSmartCasts(
                 val left = condition(logical.left)
                 val right = condition(logical.right)
                 combine(left, right, logical.isOr != editedHere(value))
-            } ?: Flow()
+            } ?: completingBranches(value)
             is IrTypeOperatorCall -> when (value.operator) {
                 IrTypeOperator.INSTANCEOF, IrTypeOperator.NOT_INSTANCEOF -> {
                     val test = instanceCheck(value.argument, value.typeOperand)
@@ -379,6 +370,29 @@ private class GainedSmartCasts(
             is IrCall -> call(value)
             else -> Flow()
         }
+
+    /** A return, throw or loop jump cannot reach the statement following this choice.
+     * Merge facts from the arms that can reach it, including an implicit fallthrough. */
+    private fun completingBranches(value: IrWhen): Flow {
+        if (value.origin != IrStatementOrigin.IF && value.origin != IrStatementOrigin.WHEN) return Flow()
+        if (value.branches.none { it.result.type.isNothing() }) return Flow()
+        var precedingConditionsFalse = EMPTY
+        var joined: Flow? = null
+        fun include(result: Flow) {
+            val previous = joined
+            joined = if (previous == null) result else Flow(previous.yes intersect result.yes, previous.no intersect result.no)
+        }
+        for (branch in value.branches) {
+            val test = condition(branch.condition)
+            if (!branch.result.type.isNothing()) {
+                include(condition(branch.result).adding(precedingConditionsFalse + test.yes))
+            }
+            if (isElseBranch(branch)) return joined ?: Flow()
+            precedingConditionsFalse += test.no
+        }
+        include(Flow().adding(precedingConditionsFalse))
+        return requireNotNull(joined)
+    }
 
     private fun call(value: IrCall): Flow {
         val first = value.arguments.firstOrNull()
