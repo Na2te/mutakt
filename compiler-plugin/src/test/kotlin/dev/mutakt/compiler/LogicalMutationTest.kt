@@ -16,6 +16,31 @@ class LogicalMutationTest {
     private val booleans = listOf(false, true)
 
     @Test
+    fun `Boolean when expressions with only an else branch preserve their results`() {
+        val source = """
+            fun subjectless(flag: Boolean): Boolean = when { else -> flag }
+            fun withSubject(flag: Boolean): Boolean = when (flag) { else -> !flag }
+            fun twoBranches(flag: Boolean): Boolean = if (flag) false else true
+            fun logical(a: Boolean, b: Boolean): Boolean = a && b
+        """.trimIndent()
+        val catalog = File(temp, "when.tsv")
+        val ordinary = compile(source, enabled = false)
+        val instrumented = compile(source, catalog)
+        for (loader in listOf(ordinary, instrumented)) {
+            for (flag in booleans) {
+                assertEquals(flag, loader.call("subjectless", flag))
+                assertEquals(!flag, loader.call("withSubject", flag))
+                assertEquals(!flag, loader.call("twoBranches", flag))
+            }
+            assertEquals(false, loader.call("logical", false, true))
+        }
+        val logical = MutantCatalog.read(catalog).single { it.operator == "ReplaceLogical" }
+        assertEquals(source.lineOf("logical"), logical.line)
+        activeMutant = logical.id
+        assertEquals(true, instrumented.call("logical", false, true))
+    }
+
+    @Test
     fun `and and or swap while keeping short circuit side effects of the chosen operator`() {
         val catalog = File(temp, "mutants.tsv")
         val loader = compile("""

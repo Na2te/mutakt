@@ -79,6 +79,36 @@ class TestValueInputsTest {
     }
 
     @Test
+    fun `a registered input that fails during inspection prevents reuse`(@TempDir dir: File) {
+        val project = ProjectBuilder.builder().withProjectDir(dir).build()
+        val test = project.tasks.register("test", GradleTest::class.java).get()
+        var broken: Throwable? = null
+        var reads = 0
+        val entries = object : AbstractList<String>() {
+            override val size = 1
+            override fun get(index: Int): String {
+                check(index == 0)
+                reads++
+                broken?.let { throw it }
+                return "ready"
+            }
+        }
+        test.inputs.property("entries", entries)
+        fun inspect() = TestValueInputs().apply { bind(test, configurationCache = false) }.hashes()
+
+        for (failure in listOf(IllegalStateException("input unavailable"), NoClassDefFoundError("optional/Input"))) {
+            broken = failure
+            val previousReads = reads
+            assertEquals(UNTRACKED_VALUE, inspect()[""])
+            assertEquals(previousReads + 1, reads)
+        }
+        broken = null
+        val repaired = inspect()
+        assertFalse("" in repaired)
+        assertEquals(valueDigest(listOf("ready")), repaired["entries"])
+    }
+
+    @Test
     fun `configuration cache tracks a file value source and leaves an opaque provider unevaluated`(@TempDir dir: File) {
         val project = ProjectBuilder.builder().withProjectDir(dir).build()
         val test = project.tasks.register("test", GradleTest::class.java).get()

@@ -173,6 +173,17 @@ class MutationOutputsTest {
     }
 
     @Test
+    fun `missing fork records cannot be reused and cleanup can be retried`(@TempDir dir: File) {
+        val records = NestedInputRecords(dir)
+        val staging = records.directory
+        assertTrue(staging.delete())
+        assertNull(records.merge())
+        records.close()
+        records.close()
+        assertFalse(staging.exists())
+    }
+
+    @Test
     fun `invalid options and a missing catalog withdraw the last completion and permit a retry`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/A.kt", "fun number(n: Int): Int = n")
