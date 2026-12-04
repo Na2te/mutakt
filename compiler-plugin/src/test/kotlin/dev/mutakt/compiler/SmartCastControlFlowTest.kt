@@ -69,6 +69,30 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun logicalEditsPreserveOverloadResolutionAfterNestedChoices() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun subject(x: Any?, flag: Boolean, take: Boolean): Boolean { when (flag && x !is String) { true -> return false; false -> Unit }; return enabled(x) }
+            fun named(x: Any?, flag: Boolean, take: Boolean): Boolean { when (val matched = flag && x !is String) { true -> return false; false -> Unit }; return enabled(x) }
+            fun nested(x: Any?, flag: Boolean, take: Boolean): Boolean { if (take) { when { flag && x !is String -> return false; else -> Unit } } else { if (x !is String) return false }; return enabled(x) }
+            fun nestedWhen(x: Any?, flag: Boolean, take: Boolean): Boolean { when { take -> { if (flag && x !is String) return false }; else -> { if (x !is String) return false } }; return enabled(x) }
+            fun withTail(x: Any?, flag: Boolean, take: Boolean): Boolean { if (take) { if (flag && x !is String) return false; touch() } else { if (x !is String) return false }; return enabled(x) }
+            fun checkedAgain(x: Any?, flag: Boolean, take: Boolean): Boolean { var v = x; if (take) { if (v !is String) return false; v = opaque(x); if (flag && v !is String) return false } else { if (v !is String) return false }; return enabled(v) }
+            fun open(x: Any?, flag: Boolean, take: Boolean): Boolean { if (take) { if (flag && x !is String) return false } else Unit; return enabled(x) }
+            fun widened(x: Any?, flag: Boolean, take: Boolean): Boolean { when (flag && x !is String) { true -> return false; false -> Unit }; return enabled(x as Any?) }
+            fun reassigned(x: Any?, flag: Boolean, take: Boolean): Boolean { var v = x; if (take) { if (flag && v !is String) return false; v = opaque(x) } else { if (v !is String) return false }; return enabled(v) }
+            @Suppress("mutakt") fun touch() = Unit
+            @Suppress("mutakt") fun opaque(x: Any?): Any? = x
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("subject", "named", "nested", "nestedWhen", "withTail", "checkedAgain"),
+            stable = listOf("open", "widened", "reassigned"),
+            distinguishingInput = "x", otherInputs = listOf(null, 7), originalResult = false, narrowedResult = true,
+            operator = "&&", distinguishingFlag = false,
+        )
+    }
+
+    @Test
     fun logicalEditsPreserveOverloadResolutionForCompoundElvisOperands() {
         val source = """
             import dev.mutakt.compiler.JavaStrings.enabled
@@ -108,21 +132,21 @@ class SmartCastControlFlowTest {
 
     private fun checkCompoundSelections(
         source: String, affected: List<String>, stable: List<String>, distinguishingInput: Any, otherInputs: List<Any?>,
-        originalResult: Any, narrowedResult: Any,
+        originalResult: Any, narrowedResult: Any, operator: String = "||", distinguishingFlag: Boolean = true,
     ) {
         val catalog = File(dir, "sites.tsv")
         val original = compile(source, enabled = false)
         // Each function has one logical operator and calls none of the other sample functions.
-        val edited = compile(source.replace("||", "&&"), enabled = false)
+        val edited = compile(source.replace(operator, if (operator == "||") "&&" else "||"), enabled = false)
         val instrumented = compile(source, catalog)
         for (name in affected + stable) {
-            assertEquals(originalResult, original.call(name, distinguishingInput, true, true), name)
+            assertEquals(originalResult, original.call(name, distinguishingInput, distinguishingFlag, true), name)
             val expected = if (name in affected) narrowedResult else originalResult
-            assertEquals(expected, edited.call(name, distinguishingInput, true, true), name)
+            assertEquals(expected, edited.call(name, distinguishingInput, distinguishingFlag, true), name)
         }
         val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }.associateBy { it.line to it.column }
-        assertEquals(affected.map { source.position("fun $it(", "||") }, skipped("ReplaceLogical"))
-        assertEquals(stable.map { source.position("fun $it(", "||") }.toSet(), logical.keys)
+        assertEquals(affected.map { source.position("fun $it(", operator) }, skipped("ReplaceLogical"))
+        assertEquals(stable.map { source.position("fun $it(", operator) }.toSet(), logical.keys)
         for (name in affected + stable) {
             fun outcomes(loader: ClassLoader) = (otherInputs + distinguishingInput).flatMap { value ->
                 listOf(false, true).flatMap { flag -> listOf(false, true).map { take -> loader.call(name, value, flag, take) } }
@@ -130,7 +154,7 @@ class SmartCastControlFlowTest {
             activeMutant = NO_MUTANT
             assertEquals(outcomes(original), outcomes(instrumented), name)
             if (name in stable) {
-                activeMutant = logical.getValue(source.position("fun $name(", "||")).id
+                activeMutant = logical.getValue(source.position("fun $name(", operator)).id
                 assertEquals(outcomes(edited), outcomes(instrumented), name)
             }
         }

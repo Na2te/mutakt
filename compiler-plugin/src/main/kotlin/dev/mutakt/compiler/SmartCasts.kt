@@ -8,6 +8,7 @@ import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
+import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
@@ -383,7 +384,24 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns, findCl
     }
 
     /** 스마트 캐스트가 걸릴 수 있는 값의 경로. 변수, 그리고 그 위에서 읽은 프로퍼티·필드·`object`임. */
-    internal sealed interface StablePath
+    internal sealed interface StablePath {
+        /** Assigning a receiver also replaces the value reached through its members. */
+        @OptIn(UnsafeDuringIrConstructionAPI::class)
+        fun forEachStorage(visit: (IrSymbol) -> Unit) {
+            when (this) {
+                is ValuePath -> visit(symbol)
+                is MemberPath -> {
+                    val property = when (val owner = member.owner) {
+                        is IrField -> owner.correspondingPropertySymbol
+                        is IrSimpleFunction -> owner.correspondingPropertySymbol
+                        else -> null
+                    }
+                    visit(property ?: member)
+                    receivers.forEach { it?.forEachStorage(visit) }
+                }
+            }
+        }
+    }
     private data class ValuePath(val symbol: IrSymbol) : StablePath
     private data class MemberPath(val member: IrSymbol, val receivers: List<StablePath?>) : StablePath
 

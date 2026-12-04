@@ -35,6 +35,8 @@ import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrReturnableBlock
+import org.jetbrains.kotlin.ir.expressions.IrSetField
+import org.jetbrains.kotlin.ir.expressions.IrSetValue
 import org.jetbrains.kotlin.ir.expressions.IrSpreadElement
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrTry
@@ -45,6 +47,7 @@ import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.expressions.IrWhileLoop
 import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
+import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.IrTypeSystemContextImpl
@@ -106,6 +109,7 @@ private class GainedSmartCasts(
         fun reversed() = Flow(no, yes)
     }
     private data class Read(val position: Int, val type: IrType)
+    private data class Accesses(val reads: IntArray, val writes: IntArray)
     private data class Branch(val truth: Boolean?, val region: IntRange)
     private data class Original(val flow: Flow, val order: Int)
     private companion object { val EMPTY = BitSet() }
@@ -118,7 +122,8 @@ private class GainedSmartCasts(
     private val reads = hashMapOf<SmartCasts.StablePath, MutableList<Read>>()
     private val readPositions = mutableListOf<Int>()
     private val factIds = hashMapOf<Fact, Int>()
-    private val factReads = mutableListOf<IntArray>()
+    private val accesses = mutableListOf<Accesses>()
+    private val assignments = hashMapOf<IrSymbol, MutableList<Int>>()
     private val contracts = hashMapOf<IrSimpleFunctionSymbol, List<ConeConditionalEffectDeclaration>>()
     private val branches = linkedMapOf<IrExpression, MutableList<Branch>>()
     private val rightOperand = hashMapOf<IrExpression, Pair<IrExpression, Branch>>()
@@ -132,6 +137,13 @@ private class GainedSmartCasts(
 
     override fun visitElement(element: IrElement) {
         val start = ++position
+        val written = when (element) {
+            is IrSetValue -> element.symbol
+            is IrSetField -> element.symbol.owner.correspondingPropertySymbol ?: element.symbol
+            is IrCall -> element.symbol.owner.correspondingPropertySymbol?.takeIf { it.owner.setter?.symbol == element.symbol }
+            else -> null
+        }
+        if (written != null) assignments.getOrPut(written, ::mutableListOf).add(start)
         when (element) {
             is IrFunctionAccessExpression -> if (element !is IrCall || (
                 element.origin != IrStatementOrigin.EXCLEXCL && element.symbol != builtIns.booleanNotSymbol &&
@@ -275,7 +287,7 @@ private class GainedSmartCasts(
         branches.entries.removeAll { it.value.isEmpty() }
         rightOperand.entries.removeAll { unread(it.value.second) }
         for (guard in branches.keys) condition(guard)
-        if (factReads.isEmpty()) return
+        if (accesses.isEmpty()) return
         // Keep the original condition graph, then propagate one edit at a time. A shared
         // Boolean alias can affect both inputs, so process children before their parents.
         // Prefixes of a long chain never retain every other prefix's hypothetical results.
@@ -319,7 +331,7 @@ private class GainedSmartCasts(
         var id = edited.nextSetBit(0)
         while (id >= 0) {
             if (!original[id]) {
-                val positions = factReads[id]
+                val positions = accesses[id].reads
                 val first = positions.binarySearch(region.first).let { if (it < 0) it.inv() else it }
                 if (first < positions.size && positions[first] <= region.last) return true
             }
@@ -352,6 +364,7 @@ private class GainedSmartCasts(
                 val right = condition(logical.right)
                 combine(left, right, logical.isOr != editedHere(value))
             } ?: completingBranches(value)
+            is IrContainerExpression -> if (value is IrReturnableBlock) Flow() else completingBlock(value)
             is IrTypeOperatorCall -> when (value.operator) {
                 IrTypeOperator.INSTANCEOF, IrTypeOperator.NOT_INSTANCEOF -> {
                     val test = instanceCheck(value.argument, value.typeOperand)
@@ -371,11 +384,43 @@ private class GainedSmartCasts(
             else -> Flow()
         }
 
+    /** Every earlier statement returned normally before the last expression produced its value.
+     * In particular, a subjectful when is a block containing the subject val and the choice. */
+    private fun completingBlock(block: IrContainerExpression): Flow {
+        var previous = EMPTY
+        for ((index, statement) in block.statements.withIndex()) {
+            previous = afterWrites(previous, statement)
+            val expression = if (statement is IrVariable) statement.initializer else statement as? IrExpression
+            if (expression != null) {
+                if (index == block.statements.lastIndex && statement is IrExpression) return condition(expression).adding(previous)
+                previous += guaranteed(expression)
+            }
+        }
+        return Flow().adding(previous)
+    }
+
+    /** A check on the old value is no proof about the value after an assignment. */
+    private fun afterWrites(facts: BitSet, statement: IrElement): BitSet {
+        if (facts.isEmpty || assignments.isEmpty()) return facts
+        val range = ranges.getValue(statement)
+        var remaining = facts
+        var id = facts.nextSetBit(0)
+        while (id >= 0) {
+            val writes = accesses[id].writes
+            val at = writes.binarySearch(range.first).let { if (it < 0) it.inv() else it }
+            if (at < writes.size && writes[at] <= range.last) {
+                if (remaining === facts) remaining = facts.clone() as BitSet
+                remaining.clear(id)
+            }
+            id = facts.nextSetBit(id + 1)
+        }
+        return remaining
+    }
+
     /** A return, throw or loop jump cannot reach the statement following this choice.
-     * Merge facts from the arms that can reach it, including an implicit fallthrough. */
+     * A normally returning arm may itself have required an inner guard to pass. */
     private fun completingBranches(value: IrWhen): Flow {
         if (value.origin != IrStatementOrigin.IF && value.origin != IrStatementOrigin.WHEN) return Flow()
-        if (value.branches.none { it.result.type.isNothing() }) return Flow()
         var precedingConditionsFalse = EMPTY
         var joined: Flow? = null
         fun include(result: Flow) {
@@ -383,9 +428,10 @@ private class GainedSmartCasts(
             joined = if (previous == null) result else Flow(previous.yes intersect result.yes, previous.no intersect result.no)
         }
         for (branch in value.branches) {
+            precedingConditionsFalse = afterWrites(precedingConditionsFalse, branch.condition)
             val test = condition(branch.condition)
             if (!branch.result.type.isNothing()) {
-                include(condition(branch.result).adding(precedingConditionsFalse + test.yes))
+                include(condition(branch.result).adding(afterWrites(precedingConditionsFalse + test.yes, branch.result)))
             }
             if (isElseBranch(branch)) return joined ?: Flow()
             precedingConditionsFalse += test.no
@@ -519,7 +565,11 @@ private class GainedSmartCasts(
             // FIR can intersect unrelated interfaces. Only an argument whose original type
             // already implies this fact is protected against that change in resolution.
             val positions = uses.filterNot { it.type.isSubtypeOf(type, types) }.map { it.position }.toIntArray()
-            if (positions.isEmpty()) -1 else factReads.size.also { factReads += positions }
+            if (positions.isEmpty()) -1 else {
+                val writes = mutableListOf<Int>()
+                path.forEachStorage { assignments[it]?.let(writes::addAll) }
+                accesses.size.also { accesses += Accesses(positions, writes.sorted().toIntArray()) }
+            }
         }
         return if (id < 0) EMPTY else BitSet().apply { set(id) }
     }
