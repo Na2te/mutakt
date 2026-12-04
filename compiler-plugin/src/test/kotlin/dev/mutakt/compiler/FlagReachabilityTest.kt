@@ -152,4 +152,35 @@ class FlagReachabilityTest {
         assertEquals(3, call("inlineRepeat", 2, 1))
         assertEquals(3, call("neverWritten", 2, 1))
     }
+
+    @Test
+    fun `eight combinations retain the facts from a flag assignment`(@TempDir dir: File) {
+        val sample = """
+            fun flags(a: Boolean, b: Boolean, c: Boolean, d: Boolean, e: Boolean, f: Boolean, x: Int): Int {
+                var seen = 0
+                if (e || f) seen = 1
+                if ((a || b || c || d) && seen > 0) {
+                    if (!e && !f) return if (x == 7) 1 else 2
+                    return if (x == 8) 3 else 4
+                }
+                return 5
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(sample, catalog)
+        val sites = MutantCatalog.read(catalog).filter { it.operator in setOf("NegateEquality", "ZeroReturn") }
+        assertEquals(listOf(6 to "NegateEquality", 6 to "ZeroReturn", 8 to "ZeroReturn"), sites.map { it.line to it.operator })
+
+        for (mask in 0 until 64) {
+            val flags = List(6) { mask and (1 shl it) != 0 }
+            for (x in listOf(7, 8)) {
+                val expected = when {
+                    flags.take(4).none { it } || flags.takeLast(2).none { it } -> 5
+                    x == 8 -> 3
+                    else -> 4
+                }
+                assertEquals(expected, loader.call("flags", *flags.toTypedArray(), x))
+            }
+        }
+    }
 }

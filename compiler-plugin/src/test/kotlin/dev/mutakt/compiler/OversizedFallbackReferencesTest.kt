@@ -127,6 +127,19 @@ class OversizedFallbackReferencesTest {
     }
 
     @Test
+    fun `a restored method still needs its synthetic field when the name has no dollar sign`(@TempDir dir: File) {
+        fun source(field: String) = "@field:JvmSynthetic @JvmField val $field = StringBuilder(\"cached\").toString()\n" +
+            big("", "$field + total")
+
+        val original = source("cache")
+        val built = build(original)
+        val restored = mutate(built, original, File(dir, "same.tsv"))
+        assertEquals(built.original.call("big", 2), restored.call("big", 2))
+        val message = refused(built, source("replacement"), dir, withCatalog = true)
+        assertTrue("field SourceKt.cache" in message, message)
+    }
+
+    @Test
     fun `a lambda whose mutants reduce to the original with the gates off keeps its live mutants`(@TempDir dir: File) {
         val source = big("val a = { y: Int -> y > x }", "listOf(1, 2, 3).count(a).toString()")
         val built = build(source)
