@@ -5,15 +5,17 @@ import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
 import org.junit.platform.launcher.core.LauncherFactory;
 import org.junit.platform.launcher.listeners.SummaryGeneratingListener;
 import org.opentest4j.AssertionFailedError;
+import org.opentest4j.ValueWrapper;
 import dev.mutakt.runtime.MutantSwitch;
 
 class RunnerOracle {
-    static String printable(Object value) {
+    static String printable(ValueWrapper wrapper) {
+        Object value = wrapper.getEphemeralValue();
         if (value instanceof Collection<?>) {
             return ((Collection<?>) value).stream().map(String::valueOf).sorted()
                     .collect(java.util.stream.Collectors.joining(","));
         }
-        return String.valueOf(value);
+        return wrapper.getStringRepresentation();
     }
     static Path location(String name) throws Exception {
         return Path.of(Class.forName(name).getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
@@ -35,8 +37,8 @@ class RunnerOracle {
             System.out.println("exception=" + failure.getException().getClass().getName());
             if (failure.getException() instanceof AssertionFailedError) {
                 var error = (AssertionFailedError) failure.getException();
-                System.out.println("expected=" + (error.isExpectedDefined() ? printable(error.getExpected().getValue()) : "<undefined>"));
-                System.out.println("actual=" + (error.isActualDefined() ? printable(error.getActual().getValue()) : "<undefined>"));
+                System.out.println("expected=" + (error.isExpectedDefined() ? printable(error.getExpected()) : "<undefined>"));
+                System.out.println("actual=" + (error.isActualDefined() ? printable(error.getActual()) : "<undefined>"));
                 System.out.println("message=" + error.getMessage().replace('\r', ' ').replace('\n', ' '));
             }
         }

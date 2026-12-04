@@ -35,7 +35,13 @@ specs = {
     231: ("ForkedTestsKt","ForkedTestsTest","the Java launcher can read argument files at the Windows path length boundary",
           "ConditionalBoundary","path.length < 260","path.length <= 260"),
     396: ("MainKt","MainTest","a failed direct baseline reports the Gradle test settings to check",
-          "ZeroReturn","return 1","return 0")
+          "ZeroReturn","return 1","return 0"),
+    791: ("TestRunMain","TestRunMainDiagnosticsTest","a helper class and an empty dynamic factory produce distinct discovery results",
+          "NegateEquality","summary.testsFoundCount == 0L","summary.testsFoundCount != 0L"),
+    796: ("TestRunMain","TestRunMainDiagnosticsTest","a helper class and an empty dynamic factory produce distinct discovery results",
+          "NegateEquality","summary.containersAbortedCount == 0L","summary.containersAbortedCount != 0L"),
+    798: ("TestRunMain","TestRunMainDiagnosticsTest","a helper class and an empty dynamic factory produce distinct discovery results",
+          "ReplaceLogical","summary.containersAbortedCount == 0L &&","summary.containersAbortedCount == 0L ||")
 }
 parser = argparse.ArgumentParser()
 parser.add_argument("--source",type=Path,default=Path.cwd())
@@ -129,7 +135,10 @@ for index in opt.ids:
             ("control",instrumented,""),("repeat1",instrumented,active),("repeat2",instrumented,active),
             ("after",instrumented,""),("source",hand,"")):
         log=folder/(stage+".log")
-        code=run([java,"-Xmx256m","-XX:ActiveProcessorCount=2","-Dmutakt.mutant="+select,"-cp",
+        # These tests launch the runner a second time. Relay the audited runner selection independently
+        # of the sample test process's own empty mutation selection, exactly as in the original full suite.
+        nested=["-Dmutakt.selfRunner=true"] if index in (791,796,798) and location==instrumented else []
+        code=run([java,"-Xmx256m","-XX:ActiveProcessorCount=2",*nested,"-Dmutakt.mutant="+select,"-cp",
                   cp([driver,location,*deps]),"RunnerOracle",test_class,method,"dev.mutakt.runner."+clazz],log,active=select,timeout=100)
         fields=dict(line.split("=",1) for line in log.read_text(encoding="utf-8").splitlines() if "=" in line)
         assert Path(fields["production"]).samefile(location) and fields["selection"]==select
@@ -143,6 +152,9 @@ for index in opt.ids:
             if index==182: assert "Expected java.lang.IllegalStateException to be thrown, but nothing was thrown" in fields["message"]
             if index in (230,231): assert os.name=="nt" and (fields["expected"],fields["actual"])==("0","1") and "260-character argument file" in fields["message"]
             if index==396: assert (fields["expected"],fields["actual"])==("1","0") and "tests fail without any mutant" in fields["message"]
+            if index in (791,796,798):
+                missing, empty = "NoTestsDiscovered", "Finished(succeeded=0, failed=0, failedTests=[])"
+                assert (fields["expected"],fields["actual"]) == ((empty,missing) if index==798 else (missing,empty))
         else:
             assert code==0 and fields["outcome"]=="1/0" and "exception" not in fields,fields
         raw_hash=hashlib.sha256(log.read_bytes()).hexdigest()
