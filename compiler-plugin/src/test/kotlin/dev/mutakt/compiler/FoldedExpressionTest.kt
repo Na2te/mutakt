@@ -52,6 +52,31 @@ class FoldedExpressionTest {
         checkStringAdditions(dir, "dev.mutakt.compiler.JavaFieldFixture.at(x + 1).number", prefix = "")
     }
 
+    @Test
+    fun `copies of folded expressions consume the original method budget`(@TempDir dir: File) {
+        val source = buildString {
+            appendLine("@Suppress(\"mutakt\") inline fun repeated(action: () -> Unit) {")
+            repeat(64) { appendLine("    action()") }
+            appendLine("}")
+            appendLine("fun sample(x: Int): String {")
+            appendLine("    repeated {")
+            // Each folded expression occupies one node in every copy of the lambda.
+            repeat(260) { appendLine("        \"v\" + true") }
+            appendLine("    }")
+            appendLine("    val values = StringBuilder()")
+            repeat(501) { appendLine("    values.append(x + 1)") }
+            appendLine("    return values.toString()")
+            appendLine("}")
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        assertEquals("2".repeat(501), compiled.call("sample", 1))
+        assertEquals(0, MutantCatalog.read(catalog).count { it.operator == "ReplaceArithmetic" })
+        val firstAddition = source.lines().indexOfFirst { "values.append" in it } + 1
+        val limit = File(dir, SCOPE_FILE_NAME).readLines().single { it.startsWith("size_limit\t") }
+        assertEquals("mutated=0;points=501;first_skipped_line=$firstAddition", limit.substringAfterLast('\t'))
+    }
+
     private fun checkStringAdditions(dir: File, expression: String, prefix: String = "v") {
         val source = buildString {
             appendLine("fun sample(x: Int): String {")
