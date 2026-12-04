@@ -14,7 +14,7 @@ def digest(data):
 
 
 def tracked(root, revision):
-    listing = subprocess.check_output(["git", "ls-tree", "-r", "-z", revision], cwd=root)
+    listing = subprocess.check_output(["git", "ls-tree", "--full-tree", "-r", "-z", revision], cwd=root)
     files = {}
     for row in listing.split(b"\0"):
         if not row:

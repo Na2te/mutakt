@@ -1,0 +1,21 @@
+import groovy.json.JsonOutput
+
+gradle.beforeProject { project ->
+    if (project.path != ':gradle-plugin') return
+    project.pluginManager.withPlugin('io.github.na2te.mutakt') {
+        project.tasks.register('exportLockAuditInputs') {
+            dependsOn('testClasses', 'mutaktClasses')
+            doLast {
+                def candidate = project.tasks.named('mutate').get()
+                def data = [java: candidate.javaLauncher.get().executablePath.asFile.absolutePath,
+                            catalog: candidate.catalog.get().asFile.absolutePath,
+                            classpath: (candidate.testClasspath.files + candidate.runnerClasspath.files)*.absolutePath,
+                            runner: candidate.runnerClasspath.files*.absolutePath,
+                            cwd: candidate.testWorkingDir.get().absolutePath, jvmArgs: candidate.testJvmArgs.get(),
+                            gradleHome: candidate.gradleUserHome.get().absolutePath,
+                            repeats: candidate.failureRepeats.get(), floor: candidate.timeoutFloorMillis.orNull]
+                new File(project.providers.gradleProperty('lockAuditInputs').get()).setText(JsonOutput.toJson(data), 'UTF-8')
+            }
+        }
+    }
+}

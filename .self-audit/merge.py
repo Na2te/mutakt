@@ -10,6 +10,7 @@ import subprocess
 
 from catalog import FIELDS, MODULES, REVIEWED_JARS, REVISION, read_table, write_table
 from test_sources import snapshot, tracked
+from lock_proof import verify as verify_lock_timeout
 
 RESULTS = {"KILLED", "TIMED_OUT", "SURVIVED", "CRASHED", "UNSTABLE", "UNRESOLVED"}
 GROUPS = set(map(str, range(1, 9))) | {"android"}
@@ -47,7 +48,9 @@ def checked_group(archive, table, row, proof):
 
 
 def classify(entries):
-    final = {entry["verdict"] for entry in entries if entry["verdict"] in RESULTS and not entry.get("invalid_neutral")}
+    timeout_rechecked = any(e.get("packaged_timeout") for e in entries)
+    final = {entry["verdict"] for entry in entries if entry["verdict"] in RESULTS and not entry.get("invalid_neutral")
+             and not (timeout_rechecked and entry.get("junit_timeout_without_verdict"))}
     groups = {entry["group"] for entry in entries if entry.get("group")}
     if GROUPS <= groups:
         reached = any(entry["verdict"] == "SUITE_PASSED_REACHED" for entry in entries if entry.get("group") in GROUPS)
@@ -133,7 +136,27 @@ def main():
                         entry["invalid_neutral"] = neutral_file.relative_to(args.artifacts).as_posix()
                 if row["verdict"] in PASSED:
                     entry["group"] = checked_group(archive, table, row, path)
+                if id_==":gradle-plugin#332" and row["verdict"]=="UNRESOLVED" and row["basis"]=="invalid, inconclusive or inconsistent test identities":
+                    details=json.loads(path.read_text(encoding="utf-8"))
+                    assert details["source_site"]["id"]==id_
+                    for event in details["events"]:
+                        if "selected" not in event:
+                            continue
+                        selected=json.loads(proof_path(archive,table,event["selected"]).read_text(encoding="utf-8"))
+                        if (not selected["valid"] and selected["exit"]!=0 and selected["selection"]=="332" and 332 in selected["reached"]
+                                and selected["failures"] and all(f["type"]=="java.util.concurrent.TimeoutException" for f in selected["failures"].values())):
+                            entry["junit_timeout_without_verdict"]=True
                 observations[id_].append(entry)
+        supplemental=archive/"lock-timeout"
+        if (supplemental/"hand-comparison.json").is_file():
+            id_=":gradle-plugin#332"
+            assert mapping[id_]["active_id"]==id_ and revisions[sha]
+            assert json.loads((supplemental/"test-sources.json").read_text(encoding="utf-8"))==receipt
+            path=supplemental/"receipt.json"
+            digest=verify_lock_timeout(supplemental,originals[id_],canonical["source_sha256"],prov["platform"])
+            observations[id_].append({"verdict":"TIMED_OUT","basis":"two timed-out packaged-runner rounds and matching hand-edited source",
+                "run":prov["RUN_ID"],"attempt":prov["RUN_ATTEMPT"],"platform":prov["platform"],
+                "file":path.relative_to(args.artifacts).as_posix(),"sha256":digest,"packaged_timeout":True})
         files.append(str(archive.relative_to(args.artifacts)))
     rows = []
     windows = []

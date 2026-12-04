@@ -6,7 +6,7 @@ on:
       phase:
         description: Build the reference or judge a batch of mutations
         type: choice
-        options: [bootstrap, judge, profile, targeted, retry, oracle, inventory, published-coverage, windows-coverage, windows-retry]
+        options: [bootstrap, judge, profile, targeted, retry, oracle, inventory, published-coverage, windows-coverage, windows-retry, lock-timeout]
         default: bootstrap
       module:
         type: choice
