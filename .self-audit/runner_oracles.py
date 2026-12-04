@@ -42,6 +42,9 @@ specs = {
           "ZeroReturn","return 1","return 0"),
     791: ("TestRunMain","TestRunMainDiagnosticsTest","a helper class and an empty dynamic factory produce distinct discovery results",
           "NegateEquality","summary.testsFoundCount == 0L","summary.testsFoundCount != 0L"),
+    793: ("TestRunMain","TestRunMainDiagnosticsTest","an engine failing before it registers tests reports its failure",
+          "ReplaceLogical","summary.testsFoundCount == 0L && summary.totalFailureCount == 0L",
+          "(summary.testsFoundCount == 0L || summary.totalFailureCount == 0L)"),
     796: ("TestRunMain","TestRunMainDiagnosticsTest","a helper class and an empty dynamic factory produce distinct discovery results",
           "NegateEquality","summary.containersAbortedCount == 0L","summary.containersAbortedCount != 0L"),
     798: ("TestRunMain","TestRunMainDiagnosticsTest","a helper class and an empty dynamic factory produce distinct discovery results",
@@ -141,7 +144,7 @@ for index in opt.ids:
         log=folder/(stage+".log")
         # These tests launch the runner a second time. Relay the audited runner selection independently
         # of the sample test process's own empty mutation selection, exactly as in the original full suite.
-        nested=["-Dmutakt.selfRunner=true"] if index in (791,796,798) and location==instrumented else []
+        nested=["-Dmutakt.selfRunner=true"] if index in (791,793,796,798) and location==instrumented else []
         code=run([java,"-Xmx256m","-XX:ActiveProcessorCount=2",*nested,"-Dmutakt.mutant="+select,"-cp",
                   cp([driver,location,*deps]),"RunnerOracle",test_class,method,"dev.mutakt.runner."+clazz],log,active=select,timeout=100)
         fields=dict(line.split("=",1) for line in log.read_text(encoding="utf-8").splitlines() if "=" in line)
@@ -160,6 +163,8 @@ for index in opt.ids:
             if index in (791,796,798):
                 missing, empty = "NoTestsDiscovered", "Finished(succeeded=0, failed=0, failedTests=[])"
                 assert (fields["expected"],fields["actual"]) == ((empty,missing) if index==798 else (missing,empty))
+            if index==793:
+                assert (fields["expected"],fields["actual"])==("Finished(succeeded=0, failed=1, failedTests=[[engine:startup-failure]])","NoTestsDiscovered")
         else:
             assert code==0 and fields["outcome"]=="1/0" and "exception" not in fields,fields
         raw_hash=hashlib.sha256(log.read_bytes()).hexdigest()
