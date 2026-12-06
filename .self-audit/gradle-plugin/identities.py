@@ -34,7 +34,10 @@ def resolve(xml_rows, descriptor_file):
                 # Gradle may deserialize a worker exception as a placeholder. Only infer a type when
                 # every remaining XML failure has the same type or the worker's original type matches.
                 types = {r["failure"]["type"] for r in pending_failures}
-                error_type = next(iter(types)) if len(types) == 1 else event["errorType"]
+                if "originalFailureType" in event:
+                    error_type = event["originalFailureType"]
+                else:
+                    error_type = next(iter(types)) if len(types) == 1 else event["errorType"]
                 match = next((r for r in pending_failures if r["failure"]["type"] == error_type), None)
                 if match is None:
                     raise ValueError("ambiguous failure type for " + key)

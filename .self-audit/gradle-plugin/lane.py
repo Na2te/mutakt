@@ -231,6 +231,10 @@ class Lane:
             identified = []
             infra = True
             result["identity_error"] = str(error)
+            descriptors = self.work / slot / "test-identities.jsonl"
+            if descriptors.is_file():
+                with descriptors.open("rb") as events, gzip.open(record_dir / "rejected-identities.jsonl.gz","wb") as kept:
+                    shutil.copyfileobj(events,kept)
         labels = {key for key, _ in identified}
         failures = {key: row["failure"] for key, row in identified if row["status"] == "FAILURE"}
         skipped = [key for key, row in identified if row["status"] == "SKIPPED"]

@@ -43,9 +43,10 @@ gradle.projectsEvaluated {
                 parents.add(0, node.name)
             }
             def failure = result.exceptions ? result.exceptions[0] : null
+            def workerFailure = result.failures.size() == 1 ? result.failures[0].details : null
             def entry = [className: descriptor.className, name: descriptor.name, displayName: descriptor.displayName,
                 parents: parents, status: result.resultType.name(), errorType: failure?.class?.name,
-                message: failure?.message?.take(2000)]
+                originalFailureType: workerFailure?.className, message: failure?.message?.take(2000)]
             synchronized (writes) { identities.append(JsonOutput.toJson(entry) + '\n', 'UTF-8') }
         }
     }
