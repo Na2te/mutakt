@@ -1,0 +1,597 @@
+package dev.mutakt.compiler
+
+import org.jetbrains.kotlin.contracts.description.LogicOperationKind
+import org.jetbrains.kotlin.fir.backend.FirMetadataSource
+import org.jetbrains.kotlin.fir.contracts.FirResolvedContractDescription
+import org.jetbrains.kotlin.fir.contracts.description.ConeBinaryLogicExpression
+import org.jetbrains.kotlin.fir.contracts.description.ConeBooleanExpression
+import org.jetbrains.kotlin.fir.contracts.description.ConeBooleanValueParameterReference
+import org.jetbrains.kotlin.fir.contracts.description.ConeConditionalEffectDeclaration
+import org.jetbrains.kotlin.fir.contracts.description.ConeContractConstantValues
+import org.jetbrains.kotlin.fir.contracts.description.ConeIsInstancePredicate
+import org.jetbrains.kotlin.fir.contracts.description.ConeIsNullPredicate
+import org.jetbrains.kotlin.fir.contracts.description.ConeLogicalNot
+import org.jetbrains.kotlin.fir.contracts.description.ConeReturnsEffectDeclaration
+import org.jetbrains.kotlin.fir.declarations.FirContractDescriptionOwner
+import org.jetbrains.kotlin.fir.lazy.AbstractFir2IrLazyDeclaration
+import org.jetbrains.kotlin.fir.types.ConeClassLikeType
+import org.jetbrains.kotlin.fir.types.ConeKotlinType
+import org.jetbrains.kotlin.fir.types.ConeTypeParameterType
+import org.jetbrains.kotlin.fir.types.isMarkedNullable
+import org.jetbrains.kotlin.ir.IrBuiltIns
+import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.IrStatement
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
+import org.jetbrains.kotlin.ir.declarations.IrFile
+import org.jetbrains.kotlin.ir.declarations.IrParameterKind
+import org.jetbrains.kotlin.ir.declarations.IrVariable
+import org.jetbrains.kotlin.ir.expressions.IrBlockBody
+import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrConst
+import org.jetbrains.kotlin.ir.expressions.IrContainerExpression
+import org.jetbrains.kotlin.ir.expressions.IrDoWhileLoop
+import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
+import org.jetbrains.kotlin.ir.expressions.IrGetField
+import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrReturnableBlock
+import org.jetbrains.kotlin.ir.expressions.IrSetField
+import org.jetbrains.kotlin.ir.expressions.IrSetValue
+import org.jetbrains.kotlin.ir.expressions.IrSpreadElement
+import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrTry
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
+import org.jetbrains.kotlin.ir.expressions.IrVararg
+import org.jetbrains.kotlin.ir.expressions.IrWhen
+import org.jetbrains.kotlin.ir.expressions.IrWhileLoop
+import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
+import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
+import org.jetbrains.kotlin.ir.symbols.IrSymbol
+import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.types.IrTypeSystemContextImpl
+import org.jetbrains.kotlin.ir.types.isBoolean
+import org.jetbrains.kotlin.ir.types.isNothing
+import org.jetbrains.kotlin.ir.types.makeNotNull
+import org.jetbrains.kotlin.ir.types.makeNullable
+import org.jetbrains.kotlin.ir.types.starProjectedType
+import org.jetbrains.kotlin.ir.util.isElseBranch
+import org.jetbrains.kotlin.ir.util.isNullConst
+import org.jetbrains.kotlin.ir.util.isNullable
+import org.jetbrains.kotlin.ir.util.isSubtypeOf
+import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
+import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
+import org.jetbrains.kotlin.ir.visitors.acceptVoid
+import org.jetbrains.kotlin.lexer.KotlinLexer
+import org.jetbrains.kotlin.lexer.KtTokens
+import org.jetbrains.kotlin.name.ClassId
+import org.jetbrains.kotlin.text
+import java.util.BitSet
+import java.util.PriorityQueue
+
+/** A source edit can introduce a smart cast where the original IR has no cast to inspect.
+ * For example, in `if (flag || x is String) f(x)`, changing OR to AND lets FIR resolve
+ * `f(x)` with a String argument. Reusing the original overload would test a different edit. */
+internal fun indexGainedSmartCasts(
+    file: IrFile,
+    builtIns: IrBuiltIns,
+    pathOf: (IrExpression) -> SmartCasts.StablePath?,
+    changes: MutableSet<IrExpression>,
+    findClass: (ClassId) -> IrClassSymbol?,
+) {
+    val index = GainedSmartCasts(file, builtIns, pathOf, changes, findClass)
+    file.acceptVoid(index)
+    index.analyze()
+}
+
+/** A dependency uses lazy FIR-to-IR declarations; a declaration in this compilation has source metadata. */
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+internal fun IrCall.firContractOwner(): FirContractDescriptionOwner? {
+    val callee = symbol.owner
+    val fir = (callee.metadata as? FirMetadataSource.Function)?.fir ?: (callee as? AbstractFir2IrLazyDeclaration<*>)?.fir
+    return fir as? FirContractDescriptionOwner
+}
+
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+private class GainedSmartCasts(
+    file: IrFile,
+    private val builtIns: IrBuiltIns,
+    private val pathOf: (IrExpression) -> SmartCasts.StablePath?,
+    private val changes: MutableSet<IrExpression>,
+    private val findClass: (ClassId) -> IrClassSymbol?,
+) : IrVisitorVoid() {
+    private data class Fact(val path: SmartCasts.StablePath, val type: IrType)
+    // Published bit sets are immutable. Each bit represents a fact with at least one call
+    // where the original argument type did not already establish that fact.
+    private data class Flow(val yes: BitSet = EMPTY, val no: BitSet = EMPTY) {
+        fun at(truth: Boolean) = if (truth) yes else no
+        fun reversed() = Flow(no, yes)
+    }
+    private data class Read(val position: Int, val type: IrType)
+    private data class Accesses(val reads: IntArray, val writes: IntArray)
+    private data class Branch(val truth: Boolean?, val region: IntRange)
+    private data class Original(val flow: Flow, val order: Int)
+    private companion object { val EMPTY = BitSet() }
+
+    private val types = IrTypeSystemContextImpl(builtIns)
+    private val ranges = hashMapOf<IrElement, IntRange>()
+    private val argumentPaths = hashMapOf<IrExpression, SmartCasts.StablePath>()
+    private val indexedArguments = mutableSetOf<IrExpression>()
+    private val sourceText by lazy(LazyThreadSafetyMode.NONE) { (file.metadata as? FirMetadataSource.File)?.fir?.source.text }
+    private val reads = hashMapOf<SmartCasts.StablePath, MutableList<Read>>()
+    private val readPositions = mutableListOf<Int>()
+    private val factIds = hashMapOf<Fact, Int>()
+    private val accesses = mutableListOf<Accesses>()
+    private val assignments = hashMapOf<IrSymbol, MutableList<Int>>()
+    private val contracts = hashMapOf<IrSimpleFunctionSymbol, List<ConeConditionalEffectDeclaration>>()
+    private val branches = linkedMapOf<IrExpression, MutableList<Branch>>()
+    private val rightOperand = hashMapOf<IrExpression, Pair<IrExpression, Branch>>()
+    private val originals = hashMapOf<IrExpression, Original>()
+    private val parents = hashMapOf<IrExpression, MutableSet<IrExpression>>()
+    private val sites = mutableSetOf<IrExpression>()
+    private val changedFlows = hashMapOf<IrExpression, Flow>()
+    private var currentParent: IrExpression? = null
+    private var selected: IrExpression? = null
+    private var position = 0
+
+    override fun visitElement(element: IrElement) {
+        val start = ++position
+        val written = when (element) {
+            is IrSetValue -> element.symbol
+            is IrSetField -> element.symbol.owner.correspondingPropertySymbol ?: element.symbol
+            is IrCall -> element.symbol.owner.correspondingPropertySymbol?.takeIf { it.owner.setter?.symbol == element.symbol }
+            else -> null
+        }
+        if (written != null) assignments.getOrPut(written, ::mutableListOf).add(start)
+        when (element) {
+            is IrFunctionAccessExpression -> if (element !is IrCall || (
+                element.origin != IrStatementOrigin.EXCLEXCL && element.symbol != builtIns.booleanNotSymbol &&
+                    element.symbol != builtIns.eqeqSymbol && element.symbol != builtIns.eqeqeqSymbol
+                )) element.arguments.forEach(::indexArgument)
+            is IrGetField -> indexArgument(element.receiver)
+        }
+        element.acceptChildrenVoid(this)
+        ranges[element] = start..position
+        when (element) {
+            is IrWhen -> inspectWhen(element)
+            is IrWhileLoop -> element.body?.let { inspectBranch(element.condition, true, ranges.getValue(it)) }
+            is IrBlockBody -> inspectContinuations(element.statements)
+            is IrContainerExpression -> inspectContinuations(element.statements)
+        }
+    }
+
+    /** The result of a selection contributes to overload resolution. Record each contributing
+     * expression at its own position so facts from its enclosing guard apply there. */
+    private fun indexArgument(value: IrExpression?) {
+        if (value == null || value.type.isNothing() || !indexedArguments.add(value)) return
+        inferredInitializer(value)?.let(::indexArgument)
+        pathOf(value)?.let {
+            argumentPaths[value] = it
+            return
+        }
+        when (value) {
+            is IrVararg -> for (element in value.elements) {
+                indexArgument(if (element is IrSpreadElement) element.expression else element as? IrExpression)
+            }
+            is IrWhen -> if (ReplaceLogical.operands(value) == null) value.branches.forEach { indexArgument(it.result) }
+            is IrContainerExpression -> if (value !is IrReturnableBlock) indexArgument(value.statements.lastOrNull() as? IrExpression)
+            is IrTry -> {
+                indexArgument(value.tryResult)
+                value.catches.forEach { indexArgument(it.result) }
+            }
+            // An explicit cast fixes the argument type written in source. Only an implicit
+            // wrapper around a compound result can reveal additional contributing paths.
+            is IrTypeOperatorCall -> if (value.operator == IrTypeOperator.IMPLICIT_CAST) indexArgument(value.argument)
+        }
+    }
+
+    private fun inferredInitializer(value: IrExpression): IrExpression? {
+        fun withoutImplicitCasts(expression: IrExpression): IrExpression {
+            var result = expression
+            while (result is IrTypeOperatorCall && result.operator == IrTypeOperator.IMPLICIT_CAST) result = result.argument
+            return result
+        }
+        var read = withoutImplicitCasts(value)
+        while (read is IrGetValue) {
+            val variable = read.symbol.owner as? IrVariable ?: return null
+            val initializer = variable.initializer ?: return null
+            val result = withoutImplicitCasts(initializer)
+            val temporary = variable.origin == IrDeclarationOrigin.IR_TEMPORARY_VARIABLE && !variable.isVar
+            if (temporary && result is IrGetValue) {
+                // In x?.member, the receiver read already has the non-null type. A compiler
+                // copy of x adds no independent nullable argument to overload resolution.
+                read = result
+                continue
+            }
+            if (result !is IrContainerExpression && result !is IrWhen && result !is IrTry && result !is IrGetValue) return null
+            // Source locals (including when subjects) infer their type at the initializer.
+            return result.takeIf { temporary || variable.origin == IrDeclarationOrigin.DEFINED && hasInferredType(variable, initializer) }
+        }
+        return null
+    }
+
+    /** The IR type alone cannot distinguish `val key: Any = x ?: ""` from the same inferred local.
+     * Local IR variables have no FIR metadata. Inspect the declaration in the compiler's source
+     * buffer, using Kotlin tokens so comments, backticked names and annotations keep their syntax. */
+    private fun hasInferredType(variable: IrVariable, initializer: IrExpression): Boolean {
+        val text = sourceText ?: return true
+        val start = variable.startOffset
+        val end = initializer.startOffset
+        if (start < 0 || end !in start..text.length) return true
+        val lexer = KotlinLexer()
+        lexer.start(text, start, end, 0)
+        var declaration = false
+        while (lexer.tokenType != null) {
+            when (lexer.tokenType) {
+                KtTokens.VAL_KEYWORD, KtTokens.VAR_KEYWORD -> declaration = true
+                KtTokens.COLON -> if (declaration) return false
+                KtTokens.EQ -> if (declaration) return true
+            }
+            lexer.advance()
+        }
+        return true
+    }
+
+    private fun inspectWhen(expression: IrWhen) {
+        ReplaceLogical.operands(expression)?.let { logical ->
+            inspectBranch(logical.left, !logical.isOr, ranges.getValue(logical.right), expression)
+            return
+        }
+        if (expression.origin != IrStatementOrigin.IF && expression.origin != IrStatementOrigin.WHEN) return
+        for ((index, branch) in expression.branches.withIndex()) {
+            if (isElseBranch(branch)) break
+            inspectBranch(branch.condition, true, ranges.getValue(branch.result))
+            val next = expression.branches.getOrNull(index + 1) ?: continue
+            // A later when condition or result is reached only if this condition was false.
+            inspectBranch(branch.condition, false, ranges.getValue(next.condition).first..ranges.getValue(expression).last)
+        }
+    }
+
+    private fun inspectContinuations(statements: List<IrStatement>) {
+        if (statements.size < 2) return
+        val end = ranges.getValue(statements.last()).last
+        for (i in 0 until statements.lastIndex) {
+            val statement = statements[i]
+            val after = ranges.getValue(statements[i + 1]).first..end
+            val evaluated = if (statement is IrVariable) statement.initializer else statement as? IrExpression
+            if (evaluated != null && !evaluated.type.isNothing()) inspectBranch(evaluated, null, after)
+            when (statement) {
+                is IrWhileLoop -> inspectBranch(statement.condition, false, after)
+                is IrDoWhileLoop -> inspectBranch(statement.condition, false, after)
+            }
+        }
+    }
+
+    private fun inspectBranch(guard: IrExpression, truth: Boolean?, region: IntRange, flip: IrExpression? = null) {
+        val branch = Branch(truth, region)
+        branches.getOrPut(guard, ::mutableListOf).add(branch)
+        if (flip != null) rightOperand[flip] = guard to branch
+    }
+
+    fun analyze() {
+        // A call can depend on a val whose initializer was visited before the call. Index all
+        // value contributions at their original offsets before discarding unrelated regions.
+        for ((value, path) in argumentPaths) {
+            val at = ranges[value]?.first ?: continue
+            reads.getOrPut(path, ::mutableListOf).add(Read(at, value.type))
+            readPositions += at
+        }
+        readPositions.sort()
+        reads.values.forEach { it.sortBy(Read::position) }
+        fun unread(branch: Branch): Boolean {
+            val first = readPositions.binarySearch(branch.region.first).let { if (it < 0) it.inv() else it }
+            return first == readPositions.size || readPositions[first] > branch.region.last
+        }
+        branches.values.forEach { it.removeAll(::unread) }
+        branches.entries.removeAll { it.value.isEmpty() }
+        rightOperand.entries.removeAll { unread(it.value.second) }
+        for (guard in branches.keys) condition(guard)
+        if (accesses.isEmpty()) return
+        // Keep the original condition graph, then propagate one edit at a time. A shared
+        // Boolean alias can affect both inputs, so process children before their parents.
+        // Prefixes of a long chain never retain every other prefix's hypothetical results.
+        for (site in sites + rightOperand.keys) {
+            if (site in changes) continue
+            val rhs = rightOperand[site]
+            if (rhs != null) {
+                val original = originals.getValue(rhs.first).flow
+                val truth = requireNotNull(rhs.second.truth)
+                if (gains(original.at(truth), original.at(!truth), rhs.second.region)) {
+                    changes += site
+                    continue
+                }
+            }
+            if (site !in originals) continue
+            selected = site
+            val pending = PriorityQueue<IrExpression>(compareBy { originals.getValue(it).order })
+            val scheduled = mutableSetOf(site)
+            pending += site
+            while (pending.isNotEmpty()) {
+                val node = pending.remove()
+                val edited = evaluate(node)
+                val original = originals.getValue(node).flow
+                if (original == edited) continue
+                changedFlows[node] = edited
+                if (branches[node].orEmpty().any { gains(original.observed(it), edited.observed(it), it.region) }) {
+                    changes += site
+                    break
+                }
+                for (parent in parents[node].orEmpty()) if (scheduled.add(parent)) pending += parent
+            }
+            changedFlows.clear()
+        }
+    }
+
+    /** A call such as require(predicate) proves the predicate on *every* normal return.
+     * Ignoring a Boolean result is sufficient only for facts common to both outcomes. */
+    private fun Flow.observed(branch: Branch): BitSet = branch.truth?.let(::at) ?: (yes intersect no)
+
+    private fun gains(original: BitSet, edited: BitSet, region: IntRange): Boolean {
+        var id = edited.nextSetBit(0)
+        while (id >= 0) {
+            if (!original[id]) {
+                val positions = accesses[id].reads
+                val first = positions.binarySearch(region.first).let { if (it < 0) it.inv() else it }
+                if (first < positions.size && positions[first] <= region.last) return true
+            }
+            id = edited.nextSetBit(id + 1)
+        }
+        return false
+    }
+
+    private fun condition(value: IrExpression): Flow {
+        if (selected != null) return changedFlows[value] ?: originals.getValue(value).flow
+        currentParent?.let { parents.getOrPut(value, ::mutableSetOf).add(it) }
+        originals[value]?.let { return it.flow }
+        val enclosing = currentParent
+        currentParent = value
+        val result = evaluate(value)
+        currentParent = enclosing
+        originals[value] = Original(result, originals.size)
+        return result
+    }
+
+    private fun editedHere(value: IrExpression): Boolean {
+        if (selected == null) sites += value
+        return selected === value
+    }
+
+    private fun evaluate(value: IrExpression): Flow =
+        when (value) {
+            is IrWhen -> ReplaceLogical.operands(value)?.let { logical ->
+                val left = condition(logical.left)
+                val right = condition(logical.right)
+                combine(left, right, logical.isOr != editedHere(value))
+            } ?: completingBranches(value)
+            is IrContainerExpression -> if (value is IrReturnableBlock) Flow() else completingBlock(value)
+            is IrTypeOperatorCall -> when (value.operator) {
+                IrTypeOperator.INSTANCEOF, IrTypeOperator.NOT_INSTANCEOF -> {
+                    val test = instanceCheck(value.argument, value.typeOperand)
+                    withEvaluation(value.argument, if (value.operator == IrTypeOperator.INSTANCEOF) test else test.reversed())
+                }
+                IrTypeOperator.CAST -> withEvaluation(value.argument, Flow().adding(fact(value.argument, value.typeOperand)))
+                IrTypeOperator.IMPLICIT_CAST, IrTypeOperator.IMPLICIT_NOTNULL -> condition(value.argument)
+                IrTypeOperator.IMPLICIT_COERCION_TO_UNIT -> Flow().adding(guaranteed(value.argument))
+                else -> Flow()
+            }
+            is IrGetValue -> {
+                val variable = value.symbol.owner as? IrVariable
+                if (variable != null && !variable.isVar && value.type.isBoolean()) variable.initializer?.let(::condition) ?: Flow()
+                else Flow()
+            }
+            is IrCall -> call(value)
+            else -> Flow()
+        }
+
+    /** Every earlier statement returned normally before the last expression produced its value.
+     * In particular, a subjectful when is a block containing the subject val and the choice. */
+    private fun completingBlock(block: IrContainerExpression): Flow {
+        var previous = EMPTY
+        for ((index, statement) in block.statements.withIndex()) {
+            previous = afterWrites(previous, statement)
+            val expression = if (statement is IrVariable) statement.initializer else statement as? IrExpression
+            if (expression != null) {
+                if (index == block.statements.lastIndex && statement is IrExpression) return condition(expression).adding(previous)
+                previous += guaranteed(expression)
+            }
+        }
+        return Flow().adding(previous)
+    }
+
+    /** A check on the old value is no proof about the value after an assignment. */
+    private fun afterWrites(facts: BitSet, statement: IrElement): BitSet {
+        if (facts.isEmpty || assignments.isEmpty()) return facts
+        val range = ranges.getValue(statement)
+        var remaining = facts
+        var id = facts.nextSetBit(0)
+        while (id >= 0) {
+            val writes = accesses[id].writes
+            val at = writes.binarySearch(range.first).let { if (it < 0) it.inv() else it }
+            if (at < writes.size && writes[at] <= range.last) {
+                if (remaining === facts) remaining = facts.clone() as BitSet
+                remaining.clear(id)
+            }
+            id = facts.nextSetBit(id + 1)
+        }
+        return remaining
+    }
+
+    /** A return, throw or loop jump cannot reach the statement following this choice.
+     * A normally returning arm may itself have required an inner guard to pass. */
+    private fun completingBranches(value: IrWhen): Flow {
+        if (value.origin != IrStatementOrigin.IF && value.origin != IrStatementOrigin.WHEN) return Flow()
+        var precedingConditionsFalse = EMPTY
+        var joined: Flow? = null
+        fun include(result: Flow) {
+            val previous = joined
+            joined = if (previous == null) result else Flow(previous.yes intersect result.yes, previous.no intersect result.no)
+        }
+        for (branch in value.branches) {
+            precedingConditionsFalse = afterWrites(precedingConditionsFalse, branch.condition)
+            val test = condition(branch.condition)
+            if (!branch.result.type.isNothing()) {
+                include(condition(branch.result).adding(afterWrites(precedingConditionsFalse + test.yes, branch.result)))
+            }
+            if (isElseBranch(branch)) return joined ?: Flow()
+            precedingConditionsFalse += test.no
+        }
+        include(Flow().adding(precedingConditionsFalse))
+        return requireNotNull(joined)
+    }
+
+    private fun call(value: IrCall): Flow {
+        val first = value.arguments.firstOrNull()
+        if (value.symbol == builtIns.booleanNotSymbol && first != null) {
+            val operand = condition(first)
+            return if (RemoveBooleanNegation.targets(value, builtIns) && editedHere(value)) operand else operand.reversed()
+        }
+        if (value.symbol == builtIns.eqeqSymbol || value.symbol == builtIns.eqeqeqSymbol) {
+            val second = value.arguments.getOrNull(1)
+            if (first != null && second != null) {
+                val left = (first as? IrConst)?.value as? Boolean
+                val right = (second as? IrConst)?.value as? Boolean
+                val literal = left ?: right
+                val nullable = when { first.isNullConst() -> second; second.isNullConst() -> first; else -> null }
+                val equality = when {
+                    literal != null -> {
+                        val predicate = if (left != null) second else first
+                        val operand = condition(predicate)
+                        val matches = if (literal) operand else operand.reversed()
+                        if (predicate.type.isNullable()) {
+                            // Matching true or false proves the result wasn't null. A mismatch
+                            // can be the opposite Boolean or null, so neither one is guaranteed.
+                            val notNull = nullCheck(predicate).no
+                            Flow(yes = matches.yes + notNull)
+                        } else matches
+                    }
+                    nullable != null -> withEvaluation(nullable, nullCheck(nullable))
+                    else -> null
+                }
+                if (equality != null) return if (value.symbol == builtIns.eqeqSymbol && editedHere(value)) equality.reversed() else equality
+            }
+        }
+        // A successfully evaluated !! or explicit cast can refine an argument even when the
+        // enclosing predicate is an ordinary function, e.g. flag || x!!.isNotEmpty().
+        var guaranteed = EMPTY
+        for (argument in value.arguments) if (argument != null) guaranteed += guaranteed(argument)
+        if (value.origin == IrStatementOrigin.EXCLEXCL && first != null) guaranteed += nullCheck(first).no
+        return contractFlow(value).adding(guaranteed)
+    }
+
+    private fun instanceCheck(argument: IrExpression, type: IrType): Flow {
+        val nonNull = nullCheck(argument).no
+        return if (type.isNullable()) Flow(fact(argument, type), nonNull)
+        else Flow(yes = fact(argument, type) + nonNull)
+    }
+
+    private fun nullCheck(argument: IrExpression): Flow {
+        val contract = if (argument is IrCall) contractFlow(argument, testNull = true) else Flow()
+        val knownNull = if (argument.type.isNullable()) fact(argument, builtIns.nothingNType) else EMPTY
+        return Flow(contract.yes + knownNull, contract.no + fact(argument, argument.type.makeNotNull()))
+    }
+
+    private fun contractFlow(call: IrCall, testNull: Boolean = false): Flow {
+        val effects = contracts.getOrPut(call.symbol) {
+            val description = call.firContractOwner()?.contractDescription as? FirResolvedContractDescription
+            description?.effects.orEmpty().mapNotNull { it.effect as? ConeConditionalEffectDeclaration }
+        }
+        var flow = Flow()
+        for (effect in effects) {
+            val returns = (effect.effect as? ConeReturnsEffectDeclaration)?.value ?: continue
+            val facts = contractCondition(call, effect.condition).yes
+            flow = when (returns) {
+                ConeContractConstantValues.TRUE -> if (testNull) flow else Flow(flow.yes + facts, flow.no)
+                ConeContractConstantValues.FALSE -> if (testNull) flow else Flow(flow.yes, flow.no + facts)
+                ConeContractConstantValues.WILDCARD -> flow.adding(facts)
+                ConeContractConstantValues.NULL -> if (testNull) Flow(flow.yes + facts, flow.no) else flow
+                ConeContractConstantValues.NOT_NULL -> when {
+                    testNull -> Flow(flow.yes, flow.no + facts)
+                    !call.type.isNullable() -> flow.adding(facts)
+                    else -> flow
+                }
+                else -> flow
+            }
+        }
+        return flow
+    }
+
+    private fun contractCondition(call: IrCall, predicate: ConeBooleanExpression): Flow = when (predicate) {
+        is ConeLogicalNot -> contractCondition(call, predicate.arg).reversed()
+        is ConeBinaryLogicExpression -> combine(contractCondition(call, predicate.left), contractCondition(call, predicate.right),
+            predicate.kind == LogicOperationKind.OR)
+        is ConeBooleanValueParameterReference -> call.contractArgument(predicate.parameterIndex)?.let(::condition) ?: Flow()
+        is ConeIsNullPredicate -> call.contractArgument(predicate.arg.parameterIndex)?.let {
+            val test = nullCheck(it)
+            if (predicate.isNegated) test.reversed() else test
+        } ?: Flow()
+        is ConeIsInstancePredicate -> {
+            val argument = call.contractArgument(predicate.arg.parameterIndex)
+            val type = call.contractType(predicate.type)
+            if (argument == null || type == null) Flow() else {
+                val test = instanceCheck(argument, type)
+                if (predicate.isNegated) test.reversed() else test
+            }
+        }
+        else -> Flow()
+    }
+
+    private fun IrCall.contractType(type: ConeKotlinType): IrType? {
+        val resolved = when (type) {
+            is ConeClassLikeType -> findClass(type.lookupTag.classId)?.starProjectedType
+            is ConeTypeParameterType -> {
+                val index = symbol.owner.typeParameters.indexOfFirst { it.name == type.lookupTag.name }
+                typeArguments.getOrNull(index)
+            }
+            else -> null
+        } ?: return null
+        return if (type.isMarkedNullable) resolved.makeNullable() else resolved
+    }
+
+    private fun IrCall.contractArgument(index: Int): IrExpression? {
+        val parameters = symbol.owner.parameters
+        // FIR indexes extension receiver as -1, then value parameters followed by context parameters.
+        val parameter = if (index == -1) parameters.firstOrNull { it.kind == IrParameterKind.ExtensionReceiver } else {
+            val regular = parameters.filter { it.kind == IrParameterKind.Regular }
+            regular.getOrNull(index) ?: parameters.filter { it.kind == IrParameterKind.Context }.getOrNull(index - regular.size)
+        }
+        return parameter?.let { arguments[it.indexInParameters] }
+    }
+
+    private fun fact(value: IrExpression, type: IrType): BitSet {
+        val path = pathOf(value) ?: return EMPTY
+        val uses = reads[path] ?: return EMPTY
+        val id = factIds.getOrPut(Fact(path, type)) {
+            // FIR can intersect unrelated interfaces. Only an argument whose original type
+            // already implies this fact is protected against that change in resolution.
+            val positions = uses.filterNot { it.type.isSubtypeOf(type, types) }.map { it.position }.toIntArray()
+            if (positions.isEmpty()) -1 else {
+                val writes = mutableListOf<Int>()
+                path.forEachStorage { assignments[it]?.let(writes::addAll) }
+                accesses.size.also { accesses += Accesses(positions, writes.sorted().toIntArray()) }
+            }
+        }
+        return if (id < 0) EMPTY else BitSet().apply { set(id) }
+    }
+
+    private fun guaranteed(value: IrExpression): BitSet = condition(value).let { it.yes intersect it.no }
+    private fun withEvaluation(value: IrExpression, flow: Flow) = flow.adding(guaranteed(value))
+    private fun Flow.adding(both: BitSet) = Flow(yes + both, no + both)
+    private operator fun BitSet.plus(other: BitSet): BitSet = when {
+        isEmpty -> other
+        other.isEmpty || this === other -> this
+        else -> (clone() as BitSet).also { it.or(other) }
+    }
+    private infix fun BitSet.intersect(other: BitSet): BitSet = when {
+        isEmpty || other.isEmpty -> EMPTY
+        this === other -> this
+        else -> (clone() as BitSet).also { it.and(other) }
+    }
+
+    /** At a short-circuit join only facts present on both ways to obtain that result survive. */
+    private fun combine(left: Flow, right: Flow, or: Boolean): Flow = if (or) {
+        Flow(left.yes intersect (left.no + right.yes), left.no + right.no)
+    } else {
+        Flow(left.yes + right.yes, left.no intersect (left.yes + right.no))
+    }
+}

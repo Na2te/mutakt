@@ -71,9 +71,37 @@ class SampleProject(
 
     fun gradle(vararg args: String) = GradleRunner.create()
         .withProjectDir(dir)
-        .apply { if (!published) withPluginClasspath() }
         .withArguments(*args, *floorArgs(timeoutFloorMillis), "--stacktrace")
+        .apply {
+            if (!published) {
+                withPluginClasspath()
+                if (java.lang.Boolean.getBoolean("mutakt.selfTestKit")) {
+                    injectSelfMutation(dir)
+                } else {
+                    System.getProperty("mutakt.testKitCoverageClasspath")?.let { classpath ->
+                        val init = requireNotNull(System.getProperty("mutakt.testKitCoverageInit"))
+                        withPluginClasspath(classpath.split(File.pathSeparator).map(::File))
+                        withArguments(arguments + listOf("--init-script", init))
+                    }
+                }
+            }
+        }
         .forwardOutput()
+}
+
+// TestKit metadata describes the ordinary plugin. Use the actual classes selected
+// by the outer test worker, including its frozen snapshot when running under mutate.
+private fun GradleRunner.injectSelfMutation(dir: File) {
+    val plugin = MutaktGradlePlugin::class.java
+    val switch = plugin.classLoader.loadClass("dev.mutakt.runtime.MutantSwitch")
+    val selected = switch.getMethod("getActiveMutant").invoke(null) as String
+    // A reused TestKit daemon must not reuse a class loader whose runtime selected
+    // a different startup mutant. The resource makes its classpath distinct by content.
+    val marker = File(dir, ".gradle/mutakt-self-classpath").apply { mkdirs() }
+    File(marker, "selection.txt").writeText(selected)
+    val overlays = listOf(plugin, switch).map { File(it.protectionDomain.codeSource.location.toURI()) }
+    withPluginClasspath(overlays + marker + pluginClasspath)
+    withArguments(arguments + "-Dmutakt.mutant=$selected")
 }
 
 /** 시간 초과를 보지 않는 E2E의 여유. 부하가 판정을 바꾸지 않게 넉넉하게 둠. */

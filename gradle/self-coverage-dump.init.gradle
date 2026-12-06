@@ -1,0 +1,34 @@
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
+// The wrapper can exit before its single-use daemon writes its shutdown coverage.
+// Finish the CI consumer's report while that daemon and its JaCoCo agent are still running.
+gradle.rootProject { consumer ->
+    def directory = consumer.providers.gradleProperty('selfCoverageDir').map { consumer.file(it) }
+    def forks = directory.map { new File(it, 'consumer-forks.exec') }
+    def complete = directory.map { new File(it, 'consumer.exec') }
+    consumer.tasks.register('selfCoverageDump') {
+        dependsOn('mutate')
+        inputs.file(forks)
+        outputs.file(complete)
+        outputs.upToDateWhen { false }
+        doLast {
+            def loader = ClassLoader.systemClassLoader
+            def runtime = Class.forName('org.jacoco.agent.rt.RT', true, loader)
+            def agent = runtime.getMethod('getAgent').invoke(null)
+            def api = Class.forName('org.jacoco.agent.rt.IAgent', true, loader)
+            byte[] daemon = api.getMethod('getExecutionData', Boolean.TYPE).invoke(agent, false)
+            def file = complete.get().toPath()
+            def temp = Files.createTempFile(file.parent, 'consumer-', '.tmp')
+            try {
+                Files.newOutputStream(temp).withCloseable { output ->
+                    Files.copy(forks.get().toPath(), output)
+                    output.write(daemon)
+                }
+                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(temp)
+            }
+        }
+    }
+}

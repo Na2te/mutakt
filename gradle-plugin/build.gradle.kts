@@ -76,11 +76,6 @@ tasks.processResources {
     filesMatching("mutakt.properties") { expand(coordinates) }
 }
 
-// 툴체인 호환 테스트에 쓸 JDK 17·11. 이 PC에 없는 JDK는 넘기지 않고, 그 JDK의 테스트는 건너뜀.
-val testJdks = listOf(17, 11).associateWith { version ->
-    javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(version)) }
-}
-
 tasks.test {
     useJUnitPlatform {
         if (providers.gradleProperty("androidTests").orNull != "true") excludeTags("android")
@@ -115,13 +110,16 @@ tasks.test {
     // PublishedPluginTest는 이 플러그인도 그 저장소에서 ID와 버전으로 받음.
     dependsOn("publishAllPublicationsToLocalRepository")
     systemProperty("mutakt.repo", rootProject.layout.buildDirectory.dir("repo").get().asFile.path)
-    jvmArgumentProviders.add(
-        CommandLineArgumentProvider {
-            testJdks.mapNotNull { (version, jdk) ->
-                runCatching { "-Dmutakt.jdk$version=${jdk.get().metadata.installationPath.asFile.path}" }.getOrNull()
-            }
-        },
-    )
+    // 툴체인 호환 테스트에 쓸 JDK 17·11. 이 PC에 없는 JDK는 넘기지 않고, 그 JDK의 테스트는 건너뜀.
+    val testJdks = listOf(17, 11).associateWith { version ->
+        javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(version)) }
+    }
+    val availableJdkArgs = providers.provider {
+        testJdks.mapNotNull { (version, jdk) ->
+            runCatching { "-Dmutakt.jdk$version=${jdk.get().metadata.installationPath.asFile.path}" }.getOrNull()
+        }
+    }
+    jvmArgumentProviders.add(CommandLineArgumentProvider { availableJdkArgs.get() })
     // GradleCompatibilityTest의 build-logic이 받는 mutakt. 배포한 플러그인을 받을 때와 같은 클래스와 런타임 의존성임.
     val plugin = sourceSets.main.get().runtimeClasspath
     jvmArgumentProviders.add(CommandLineArgumentProvider { listOf("-Dmutakt.plugin=${plugin.asPath}") })

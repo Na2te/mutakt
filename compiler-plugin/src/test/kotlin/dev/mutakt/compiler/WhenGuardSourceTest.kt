@@ -7,6 +7,8 @@ import org.jetbrains.org.objectweb.asm.tree.ClassNode
 import org.jetbrains.org.objectweb.asm.tree.MethodInsnNode
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -15,7 +17,8 @@ import java.lang.reflect.InvocationTargetException
 /**
  * `when`의 `else if` 조건에 사용자가 직접 쓴 `&&`·`||`와 enum 키 중복·guard가 소스 기원대로 변이되는지 봄.
  *
- * 직접 쓴 연산자는 ReplaceLogical 하나를 받고, 켜면 그 연산자만 바꾼 Kotlin과 같아야 함. 쉼표 키(`1, 2`)와 `1 if guard`로
+ * 직접 쓴 논리 연산자를 바꾼 Kotlin과 변이체의 동작을 비교함. 스마트 캐스트가 사라져 컴파일할 수 없는 `cast`의 변경은 제외함.
+ * 쉼표 키(`1, 2`)와 `1 if guard`로
  * 컴파일러가 이은 연결은 받지 않음. 모든 ID를 끈 빌드는 일반 빌드와 값·예외·부작용·switch와 `ordinal()` 읽기가 같아야 함.
  */
 class WhenGuardSourceTest {
@@ -88,7 +91,7 @@ class WhenGuardSourceTest {
 
         // 직접 쓴 `&&`·`||`는 하나씩이고 `,`와 guard가 만든 연결은 없음.
         for (name in argSets.keys) {
-            assertEquals(if (name in edits || name == "cast") 1 else 0, sites(name, "ReplaceLogical").size, name)
+            assertEquals(if (name in edits) 1 else 0, sites(name, "ReplaceLogical").size, name)
         }
 
         // 모든 ID를 끄거나 무관한 ID를 켜면 일반 빌드와 같음. 값과 예외와 부작용 흔적을 봄.
@@ -136,11 +139,15 @@ class WhenGuardSourceTest {
             }
         }
 
-        // 스마트 캐스트가 필요한 오른쪽은 `||`로 바꾸면 기존 IR 변이 계약대로 캐스트 예외가 남.
+        val failedEdit = assertThrows(IllegalStateException::class.java) {
+            compile(text("cast").replace("&&", "||"), enabled = false)
+        }
+        assertTrue(failedEdit.message.orEmpty().contains("unresolved reference 'length'", ignoreCase = true), failedEdit.message)
+        val skip = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .single { it[0] == "smart_cast_skipped" && it[2] == lineOf("cast").toString() && it[3] == "ReplaceLogical" }
+        assertEquals("column=${text("cast").indexOf("&&") + 1}", skip[4])
         activeMutant = NO_MUTANT
         assertEquals(listOf("zero", "other", "text", "other"), listOf<Any>(0, 5, "a", "").map { instrumented.call("cast", it) })
-        activeMutant = sites("cast", "ReplaceLogical").single().id
-        assertEquals(listOf("zero", "CCE", "text", "text"), listOf<Any>(0, 5, "a", "").map { instrumented.call("cast", it) })
     }
 
     private fun observe(loader: ClassLoader, name: String, args: List<Any?>): Pair<Any?, Any?> {

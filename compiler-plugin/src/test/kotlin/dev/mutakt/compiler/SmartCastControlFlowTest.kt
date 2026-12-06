@@ -1,0 +1,929 @@
+package dev.mutakt.compiler
+
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+import java.net.URLClassLoader
+import java.util.jar.JarEntry
+import java.util.jar.JarOutputStream
+
+class SmartCastControlFlowTest {
+    @TempDir lateinit var dir: File
+    @AfterEach fun reset() { activeMutant = NO_MUTANT }
+
+    private fun skipped(operator: String): List<Pair<Int, Int>> =
+        File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "smart_cast_skipped" && it[3] == operator }
+            .map { row ->
+                val column = row[4].split(';').single { it.startsWith("column=") }
+                row[2].toInt() to column.substringAfter('=').toInt()
+            }.sortedBy { it.first }
+
+    private fun String.position(lineText: String, token: String): Pair<Int, Int> {
+        val (line, text) = lines().withIndex().single { lineText in it.value }
+        val column = text.indexOf(token)
+        require(column >= 0) { text }
+        return line + 1 to column + 1
+    }
+
+    @Test
+    fun logicalEditsPreserveOverloadResolutionAfterAWhenExit() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun first(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { flag && x !is String -> return false; else -> Unit }; return enabled(x) }
+            fun implicit(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { flag && x !is String -> return false }; return enabled(x) }
+            fun several(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { flag && x !is String -> return false; stop -> return false; else -> Unit }; return enabled(x) }
+            fun later(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { stop -> return false; flag && x !is String -> return false; else -> Unit }; return enabled(x) }
+            fun onMatch(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { stop -> return false; flag || x is String -> Unit; else -> return false }; return enabled(x) }
+            fun alternative(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { stop -> Unit; flag && x !is String -> return false; else -> Unit }; return enabled(x) }
+            fun widened(x: Any?, flag: Boolean, stop: Boolean): Boolean { when { flag && x !is String -> return false; else -> Unit }; return enabled(x as Any?) }
+        """.trimIndent()
+        val changed = source.lines().joinToString("\n") { line ->
+            if ("fun onMatch(" in line) line.replace("||", "&&") else line.replace("&&", "||")
+        }
+        val original = compile(source, enabled = false)
+        val hand = compile(changed, enabled = false)
+        val file = File(dir, "sites.tsv")
+        val instrumented = compile(source, file)
+        val affected = listOf("first", "implicit", "several", "later", "onMatch")
+        val stable = listOf("alternative", "widened")
+        fun position(name: String) = source.position("fun $name(", if (name == "onMatch") "||" else "&&")
+        val logical = MutantCatalog.read(file).filter { it.operator == "ReplaceLogical" }.associateBy { it.line to it.column }
+        for (name in affected) {
+            val flag = name == "onMatch"
+            assertEquals(false, original.call(name, "x", flag, false), name)
+            assertEquals(false, instrumented.call(name, "x", flag, false), name)
+            assertEquals(true, hand.call(name, "x", flag, false), name)
+        }
+        assertEquals(affected.map(::position), skipped("ReplaceLogical"))
+        assertEquals(stable.map(::position).toSet(), logical.keys)
+        for (name in stable) for (x in listOf(null, 27, "x")) for (flag in listOf(false, true)) for (stop in listOf(false, true)) {
+            activeMutant = NO_MUTANT
+            assertEquals(original.call(name, x, flag, stop), instrumented.call(name, x, flag, stop), name)
+            activeMutant = logical.getValue(position(name)).id
+            assertEquals(hand.call(name, x, flag, stop), instrumented.call(name, x, flag, stop), name)
+        }
+    }
+
+    @Test
+    fun logicalEditsPreserveOverloadResolutionAfterNestedChoices() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun subject(x: Any?, flag: Boolean, take: Boolean): Boolean { when (flag && x !is String) { true -> return false; false -> Unit }; return enabled(x) }
+            fun named(x: Any?, flag: Boolean, take: Boolean): Boolean { when (val matched = flag && x !is String) { true -> return false; false -> Unit }; return enabled(x) }
+            fun nested(x: Any?, flag: Boolean, take: Boolean): Boolean { if (take) { when { flag && x !is String -> return false; else -> Unit } } else { if (x !is String) return false }; return enabled(x) }
+            fun nestedWhen(x: Any?, flag: Boolean, take: Boolean): Boolean { when { take -> { if (flag && x !is String) return false }; else -> { if (x !is String) return false } }; return enabled(x) }
+            fun withTail(x: Any?, flag: Boolean, take: Boolean): Boolean { if (take) { if (flag && x !is String) return false; touch() } else { if (x !is String) return false }; return enabled(x) }
+            fun checkedAgain(x: Any?, flag: Boolean, take: Boolean): Boolean { var v = x; if (take) { if (v !is String) return false; v = opaque(x); if (flag && v !is String) return false } else { if (v !is String) return false }; return enabled(v) }
+            fun open(x: Any?, flag: Boolean, take: Boolean): Boolean { if (take) { if (flag && x !is String) return false } else Unit; return enabled(x) }
+            fun widened(x: Any?, flag: Boolean, take: Boolean): Boolean { when (flag && x !is String) { true -> return false; false -> Unit }; return enabled(x as Any?) }
+            fun reassigned(x: Any?, flag: Boolean, take: Boolean): Boolean { var v = x; if (take) { if (flag && v !is String) return false; v = opaque(x) } else { if (v !is String) return false }; return enabled(v) }
+            @Suppress("mutakt") fun touch() = Unit
+            @Suppress("mutakt") fun opaque(x: Any?): Any? = x
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("subject", "named", "nested", "nestedWhen", "withTail", "checkedAgain"),
+            stable = listOf("open", "widened", "reassigned"),
+            distinguishingInput = "x", otherInputs = listOf(null, 7), originalResult = false, narrowedResult = true,
+            operator = "&&", distinguishingFlag = false,
+        )
+    }
+
+    @Test
+    fun logicalEditsPreserveOverloadResolutionForCompoundElvisOperands() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun branch(x: Any?, flag: Boolean, useX: Boolean) = if (flag || x is String) enabled((if (useX) x else null) ?: "") else false
+            fun caught(x: Any?, flag: Boolean, useX: Boolean) = if (flag || x is String) enabled((try { if (useX) x else null } catch (_: Exception) { "" }) ?: "") else false
+            fun inferred(x: Any?, flag: Boolean, useX: Boolean): Boolean { if (flag || x is String) { val part = if (useX) x else null; return enabled(part ?: "") }; return false }
+            fun typed(x: Any?, flag: Boolean, useX: Boolean): Boolean { if (flag || x is String) { val part: Any? = if (useX) x else null; return enabled(part ?: "") }; return false }
+            fun widened(x: Any?, flag: Boolean, useX: Boolean) = if (flag || x is String) enabled(((if (useX) x else null) ?: "") as Any) else false
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("branch", "caught", "inferred"), stable = listOf("typed", "widened"),
+            distinguishingInput = "x", otherInputs = listOf(null, 7), originalResult = false, narrowedResult = true,
+        )
+    }
+
+    @Test
+    fun logicalEditsPreserveTheTypeOfCompoundSafeCallReceiversAndWhenSubjects() {
+        val source = """
+            import dev.mutakt.compiler.JavaFieldFixture as Box
+            fun safe(x: Box?, flag: Boolean, take: Boolean) = if (flag || x is Box.Child) (if (take) x else null)?.number ?: -1 else -1
+            fun inferred(x: Box?, flag: Boolean, take: Boolean): Int { if (flag || x is Box.Child) { val receiver = if (take) x else null; return receiver?.number ?: -1 }; return -1 }
+            fun subject(x: Box?, flag: Boolean, take: Boolean) = if (flag || x is Box.Child) when (val key = if (take) x else null) { null -> -1; else -> key.number } else -1
+            fun typed(x: Box?, flag: Boolean, take: Boolean): Int { if (flag || x is Box.Child) { val receiver: Box? = if (take) x else null; return receiver?.number ?: -1 }; return -1 }
+            fun written(x: Box?, flag: Boolean, take: Boolean) = if (flag || x is Box.Child) when (val key: Box? = if (take) x else null) { null -> -1; else -> key.number } else -1
+            fun before(x: Box?, flag: Boolean, take: Boolean): Int { val key = if (take) x else null; return if (flag || x is Box.Child) key?.number ?: -1 else -1 }
+            fun directSubtype(x: Box?, flag: Boolean, take: Boolean) = if (flag || x is Box.Child) x?.number ?: -1 else -1
+            fun declaredAlias(x: Box?, flag: Boolean, take: Boolean): Int { if (flag || x is Box.Child) { val first = x; val next = first; return next?.number ?: -1 }; return -1 }
+            fun directNonNull(x: Box?, flag: Boolean, take: Boolean) = if (flag || x != null) x?.number ?: -1 else -1
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("safe", "inferred", "subject", "directSubtype", "declaredAlias"),
+            stable = listOf("typed", "written", "before", "directNonNull"),
+            distinguishingInput = JavaFieldFixture.Child(), otherInputs = listOf(null, JavaFieldFixture(3)),
+            originalResult = 7, narrowedResult = 11,
+        )
+    }
+
+    private fun checkCompoundSelections(
+        source: String, affected: List<String>, stable: List<String>, distinguishingInput: Any, otherInputs: List<Any?>,
+        originalResult: Any, narrowedResult: Any, operator: String = "||", distinguishingFlag: Boolean = true,
+    ) {
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        // Each function has one logical operator and calls none of the other sample functions.
+        val edited = compile(source.replace(operator, if (operator == "||") "&&" else "||"), enabled = false)
+        val instrumented = compile(source, catalog)
+        for (name in affected + stable) {
+            assertEquals(originalResult, original.call(name, distinguishingInput, distinguishingFlag, true), name)
+            val expected = if (name in affected) narrowedResult else originalResult
+            assertEquals(expected, edited.call(name, distinguishingInput, distinguishingFlag, true), name)
+        }
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }.associateBy { it.line to it.column }
+        assertEquals(affected.map { source.position("fun $it(", operator) }, skipped("ReplaceLogical"))
+        assertEquals(stable.map { source.position("fun $it(", operator) }.toSet(), logical.keys)
+        for (name in affected + stable) {
+            fun outcomes(loader: ClassLoader) = (otherInputs + distinguishingInput).flatMap { value ->
+                listOf(false, true).flatMap { flag -> listOf(false, true).map { take -> loader.call(name, value, flag, take) } }
+            }
+            activeMutant = NO_MUTANT
+            assertEquals(outcomes(original), outcomes(instrumented), name)
+            if (name in stable) {
+                activeMutant = logical.getValue(source.position("fun $name(", operator)).id
+                assertEquals(outcomes(edited), outcomes(instrumented), name)
+            }
+        }
+    }
+
+    @Test
+    fun logicalEditsPreserveTheOwnerOfAHiddenJavaField() {
+        val source = """
+            import dev.mutakt.compiler.JavaFieldFixture
+            fun narrowed(x: JavaFieldFixture, flag: Boolean) = if (flag || x is JavaFieldFixture.Child) x.number else -1
+            fun widened(x: JavaFieldFixture, flag: Boolean) = if (flag || x is JavaFieldFixture.Child) (x as JavaFieldFixture).number else -1
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        val edited = compile(source.replace("||", "&&"), enabled = false)
+        val instrumented = compile(source, catalog)
+        val child = JavaFieldFixture.Child()
+        assertEquals(7, original.call("narrowed", child, true))
+        assertEquals(11, edited.call("narrowed", child, true))
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(listOf(source.position("fun narrowed", "||")), skipped("ReplaceLogical"))
+        assertEquals(listOf(source.position("fun widened", "||")), logical.map { it.line to it.column })
+        for (input in listOf(JavaFieldFixture(3), child)) for (flag in listOf(false, true)) {
+            activeMutant = NO_MUTANT
+            for (name in listOf("narrowed", "widened")) {
+                assertEquals(original.call(name, input, flag), instrumented.call(name, input, flag))
+            }
+            activeMutant = logical.single().id
+            assertEquals(edited.call("widened", input, flag), instrumented.call("widened", input, flag))
+        }
+    }
+
+    @Test
+    fun overloadAfterAnExplicitIfElseExitKeepsItsSourceMeaning() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            @Suppress("mutakt") fun mark() = Unit
+            fun exitsOnTrue(x: Any?, flag: Boolean): Boolean {
+                if (flag && x !is String) return false else mark()
+                return enabled(x)
+            }
+            fun exitsOnFalse(x: Any?, flag: Boolean): Boolean {
+                if (flag || x is String) mark() else return false
+                return enabled(x)
+            }
+            fun fixedType(x: Any?, flag: Boolean): Boolean {
+                if (flag || x is String) mark() else return false
+                return enabled(x as Any?)
+            }
+        """.trimIndent()
+        val original = compile(source, enabled = false)
+        val edits = source.lines().joinToString("\n") { line ->
+            if ("&&" in line) line.replace("&&", "||") else line.replace("||", "&&")
+        }
+        val hand = compile(edits, enabled = false)
+        val catalog = File(dir, "sites.tsv")
+        val instrumented = compile(source, catalog)
+        for ((name, flag) in listOf("exitsOnTrue" to false, "exitsOnFalse" to true)) {
+            assertEquals(false, original.call(name, "x", flag), name)
+            assertEquals(false, instrumented.call(name, "x", flag), name)
+            assertEquals(true, hand.call(name, "x", flag), name)
+        }
+        assertEquals(listOf(4 to 14, 8 to 14), skipped("ReplaceLogical"))
+        val logical = MutantCatalog.read(catalog).single { it.operator == "ReplaceLogical" }
+        assertEquals(12 to 14, logical.line to logical.column)
+        activeMutant = logical.id
+        for (input in listOf(null, 7, "x")) for (flag in listOf(false, true)) {
+            assertEquals(hand.call("fixedType", input, flag), instrumented.call("fixedType", input, flag))
+        }
+    }
+
+    @Test
+    fun anExplicitNonNullAssertionKeepsTheLogicalEditEligible() {
+        val source = """
+            fun asserted(x: Int?, flag: Boolean): Int = if (flag || x != null) x!! else -1
+            fun widened(x: Int?, flag: Boolean): Int = if (flag || x != null) (x as Int?)!! else -1
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        val edited = compile(source.replace("||", "&&"), enabled = false)
+        val instrumented = compile(source, catalog)
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+            .associateBy { it.line to it.column }
+        val functions = listOf("asserted", "widened")
+        assertEquals(functions.map { source.position("fun $it", "||") }.toSet(), logical.keys)
+        for (name in functions) {
+            fun outcomes(loader: ClassLoader) = listOf(null, 0, 3).flatMap { value ->
+                listOf(false, true).map { flag -> loader.outcome(name, value, flag) }
+            }
+            activeMutant = NO_MUTANT
+            assertEquals(outcomes(original), outcomes(instrumented), name)
+            activeMutant = logical.getValue(source.position("fun $name", "||")).id
+            assertEquals(outcomes(edited), outcomes(instrumented), name)
+        }
+    }
+
+    @Test
+    fun theFiveIndependentSitesRemainAndAllThreeSmartCastSitesAreAccountedFor() {
+        val source = """
+            import java.util.Objects
+            import kotlin.contracts.*
+            fun accepted(code: String?): Boolean =
+                code != null && code.hashCode() != 0
+            @OptIn(ExperimentalContracts::class)
+            fun checkFallback(code: String?) {
+                contract { returns() implies (code != null) }
+                requireNotNull(code) { "missing code" }
+            }
+            fun fallbackHash(code: String?): Int =
+                try {
+                    checkFallback(code)
+                    code.hashCode()
+                } catch (_: IllegalArgumentException) {
+                    0
+                }
+            @OptIn(ExperimentalContracts::class)
+            fun checkRejection(code: String?) {
+                contract { returns() implies (code != null) }
+                Objects.requireNonNull(code, "explicit input validation")
+            }
+            fun requiredHash(code: String?): Int {
+                checkRejection(code)
+                return code.hashCode()
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val instrumented = compile(source, catalog)
+        val plain = compile(source, enabled = false)
+        val edits = compile(source.replace("&&", "||")
+            .replace("checkFallback(code)", "Unit").replace("checkRejection(code)", "Unit"), enabled = false)
+        fun probe(loader: ClassLoader) = listOf(
+            loader.outcome("accepted", null), loader.outcome("accepted", ""),
+            loader.outcome("fallbackHash", null), loader.outcome("requiredHash", null),
+        )
+        assertEquals(listOf(false, false, 0, Thrown(NullPointerException::class.java, "explicit input validation")), probe(plain))
+        assertEquals(probe(plain), probe(instrumented))
+        assertEquals(listOf(false, true, 0, 0), probe(edits))
+
+        val logical = source.position("&&", "&&")
+        val fallback = source.position("checkFallback(code)", "checkFallback")
+        val rejection = source.position("checkRejection(code)", "checkRejection")
+        val expected = listOf(
+            "NegateEquality" to logical.first, "TrueReturn" to logical.first, "FalseReturn" to logical.first,
+            "ZeroReturn" to source.position("try {", "try").first,
+            "ZeroReturn" to source.position("return code.hashCode()", "return").first,
+        )
+        val actual = MutantCatalog.read(catalog).map { it.operator to it.line }
+        assertEquals(expected.size, actual.size)
+        assertEquals(expected.toSet(), actual.toSet())
+        assertEquals(listOf(logical), skipped("ReplaceLogical"))
+        assertEquals(listOf(fallback, rejection), skipped("RemoveUnitCall"))
+    }
+
+    @Test
+    fun `removing a call that records a type check preserves the later independent guard`() {
+        val source = """
+            @Suppress("mutakt") fun record(value: Boolean, trace: MutableList<Boolean>) { trace.add(value) }
+            fun measure(x: Any?, trace: MutableList<Boolean>): Int {
+                record(x is String, trace)
+                require(x is String)
+                return x.length
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val original = compile(source, enabled = false)
+        val measured = compile(source, catalog)
+        val hand = compile(source.replace("record(x is String, trace)", "Unit"), enabled = false)
+        val calls = MutantCatalog.read(catalog).filter { it.operator == "RemoveUnitCall" }
+        assertEquals(listOf(source.position("record(x", "record")), calls.map { it.line to it.column })
+        fun measure(loader: ClassLoader, input: Any?): Pair<Any?, List<Boolean>> {
+            val trace = mutableListOf<Boolean>()
+            return loader.outcome("measure", input, trace) to trace
+        }
+        for (input in listOf("ab", null)) {
+            activeMutant = NO_MUTANT
+            val ordinary = measure(original, input)
+            assertEquals(listOf(input is String), ordinary.second)
+            assertEquals(ordinary, measure(measured, input))
+            val deleted = measure(hand, input)
+            assertEquals(ordinary.first to emptyList<Boolean>(), deleted)
+            activeMutant = calls.single().id
+            assertEquals(deleted, measure(measured, input))
+        }
+    }
+
+    @Test
+    fun logicalEditsCheckNarrowingInOperandsAndInTheFollowingBranches() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            class Box(val key: Any?)
+            fun narrowed(x: Any?) = x is String && enabled(x)
+            fun inverse(x: Any?) = x !is String || enabled(x)
+            fun inBranch(x: Any?, flag: Boolean): Boolean { if (x is String && flag) return enabled(x); return false }
+            fun fromRight(x: Any?, flag: Boolean) = if (flag && x is String) enabled(x) else false
+            fun afterExit(x: Any?, flag: Boolean): Boolean { if (x !is String || flag) return false; return enabled(x) }
+            fun inLoop(x: Any?, flag: Boolean): Boolean { while (x is String && flag) return enabled(x); return false }
+            fun property(b: Box) = b.key is String && enabled(b.key)
+            fun whenGuard(x: Any?, flag: Boolean) = when (flag) { true if x is String && enabled(x) -> true; else -> false }
+            fun stable(x: Any?) = x is String && enabled(x as Any?)
+            fun independent(x: Any?, flag: Boolean): Boolean { if (x !is String) return false; return flag && enabled(x) }
+            @Suppress("mutakt") fun predicate(x: Any?) = x == null
+            fun checkedAgain(x: Any?): Boolean { if (!predicate(x) && x !is String) return false; if (x is String) return enabled(x); return false }
+            fun afterNullExit(x: String?, flag: Boolean): Int { if (x == null) return 0; return if (x.isNotEmpty() && flag) x.length else -1 }
+            fun composite(a: String?, b: String?, flag: Boolean): Int {
+                if (a == null || b == null) return 0
+                return if (a.hashCode() != 0 && flag) b.hashCode() else -1
+            }
+            fun onlyNonNull(x: Any?): Boolean { if (x != null) return x is String && enabled(x); return false }
+            fun reassigned(x: Any?, replacement: Any?): Boolean { var key = x; if (key is String) { key = replacement; return key is String && enabled(key) }; return false }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val instrumented = compile(source, catalog)
+        val original = compile(source, enabled = false)
+        val manual = compile(source.replace("&&", "||"), enabled = false)
+        assertEquals(false, manual.call("narrowed", null))
+        fun stableResults(loader: ClassLoader) = listOf(null, "x", 42).map { loader.outcome("stable", it) }
+        assertEquals(listOf(false, false, false), stableResults(original))
+        assertEquals(stableResults(original), stableResults(instrumented))
+        assertEquals(listOf(false, true, false), stableResults(manual))
+        assertEquals(false, manual.outcome("onlyNonNull", 42))
+        assertEquals(false, manual.outcome("reassigned", "x", 42))
+        val mutants = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        val stable = source.position("fun stable", "&&")
+        val independent = source.position("fun independent", "&&")
+        val checkedAgain = source.position("fun checkedAgain", "&&")
+        val afterNullExit = source.position("fun afterNullExit", "&&")
+        val afterComposite = source.position("a.hashCode()", "&&")
+        assertEquals(listOf(stable, independent, checkedAgain, afterNullExit, afterComposite), mutants.map { it.line to it.column })
+        activeMutant = mutants.single { it.line == stable.first }.id
+        assertEquals(stableResults(manual), stableResults(instrumented))
+        activeMutant = mutants.single { it.line == independent.first }.id
+        assertEquals(true, manual.call("independent", "x", false))
+        assertEquals(manual.call("independent", "x", false), instrumented.call("independent", "x", false))
+        activeMutant = mutants.single { it.line == checkedAgain.first }.id
+        assertEquals(true, original.call("checkedAgain", "x"))
+        assertEquals(false, manual.call("checkedAgain", "x"))
+        assertEquals(manual.call("checkedAgain", "x"), instrumented.call("checkedAgain", "x"))
+        activeMutant = mutants.single { it.line == afterNullExit.first }.id
+        assertEquals(-1, original.call("afterNullExit", "abc", false))
+        assertEquals(3, manual.call("afterNullExit", "abc", false))
+        assertEquals(manual.call("afterNullExit", "abc", false), instrumented.call("afterNullExit", "abc", false))
+        val guardEdit = compile(source.replace("a == null || b == null", "a == null && b == null"), enabled = false)
+        assertEquals(0, original.outcome("composite", null, "b", true))
+        assertEquals(-1, guardEdit.outcome("composite", null, "b", true))
+        activeMutant = mutants.single { it.line == afterComposite.first }.id
+        assertEquals(-1, original.outcome("composite", "a", "b", false))
+        assertEquals("b".hashCode(), manual.outcome("composite", "a", "b", false))
+        assertEquals(manual.outcome("composite", "a", "b", false), instrumented.outcome("composite", "a", "b", false))
+        val affected = listOf(
+            "narrowed" to "&&", "inverse" to "||", "inBranch" to "&&", "fromRight" to "&&", "afterExit" to "||",
+            "inLoop" to "&&", "property" to "&&", "whenGuard" to "&&",
+            "onlyNonNull" to "&&", "reassigned" to "&&",
+        )
+        val expectedSkips = affected.map { (name, op) -> source.position("fun " + name, op) } +
+            source.position("a == null || b == null", "||")
+        assertEquals(expectedSkips.sortedBy { it.first }, skipped("ReplaceLogical"))
+    }
+
+    @Test
+    fun shortCircuitEditsKeepSmartCastsEstablishedWhileEvaluatingCallReceiversAndArguments() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun accepts(x: String) = x.isNotEmpty()
+            fun acceptsAny(x: Any?) = x != null
+            fun String.accepted() = isNotEmpty()
+            fun assertedStdlib(x: String?, flag: Boolean): Int = if (flag && x!!.isNotEmpty()) x.hashCode() else -1
+            fun assertedReceiver(x: String?, flag: Boolean): Int = if (flag && x!!.accepted()) x.hashCode() else -1
+            fun assertedArgument(x: String?, flag: Boolean): Int = if (flag && accepts(x!!)) x.hashCode() else -1
+            fun castReceiver(x: Any?, flag: Boolean): Boolean = if (flag && (x as String).isNotEmpty()) enabled(x) else false
+            fun castArgument(x: Any?, flag: Boolean): Boolean = if (flag && accepts(x as String)) enabled(x) else false
+            fun requiredArgument(x: String?, flag: Boolean): Int = if (flag && accepts(requireNotNull(x))) x.hashCode() else -1
+            fun elvisExit(x: String?, flag: Boolean): Int { return if (flag && accepts(x ?: return -1)) x.hashCode() else -1 }
+            fun conditionalExit(x: String?, flag: Boolean): Int { return if (flag && accepts(if (x == null) return -1 else x)) x.hashCode() else -1 }
+            class Features(val isVar: Boolean)
+            fun ordinaryCall(input: Any?, flag: Boolean): Boolean {
+                var x = input
+                if (x === Unit) x = null
+                val gate = flag && acceptsAny(x)
+                return if (x is String) gate && x.length > 0 else gate
+            }
+            fun ordinaryGetter(seed: Int, flag: Boolean): Boolean {
+                var x: Any = if (seed == 0) Features(true) else "x"
+                if (seed < 0) x = Features(false)
+                return when (x) { is Features -> flag && x.isVar; is String -> x.isNotEmpty(); else -> false }
+            }
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val plain = compile(source, enabled = false)
+        val instrumented = compile(source, catalog)
+        val hand = compile(source.replace("flag &&", "flag ||"), enabled = false)
+        val assertions = listOf("assertedStdlib", "assertedReceiver", "assertedArgument")
+        val casts = listOf("castReceiver", "castArgument")
+        for (name in assertions) {
+            val original = plain.outcome(name, null, true)
+            assertEquals(NullPointerException::class.java, (original as? Thrown)?.type, name)
+            assertEquals(original, instrumented.outcome(name, null, true), name)
+            assertEquals(0, hand.outcome(name, null, true), name)
+        }
+        for (name in casts) {
+            val original = plain.outcome(name, 42, true)
+            assertEquals(ClassCastException::class.java, (original as? Thrown)?.type, name)
+            assertEquals(original, instrumented.outcome(name, 42, true), name)
+            assertEquals(false, hand.outcome(name, 42, true), name)
+        }
+        val required = plain.outcome("requiredArgument", null, true)
+        assertEquals(IllegalArgumentException::class.java, (required as? Thrown)?.type)
+        assertEquals(required, instrumented.outcome("requiredArgument", null, true))
+        assertEquals(0, hand.outcome("requiredArgument", null, true))
+        val exits = listOf("elvisExit", "conditionalExit")
+        for (name in exits) {
+            assertEquals(-1, plain.outcome(name, null, true), name)
+            assertEquals(-1, instrumented.outcome(name, null, true), name)
+            assertEquals(0, hand.outcome(name, null, true), name)
+        }
+        val affected = (assertions + casts + "requiredArgument" + exits).map { source.position("fun $it(", "&&") }
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(emptySet<Pair<Int, Int>>(), logical.map { it.line to it.column }.intersect(affected.toSet()))
+        assertEquals(affected, skipped("ReplaceLogical"))
+        val healthy = mapOf("ordinaryCall" to "val gate =", "ordinaryGetter" to "is Features ->")
+        for ((name, marker) in healthy) {
+            val position = source.position(marker, "&&")
+            val selected = logical.single { (it.line to it.column) == position }
+            val input = if (name == "ordinaryCall") "x" else 0
+            activeMutant = NO_MUTANT
+            assertEquals(false, plain.outcome(name, input, false), name)
+            assertEquals(false, instrumented.outcome(name, input, false), name)
+            assertEquals(true, hand.outcome(name, input, false), name)
+            activeMutant = selected.id
+            assertEquals(true, instrumented.outcome(name, input, false), name)
+        }
+    }
+
+    @Test
+    fun `a smart cast can change which vararg overload is called`() {
+        val source = """
+            fun pick(vararg values: Any?) = false
+            fun pick(vararg values: String) = true
+            fun narrowed(x: Any?, flag: Boolean) = if (flag || x is String) pick(x, "fixed") else false
+            fun widened(x: Any?, flag: Boolean) = if (flag || x is String) pick(x as Any?, "fixed") else true
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        val measured = compile(source, catalog)
+        val edited = compile(source.replace("||", "&&"), enabled = false)
+        assertEquals(false, original.call("narrowed", "text", true))
+        assertEquals(false, measured.call("narrowed", "text", true))
+        assertEquals(true, edited.call("narrowed", "text", true))
+        assertEquals(listOf(source.position("fun narrowed", "||")), skipped("ReplaceLogical"))
+        val kept = MutantCatalog.read(catalog).single { it.operator == "ReplaceLogical" }
+        assertEquals(source.position("fun widened", "||"), kept.line to kept.column)
+        for (value in listOf(null, 42, "text")) for (flag in listOf(false, true)) {
+            activeMutant = NO_MUTANT
+            assertEquals(original.call("widened", value, flag), measured.call("widened", value, flag))
+            activeMutant = kept.id
+            assertEquals(edited.call("widened", value, flag), measured.call("widened", value, flag))
+        }
+    }
+
+    @Test
+    fun newlyAvailableSmartCastsCanChangeJavaOverloadsInTheBranchAndTheRightOperand() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            import dev.mutakt.compiler.JavaStrings.checked
+            import dev.mutakt.compiler.JavaStrings.serial
+            import kotlin.contracts.*
+            @OptIn(ExperimentalContracts::class)
+            fun Any?.hasText(): Boolean { contract { returns(true) implies (this@hasText is String) }; return this is String }
+            fun Any?.pick() = false
+            fun String.pick() = true
+            fun choose(x: Any?) = false
+            fun choose(x: String?) = true
+            fun fromRight(x: Any?, f: Boolean) = if (f || x is String) enabled(x) else false
+            fun fromLeft(x: Any?, f: Boolean) = if (x is String || f) enabled(x) else false
+            fun rightOperand(x: Any?, f: Boolean) = x is String || enabled(x)
+            fun elseBranch(x: Any?, f: Boolean) = if (f && x !is String) false else enabled(x)
+            fun continuation(x: Any?, f: Boolean): Boolean { if (f && x !is String) return false; return enabled(x) }
+            fun inverseRhs(x: Any?, f: Boolean) = x !is String && enabled(x)
+            fun notNullOverload(x: String?, f: Boolean) = if (f || x!!.isNotEmpty()) checked(x) else false
+            fun booleanAlias(x: Any?, f: Boolean): Boolean { val text = x is String; return if (f || text) enabled(x) else false }
+            fun valueAlias(x: Any?, f: Boolean): Boolean { val key = x; return if (f || key is String) enabled(x) else false }
+            class Box(val key: Any?)
+            fun member(x: Any?, f: Boolean): Boolean { val b = Box(x); return if (f || b.key is String) enabled(b.key) else false }
+            fun whenBranch(x: Any?, f: Boolean) = when { f || x is String -> enabled(x); else -> false }
+            fun intersect(x: CharSequence, f: Boolean) = if (f || x is java.io.Serializable) serial(x) else false
+            fun receiverContract(x: Any?, f: Boolean) = if (f || x.hasText()) enabled(x) else false
+            fun extensionOverload(x: Any?, f: Boolean) = if (f || x is String) x.pick() else false
+            fun stdlibContract(x: String?, f: Boolean) = if (f || !x.isNullOrEmpty()) checked(x) else false
+            fun knownNull(x: Any?, f: Boolean) = if (f || x == null) choose(x) else false
+            fun afterConditionContract(x: Any?, f: Boolean): Boolean { require(f || x is String); return enabled(x) }
+            fun contractInBranch(x: Any?, f: Boolean) = if (f) { require(f || x is String); enabled(x) } else false
+            fun elvisArgument(x: Any?, f: Boolean) = if (f || x is String) enabled(x ?: "") else false
+            fun tryArgument(x: Any?, f: Boolean) = if (f || x is String) enabled(try { x } catch (_: IllegalStateException) { "" }) else false
+            fun catchArgument(x: Any?, f: Boolean) = if (f || x is String) enabled(try { error("catch") } catch (_: IllegalStateException) { x }) else false
+            fun inferredElvisLocal(x: Any?, f: Boolean): Boolean { return if (f || x is String) { val value = x ?: ""; enabled(value) } else false }
+            fun inferredElvisVar(x: Any?, f: Boolean): Boolean { return if (f || x is String) { var value = x ?: ""; enabled(value) } else false }
+            fun platformOverload(x: String?, f: Boolean) = if (f || x!!.isNotEmpty()) enabled(x) else false
+            fun widenedType(x: Any?, f: Boolean) = if (f || x is String) enabled(x as Any?) else true
+            fun widenedRhs(x: Any?, f: Boolean) = x is String || enabled(x as Any?)
+            fun widenedNullable(x: String?, f: Boolean) = if (f || x!!.isNotEmpty()) checked(x as Any?) else true
+            fun widenedElse(x: Any?, f: Boolean) = if (f && x !is String) true else enabled(x as Any?)
+            fun widenedAlias(x: Any?, f: Boolean): Boolean { val text = x is String; return if (f || text) enabled(x as Any?) else true }
+            fun widenedIntersection(x: CharSequence, f: Boolean) = if (f || x is java.io.Serializable) serial(x as Any?) else true
+            fun widenedNullFact(x: Any?, f: Boolean) = if (f || x == null) choose(x as Any?) else true
+            fun widenedContract(x: Any?, f: Boolean): Boolean { require(f || x is String); return enabled(x as Any?) }
+            fun widenedContractInBranch(x: Any?, f: Boolean) = if (f) { require(f || x is String); enabled(x as Any?) } else false
+            fun widenedElvis(x: Any?, f: Boolean) = if (f || x is String) enabled((x ?: "") as Any?) else true
+            fun widenedTry(x: Any?, f: Boolean) = if (f || x is String) enabled(try { x as Any? } catch (_: IllegalStateException) { "" }) else false
+            fun nullableElvisLocal(x: Any?, f: Boolean): Boolean { return if (f || x is String) { val value: Any? = x ?: ""; enabled(value) } else true }
+            fun nonNullElvisLocal(x: Any?, f: Boolean): Boolean { return if (f || x is String) { val value: Any = x ?: ""; enabled(value) } else true }
+            fun widenedElvisRead(x: Any?, f: Boolean): Boolean { return if (f || x is String) { val value = x ?: ""; enabled(value as Any?) } else true }
+            fun nullableElvisVar(x: Any?, f: Boolean): Boolean { return if (f || x is String) { var value: Any? = x ?: ""; enabled(value) } else true }
+            fun nonNullElvisVar(x: Any?, f: Boolean): Boolean { return if (f || x is String) { var value: Any = x ?: ""; enabled(value) } else true }
+            fun widenedElvisVarRead(x: Any?, f: Boolean): Boolean { return if (f || x is String) { var value = x ?: ""; enabled(value as Any?) } else true }
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        val instrumented = compile(source, catalog)
+        val edited = compile(source.lines().joinToString("\n") {
+            if ("||" in it) it.replace("||", "&&") else it.replace("&&", "||")
+        }, enabled = false)
+        val narrowedBranches = listOf("fromRight", "fromLeft", "notNullOverload", "booleanAlias", "valueAlias", "member", "whenBranch",
+            "intersect", "receiverContract", "extensionOverload", "stdlibContract", "afterConditionContract", "contractInBranch",
+            "elvisArgument", "tryArgument", "catchArgument", "inferredElvisLocal", "inferredElvisVar")
+        for (name in narrowedBranches) {
+            assertEquals(false, original.outcome(name, "x", true), name)
+            assertEquals(false, instrumented.outcome(name, "x", true), name)
+            assertEquals(true, edited.outcome(name, "x", true), name)
+        }
+        assertEquals(false, original.outcome("knownNull", null, true))
+        assertEquals(false, instrumented.outcome("knownNull", null, true))
+        assertEquals(true, edited.outcome("knownNull", null, true))
+        for (name in listOf("rightOperand", "platformOverload")) {
+            assertEquals(true, original.outcome(name, "x", true), name)
+            assertEquals(true, instrumented.outcome(name, "x", true), name)
+            assertEquals(true, edited.outcome(name, "x", true), name)
+        }
+        for (name in listOf("elseBranch", "continuation", "inverseRhs")) {
+            assertEquals(false, original.outcome(name, "x", false), name)
+            assertEquals(false, instrumented.outcome(name, "x", false), name)
+            assertEquals(true, edited.outcome(name, "x", false), name)
+        }
+        val rows = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }.associateBy { it.line to it.column }
+        val exclusions = skipped("ReplaceLogical")
+        val affected = ((narrowedBranches + listOf("rightOperand", "knownNull")).map { source.position("fun $it(", "||") } +
+            listOf("elseBranch", "continuation", "inverseRhs").map { source.position("fun $it(", "&&") }).sortedBy { it.first }
+        assertEquals(emptySet<Pair<Int, Int>>(), rows.keys.intersect(affected.toSet()))
+        assertEquals(affected, exclusions.filter { it in affected })
+
+        val inputs = listOf(null, "", "x")
+        val healthy = listOf("widenedType", "widenedRhs", "widenedNullable", "widenedElse", "widenedAlias", "widenedIntersection", "widenedNullFact",
+            "widenedContract", "widenedContractInBranch", "widenedElvis", "widenedTry", "nullableElvisLocal", "nonNullElvisLocal", "widenedElvisRead",
+            "nullableElvisVar", "nonNullElvisVar", "widenedElvisVarRead")
+        // The unannotated Java overload already accepts String?. Only the explicit widenings
+        // guarantee that recompiling the edit must use Object regardless of available overloads.
+        val platform = source.position("fun platformOverload(", "||")
+        assertEquals(1, listOf(platform in rows, platform in exclusions).count { it })
+        for (name in healthy + listOfNotNull("platformOverload".takeIf { platform in rows })) {
+            val position = source.position("fun $name(", if (name == "widenedElse") "&&" else "||")
+            val id = rows.getValue(position).id
+            val observations = when (name) {
+                "widenedNullable", "platformOverload" -> inputs
+                "widenedIntersection" -> listOf(java.nio.CharBuffer.wrap("buffer"), "", "x")
+                else -> inputs + 42
+            }
+            fun probe(loader: ClassLoader) = observations.flatMap { x -> listOf(true, false).map { flag -> loader.outcome(name, x, flag) } }
+            activeMutant = NO_MUTANT
+            assertEquals(probe(original), probe(instrumented), name)
+            activeMutant = id
+            assertEquals(probe(edited), probe(instrumented), name)
+        }
+    }
+
+    @Test
+    fun booleanEditsCanIntroduceNarrowingFromTypePredicatesAndContracts() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            import kotlin.contracts.*
+            @OptIn(ExperimentalContracts::class)
+            fun isText(x: Any?): Boolean { contract { returns(true) implies (x is String) }; return x is String }
+            @OptIn(ExperimentalContracts::class)
+            fun findText(x: Any?): String? { contract { returnsNotNull() implies (x is String) }; return x as? String }
+            @OptIn(ExperimentalContracts::class)
+            fun nullForText(x: Any?): String? { contract { returns(null) implies (x is String) }; return if (x is String) null else "other" }
+            fun findOrdinary(x: Any?) = x as? String
+            fun looksLikeText(x: Any?): Boolean = x is String
+            fun unaryType(x: Any?, f: Boolean) = if (!(x is String)) enabled(x) else false
+            fun unaryContract(x: Any?, f: Boolean) = if (!isText(x)) enabled(x) else false
+            fun equalityType(x: Any?, f: Boolean) = if ((x is String) == false) enabled(x) else false
+            fun equalityContract(x: Any?, f: Boolean) = if (isText(x) == false) enabled(x) else false
+            fun logicalContract(x: Any?, f: Boolean) = if (f || isText(x)) enabled(x) else false
+            fun nonNullResult(x: Any?, f: Boolean) = if (f || findText(x) != null) enabled(x) else false
+            fun nullResult(x: Any?, f: Boolean) = if (f || nullForText(x) == null) enabled(x) else false
+            fun widened(x: Any?, f: Boolean) = if (!isText(x)) enabled(x as Any?) else true
+            fun ordinary(x: Any?, f: Boolean) = if (f || looksLikeText(x)) enabled(x) else true
+            fun ordinaryResult(x: Any?, f: Boolean) = if (f || findOrdinary(x) != null) enabled(x) else true
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        val instrumented = compile(source, catalog)
+        val hand = compile(source.replace("if (!", "if (").replace(" == false", " != false").replace(" || ", " && "), enabled = false)
+        val mutants = MutantCatalog.read(catalog)
+        val operators = listOf(
+            Triple("RemoveBooleanNegation", "!", listOf("unaryType", "unaryContract")),
+            Triple("NegateEquality", "==", listOf("equalityType", "equalityContract")),
+            Triple("ReplaceLogical", "||", listOf("logicalContract", "nonNullResult", "nullResult")),
+        )
+        for ((operator, token, functions) in operators) {
+            for (name in functions) {
+                assertEquals(false, original.outcome(name, "x", true), name)
+                assertEquals(false, instrumented.outcome(name, "x", true), name)
+                assertEquals(true, hand.outcome(name, "x", true), name)
+            }
+            val expected = functions.map { source.position("fun $it(", token) }
+            assertEquals(emptySet<Pair<Int, Int>>(), mutants.filter { it.operator == operator }.map { it.line to it.column }.intersect(expected.toSet()), operator)
+            assertEquals(expected, skipped(operator).filter { it in expected }, operator)
+        }
+        for ((name, operator, token) in listOf(
+            Triple("widened", "RemoveBooleanNegation", "!"),
+            Triple("ordinary", "ReplaceLogical", "||"),
+            Triple("ordinaryResult", "ReplaceLogical", "||"),
+        )) {
+            val position = source.position("fun $name(", token)
+            val mutant = mutants.single { it.operator == operator && (it.line to it.column) == position }
+            fun results(loader: ClassLoader) = listOf(null, 42, "x").flatMap { x -> listOf(true, false).map { loader.outcome(name, x, it) } }
+            activeMutant = NO_MUTANT
+            assertEquals(results(original), results(instrumented), name)
+            activeMutant = mutant.id
+            assertEquals(results(hand), results(instrumented), name)
+        }
+    }
+
+    @Test
+    fun compoundContractOnlyExcludesALogicalEditWhenItChangesOverloadResolution() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            import kotlin.contracts.*
+            @Suppress("mutakt") @OptIn(ExperimentalContracts::class)
+            fun both(value: Any?, permit: Boolean): Boolean {
+                contract { returns(true) implies (value is String && permit) }
+                return value is String && permit
+            }
+            @Suppress("mutakt") @OptIn(ExperimentalContracts::class)
+            fun either(value: Any?, permit: Boolean): Boolean {
+                contract { returns(true) implies (value is String || permit) }
+                return value is String || permit
+            }
+            fun byBoth(value: Any?, gate: Boolean, permit: Boolean) = if (gate || both(value, permit)) enabled(value) else true
+            fun byEither(value: Any?, gate: Boolean, permit: Boolean) = if (gate || either(value, permit)) enabled(value) else true
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val original = compile(source, enabled = false)
+        val instrumented = compile(source, catalog)
+        val editedBoth = compile(source.replace("gate || both", "gate && both"), enabled = false)
+        val editedEither = compile(source.replace("gate || either", "gate && either"), enabled = false)
+
+        assertEquals(false, original.call("byBoth", "text", true, true))
+        assertEquals(false, instrumented.call("byBoth", "text", true, true))
+        assertEquals(true, editedBoth.call("byBoth", "text", true, true))
+
+        val bothSite = source.position("fun byBoth", "||")
+        val eitherSite = source.position("fun byEither", "||")
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(listOf(eitherSite), logical.map { it.line to it.column })
+        assertEquals(listOf(bothSite), skipped("ReplaceLogical"))
+
+        fun eitherResults(loader: ClassLoader) = listOf(null, 42, "text").flatMap { value ->
+            listOf(false, true).flatMap { gate ->
+                listOf(false, true).map { permit -> loader.call("byEither", value, gate, permit) }
+            }
+        }
+        assertEquals(eitherResults(original), eitherResults(instrumented))
+        assertEquals(false, original.call("byEither", null, false, true))
+        assertEquals(true, editedEither.call("byEither", null, false, true))
+        activeMutant = logical.single().id
+        assertEquals(eitherResults(editedEither), eitherResults(instrumented))
+    }
+
+    @Test
+    fun aReifiedContractUsesTheTypeArgumentOfTheCheckedValue() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            import kotlin.contracts.*
+            @Suppress("mutakt") @OptIn(ExperimentalContracts::class)
+            inline fun <reified K, reified V> entryMatches(key: Any?, value: Any?): Boolean {
+                contract { returns(true) implies (value is V) }
+                return key is K && value is V
+            }
+            fun stringValue(value: Any?, gate: Boolean) = if (gate || entryMatches<Any?, String>("key", value)) enabled(value) else true
+            fun anyValue(value: Any?, gate: Boolean) = if (gate || entryMatches<String, Any?>("key", value)) enabled(value) else true
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val original = compile(source, enabled = false)
+        val instrumented = compile(source, catalog)
+        fun handEdit(types: String) = compile(source.replace("|| entryMatches<$types>", "&& entryMatches<$types>"), enabled = false)
+        val editedString = handEdit("Any?, String")
+        val editedAny = handEdit("String, Any?")
+
+        // A String key leaves the overload for value alone; a String value selects enabled(String).
+        assertEquals(false, original.call("stringValue", "text", true))
+        assertEquals(false, instrumented.call("stringValue", "text", true))
+        assertEquals(true, editedString.call("stringValue", "text", true))
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(listOf(source.position("fun anyValue(", "||")), logical.map { it.line to it.column })
+        assertEquals(listOf(source.position("fun stringValue(", "||")), skipped("ReplaceLogical"))
+
+        fun outcomes(loader: ClassLoader) = listOf(null, "text", 42).flatMap { value ->
+            listOf(false, true).map { gate -> loader.call("anyValue", value, gate) }
+        }
+        assertEquals(outcomes(original), outcomes(instrumented))
+        assertEquals(false, original.call("anyValue", null, false))
+        assertEquals(true, editedAny.call("anyValue", null, false))
+        activeMutant = logical.single().id
+        assertEquals(outcomes(editedAny), outcomes(instrumented))
+    }
+
+    @Test
+    fun classInitializersAndFollowingFieldsPreserveEachSeparatelyCompiledSourceEdit() {
+        val source = """
+            import java.util.Objects
+            import kotlin.contracts.*
+            import dev.mutakt.compiler.JavaStrings
+            @OptIn(ExperimentalContracts::class)
+            fun requireKey(key: String?) { contract { returns() implies (key != null) }; Objects.requireNonNull(key, "explicit") }
+            class Holder(key: String?) { init { requireKey(key) }; val hash = key.hashCode() }
+            class Logical(key: Any?, flag: Boolean) { init { if (key !is String || flag) error("bad") }; val on = JavaStrings.enabled(key) }
+            @Suppress("mutakt") fun holder(key: String?) = Holder(key).hash
+            @Suppress("mutakt") fun logical(key: Any?) = Logical(key, false).on
+        """.trimIndent()
+        val plain = compile(source, enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val instrumented = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        fun select(operator: String, position: Pair<Int, Int>) {
+            activeMutant = mutants.single { it.operator == operator && it.line == position.first && it.column == position.second }.id
+        }
+
+        assertEquals(Thrown(NullPointerException::class.java, "explicit"), plain.outcome("holder", null))
+        assertEquals(plain.outcome("holder", null), instrumented.outcome("holder", null))
+        assertEquals(Thrown(IllegalStateException::class.java, "bad"), plain.outcome("logical", 42))
+        assertEquals(plain.outcome("logical", 42), instrumented.outcome("logical", 42))
+
+        val removed = compile(source.replace("init { requireKey(key) }", "init { Unit }"), enabled = false)
+        assertEquals(0, removed.outcome("holder", null))
+        select("RemoveUnitCall", source.position("class Holder", "requireKey"))
+        assertEquals(removed.outcome("holder", null), instrumented.outcome("holder", null))
+
+        val changed = compile(source.replace("key !is String || flag", "key !is String && flag"), enabled = false)
+        assertEquals(false, changed.outcome("logical", 42))
+        select("ReplaceLogical", source.position("class Logical", "||"))
+        assertEquals(changed.outcome("logical", 42), instrumented.outcome("logical", 42))
+    }
+
+    @Test
+    fun aLongChainOfIndependentTypeChecksKeepsEveryLogicalMutation() {
+        val variables = (0 until 400).map { "v$it" }
+        val source = buildString {
+            appendLine("fun all(values: Array<Any?>): Boolean {")
+            variables.forEachIndexed { index, name -> appendLine("    val $name = values[$index]") }
+            appendLine("    return " + variables.joinToString(" && ") { "$it is String" })
+            appendLine("}")
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val instrumented = compile(source, catalog)
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(variables.size - 1, logical.size)
+        assertEquals(emptyList<Pair<Int, Int>>(), skipped("ReplaceLogical"))
+        val values = Array<Any?>(variables.size) { "text" }
+        assertEquals(true, instrumented.call("all", values))
+        values[0] = null
+        assertEquals(false, instrumented.call("all", values))
+        activeMutant = logical.minBy { it.column }.id
+        assertEquals(true, instrumented.call("all", values))
+    }
+
+    @Test
+    fun longLogicalChainsWithNarrowingInTheSameMethodKeepTheirIndependentOperators() {
+        val size = 400
+        val values = (0 until size).map { "a[$it]" }
+        val and = values.joinToString(" && ")
+        val or = values.joinToString(" || ")
+        val source = """
+            fun all(a: BooleanArray, key: String?): Boolean {
+                val result = $and
+                return if (key != null && key.hashCode() == 0) false else result
+            }
+            fun any(a: BooleanArray, key: String?): Boolean {
+                val result = $or
+                return if (key != null && key.hashCode() == 0) false else result
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val plain = compile(source, enabled = false)
+        val instrumented = compile(source, catalog)
+        val edited = compile(source.replace(and, "(a[0] || a[1]) && " + values.drop(2).joinToString(" && "))
+            .replace(or, "(a[0] && a[1]) || " + values.drop(2).joinToString(" || ")), enabled = false)
+        val mutants = MutantCatalog.read(catalog)
+        val guards = source.lines().withIndex().filter { "key != null &&" in it.value }
+            .map { (line, text) -> line + 1 to text.indexOf("&&") + 1 }
+        assertEquals(guards, skipped("ReplaceLogical"))
+        for ((name, expression, input) in listOf(
+            Triple("all", and, BooleanArray(size) { it != 0 }), Triple("any", or, BooleanArray(size) { it == 0 }),
+        )) {
+            val operator = if (name == "all") "&&" else "||"
+            val first = source.position(expression, operator)
+            val id = mutants.single { it.operator == "ReplaceLogical" && it.line == first.first && it.column == first.second }.id
+            activeMutant = NO_MUTANT
+            assertEquals(name == "any", plain.call(name, input, null))
+            assertEquals(plain.call(name, input, null), instrumented.call(name, input, null))
+            activeMutant = id
+            assertEquals(name == "all", edited.call(name, input, null))
+            assertEquals(edited.call(name, input, null), instrumented.call(name, input, null))
+        }
+    }
+
+    @Test
+    fun includesTheFirstReadWhenAConditionalArgumentStartsAtThatPosition() {
+        val source = """
+            @Suppress("mutakt", "UNUSED_PARAMETER") fun take(value: Any?) = Unit
+            fun first(x: Any?, flag: Boolean) { take(if (flag) x else null) }
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        compile(source, catalog)
+        val site = MutantCatalog.read(catalog).single()
+        assertEquals("RemoveUnitCall", site.operator)
+        assertEquals(source.position("fun first(", "take("), site.line to site.column)
+    }
+
+    @Test
+    fun externalContractsOnArgumentsAndReceiversAreRecognizedWithoutExcludingUnrelatedCalls() {
+        val library = """
+            package guards
+            import kotlin.contracts.*
+            @OptIn(ExperimentalContracts::class)
+            fun requireText(value: Any?) { contract { returns() implies (value is String) }; require(value is String) }
+            @OptIn(ExperimentalContracts::class)
+            fun String?.requirePresent() { contract { returns() implies (this@requirePresent != null) }; requireNotNull(this) }
+            fun observe(value: Any?) {}
+        """.trimIndent()
+        val jar = File(dir, "guards.jar")
+        (compile(library, enabled = false) as URLClassLoader).use { loader ->
+            val classes = File(loader.urLs.single().toURI())
+            JarOutputStream(jar.outputStream()).use { output ->
+                for (file in classes.walkTopDown().filter(File::isFile)) {
+                    output.putNextEntry(JarEntry(file.relativeTo(classes).invariantSeparatorsPath))
+                    file.inputStream().use { it.copyTo(output) }
+                    output.closeEntry()
+                }
+            }
+        }
+        val source = """
+            import guards.*
+            import dev.mutakt.compiler.JavaStrings.enabled
+            import dev.mutakt.compiler.JavaStrings
+            fun record(key: Any?) {}
+            fun argument(key: Any?): Boolean { requireText(key); return enabled(key) }
+            fun receiver(key: String?): Int { key.requirePresent(); return key.hashCode() }
+            fun unrelated(key: Any?, other: Any?): Boolean { observe(key); return other is String && enabled(other) }
+            fun sameLocal(key: Any?): Boolean { record(key); return key is String && enabled(key) }
+            fun sameExternal(key: Any?): Boolean { observe(key); return key is String && enabled(key) }
+            fun sameJava(key: Any?): Boolean { JavaStrings.observe(key); return key is String && enabled(key) }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        compile(source, catalog, additionalClasspath = listOf(jar))
+        val calls = MutantCatalog.read(catalog).filter { it.operator == "RemoveUnitCall" }
+        val ordinary = listOf("unrelated" to "observe", "sameLocal" to "record", "sameExternal" to "observe", "sameJava" to "observe")
+        assertEquals(ordinary.map { (name, call) -> source.position("fun " + name, call) }, calls.map { it.line to it.column })
+        assertEquals(
+            listOf(source.position("fun argument", "requireText"), source.position("fun receiver", "requirePresent")),
+            skipped("RemoveUnitCall"),
+        )
+    }
+}

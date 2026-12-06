@@ -276,10 +276,11 @@ class MutationTransformer(
                 super.visitCall(expression)
             }
         })
-        smartCasts = SmartCasts(declaration, context.irBuiltIns)
+        val finder = context.finderForSource(declaration)
+        smartCasts = SmartCasts(declaration, context.irBuiltIns, finder::findClass)
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
-        val runtime = context.finderForSource(declaration).findClass(MUTANT_SWITCH)
+        val runtime = finder.findClass(MUTANT_SWITCH)
         isMutantActive = runtime?.functions?.singleOrNull { it.owner.name == IS_MUTANT_ACTIVE }
             ?: error("mutakt: mutakt-runtime must be on the compile classpath and match the compiler plugin version (missing $GENERATED_GATE_NAME)")
         selectSuspendResult = runtime.functions.singleOrNull { it.owner.name.asString() == "selectSuspendResult" }
@@ -717,7 +718,9 @@ class MutationTransformer(
         markGeneratedComparisons(expression)
         val literal = literalWhens[expression]
         if (literal == null) {
-            val joins = enumGuardJoins.remove(expression).orEmpty().filter { it !in skippedSites && it !in unreachable }
+            val joins = enumGuardJoins.remove(expression).orEmpty().filter {
+                it !in skippedSites && it !in unreachable && !smartCasts.changesSmartCast(it)
+            }
             val owner = owners.lastOrNull()
             if (joins.isEmpty() || owner == null) return transformOrdinaryBlock(expression)
             return DeclarationIrBuilder(context, owner, expression.startOffset, expression.endOffset).irBlock(resultType = expression.type) {
@@ -747,7 +750,7 @@ class MutationTransformer(
                 ids += id
             }
             for (join in literal.joinsByBranch.getOrNull(index).orEmpty()) {
-                if (join !in skippedSites) {
+                if (join !in skippedSites && !skipLogicalSmartCast(join)) {
                     val id = mutantIndex(join, ReplaceLogical.toString(), call = null)
                     if (join !in unreachable) joins[join] = id
                 }
@@ -1414,7 +1417,14 @@ class MutationTransformer(
      */
     private fun logicalOperands(expression: IrWhen): ReplaceLogical.Operands? {
         if (expression.startOffset == UNDEFINED_OFFSET || expression in generatedComparisons || expression in skippedSites) return null
+        if (skipLogicalSmartCast(expression)) return null
         return ReplaceLogical.operands(expression)
+    }
+
+    private fun skipLogicalSmartCast(expression: IrWhen): Boolean {
+        if (!smartCasts.changesSmartCast(expression)) return false
+        recordSmartCast(expression, ReplaceLogical.toString())
+        return true
     }
 
     /**
@@ -1482,21 +1492,30 @@ class MutationTransformer(
     /** 변이할 호출인지. [isCandidatePoint]이고 크기 상한 때문에 건너뛰기로 하지 않은 것. */
     private fun isMutationPoint(call: IrCall): Boolean = isCandidatePoint(call) && call !in skippedSites && !readsSmartCast(call)
 
-    /**
-     * [call]이 [SmartCasts]가 찾은 값을 읽는 `==`인지. 뒤집으면 널이 아니라고 컴파일한 코드에 `null`이 들어가 손으로 고친
-     * 소스와 다르게 동작할 수 있어 NegateEquality를 만들지 않고 [recordSmartCast]로 남김.
-     */
-    private fun readsSmartCast(call: IrCall): Boolean =
-        ((NegateEquality in operators && NegateEquality.targets(call, context.irBuiltIns)) ||
-            (RemoveBooleanNegation in operators && RemoveBooleanNegation.targets(call, context.irBuiltIns))) &&
-            call.arguments.any { smartCasts.castedAt(it) }
+    /** 손으로 고친 소스에서 이 호출 뒤의 스마트 캐스트나 그에 따른 오버로드 선택이 달라질 수 있는지. */
+    private fun readsSmartCast(call: IrCall): Boolean = when {
+        RemoveBooleanNegation.targets(call, context.irBuiltIns) -> RemoveBooleanNegation in operators &&
+            (smartCasts.changesSmartCast(call) || call.arguments.any(smartCasts::castedAt))
+        NegateEquality.targets(call, context.irBuiltIns) -> NegateEquality in operators &&
+            (smartCasts.changesSmartCast(call) || call.arguments.any(smartCasts::castedAt))
+        else -> RemoveUnitCall in operators && smartCasts.changesSmartCast(call)
+    }
 
     /** [readsSmartCast]로 뺀 비교를 [scope]에 `smart_cast_skipped`로 남김. 같은 소스 자리는 한 번만. */
     private fun recordSmartCast(call: IrCall) {
-        if (call.startOffset == UNDEFINED_OFFSET) return
-        val name = if (RemoveBooleanNegation.targets(call, context.irBuiltIns)) RemoveBooleanNegation.toString() else NegateEquality.toString()
-        if (!smartCastRecords.add(SourceMutation(file.fileEntry.name, call.startOffset, call.endOffset, name, call.symbol))) return
-        val position = pointPosition(call, name)
+        val operator = when {
+            RemoveBooleanNegation.targets(call, context.irBuiltIns) -> RemoveBooleanNegation
+            NegateEquality.targets(call, context.irBuiltIns) -> NegateEquality
+            else -> RemoveUnitCall
+        }
+        recordSmartCast(call, operator.toString())
+    }
+
+    private fun recordSmartCast(expression: IrExpression, name: String) {
+        if (expression.startOffset == UNDEFINED_OFFSET) return
+        val point = SourceMutation(file.fileEntry.name, expression.startOffset, expression.endOffset, name, (expression as? IrCall)?.symbol)
+        if (!smartCastRecords.add(point)) return
+        val position = pointPosition(expression, name)
         val column = file.fileEntry.getColumnNumber(position) + 1
         scope.add("smart_cast_skipped", file.fileEntry.name, lineOf(position), name, "column=$column")
     }

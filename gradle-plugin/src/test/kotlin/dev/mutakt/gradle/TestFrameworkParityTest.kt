@@ -11,9 +11,61 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
+import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 
 class TestFrameworkParityTest {
+    @Test
+    fun `TestNG inherits hooks from the first matching superclass on its classpath`(@TempDir dir: File) {
+        val compiler = javax.tools.ToolProvider.getSystemJavaCompiler()
+        val src = File(dir, "src")
+        fun source(path: String, code: String) = File(src, path).apply {
+            parentFile.mkdirs()
+            writeText(code)
+        }
+        val hook = source("org/testng/annotations/BeforeSuite.java",
+            "package org.testng.annotations; public @interface BeforeSuite {}")
+        val test = source("org/testng/annotations/Test.java",
+            "package org.testng.annotations; public @interface Test {}")
+        val child = source("fixture/Child.java", "package fixture; public class Child extends Base {}")
+        fun compileParent(name: String, annotation: String): File {
+            val parent = source("fixture/Base.java", """
+                package fixture;
+                @interface Detail { String value(); }
+                @interface Meta { Detail[] value(); java.math.RoundingMode mode(); Class<?> type(); }
+                public class Base {
+                    static final long ID = 0x100000001L;
+                    static final double SCALE = 2.5;
+                    @Meta(value = {@Detail("a"), @Detail("b")}, mode = java.math.RoundingMode.UP, type = String.class)
+                    @org.testng.annotations.$annotation public void check() {}
+                    public Runnable callback() { return this::check; }
+                }
+            """.trimIndent())
+            val classes = File(dir, name).apply { mkdirs() }
+            assertEquals(0, compiler.run(null, null, null, "-d", classes.path, hook.path, test.path, parent.path, child.path))
+            return classes
+        }
+        val hookClasses = compileParent("hooks", "BeforeSuite")
+        val testClasses = compileParent("tests", "Test")
+        val hookJar = File(dir, "hooks.jar")
+        JarOutputStream(hookJar.outputStream()).use { jar ->
+            jar.putNextEntry(JarEntry("fixture/Base.class"))
+            File(hookClasses, "fixture/Base.class").inputStream().use { it.copyTo(jar) }
+            jar.closeEntry()
+        }
+        val emptyJar = File(dir, "empty.jar")
+        JarOutputStream(emptyJar.outputStream()).use { }
+        val candidates = mapOf("fixture/Child" to File(hookClasses, "fixture/Child.class"))
+        fun select(vararg roots: File) = ClassFileLookup(roots.toList()).use { gradleTestNGSelection(candidates, it::read) }
+        val fromHook = select(emptyJar, hookJar, testClasses)
+        assertEquals(listOf("fixture.Child"), fromHook.classes)
+        assertEquals("fixture.Child", fromHook.outsideEngine)
+        val fromTest = select(testClasses, hookJar)
+        assertEquals(listOf("fixture.Child"), fromTest.classes)
+        assertEquals(null, fromTest.outsideEngine)
+        assertTrue(select(emptyJar).classes.isEmpty())
+    }
+
     @Test
     fun `replacing an adapter at the same path reselects the mode with configuration cache`(@TempDir dir: File) {
         val sample = SampleProject(dir, published = true)
