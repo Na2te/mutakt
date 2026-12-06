@@ -86,12 +86,18 @@ jobs:
         timeout-minutes: 40
         run: python .self-audit/prepare.py
       - name: Prepare Android SDK for the local unit test suite
-        if: inputs.module == 'gradle-plugin' && (inputs.suite == 'android' || inputs.suite == 'all-groups' || inputs.phase == 'profile' || inputs.phase == 'targeted' || (inputs.phase == 'consumer-suites' && matrix.shard == 8))
+        if: inputs.module == 'gradle-plugin' && (inputs.suite == 'android' || inputs.suite == 'all-groups' || inputs.phase == 'profile' || inputs.phase == 'targeted' || ((inputs.phase == 'consumer-suites' || inputs.suite == 'windows-roster') && matrix.shard == 8))
+        shell: python
         run: |
-          if [[ ! -f "$ANDROID_HOME/platforms/android-36/android.jar" || ! -d "$ANDROID_HOME/build-tools/36.0.0" ]]; then
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
-          fi
-          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          import os, subprocess
+          from pathlib import Path
+          sdk = Path(os.environ["ANDROID_HOME"])
+          platform = sdk / "platforms/android-36/android.jar"
+          build_tools = sdk / "build-tools/36.0.0"
+          if not platform.is_file() or not build_tools.is_dir():
+              manager = sdk / "cmdline-tools/latest/bin" / ("sdkmanager.bat" if os.name == "nt" else "sdkmanager")
+              subprocess.run([str(manager), "platforms;android-36", "build-tools;36.0.0"], check=True)
+          assert platform.is_file() and build_tools.is_dir()
       - name: Execute mutation shard
         if: inputs.phase != 'bootstrap'
         timeout-minutes: 305

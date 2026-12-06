@@ -62,13 +62,17 @@ if phase == "windows-coverage":
 if phase == "oracle":
     assert module == "gradle-plugin" and not suite and not plan
     sys.exit(subprocess.call([sys.executable, ".self-audit/hand_edits.py"]))
-if phase in {"retry", "windows-retry"}:
-    assert plan and not suite
-    if phase == "windows-retry":
-        assert os.name == "nt"
-        temp_root = (Path(os.environ["RUNNER_TEMP"]) / "mutakt-test-temp").resolve()
-        temp_root.mkdir(exist_ok=True)
-        os.environ["MUTAKT_AUDIT_JAVA_TMP"] = str(temp_root)
+groups = ("1","2","3","4","5","6","7","8","android")
+if phase == "windows-retry":
+    assert os.name == "nt"
+    temp_root = (Path(os.environ["RUNNER_TEMP"]) / "mutakt-test-temp").resolve()
+    temp_root.mkdir(exist_ok=True)
+    os.environ["MUTAKT_AUDIT_JAVA_TMP"] = str(temp_root)
+    if suite == "windows-roster":
+        assert module == "gradle-plugin" and not plan and int(os.environ["SHARDS"]) == len(groups)
+        sys.exit(subprocess.call([*args, "--phase", "roster", "--suite", groups[int(os.environ["SHARD"])]]))
+if phase in {"retry", "windows-retry"} and not suite:
+    assert plan
     if module == "gradle-plugin":
         assert phase == "windows-retry"
         args.extend(["--phase", "full", "--suite", "windows", "--pending", str(path)])
@@ -82,8 +86,8 @@ elif phase == "targeted":
     profiles = Path(".self-audit/plans/profiles.tsv").resolve(strict=True)
     args.extend(["--phase", "targeted", "--profiles", str(profiles)])
 if suite:
-    if phase == "judge" and module == "gradle-plugin" and suite == "all-groups":
-        groups = ("1","2","3","4","5","6","7","8","android")
+    assert phase in {"judge","windows-retry"} and module == "gradle-plugin" and plan
+    if suite == "all-groups":
         total = int(os.environ["SHARDS"])
         assert plan and total % len(groups) == 0
         site_shard, group_index = divmod(int(os.environ["SHARD"]), len(groups))
@@ -91,6 +95,6 @@ if suite:
         args[args.index("--shard") + 1] = str(site_shard)
         args[args.index("--shards") + 1] = str(total // len(groups))
         suite = groups[group_index]
-    assert phase == "judge" and module == "gradle-plugin" and suite in {"1","2","3","4","5","6","7","8","android"} and plan
+    assert suite in groups
     args.extend(["--phase", "full", "--suite", suite, "--pending", str(path)])
 sys.exit(subprocess.call(args))

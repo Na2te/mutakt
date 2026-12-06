@@ -141,6 +141,11 @@ class Lane:
         shutil.copytree(self.orig_repo, repo)
         metadata = repo / self.plugin_dir / self.metadata_name
         jar = metadata.with_suffix(".jar")
+        if index == "original":
+            assert self.opt.phase == "roster" and os.name == "nt"
+            original_sha = digest(jar.read_bytes())
+            assert original_sha == json.loads((self.audit / "build.json").read_text())["production_sha256"][MODULE]
+            return repo, jar, hits, {"selected_jar_sha256": original_sha, "generated_gates": ""}
         generated = self.instrumented / "classes/kotlin/mutakt"
         catalog = self.instrumented / "mutakt/catalog/mutants.tsv"
         args = ["java", "-cp", self.cp, "FreezeGeneratedGates", str(self.original_jar), str(generated),
@@ -371,7 +376,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--shard", type=int, required=True)
     parser.add_argument("--shards", type=int, required=True)
-    parser.add_argument("--phase", choices=["candidate", "profile", "targeted", "full"], default="candidate")
+    parser.add_argument("--phase", choices=["candidate", "profile", "targeted", "full", "roster"], default="candidate")
     parser.add_argument("--suite", choices=[str(i) for i in range(1, 9)] + ["android", "windows"])
     parser.add_argument("--pending", type=Path, default=os.environ.get("MUTAKT_AUDIT_PENDING"))
     parser.add_argument("--profiles", type=Path, default=os.environ.get("MUTAKT_AUDIT_PROFILES"))
@@ -379,8 +384,8 @@ def main():
     parser.add_argument("--max-targets", type=int, default=1)
     parser.add_argument("--budget-minutes", type=int, default=250)
     opt = parser.parse_args()
-    if not 0 <= opt.shard < opt.shards or (opt.phase == "full") != (opt.suite is not None):
-        parser.error("require a valid zero-based shard and exactly one --suite for --phase full")
+    if not 0 <= opt.shard < opt.shards or (opt.phase in {"full","roster"}) != (opt.suite is not None):
+        parser.error("a full or roster run requires a valid shard and exactly one suite")
     if opt.suite == "windows" and os.name != "nt":
         parser.error("--suite windows needs a native Windows runner")
     if opt.phase == "targeted" and (not opt.profiles or opt.target_offset < 0 or opt.max_targets < 1):
@@ -388,6 +393,16 @@ def main():
     subprocess.run([sys.executable, HERE.parent / "test_sources.py", opt.workspace,
                     opt.output / "test-sources.json"], check=True)
     lane = Lane(opt)
+    if opt.phase == "roster":
+        assert os.name == "nt" and opt.suite != "windows" and not opt.pending
+        lane.prepare()
+        patterns = ["AndroidMutationTest"] if opt.suite == "android" else []
+        ordinary = lane.test("original","original",patterns,opt.suite)
+        owners = {case.split("|",1)[0].split("$",1)[0] for case in ordinary["cases"]}
+        assert ordinary["valid"] and ordinary["exit"] == 0 and not ordinary["failures"] and not ordinary["reached"]
+        assert owners == lane.expected_classes(opt.suite)
+        dump(lane.out/"original-roster.json", {"group":opt.suite, "run":ordinary["path"]})
+        return 0
     rows = [r for r in table(lane.audit / "catalog.tsv") if r["id"].startswith(":gradle-plugin#")]
     assert len(rows) == 868 and len({r["active_id"] for r in rows}) == 868
     if opt.phase == "profile":
