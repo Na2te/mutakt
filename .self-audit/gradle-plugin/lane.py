@@ -1,6 +1,7 @@
 """Execute real Gradle-plugin tests against one fixed, compiler-generated mutant at a time."""
 import argparse
 import csv
+import errno
 import gzip
 import hashlib
 import json
@@ -83,6 +84,29 @@ def module_index(value):
 def checksums(path):
     content = path.read_bytes()
     return {algo: hashlib.new(algo, content).hexdigest() for algo in DIGESTS}
+
+
+def remove_trial(work, slot, record_dir):
+    transient = (work / slot).resolve()
+    if (transient.parent != work.resolve() or not transient.name.startswith("r") or
+            record_dir.resolve().is_relative_to(transient)):
+        raise ValueError("unsafe transient directory " + str(transient))
+    for attempt in range(3):
+        try:
+            shutil.rmtree(transient)
+            return
+        except FileNotFoundError:
+            if not transient.exists():
+                return
+            raise
+        except OSError as error:
+            if error.errno not in {errno.ENOTEMPTY, errno.EBUSY, errno.EACCES}:
+                raise
+            if attempt == 2:
+                dump(record_dir / "cleanup.json", {"directory": str(transient), "errno": error.errno,
+                                                    "message": str(error), "attempts": 3})
+                return
+            time.sleep(attempt + 1)
 
 
 class Lane:
@@ -252,10 +276,7 @@ class Lane:
         result["path"] = (record_dir / "result.json").relative_to(self.out.parent.parent).as_posix()
         dump(record_dir / "result.json", result)
         # Recreate each immutable JAR from the recorded candidate bytes when needed. Only transient files owned by this run.
-        transient = (self.work / slot).resolve()
-        if transient.parent != self.work.resolve() or not transient.name.startswith("r"):
-            raise ValueError("unsafe transient directory " + str(transient))
-        shutil.rmtree(transient)
+        remove_trial(self.work, slot, record_dir)
         print(f"{label}: exit {rc}, {len(labels)} cases, {len(failures)} failures, {len(result['reached'])} gates in {result['seconds']}s", flush=True)
         return result
 
