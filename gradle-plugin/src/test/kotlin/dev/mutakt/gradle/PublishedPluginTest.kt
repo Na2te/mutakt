@@ -77,6 +77,7 @@ class PublishedPluginTest {
             .apply { if (gradle != "current") withGradleVersion(gradle) }
             .withProjectDir(dir)
             .withArguments("mutate", "-Pmutakt=true", "--configuration-cache", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
+            .withConsumerCoverage(dir)
             .forwardOutput()
         consumer.build()
         val repeated = consumer.build()
@@ -172,6 +173,7 @@ class PublishedPluginTest {
         val result = GradleRunner.create()
             .withProjectDir(dir)
             .withArguments("mutate", "-Pmutakt=true", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
+            .withConsumerCoverage(dir)
             .forwardOutput()
             .build()
 

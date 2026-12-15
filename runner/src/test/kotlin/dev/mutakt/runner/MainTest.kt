@@ -67,6 +67,27 @@ object FakeGradleDaemon {
 
 class MainTest {
     @Test
+    fun `the CLI rejects a damaged catalog before launching tests`(@TempDir dir: File) {
+        val marker = File(dir, "unexpected-start")
+        val args = runnerArgs(dir, marker)
+        File(dir, "mutants.tsv").appendText(":#0\tZeroReturn\tB.kt\t2\t1\n")
+        val diagnostic = runCli(dir, args, expectedExit = 1)
+        assertTrue("line 3" in diagnostic && "more than once" in diagnostic, diagnostic)
+        assertFalse(File(dir, "report.tsv").exists())
+        assertFalse(marker.exists())
+    }
+
+    @Test
+    fun `a multibyte log newline is rejected before launching tests`(@TempDir dir: File) {
+        val marker = File(dir, "unexpected-start")
+        val args = runnerArgs(dir, marker) + listOf("--log-charset", "UTF-16")
+        val diagnostic = runCli(dir, args, expectedExit = 1)
+        assertTrue("logCharset must use ASCII-compatible line breaks" in diagnostic, diagnostic)
+        assertFalse(File(dir, "report.tsv").exists())
+        assertFalse(marker.exists())
+    }
+
+    @Test
     fun `a passing recovery retains the failed verification control and its owning mutant`(@TempDir dir: File) {
         val log = File(dir, "failures.tsv")
         val args = runnerArgs(dir, File(dir, "pending")) + listOf("--failure-log", log.path)

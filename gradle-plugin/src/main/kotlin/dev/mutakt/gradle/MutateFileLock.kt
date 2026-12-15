@@ -132,7 +132,7 @@ internal class MutateFileLock private constructor(
                 }
             } finally {
                 if (!handedOver) {
-                    if (acquired == null && retained != null && existing != null) {
+                    if (acquired == null && retained != null) {
                         // 다시 잠가 보던 채널. 이 JVM의 다른 코드가 아직 쥐고 있을 수 있어 닫지 않고 돌려 둠.
                         RETAINED[existing] = retained
                     } else {

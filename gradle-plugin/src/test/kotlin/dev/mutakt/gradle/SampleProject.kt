@@ -73,7 +73,9 @@ class SampleProject(
         .withProjectDir(dir)
         .withArguments(*args, *floorArgs(timeoutFloorMillis), "--stacktrace")
         .apply {
-            if (!published) {
+            if (published) {
+                withConsumerCoverage(dir)
+            } else {
                 withPluginClasspath()
                 if (java.lang.Boolean.getBoolean("mutakt.selfTestKit")) {
                     injectSelfMutation(dir)
@@ -87,6 +89,18 @@ class SampleProject(
             }
         }
         .forwardOutput()
+}
+
+// Consumers load the real JAR (or a deliberate subset of the plugin classpath).
+// Preserve their JVM settings, including the tests for a non-UTF-8 default charset.
+internal fun GradleRunner.withConsumerCoverage(dir: File): GradleRunner {
+    val agent = System.getProperty("mutakt.consumerCoverageAgent") ?: return this
+    val init = requireNotNull(System.getProperty("mutakt.consumerCoverageInit"))
+    val properties = Properties()
+    val file = File(dir, "gradle.properties")
+    if (file.isFile) file.inputStream().use(properties::load)
+    val jvmArgs = properties.getProperty("org.gradle.jvmargs", "-Xmx512m -XX:MaxMetaspaceSize=384m")
+    return withArguments(arguments + listOf("-Dorg.gradle.jvmargs=$jvmArgs \"$agent\"", "--init-script", init))
 }
 
 // TestKit metadata describes the ordinary plugin. Use the actual classes selected

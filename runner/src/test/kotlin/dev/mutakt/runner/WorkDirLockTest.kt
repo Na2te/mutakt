@@ -114,10 +114,7 @@ class WorkDirLockTest {
     private fun probe(lockFile: File): String {
         val output = File.createTempFile("probe", ".txt", lockFile.parentFile.parentFile)
         try {
-            val process = ProcessBuilder(
-                ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
-                LockProbe::class.java.name, lockFile.path,
-            ).redirectErrorStream(true).redirectOutput(output).start()
+            val process = java(LockProbe::class.java.name, lockFile.path).redirectOutput(output).start()
             if (!process.waitFor(60, TimeUnit.SECONDS)) {
                 process.destroyForcibly().waitFor()
                 error("the probe did not finish: ${output.readText()}")
@@ -381,7 +378,10 @@ class WorkDirLockTest {
         .associate { it.relativeTo(work).invariantSeparatorsPath to runCatching { it.readText() }.getOrDefault("<unreadable>") }
 
     private fun java(vararg args: String) = ProcessBuilder(
-        listOf(ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path")) + args,
+        listOfNotNull(
+            ProcessHandle.current().info().command().get(), System.getProperty("mutakt.testCoverageAgent"),
+            "-cp", System.getProperty("java.class.path"),
+        ) + args,
     ).redirectErrorStream(true)
 
     private fun waitForMarker(dir: File): File {

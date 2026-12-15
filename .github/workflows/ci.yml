@@ -38,7 +38,11 @@ jobs:
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v6
       - name: Verify Windows paths and process cleanup
-        run: ./gradlew.bat ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }} :gradle-plugin:test --tests dev.mutakt.gradle.IsolationTest :runner:test --tests dev.mutakt.runner.ForkedTestsTest --stacktrace
+        run: >-
+          ./gradlew.bat ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }}
+          :gradle-plugin:test --tests dev.mutakt.gradle.IsolationTest
+          :runner:test --tests dev.mutakt.runner.ForkedTestsTest --tests dev.mutakt.runner.ProcessTreeTest
+          --tests dev.mutakt.runner.RunTempDirectoriesTest --tests dev.mutakt.runner.RunOwnerTest --stacktrace
       - uses: actions/upload-artifact@v7
         if: env.MUTAKT_SELF_COVERAGE == 'true'
         with:
@@ -194,16 +198,28 @@ jobs:
           name: coverage-consumer
           if-no-files-found: error
           path: build/self-coverage/consumer.exec
-      - name: Run this build of mutakt on its own report aggregation code
+      - name: Generate mutation catalogs for all four Kotlin modules with this build
+        run: >-
+          ./gradlew -I gradle/self-mutation.init.gradle
+          :compiler-plugin:compileMutaktKotlin :compiler-plugin-25:compileMutaktKotlin
+          :runner:compileMutaktKotlin :gradle-plugin:compileMutaktKotlin
+          -Pmutakt=true -PselfMutaktVersion=0.0.0-ci
+          "-PselfMutaktRepository=$GITHUB_WORKSPACE/build/release-repository"
+      - name: Verify the compiler, runner and Gradle plugin with mutakt
         run: >-
           ./gradlew -I gradle/self-mutation.init.gradle :self-reports:checkSelfMutations
-          -Pmutakt=true -PselfMutaktReportsOnly=true -PselfMutaktVersion=0.0.0-ci
+          -Pmutakt=true -PselfMutaktReportsOnly=true -PselfMutaktVerifyModules=true -PselfMutaktVersion=0.0.0-ci
           "-PselfMutaktRepository=$GITHUB_WORKSPACE/build/release-repository"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: self-mutation-report
           path: build/self-mutation/0.0.0-ci/reports/self-reports/mutakt/
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: self-mutation-catalogs
+          path: build/self-mutation/0.0.0-ci/modules/*/mutakt/catalog/
       - uses: actions/upload-artifact@v7
         if: failure()
         with:

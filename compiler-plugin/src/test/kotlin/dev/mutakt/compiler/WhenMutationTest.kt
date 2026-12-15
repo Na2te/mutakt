@@ -153,6 +153,10 @@ class WhenMutationTest {
             fun range(n: Int) = npe { when (nul<E>()) { E.A -> 1; else if n in 1..5 -> 2; else -> 3 } }
             const val BASE = 10
             fun constant() = npe { when (nul<E>()) { E.A -> 1; else if BASE > 5 -> 2; else -> 3 } }
+            const val OFF = false
+            fun negated() = npe { when (nul<E>()) { E.A -> 1; else if !OFF -> 2; else -> 3 } }
+            fun nested() = npe { when (nul<E>()) { E.A -> 1; else if !(if (true) OFF else true) -> 2; else -> 3 } }
+            fun named() = npe { when (nul<E>()) { E.A -> 1; else if E.B.name == "B" -> 2; else -> 3 } }
             class Holder {
                 private val hidden = E.B
                 @JvmField val field = E.B
@@ -180,6 +184,9 @@ class WhenMutationTest {
         assertEquals("NPE", loader.call("range", 7))
         assertEquals("NPE", regular.call("constant"))
         assertEquals(regular.call("constant"), loader.call("constant"))
+        for (name in listOf("negated", "nested", "named")) {
+            assertEquals(regular.call(name), loader.call(name), name)
+        }
         val holder = loader.loadClass("Holder").getConstructor().newInstance()
         for (name in listOf("hidden", "field", "shared", "ready")) {
             assertEquals("NPE", holder.javaClass.getMethod(name).invoke(holder), name)

@@ -16,6 +16,23 @@ import java.lang.reflect.InvocationTargetException
 class FoldedExpressionTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
+    @Test
+    fun `a failed constant evaluation preserves the exception before replacing a return value`(@TempDir dir: File) {
+        val source = """
+            @Suppress("DIVISION_BY_ZERO")
+            fun sample(): Int = 42 / 0
+        """
+        val catalog = File(dir, "mutants.tsv")
+        val ordinary = compile(source, enabled = false)
+        val instrumented = compile(source, catalog)
+        fun failure(loader: ClassLoader) =
+            assertThrows(InvocationTargetException::class.java) { loader.call("sample") }.cause?.javaClass
+        assertEquals(ArithmeticException::class.java, failure(ordinary))
+        assertEquals(failure(ordinary), failure(instrumented))
+        activeMutant = MutantCatalog.read(catalog).single { it.operator == "ZeroReturn" }.id
+        assertEquals(ArithmeticException::class.java, failure(instrumented))
+    }
+
     // 2.5 builds some logical and conditional templates at runtime. Check whether the ordinary
     // compiler reuses the reference as well as the actual text of the hand-edited expression.
     private fun assertStringResult(label: String, ordinary: () -> Any?, instrumented: () -> Any?) {

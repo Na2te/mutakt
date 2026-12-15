@@ -134,5 +134,6 @@ class OldGradleTest {
         .withProjectDir(dir)
         .withGradleVersion(OLD_GRADLE)
         .withArguments(*args, *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
+        .withConsumerCoverage(dir)
         .forwardOutput()
 }

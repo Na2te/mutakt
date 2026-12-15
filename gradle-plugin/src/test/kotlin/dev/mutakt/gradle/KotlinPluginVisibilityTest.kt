@@ -80,5 +80,7 @@ class KotlinPluginVisibilityTest {
     }
 
     private fun gradle(dir: File, vararg args: String) =
-        GradleRunner.create().withProjectDir(dir).withArguments(*args, *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace").forwardOutput()
+        GradleRunner.create().withProjectDir(dir).withArguments(*args, *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
+            .withConsumerCoverage(dir)
+            .forwardOutput()
 }

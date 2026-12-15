@@ -29,7 +29,9 @@ class AndroidMutationTest {
             File(dir, "gradle.properties").writeText("org.gradle.java.home=${jdk17.replace('\\', '/')}\n")
         }
         fun gradle(vararg args: String) = androidGradle(dir, agp, "-PkotlinVersion=$kotlin", *args)
-        gradle("testDebugUnitTest", "bundleDebugAar")
+        val ordinary = gradle("testDebugUnitTest", "bundleDebugAar")
+        assertNull(ordinary.task(":compileMutaktDebugKotlin"), ordinary.output)
+        assertFalse(File(dir, "build/mutakt/debug/catalog/mutants.tsv").exists())
         val ordinaryReports = ordinaryReportFiles(dir)
         assertTrue(ordinaryReports.isNotEmpty())
         val aar = File(dir, "build/outputs/aar/mutakt-android-example-debug.aar")
@@ -120,7 +122,10 @@ class AndroidMutationTest {
         val apks = File(dir, "build/outputs/apk").walkTopDown().filter { it.extension == "apk" }.toList()
         assertEquals(2, apks.size)
         val originals = apks.associateWith { it.readBytes() }
-        gradle("mutateFreeDebug", "mutatePaidDebug", "assembleFreeDebug", "assemblePaidDebug", "-Pmutakt=true")
+        val mutated = gradle("mutateFreeDebug", "mutatePaidDebug", "assembleFreeDebug", "assemblePaidDebug", "-Pmutakt=true")
+        for (variant in listOf("FreeDebug", "PaidDebug")) {
+            assertNotNull(mutated.task(":compileMutakt${variant}Kotlin"), mutated.output)
+        }
         for (flavor in listOf("free", "paid")) {
             val variant = "${flavor}Debug"
             val report = File(dir, "build/mutakt/$variant/report.tsv").readLines()
@@ -213,7 +218,7 @@ class AndroidMutationTest {
         *args, "-PmutaktVersion=${Properties().apply { AndroidMutationTest::class.java.getResourceAsStream("/mutakt.properties")!!.use(::load) }.getProperty("version")}",
         "-PmutaktRepository=${File(System.getProperty("mutakt.repo")).toURI()}",
         "-PagpVersion=$agp", "--configuration-cache", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace",
-    ).forwardOutput().build()
+    ).withConsumerCoverage(dir).forwardOutput().build()
 
     private fun ordinaryReportFiles(dir: File) = listOf("build/reports/tests", "build/test-results").flatMap { relative ->
         File(dir, relative).walkTopDown().filter { it.isFile }.toList()

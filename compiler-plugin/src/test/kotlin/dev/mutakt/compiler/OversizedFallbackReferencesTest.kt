@@ -23,11 +23,11 @@ class OversizedFallbackReferencesTest {
 
     // 외부 inline 본문을 펼치면 원본은 약 60~62KB이고 변이를 넣으면 두 컴파일러 모두 65,535바이트를 넘음.
     // 9,000번이면 Kotlin 2.5가 일부 변이 메서드를 63,752바이트로 최적화해 복원 경로를 타지 않음.
-    private val library = """
+    private fun library(repeats: Int) = """
         @Suppress("NOTHING_TO_INLINE")
         inline fun expanded(x: Int): Int {
             var total = 0
-            ${"total += x\n            ".repeat(9600)}
+            ${"total += x\n            ".repeat(repeats)}
             return total
         }
     """.trimIndent()
@@ -50,8 +50,37 @@ class OversizedFallbackReferencesTest {
 
     private class Built(val library: File, val original: ClassLoader, val originalDir: File)
 
-    private fun build(originalSource: String): Built {
-        val libraryDir = outputOf(compile(library, enabled = false))
+    @Test
+    fun `synthetic methods without a Kotlin declaration use the backend default`() {
+        assertFalse(mandatoryOptimizationsOnly(null, "synthetic"))
+    }
+
+    @Test
+    fun `oversized inline suspend bodies preserve the original entry point and inline copy`(@TempDir dir: File) {
+        val source = """
+            suspend inline fun big(x: Int): String {
+                var total = expanded(x)
+                ${(0 until 380).joinToString("\n                ") { "if (x < $it) total++" }}
+                return total.toString()
+            }
+        """.trimIndent()
+        val built = build(source, 7600)
+        val output = StringBuilder()
+        val loader = mutate(built, source, File(dir, "suspend.tsv"), output)
+        fun entryPoints(classes: ClassLoader) = classes.loadClass("SourceKt").declaredMethods
+            .filter { it.name == "big" || it.name == "big\$\$forInline" }
+            .associate { method ->
+                method.isAccessible = true
+                method.name to method.invoke(null, 2, null)
+            }
+        val expected = entryPoints(built.original)
+        assertEquals(setOf("big", "big\$\$forInline"), expected.keys)
+        assertEquals(expected, entryPoints(loader))
+        assertTrue("JVM method SourceKt.big" in output, output.toString())
+    }
+
+    private fun build(originalSource: String, repeats: Int = 9600): Built {
+        val libraryDir = outputOf(compile(library(repeats), enabled = false))
         val original = compile(originalSource, enabled = false, additionalClasspath = listOf(libraryDir))
         return Built(libraryDir, original, outputOf(original))
     }

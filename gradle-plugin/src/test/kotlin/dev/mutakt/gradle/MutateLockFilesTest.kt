@@ -78,8 +78,10 @@ class MutateLockFilesTest {
         val output = File.createTempFile("probe", ".txt", lockFile.parentFile.parentFile)
         try {
             val process = ProcessBuilder(
-                ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
-                MutateLockProbe::class.java.name, lockFile.path,
+                listOfNotNull(
+                    ProcessHandle.current().info().command().get(), System.getProperty("mutakt.testCoverageAgent"),
+                    "-cp", System.getProperty("java.class.path"), MutateLockProbe::class.java.name, lockFile.path,
+                ),
             ).redirectErrorStream(true).redirectOutput(output).start()
             if (!process.waitFor(60, TimeUnit.SECONDS)) {
                 process.destroyForcibly().waitFor()

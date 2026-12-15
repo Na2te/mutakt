@@ -173,20 +173,31 @@ Kotlin Gradle 플러그인이 찾는 본체 `MutaktKotlinSupportPlugin`을 적�
 
 저장소 루트에서 다음 명령으로 다섯 배포 모듈의 JaCoCo 보고서를 만들고 라인·분기 커버리지를 검사한다. 모듈마다 미실행 라인과 분기가 각각 0이어야 통과한다. 보고서는 각 모듈의 `build/reports/jacoco/self/html/index.html`에 있다.
 
-PR과 `main`의 CI는 Windows·Linux·Android 테스트의 측정값을 합친다. TestKit의 `SampleProject`가 플러그인을 주입하면 빌드가 끝날 때 해당 데몬의 실행 데이터를 기록하고 JaCoCo 검사에서 이 세션을 확인한다. 배포 JAR은 JVM 소비 프로젝트와 Android 라이브러리 예제에 각각 설치해 측정한다. Android 예제의 실행 데이터에는 변이 빌드를 구성하는 `createAndroidMutants` 함수가 실행된 기록이 있어야 한다.
+PR과 `main`의 CI는 Windows·Linux·Android 테스트의 측정값을 합친다. TestKit이 플러그인을 주입하는 테스트는 계측한 JAR을 쓴다. 실제 배포 JAR을 설치하거나 Kotlin 플러그인의 가시성을 검사하는 테스트는 원래 클래스패스를 유지하고 TestKit 데몬에 JaCoCo 에이전트를 붙인다. 플러그인 적용 중에 실패하는 테스트도 기록할 수 있도록 루트 프로젝트에서 빌드 종료 시점에 데이터를 저장한다. 집계 시 두 종류의 세션(`mutakt-testkit`, `mutakt-consumer`)을 모두 확인한다. 별도 Android 예제에서는 `createAndroidMutants` 실행도 확인한다.
 
 ```sh
 ./gradlew -I gradle/self-coverage.init.gradle selfCoverageCheck --continue
 ```
 
-보고서 집계 코드에는 현재 소스로 만든 mutakt를 직접 실행할 수 있다. 아래 버전은 `gradle.properties`의 개발 버전이다. 첫 명령으로 로컬 Maven 저장소에 도구를 준비하고, 두 번째 명령으로 실제 집계 코드와 해당 단위 테스트를 실행한다. Windows에서는 `./gradlew` 대신 `.\gradlew.bat`를 쓴다.
+CI의 자체 변이 검사는 네 Kotlin 모듈 전체에서 변이 목록을 만들고 다음 파일에 대해서는 변이체별로 테스트를 실행한다.
+
+| 소스 | 검사하는 동작 |
+|---|---|
+| 컴파일러와 러너의 `MutantCatalog.kt` | 변이 ID와 소스 위치를 기록하고 다시 읽음. 잘못된 행과 중복 ID를 거부함 |
+| 러너의 `RunOwner.kt` | 프로세스 ID와 시작 시각을 보고 실행 중인 테스트의 임시 디렉터리를 보호함 |
+| Gradle 플러그인의 `MutationReportAggregation.kt` | 목록과 판정 결과를 대조하고 여러 테스트의 결과를 합침 |
+
+`self-reports`는 각 모듈의 실제 소스와 테스트를 함께 빌드하고 세 모듈이 같은 목록을 읽는지도 검사한다. 각 파일에서 변이가 생성돼야 하고, 모든 변이의 판정이 `KILLED`여야 통과한다. 모듈마다 ID가 달라질 수 있어 연산자·파일·줄·열과 각 위치의 변이 수로 전체 목록과 대조한다. 두 컴파일러가 생성한 목록을 각각 대조하되, 집중 검사에서 나온 점수는 해당 검사에 참여한 소스와 테스트에만 적용한다.
+
+아래 버전은 `gradle.properties`의 개발 버전이다. 먼저 현재 빌드를 로컬 저장소에 준비한다. Windows에서는 `./gradlew` 대신 `.\gradlew.bat`를 쓴다.
 
 ```sh
 ./gradlew publishAllPublicationsToLocalRepository
-./gradlew -I gradle/self-mutation.init.gradle :self-reports:checkSelfMutations -Pmutakt=true -PselfMutaktReportsOnly=true -PselfMutaktVersion=0.2.2-SNAPSHOT "-PselfMutaktRepository=$PWD/build/repo"
+./gradlew -I gradle/self-mutation.init.gradle :compiler-plugin:compileMutaktKotlin :compiler-plugin-25:compileMutaktKotlin :runner:compileMutaktKotlin :gradle-plugin:compileMutaktKotlin -Pmutakt=true -PselfMutaktVersion=0.2.2-SNAPSHOT "-PselfMutaktRepository=$PWD/build/repo"
+./gradlew -I gradle/self-mutation.init.gradle :self-reports:checkSelfMutations -Pmutakt=true -PselfMutaktReportsOnly=true -PselfMutaktVerifyModules=true -PselfMutaktVersion=0.2.2-SNAPSHOT "-PselfMutaktRepository=$PWD/build/repo"
 ```
 
-집계 코드의 결과는 `build/self-mutation/0.2.2-SNAPSHOT/reports/self-reports/mutakt/report.tsv`에 쓴다. 같은 로컬 도구로 네 Kotlin 모듈 전체를 검사하려면 다음 명령을 쓴다. 모듈별로 나누어 실행할 수 있다.
+집중 검사 결과는 `build/self-mutation/0.2.2-SNAPSHOT/reports/self-reports/mutakt/report.tsv`에 쓴다. CI에서는 `self-mutation-catalogs`와 `self-mutation-report`를 내려받아 범위와 판정을 확인할 수 있다. 같은 로컬 도구로 네 Kotlin 모듈 전체의 변이를 판정하려면 다음 명령을 쓴다. 각 변이마다 별도 JVM에서 테스트를 실행하므로 시간이 오래 걸린다. 모듈별로 나누어 실행할 수 있다.
 
 ```sh
 ./gradlew -I gradle/self-mutation.init.gradle :compiler-plugin:mutate :compiler-plugin-25:mutate :runner:mutate :gradle-plugin:mutate -Pmutakt=true -PselfMutaktVersion=0.2.2-SNAPSHOT "-PselfMutaktRepository=$PWD/build/repo"

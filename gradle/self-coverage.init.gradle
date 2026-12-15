@@ -62,7 +62,7 @@ gradle.rootProject { root ->
             test.configure {
                 jacoco.includes = ['dev.mutakt.*']
                 jacoco.destinationFile = execution.get().asFile
-                if (module.path in [':runtime', ':runner']) {
+                if (module.path in [':runtime', ':runner', ':gradle-plugin']) {
                     def agent = jacoco
                     jvmArgumentProviders.add({
                         ["-Dmutakt.testCoverageAgent=${agent.asJvmArg}"]
@@ -113,12 +113,18 @@ gradle.rootProject { root ->
                 def pluginClasspath = module.files(instrumented, work.map { it.dir('options') },
                     root.layout.buildDirectory.file('self-coverage/agent/jacocoagent.jar'), libraries)
                 def script = root.layout.projectDirectory.file('gradle/self-coverage-testkit.init.gradle')
+                def consumer = root.layout.projectDirectory.file('gradle/self-coverage-consumer.init.gradle')
+                def agentJar = root.layout.buildDirectory.file('self-coverage/agent/jacocoagent.jar')
                 test.configure {
                     dependsOn(instrument, options, root.tasks.named('selfCoverageAgent'))
                     inputs.files(pluginClasspath).withNormalizer(ClasspathNormalizer)
                     inputs.file(script).withPathSensitivity(PathSensitivity.RELATIVE)
+                    inputs.file(consumer).withPathSensitivity(PathSensitivity.RELATIVE)
                     jvmArgumentProviders.add({ ["-Dmutakt.testKitCoverageClasspath=${pluginClasspath.asPath}",
-                        "-Dmutakt.testKitCoverageInit=${script.asFile.absolutePath}"] } as CommandLineArgumentProvider)
+                        "-Dmutakt.testKitCoverageInit=${script.asFile.absolutePath}",
+                        "-Dmutakt.consumerCoverageInit=${consumer.asFile.absolutePath}",
+                        "-Dmutakt.consumerCoverageAgent=-javaagent:${agentJar.get().asFile}=destfile=${execution.get().asFile},append=true,dumponexit=false,sessionid=mutakt-consumer,includes=dev.mutakt.gradle.*:dev.mutakt.jvm.*"
+                    ] } as CommandLineArgumentProvider)
                 }
                 def witness = module.tasks.register('checkSelfCoverageTestKit') {
                     dependsOn('selfCoverageArtifactReport')
@@ -126,8 +132,11 @@ gradle.rootProject { root ->
                     doLast {
                         def parser = new groovy.xml.XmlSlurper(false, false, true)
                         parser.setFeature('http://apache.org/xml/features/nonvalidating/load-external-dtd', false)
-                        if (!parser.parse(reportXml.get().asFile).sessioninfo.any { it.@id.text() == 'mutakt-testkit' }) {
-                            throw new GradleException('Missing coverage from the TestKit plugin-under-test daemon')
+                        def sessions = parser.parse(reportXml.get().asFile).sessioninfo.collect { it.@id.text() }
+                        for (session in ['mutakt-testkit', 'mutakt-consumer']) {
+                            if (!sessions.contains(session)) {
+                                throw new GradleException("Missing coverage from the TestKit daemon session $session")
+                            }
                         }
                     }
                 }
