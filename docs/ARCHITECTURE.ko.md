@@ -155,9 +155,12 @@ Android 변형 포함)를 실행하고 결과를 합침. 구성 캐시를 지원
 | 모듈 | Java | 하는 일 | 먼저 읽을 파일 |
 |---|---|---|---|
 | `runtime` | 8 | 생성된 코드의 스위치(`MutantSwitch.isGeneratedMutantActive`)와 공개 조회 함수(`isMutantActive`). `-Pmutakt=true`일 때 사용자 테스트 클래스패스에 들어감 | `MutantSwitch.java` |
-| `compiler-plugin` | 17 | IR을 돌며 변이체를 넣고 목록 파일을 씀 | `MutationTransformer.kt` → `ComparisonOperator.kt` |
+| `compiler-plugin` | 17 | Kotlin 2.4.21에서 IR을 돌며 변이체를 넣고 목록 파일을 씀 | `MutationTransformer.kt` → `ComparisonOperator.kt` |
+| `compiler-plugin-25` | 17 | Kotlin 2.5.0으로 같은 소스와 테스트를 컴파일함 | 버전별 `CompilerBackend.kt` |
 | `runner` | 11 | 변이체마다 테스트 JVM을 띄워 판정. 사용자 테스트 JVM과 같은 JDK에서 돎 | `MutationRunner.kt` → `ForkedTests.kt` → `TestRunMain.kt` |
-| `gradle-plugin` | 17 | 위 셋을 사용자 빌드에 연결하고 `mutate`·`mutateSummary` 태스크를 제공 | `MutaktGradlePlugin.kt` → `MutateTask.kt` |
+| `gradle-plugin` | 17 | 컴파일러 플러그인과 런타임, 러너를 사용자 빌드에 연결하고 `mutate`·`mutateSummary` 태스크를 제공 | `MutaktGradlePlugin.kt` → `MutateTask.kt` |
+
+두 컴파일러 플러그인은 상수 평가와 대형 메서드의 최적화 모드 판정만 버전별로 구현함. 2.5.0 모듈은 Kotlin Build Tools API로 컴파일러 버전을 지정하며 스크립팅 플러그인도 같은 버전으로 맞춤. `mutakt.properties`에 정확한 Kotlin 버전별 Maven 좌표를 기록함. JVM에서는 프로젝트의 `compilerVersion`을 읽고 Android에서는 내장 KGP 버전으로 선택함. 일반 빌드는 변이용 JAR을 받지 않음.
 
 compiler-plugin과 gradle-plugin은 Gradle과 Kotlin 컴파일러 안에서 돌아서 17용임. `MutaktGradlePlugin.kt`에는 클래스가
 둘 있음. 진입점 `MutaktGradlePlugin`은 Gradle API만 써서 Gradle 버전과 Kotlin Gradle 플러그인 API가 보이는지 확인하고,
@@ -168,7 +171,7 @@ Kotlin Gradle 플러그인이 찾는 본체 `MutaktKotlinSupportPlugin`을 적�
 
 ## mutakt 자체 검사
 
-저장소 루트에서 다음 명령으로 네 배포 모듈의 JaCoCo 보고서를 만들고 라인·분기 커버리지를 검사한다. 모듈마다 미실행 라인과 분기가 각각 0이어야 통과한다. 보고서는 각 모듈의 `build/reports/jacoco/self/html/index.html`에 있다.
+저장소 루트에서 다음 명령으로 다섯 배포 모듈의 JaCoCo 보고서를 만들고 라인·분기 커버리지를 검사한다. 모듈마다 미실행 라인과 분기가 각각 0이어야 통과한다. 보고서는 각 모듈의 `build/reports/jacoco/self/html/index.html`에 있다.
 
 PR과 `main`의 CI는 Windows·Linux·Android 테스트의 측정값을 합친다. TestKit의 `SampleProject`가 플러그인을 주입하면 빌드가 끝날 때 해당 데몬의 실행 데이터를 기록하고 JaCoCo 검사에서 이 세션을 확인한다. 배포 JAR은 JVM 소비 프로젝트와 Android 라이브러리 예제에 각각 설치해 측정한다. Android 예제의 실행 데이터에는 변이 빌드를 구성하는 `createAndroidMutants` 함수가 실행된 기록이 있어야 한다.
 
@@ -183,10 +186,10 @@ PR과 `main`의 CI는 Windows·Linux·Android 테스트의 측정값을 합친�
 ./gradlew -I gradle/self-mutation.init.gradle :self-reports:checkSelfMutations -Pmutakt=true -PselfMutaktReportsOnly=true -PselfMutaktVersion=0.2.2-SNAPSHOT "-PselfMutaktRepository=$PWD/build/repo"
 ```
 
-집계 코드의 결과는 `build/self-mutation/0.2.2-SNAPSHOT/reports/self-reports/mutakt/report.tsv`에 쓴다. 같은 로컬 도구로 세 Kotlin 모듈 전체를 검사하려면 다음 명령을 쓴다. 모듈별로 나누어 실행할 수 있다.
+집계 코드의 결과는 `build/self-mutation/0.2.2-SNAPSHOT/reports/self-reports/mutakt/report.tsv`에 쓴다. 같은 로컬 도구로 네 Kotlin 모듈 전체를 검사하려면 다음 명령을 쓴다. 모듈별로 나누어 실행할 수 있다.
 
 ```sh
-./gradlew -I gradle/self-mutation.init.gradle :compiler-plugin:mutate :runner:mutate :gradle-plugin:mutate -Pmutakt=true -PselfMutaktVersion=0.2.2-SNAPSHOT "-PselfMutaktRepository=$PWD/build/repo"
+./gradlew -I gradle/self-mutation.init.gradle :compiler-plugin:mutate :compiler-plugin-25:mutate :runner:mutate :gradle-plugin:mutate -Pmutakt=true -PselfMutaktVersion=0.2.2-SNAPSHOT "-PselfMutaktRepository=$PWD/build/repo"
 ```
 
 각 모듈의 결과는 `build/self-mutation/0.2.2-SNAPSHOT/modules/<모듈>/mutakt/report.tsv`에 있다. 변이 목록만 필요하면 해당 모듈의 `mutate` 대신 `compileMutaktKotlin`을 실행한다. 배포 JAR을 명시적으로 설치하는 TestKit 테스트는 그 JAR을 사용하므로 Gradle 플러그인 자체 변이를 실행하지 않을 수 있다. Java로 작성한 `runtime`은 JaCoCo로 검사한다.

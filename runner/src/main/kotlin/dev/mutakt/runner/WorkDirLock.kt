@@ -57,7 +57,7 @@ internal class WorkDirLock private constructor(
         false
     }
 
-    override fun close() = synchronized(HELD) {
+    override fun close(): Unit = synchronized(HELD) {
         if (HELD[key] !== this) return
         HELD.remove(key)
         // 쥐는 동안에는 이 파일의 어떤 기술자도 닫지 않았음. 놓을 때 잠금을 풀고 두 기술자를 모두 닫음.

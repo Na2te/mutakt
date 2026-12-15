@@ -21,12 +21,13 @@ import java.net.URLEncoder
 class OversizedFallbackReferencesTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
-    // 외부 inline 본문이 펼쳐져 원본은 64KB 안이지만, 변이 지점이 더해지면 넘음.
+    // 외부 inline 본문을 펼치면 원본은 약 60~62KB이고 변이를 넣으면 두 컴파일러 모두 65,535바이트를 넘음.
+    // 9,000번이면 Kotlin 2.5가 일부 변이 메서드를 63,752바이트로 최적화해 복원 경로를 타지 않음.
     private val library = """
         @Suppress("NOTHING_TO_INLINE")
         inline fun expanded(x: Int): Int {
             var total = 0
-            ${"total += x\n            ".repeat(9000)}
+            ${"total += x\n            ".repeat(9600)}
             return total
         }
     """.trimIndent()

@@ -3,6 +3,7 @@ plugins {
 }
 
 kotlin {
+    sourceSets.main { kotlin.srcDir("src/kotlin24/kotlin") }
     sourceSets.test { kotlin.srcDir(rootProject.file("shared/src/test/kotlin")) }
     compilerOptions {
         optIn.add("org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi")

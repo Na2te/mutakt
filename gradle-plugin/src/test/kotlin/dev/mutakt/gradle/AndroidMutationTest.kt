@@ -8,7 +8,7 @@ import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.ValueSource
+import org.junit.jupiter.params.provider.CsvSource
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.Properties
@@ -18,15 +18,17 @@ import java.util.zip.ZipInputStream
 @Tag("android")
 class AndroidMutationTest {
     @ParameterizedTest
-    @ValueSource(strings = ["9.2.1", "9.4.1"])
-    fun `Android inline Kotlin and Java use isolated mutants without changing the AAR`(agp: String, @TempDir dir: File) {
+    @CsvSource("9.2.1, 2.4.21", "9.4.1, 2.4.21", "9.4.1, 2.5.0", "9.5.3, 2.5.0")
+    fun `Android inline Kotlin and Java use isolated mutants without changing the AAR`(
+        agp: String, kotlin: String, @TempDir dir: File,
+    ) {
         prepareExample(dir)
         if (agp == "9.2.1") {
             val jdk17 = System.getProperty("mutakt.jdk17")
             assumeTrue(jdk17 != null, "requires JDK 17 for the minimum-Java Android check")
             File(dir, "gradle.properties").writeText("org.gradle.java.home=${jdk17.replace('\\', '/')}\n")
         }
-        fun gradle(vararg args: String) = androidGradle(dir, agp, *args)
+        fun gradle(vararg args: String) = androidGradle(dir, agp, "-PkotlinVersion=$kotlin", *args)
         gradle("testDebugUnitTest", "bundleDebugAar")
         val ordinaryReports = ordinaryReportFiles(dir)
         assertTrue(ordinaryReports.isNotEmpty())
@@ -45,6 +47,7 @@ class AndroidMutationTest {
         assertTrue(File(dir, "build/mutakt/debug/classes/example/mutakt/AgeKt.class").readBytes()
             .toString(Charsets.ISO_8859_1).contains("MutantSwitch"))
         val compilerDir = File(dir, "build/mutakt/debug/catalog")
+        assertTrue("kotlin\t-\t-\t$kotlin\t-" in File(compilerDir, "scope.tsv").readLines())
         fun hashes() = listOf("mutants.tsv", "scope.tsv", "scope.sha256").associateWith {
             java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(File(compilerDir, it).readBytes()))
         }
@@ -71,8 +74,11 @@ class AndroidMutationTest {
         assertEquals(summary, summaries(restored.output))
     }
 
-    @Test
-    fun `application flavors keep distinct catalogs and unmodified APKs`(@TempDir dir: File) {
+    @ParameterizedTest
+    @CsvSource("9.4.1, 2.4.21", "9.5.3, 2.5.0")
+    fun `application flavors keep distinct catalogs and unmodified APKs`(
+        agp: String, kotlin: String, @TempDir dir: File,
+    ) {
         prepareExample(dir)
         for (name in listOf("settings.gradle.kts", "build.gradle.kts")) {
             val file = File(dir, name)
@@ -109,17 +115,20 @@ class AndroidMutationTest {
                 assertEquals("configured", System.getenv("MUTAKT_ANDROID_ENV"))
                 assertEquals("ready", System.getProperty("mutakt.android.hook"))
             """))
-        androidGradle(dir, "9.4.1", "testFreeDebugUnitTest", "testPaidDebugUnitTest", "assembleFreeDebug", "assemblePaidDebug")
+        fun gradle(vararg args: String) = androidGradle(dir, agp, "-PkotlinVersion=$kotlin", *args)
+        gradle("testFreeDebugUnitTest", "testPaidDebugUnitTest", "assembleFreeDebug", "assemblePaidDebug")
         val apks = File(dir, "build/outputs/apk").walkTopDown().filter { it.extension == "apk" }.toList()
         assertEquals(2, apks.size)
         val originals = apks.associateWith { it.readBytes() }
-        androidGradle(dir, "9.4.1", "mutateFreeDebug", "mutatePaidDebug", "assembleFreeDebug", "assemblePaidDebug", "-Pmutakt=true")
+        gradle("mutateFreeDebug", "mutatePaidDebug", "assembleFreeDebug", "assemblePaidDebug", "-Pmutakt=true")
         for (flavor in listOf("free", "paid")) {
             val variant = "${flavor}Debug"
             val report = File(dir, "build/mutakt/$variant/report.tsv").readLines()
             assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), report.map { it.split('\t')[4] })
             assertTrue(report.all { it.startsWith("::$variant#") }, report.toString())
-            assertTrue("module\t-\t-\t::$variant\t-" in File(dir, "build/mutakt/$variant/catalog/scope.tsv").readText())
+            val scope = File(dir, "build/mutakt/$variant/catalog/scope.tsv").readLines()
+            assertTrue("module\t-\t-\t::$variant\t-" in scope)
+            assertTrue("kotlin\t-\t-\t$kotlin\t-" in scope)
             assertTrue("compiler_scope\tverified" in File(dir, "build/mutakt/$variant/run-metadata.tsv").readText())
         }
         originals.forEach { (apk, bytes) ->

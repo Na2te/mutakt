@@ -16,6 +16,20 @@ import java.lang.reflect.InvocationTargetException
 class FoldedExpressionTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
+    // 2.5 builds some logical and conditional templates at runtime. Check whether the ordinary
+    // compiler reuses the reference as well as the actual text of the hand-edited expression.
+    private fun assertStringResult(label: String, ordinary: () -> Any?, instrumented: () -> Any?) {
+        val expected = ordinary()
+        val actual = instrumented()
+        assertEquals(expected, actual, label)
+        if (expected === ordinary()) {
+            assertSame(expected, actual, label)
+            assertSame(actual, instrumented(), label)
+        } else {
+            assertNotSame(actual, instrumented(), label)
+        }
+    }
+
     @Test
     fun `only reachable source points consume the method budget`(@TempDir dir: File) {
         val source = buildString {
@@ -110,10 +124,17 @@ class FoldedExpressionTest {
         val loader = compile(source, catalog)
         val mutants = MutantCatalog.read(catalog)
         assertEquals(listOf("ReplaceLogical", "NegateComparison"), mutants.map { it.operator })
+        val edits = compile(
+            """
+                fun shortCircuit() = "v${dollar}{true && 1 > 2}"
+                fun foldedCondition() = "v${dollar}{if (1 <= 2) 3 + 1 else 2}"
+            """.trimIndent(),
+            enabled = false,
+        )
         activeMutant = mutants.first().id
-        assertSame("vfalse", loader.call("shortCircuit"))
+        assertStringResult("shortCircuit", { edits.call("shortCircuit") }, { loader.call("shortCircuit") })
         activeMutant = mutants[1].id
-        assertSame("v4", loader.call("foldedCondition"))
+        assertStringResult("foldedCondition", { edits.call("foldedCondition") }, { loader.call("foldedCondition") })
     }
 
     @Test
@@ -150,12 +171,13 @@ class FoldedExpressionTest {
             assertEquals(shape.second.size, sameLine.size, name)
             for (unrelated in listOf(NO_MUTANT, ":unrelated#0", mutants.last().id)) {
                 activeMutant = unrelated
-                assertSame(regular.call(name), mutated.call(name), name)
+                assertStringResult(name, { regular.call(name) }, { mutated.call(name) })
             }
             for ((j, mutant) in sameLine.withIndex()) {
                 activeMutant = mutant.id
-                val expected = runCatching { regular.call("edited${i}_$j") }
-                if (expected.isSuccess) assertSame(expected.getOrThrow(), mutated.call(name), mutant.toString())
+                val edited = { regular.call("edited${i}_$j") }
+                val expected = runCatching(edited)
+                if (expected.isSuccess) assertStringResult(mutant.toString(), edited) { mutated.call(name) }
                 else {
                     val actual = assertThrows(InvocationTargetException::class.java) { mutated.call(name) }
                     assertEquals(expected.exceptionOrNull()?.cause?.javaClass, actual.cause?.javaClass)

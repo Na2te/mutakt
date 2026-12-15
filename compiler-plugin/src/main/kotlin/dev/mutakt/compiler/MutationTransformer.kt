@@ -65,10 +65,6 @@ import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.impl.IrTypeOperatorCallImpl
 import org.jetbrains.kotlin.ir.expressions.IrVararg
 import org.jetbrains.kotlin.ir.expressions.IrWhen
-import org.jetbrains.kotlin.ir.interpreter.IrInterpreter
-import org.jetbrains.kotlin.ir.interpreter.checker.EvaluationMode
-import org.jetbrains.kotlin.ir.interpreter.checker.IrInterpreterCheckerData
-import org.jetbrains.kotlin.ir.interpreter.checker.IrInterpreterCommonChecker
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
@@ -191,9 +187,7 @@ class MutationTransformer(
     // power-assert 등이 같은 소스 비교를 여러 갈래에 복사해도 하나의 변이체로 함께 바꿈.
     private val sourceMutants = mutableMapOf<SourceMutation, Int>()
     private lateinit var file: IrFile
-    private val constantChecker = IrInterpreterCommonChecker()
-    private val constantInterpreter by lazy { IrInterpreter(context.irBuiltIns) }
-    private lateinit var constantData: IrInterpreterCheckerData
+    private lateinit var constants: BackendConstants
     private val constantPlans = mutableMapOf<IrExpression, FoldedExpression?>()
 
     /**
@@ -261,7 +255,7 @@ class MutationTransformer(
         scope.add("source", declaration.fileEntry.name, detail = "included")
         file = declaration
         writtenLogic = SourceLogicalOperators(declaration)
-        constantData = IrInterpreterCheckerData(declaration, EvaluationMode.OnlyIntrinsicConst(), context.irBuiltIns)
+        constants = BackendConstants(declaration, context.irBuiltIns)
         constantPlans.clear()
         suspendReturns.clear()
         originalCode = analyzeOriginalCode(declaration, context.irBuiltIns, ::constantValue)
@@ -1031,7 +1025,9 @@ class MutationTransformer(
             // 백엔드가 이 `when`을 바꾸지 못하게 막는 호출. `==`면 대상의 상대 쪽, 아니면 조건 전체임.
             val stopper =
                 if (condition.symbol == context.irBuiltIns.eqeqSymbol) condition.otherThan(subject) else condition
-            if (stopper !is IrCall || stopper.isConstant()) continue
+            // Kotlin 2.5 also folds comparisons that lack @IntrinsicConstEvaluation. A folded
+            // guard cannot prevent the eager enum ordinal read in the ordinary build.
+            if (stopper !is IrCall || stopper.isConstant() || constants.folds(stopper)) continue
             if (isCandidatePoint(condition) && !stopper.isPropertyRead()) {
                 sequentialEnumChecks[block] = branch
                 return emptyList()
@@ -1092,10 +1088,10 @@ class MutationTransformer(
         return expression
     }
 
-    /** ConstEvaluationLowering checks calls, concatenations and field reads before their children. */
+    /** Plan edits on the original IR, before a mutation gate changes which expressions Kotlin folds. */
     private fun constantPlan(expression: IrExpression): FoldedExpression? {
         if (!constantPlans.containsKey(expression)) {
-            constantPlans[expression] = if (expression.accept(constantChecker, constantData)) {
+            constantPlans[expression] = if (constants.folds(expression)) {
                 FoldedExpression.collect(expression) { part ->
                     val reachable = part !in unreachable
                     when {
@@ -1115,8 +1111,7 @@ class MutationTransformer(
 
     private fun constantValue(expression: IrExpression): IrConst? {
         if (expression is IrConst) return expression
-        if (!expression.accept(constantChecker, constantData)) return null
-        return constantInterpreter.interpret(expression, file) as? IrConst
+        return constants.value(expression)
     }
 
     private fun foldedMutation(expression: IrExpression): IrExpression? {

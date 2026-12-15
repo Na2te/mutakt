@@ -17,6 +17,7 @@ dependencies {
     // 그때 본체(kotlin-gradle-plugin) 클래스를 쓰면 변이 빌드가 NoClassDefFoundError로 멈춤.
     // API도 배포 의존성에 넣지 않음. 넣으면 그 BOM이 사용자의 Kotlin 플러그인 버전을 말없이 올림.
     compileOnly(libs.kotlin.gradle.plugin.api)
+    compileOnly("org.jetbrains.kotlin:kotlin-build-tools-api:${libs.versions.kotlin.get()}")
 
     testImplementation(libs.kotlin.gradle.plugin.api)
 
@@ -65,12 +66,15 @@ dependencies {
 }
 tasks.pluginUnderTestMetadata { pluginClasspath.from(testKotlinPlugin) }
 
-// 플러그인이 런타임·러너·컴파일러 플러그인의 좌표와, 컴파일러 플러그인을 만든 Kotlin 버전을 알 수 있게 넣음.
+// The marker remains common. The project's compiler determines which compiler artifact it needs.
+val compiler25Artifact = rootProject.extra["compiler25Artifact"] as String
 tasks.processResources {
     val coordinates = mapOf(
         "group" to project.group.toString(),
         "version" to project.version.toString(),
         "kotlin" to libs.versions.kotlin.get(),
+        "kotlin25" to libs.versions.kotlin25.get(),
+        "compiler25" to compiler25Artifact,
     )
     inputs.properties(coordinates)
     filesMatching("mutakt.properties") { expand(coordinates) }
@@ -103,7 +107,7 @@ tasks.test {
     systemProperty("junit.jupiter.execution.timeout.thread.mode.default", "SEPARATE_THREAD")
     // 테스트의 샘플 프로젝트가 빌드 안 저장소에서 mutakt 산출물을 받으므로 먼저 publish함.
     // 저장소 경로만 넘기면 Gradle이 산출물 변경을 몰라, 러너만 고쳤을 때 이 테스트를 건너뜀. jar를 입력으로 둠.
-    listOf(":runtime", ":compiler-plugin", ":runner").forEach {
+    listOf(":runtime", ":compiler-plugin", ":compiler-plugin-25", ":runner").forEach {
         dependsOn("$it:publishAllPublicationsToLocalRepository")
         inputs.files(project(it).tasks.named("jar")).withNormalizer(ClasspathNormalizer::class.java)
     }

@@ -41,10 +41,10 @@ gradle.beforeProject { project ->
         }
         project.buildscript.dependencies.add('classpath', "io.github.na2te:mutakt-gradle-plugin:${toolVersion}")
     }
-    // The plugin's TestKit test task declares the JARs of all three fixture dependencies.
+    // The plugin's TestKit test task declares the JARs of all fixture dependencies.
     // mutakt realizes that task at the end of the plugin project's configuration.
     if (!reportsOnly && project.path == ':gradle-plugin') {
-        [':runtime', ':compiler-plugin', ':runner'].each { project.evaluationDependsOn(it) }
+        [':runtime', ':compiler-plugin', ':compiler-plugin-25', ':runner'].each { project.evaluationDependsOn(it) }
     }
     if (!reportsOnly || project.path == ':self-reports') {
         project.pluginManager.withPlugin('org.jetbrains.kotlin.jvm') {
