@@ -1,6 +1,8 @@
 package dev.mutakt.testing
 
+import org.junit.jupiter.api.Assertions.assertThrows
 import java.io.File
+import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption.READ
@@ -27,6 +29,11 @@ internal fun checkLockHandoff(dir: File, acquire: (File) -> AutoCloseable?) {
                 while (!ready.exists() && child.isAlive && System.nanoTime() < deadline) Thread.sleep(20)
                 check(ready.exists()) { "Lock probe did not start: ${log.readText()}" }
                 check(acquire(file) == null) { "Acquired the other JVM's lock" }
+                if (System.getProperty("os.name").startsWith("Windows")) {
+                    // Windows keeps the byte locks when a different handle closes. The retained
+                    // handle also protects the name while another JVM has the lock.
+                    assertThrows(IOException::class.java) { Files.move(file.toPath(), File(dir, "moved").toPath()) }
+                }
                 child.outputStream.close()
                 check(child.waitFor(60, TimeUnit.SECONDS) && child.exitValue() == 0) { log.readText() }
             } finally {
