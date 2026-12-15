@@ -37,12 +37,13 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v6
-      - name: Verify Windows paths and process cleanup
+      - name: Verify Windows paths, lock handoff and process cleanup
         run: >-
           ./gradlew.bat ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }}
-          :gradle-plugin:test --tests dev.mutakt.gradle.IsolationTest
+          :gradle-plugin:test --tests dev.mutakt.gradle.IsolationTest --tests dev.mutakt.gradle.MutateLockFilesTest
           :runner:test --tests dev.mutakt.runner.ForkedTestsTest --tests dev.mutakt.runner.ProcessTreeTest
-          --tests dev.mutakt.runner.RunTempDirectoriesTest --tests dev.mutakt.runner.RunOwnerTest --stacktrace
+          --tests dev.mutakt.runner.RunTempDirectoriesTest --tests dev.mutakt.runner.RunOwnerTest
+          --tests dev.mutakt.runner.WorkDirLockTest --stacktrace
       - uses: actions/upload-artifact@v7
         if: env.MUTAKT_SELF_COVERAGE == 'true'
         with:

@@ -1,13 +1,50 @@
 package dev.mutakt.testing
 
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import java.io.File
 import java.io.IOException
+import java.nio.channels.ClosedChannelException
 import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 import java.util.concurrent.TimeUnit
+
+internal typealias TryLock = (FileChannel, Long, Long, Boolean) -> FileLock?
+
+internal fun checkLockFailures(dir: File, acquire: (File, TryLock) -> AutoCloseable?) {
+    val file = File(dir, "retry.lock")
+    val unavailable = IOException("lock service unavailable")
+    lateinit var attempted: FileChannel
+    val fail: TryLock = { channel, _, _, _ ->
+        attempted = channel
+        throw unavailable
+    }
+
+    // A fresh channel has no owner to protect. Its failure must not leak a handle.
+    assertSame(unavailable, assertThrows(IOException::class.java) { acquire(file, fail) })
+    check(!attempted.isOpen)
+
+    // The channel retained after an overlap must survive a transient error on retry.
+    FileChannel.open(file.toPath(), READ, WRITE).use { local ->
+        local.lock(0, Long.MAX_VALUE, false).use {
+            check(acquire(file, FileChannel::tryLock) == null)
+            assertSame(unavailable, assertThrows(IOException::class.java) { acquire(file, fail) })
+            check(attempted.isOpen)
+        }
+    }
+
+    // Model an asynchronous close after locking, before verifying the name. Never reuse that handle.
+    assertThrows(ClosedChannelException::class.java) {
+        acquire(file) { channel, position, size, shared ->
+            assertSame(attempted, channel)
+            checkNotNull(channel.tryLock(position, size, shared)).also { channel.close() }
+        }
+    }
+    checkNotNull(acquire(file, FileChannel::tryLock)).close()
+}
 
 /**
  * The first failed attempt must keep its channel open even if the next owner is in another JVM.

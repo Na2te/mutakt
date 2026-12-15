@@ -1,5 +1,6 @@
 package dev.mutakt.runner
 
+import dev.mutakt.testing.checkLockFailures
 import dev.mutakt.testing.checkLockHandoff
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -70,6 +71,10 @@ class WorkDirLockTest {
     @Test
     fun `a change of lock owner preserves other byte ranges`(@TempDir dir: File) =
         checkLockHandoff(dir) { WorkDirLock.acquire(it) }
+
+    @Test
+    fun `failed lock attempts preserve ownership and permit retries`(@TempDir dir: File) =
+        checkLockFailures(dir) { file, tryLock -> WorkDirLock.acquire(file, tryLock) }
 
     @Test
     fun `a held lock stays held for other processes, also after failed attempts in this JVM`(@TempDir dir: File) {

@@ -101,7 +101,11 @@ internal class MutateFileLock private constructor(
         private val RETAINED = HashMap<Any, FileChannel>()
 
         /** [file]을 잠금. 다른 프로세스나 이 JVM의 다른 곳이 쥐고 있으면 null. */
-        fun acquire(file: File): MutateFileLock? = synchronized(HELD) {
+        @JvmOverloads
+        fun acquire(
+            file: File,
+            tryLock: (FileChannel, Long, Long, Boolean) -> FileLock? = FileChannel::tryLock,
+        ): MutateFileLock? = synchronized(HELD) {
             val path = file.toPath().toAbsolutePath().normalize()
             Files.createDirectories(path.parent)
             val existing = if (Files.exists(path)) identity(path) else null
@@ -115,7 +119,7 @@ internal class MutateFileLock private constructor(
             var nameCheck: FileChannel? = null
             try {
                 acquired = try {
-                    channel.tryLock(LOCK_POSITION, 1, false)
+                    tryLock(channel, LOCK_POSITION, 1, false)
                 } catch (_: OverlappingFileLockException) {
                     RETAINED[existing ?: runCatching { identity(path) }.getOrElse { path.toString() }] = channel
                     handedOver = true
