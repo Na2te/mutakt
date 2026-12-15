@@ -506,8 +506,9 @@ internal fun MethodNode.isSuspendForwarder(slot: Int): Boolean {
             op.name != "wrapContinuation" ||
             op.desc != "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I[Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Lkotlin/coroutines/Continuation;"
         ) continue
-        val load = op.previous as? VarInsnNode ?: return false
-        if (load.opcode != Opcodes.ALOAD || load.`var` != slot || !op.next.isSuspendDelegate()) return false
+        // The wrapper must be adjacent on both sides. After removing it, the delegate check
+        // in isForwardingInstruction verifies ALOAD and the exact continuation slot.
+        if (op.previous !is VarInsnNode || !op.next.isSuspendDelegate()) return false
         instructions.remove(op)
     }
     return instructions.all { it.isForwardingInstruction(slot) }

@@ -120,18 +120,20 @@ class JUnitPlatformTest {
         assertTrue("testRuntimeOnly(\"org.junit.vintage:junit-vintage-engine:" in output, output)
     }
 
-    @Test
-    fun `tests built for Java 11 get a JUnit 5 engine line, which works there`(@TempDir dir: File) {
-        // Android 프로젝트의 JVM 모듈에서 흔한 설정. Gradle은 테스트 의존성도 Java 11에서 도는 것만 받음.
+    @ParameterizedTest
+    @CsvSource("11, 5.14.5", "17, 6.1.3")
+    fun `the suggested JUnit engine runs on the test target`(target: Int, version: String, @TempDir dir: File) {
+        // Gradle은 테스트 의존성도 대상 Java에서 도는 것만 받음. JUnit 6은 Java 17부터 지원함.
         val sample = junit4Sample(
             dir,
             """
-            java { targetCompatibility = JavaVersion.VERSION_11 }
-            kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11) } }
+            java { targetCompatibility = JavaVersion.VERSION_$target }
+            kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_$target) } }
             """,
         )
         val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
         val engineLine = output.lines().first { "junit-vintage-engine" in it }.substringAfter(": ")
+        assertEquals("testRuntimeOnly(\"org.junit.vintage:junit-vintage-engine:$version\")", engineLine.trim())
         File(dir, "build.gradle.kts").appendText("\ndependencies { $engineLine }\n")
 
         sample.gradle("mutate", "-Pmutakt=true").build()

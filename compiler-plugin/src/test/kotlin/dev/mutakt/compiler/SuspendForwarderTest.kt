@@ -21,16 +21,16 @@ class SuspendForwarderTest {
         invoke: Int = Opcodes.INVOKESTATIC,
         load: Int = Opcodes.ALOAD,
         slot: Int = 0,
-        before: Boolean = false,
-        after: Boolean = false,
+        before: MethodNode.() -> Unit = {},
+        after: MethodNode.() -> Unit = {},
     ) = MethodNode().apply {
         for (s in listOf("example.C", "forward", "Source.kt")) visitLdcInsn(s)
         visitInsn(Opcodes.ICONST_1)
         visitInsn(Opcodes.ACONST_NULL)
         visitVarInsn(load, slot)
-        if (before) visitInsn(Opcodes.NOP)
+        before()
         visitMethodInsn(invoke, wrapper, name, desc, false)
-        if (after) visitInsn(Opcodes.NOP)
+        after()
         visitMethodInsn(Opcodes.INVOKESTATIC, "example/Target", "leaf", "($continuation)Ljava/lang/Object;", false)
         visitInsn(Opcodes.ARETURN)
     }
@@ -46,8 +46,8 @@ class SuspendForwarderTest {
         assertFalse(forwarder(desc = "($continuation)$continuation").isSuspendForwarder(0))
         assertFalse(forwarder(slot = 1).isSuspendForwarder(0))
         assertFalse(forwarder(load = Opcodes.ILOAD).isSuspendForwarder(0))
-        assertFalse(forwarder(before = true).isSuspendForwarder(0))
-        assertFalse(forwarder(after = true).isSuspendForwarder(0))
+        assertFalse(forwarder(before = { visitInsn(Opcodes.NOP) }).isSuspendForwarder(0))
+        assertFalse(forwarder(after = { visitInsn(Opcodes.NOP) }).isSuspendForwarder(0))
         val guarded = forwarder().apply {
             val start = LabelNode()
             val handler = LabelNode()
@@ -57,5 +57,16 @@ class SuspendForwarderTest {
             tryCatchBlocks = mutableListOf(TryCatchBlockNode(start, handler, handler, "java/lang/Throwable"))
         }
         assertFalse(guarded.isSuspendForwarder(0))
+    }
+
+    @Test
+    fun `an inline marker cannot split a stack trace wrapper from its load or delegate`() {
+        // A plain handoff allows this marker. The wrapper is recognized only in the exact JVM sequence.
+        val mark: MethodNode.() -> Unit = {
+            visitInsn(Opcodes.ICONST_0)
+            visitMethodInsn(Opcodes.INVOKESTATIC, "kotlin/jvm/internal/InlineMarker", "mark", "(I)V", false)
+        }
+        assertFalse(forwarder(before = mark).isSuspendForwarder(0))
+        assertFalse(forwarder(after = mark).isSuspendForwarder(0))
     }
 }

@@ -1,5 +1,6 @@
 package dev.mutakt.gradle
 
+import dev.mutakt.testing.checkLockHandoff
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -34,6 +35,10 @@ object MutateLockProbe {
 internal const val PROBE_BUSY = 3
 
 class MutateLockFilesTest {
+    @Test
+    fun `a change of lock owner preserves other byte ranges`(@TempDir dir: File) =
+        checkLockHandoff(dir) { MutateFileLock.acquire(it) }
+
     @Test
     fun `a held lock stays held for other processes, also after failed attempts in this JVM`(@TempDir dir: File) {
         // POSIX의 잠금은 프로세스에 걸려, 같은 파일의 기술자를 하나라도 닫으면 풀림. 다른 프로세스로 확인함.
