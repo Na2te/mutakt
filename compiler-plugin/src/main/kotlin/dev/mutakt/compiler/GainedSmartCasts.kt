@@ -29,11 +29,11 @@ import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrContainerExpression
-import org.jetbrains.kotlin.ir.expressions.IrDoWhileLoop
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrLoop
 import org.jetbrains.kotlin.ir.expressions.IrReturnableBlock
 import org.jetbrains.kotlin.ir.expressions.IrSetField
 import org.jetbrains.kotlin.ir.expressions.IrSetValue
@@ -93,6 +93,25 @@ internal fun IrCall.firContractOwner(): FirContractDescriptionOwner? {
     return fir as? FirContractDescriptionOwner
 }
 
+/** Local IR variables have no FIR metadata to distinguish an inferred type from an
+ * explicit widening. Only a colon in the declaration itself fixes the source type.
+ * Keep tracking a possible inference if a preceding plugin supplied no usable range. */
+internal fun hasInferredLocalType(text: CharSequence?, start: Int, end: Int): Boolean {
+    if (text == null || start < 0 || end !in start..text.length) return true
+    val lexer = KotlinLexer()
+    lexer.start(text, start, end, 0)
+    var declaration = false
+    while (lexer.tokenType != null) {
+        when (lexer.tokenType) {
+            KtTokens.VAL_KEYWORD, KtTokens.VAR_KEYWORD -> declaration = true
+            KtTokens.COLON -> if (declaration) return false
+            KtTokens.EQ -> if (declaration) return true
+        }
+        lexer.advance()
+    }
+    return true
+}
+
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 private class GainedSmartCasts(
     file: IrFile,
@@ -147,7 +166,7 @@ private class GainedSmartCasts(
         when (element) {
             is IrFunctionAccessExpression -> if (element !is IrCall || (
                 element.origin != IrStatementOrigin.EXCLEXCL && element.symbol != builtIns.booleanNotSymbol &&
-                    element.symbol != builtIns.eqeqSymbol && element.symbol != builtIns.eqeqeqSymbol
+                    !element.isEquality()
                 )) element.arguments.forEach(::indexArgument)
             is IrGetField -> indexArgument(element.receiver)
         }
@@ -206,31 +225,12 @@ private class GainedSmartCasts(
             }
             if (result !is IrContainerExpression && result !is IrWhen && result !is IrTry && result !is IrGetValue) return null
             // Source locals (including when subjects) infer their type at the initializer.
-            return result.takeIf { temporary || variable.origin == IrDeclarationOrigin.DEFINED && hasInferredType(variable, initializer) }
+            return result.takeIf {
+                temporary || variable.origin == IrDeclarationOrigin.DEFINED &&
+                    hasInferredLocalType(sourceText, variable.startOffset, initializer.startOffset)
+            }
         }
         return null
-    }
-
-    /** The IR type alone cannot distinguish `val key: Any = x ?: ""` from the same inferred local.
-     * Local IR variables have no FIR metadata. Inspect the declaration in the compiler's source
-     * buffer, using Kotlin tokens so comments, backticked names and annotations keep their syntax. */
-    private fun hasInferredType(variable: IrVariable, initializer: IrExpression): Boolean {
-        val text = sourceText ?: return true
-        val start = variable.startOffset
-        val end = initializer.startOffset
-        if (start < 0 || end !in start..text.length) return true
-        val lexer = KotlinLexer()
-        lexer.start(text, start, end, 0)
-        var declaration = false
-        while (lexer.tokenType != null) {
-            when (lexer.tokenType) {
-                KtTokens.VAL_KEYWORD, KtTokens.VAR_KEYWORD -> declaration = true
-                KtTokens.COLON -> if (declaration) return false
-                KtTokens.EQ -> if (declaration) return true
-            }
-            lexer.advance()
-        }
-        return true
     }
 
     private fun inspectWhen(expression: IrWhen) {
@@ -256,10 +256,6 @@ private class GainedSmartCasts(
             val after = ranges.getValue(statements[i + 1]).first..end
             val evaluated = if (statement is IrVariable) statement.initializer else statement as? IrExpression
             if (evaluated != null && !evaluated.type.isNothing()) inspectBranch(evaluated, null, after)
-            when (statement) {
-                is IrWhileLoop -> inspectBranch(statement.condition, false, after)
-                is IrDoWhileLoop -> inspectBranch(statement.condition, false, after)
-            }
         }
     }
 
@@ -365,6 +361,9 @@ private class GainedSmartCasts(
                 combine(left, right, logical.isOr != editedHere(value))
             } ?: completingBranches(value)
             is IrContainerExpression -> if (value is IrReturnableBlock) Flow() else completingBlock(value)
+            // K2 can wrap a do-while in a block. Carry the condition's false edge through
+            // the enclosing expression to the statements that follow it.
+            is IrLoop -> Flow().adding(condition(value.condition).no)
             is IrTypeOperatorCall -> when (value.operator) {
                 IrTypeOperator.INSTANCEOF, IrTypeOperator.NOT_INSTANCEOF -> {
                     val test = instanceCheck(value.argument, value.typeOperand)
@@ -387,6 +386,19 @@ private class GainedSmartCasts(
     /** Every earlier statement returned normally before the last expression produced its value.
      * In particular, a subjectful when is a block containing the subject val and the choice. */
     private fun completingBlock(block: IrContainerExpression): Flow {
+        if (block.origin == IrStatementOrigin.ELVIS && block.type.isBoolean()) {
+            val left = (block.statements.firstOrNull() as? IrVariable)?.initializer
+            val fallback = (block.statements.lastOrNull() as? IrWhen)?.branches?.firstOrNull()?.result as? IrConst
+            // A Boolean result different from a constant fallback had to come from
+            // the non-null left operand. The matching result could come from either.
+            if (left != null && fallback?.value is Boolean) {
+                val result = condition(left)
+                val nonNull = nullCheck(left).no
+                val common = result.yes intersect result.no
+                return if (fallback.value == false) Flow(result.yes + nonNull, common)
+                else Flow(common, result.no + nonNull)
+            }
+        }
         var previous = EMPTY
         for ((index, statement) in block.statements.withIndex()) {
             previous = afterWrites(previous, statement)
@@ -440,13 +452,15 @@ private class GainedSmartCasts(
         return requireNotNull(joined)
     }
 
+    private fun IrCall.isEquality() = symbol == builtIns.eqeqeqSymbol || NegateEquality.targets(this, builtIns)
+
     private fun call(value: IrCall): Flow {
         val first = value.arguments.firstOrNull()
         if (value.symbol == builtIns.booleanNotSymbol && first != null) {
             val operand = condition(first)
             return if (RemoveBooleanNegation.targets(value, builtIns) && editedHere(value)) operand else operand.reversed()
         }
-        if (value.symbol == builtIns.eqeqSymbol || value.symbol == builtIns.eqeqeqSymbol) {
+        if (value.isEquality()) {
             val second = value.arguments.getOrNull(1)
             if (first != null && second != null) {
                 val left = (first as? IrConst)?.value as? Boolean
@@ -466,9 +480,15 @@ private class GainedSmartCasts(
                         } else matches
                     }
                     nullable != null -> withEvaluation(nullable, nullCheck(nullable))
+                    first.type.isNullable() != second.type.isNullable() -> {
+                        val tested = if (first.type.isNullable()) first else second
+                        // Equality to a statically non-null operand excludes null. Inequality
+                        // leaves both possibilities open, even for a literal on the left.
+                        Flow(yes = nullCheck(tested).no).adding(guaranteed(first) + guaranteed(second))
+                    }
                     else -> null
                 }
-                if (equality != null) return if (value.symbol == builtIns.eqeqSymbol && editedHere(value)) equality.reversed() else equality
+                if (equality != null) return if (value.symbol != builtIns.eqeqeqSymbol && editedHere(value)) equality.reversed() else equality
             }
         }
         // A successfully evaluated !! or explicit cast can refine an argument even when the
@@ -488,7 +508,31 @@ private class GainedSmartCasts(
     private fun nullCheck(argument: IrExpression): Flow {
         val contract = if (argument is IrCall) contractFlow(argument, testNull = true) else Flow()
         val knownNull = if (argument.type.isNullable()) fact(argument, builtIns.nothingNType) else EMPTY
-        return Flow(contract.yes + knownNull, contract.no + fact(argument, argument.type.makeNotNull()))
+        return Flow(contract.yes + knownNull, contract.no + nonNullFacts(argument))
+    }
+
+    /** A successful safe call proves its receiver was present. A successful safe cast
+     * also proves the input's type. Neither implication holds for a null result. */
+    private fun nonNullFacts(argument: IrExpression): BitSet {
+        var facts = EMPTY
+        var value = argument
+        while (true) {
+            facts += fact(value, value.type.makeNotNull())
+            value = when (value) {
+                is IrGetValue -> (value.symbol.owner as? IrVariable)?.takeUnless { it.isVar }?.initializer
+                is IrContainerExpression -> if (value.origin == IrStatementOrigin.SAFE_CALL)
+                    (value.statements.firstOrNull() as? IrVariable)?.initializer else null
+                is IrTypeOperatorCall -> when (value.operator) {
+                    IrTypeOperator.SAFE_CAST -> {
+                        facts += fact(value.argument, value.typeOperand.makeNotNull())
+                        value.argument
+                    }
+                    IrTypeOperator.IMPLICIT_CAST -> value.argument
+                    else -> null
+                }
+                else -> null
+            } ?: return facts
+        }
     }
 
     private fun contractFlow(call: IrCall, testNull: Boolean = false): Flow {

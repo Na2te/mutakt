@@ -8,7 +8,6 @@ import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
-import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
@@ -286,9 +285,9 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns, findCl
                     is IrCall -> if (value.origin == IrStatementOrigin.EXCLEXCL || (value.type.isBoolean() && value.canRefineArguments())) {
                         value.arguments.maxOfOrNull(::lastDependentRead) ?: 0
                     } else 0
-                    is IrWhen -> value.branches.maxOfOrNull {
-                        maxOf(lastDependentRead(it.condition), lastDependentRead(it.result))
-                    } ?: 0
+                    is IrWhen -> value.branches.fold(0) { last, branch ->
+                        maxOf(last, lastDependentRead(branch.condition), lastDependentRead(branch.result))
+                    }
                     is IrBlock -> {
                         val receiver = (value.statements.firstOrNull() as? IrVariable)?.initializer
                         maxOf(lastDependentRead(receiver), lastDependentRead(value.statements.lastOrNull() as? IrExpression))
@@ -312,7 +311,7 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns, findCl
                 is IrTypeOperatorCall -> if (expression.operator == IrTypeOperator.CAST &&
                     !expression.argument.type.isSubtypeOf(expression.typeOperand, types)) lastDependentRead(expression.argument) else 0
                 is IrWhen -> if (expression.branches.any { it.result.type.isNothing() })
-                    expression.branches.maxOfOrNull { lastDependentRead(it.condition) } ?: 0 else 0
+                    expression.branches.maxOf { lastDependentRead(it.condition) } else 0
                 else -> 0
             }
             val nested = maxOf(checked, checkedDuringEvaluation[expression] ?: 0)
@@ -386,24 +385,19 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns, findCl
     /** 스마트 캐스트가 걸릴 수 있는 값의 경로. 변수, 그리고 그 위에서 읽은 프로퍼티·필드·`object`임. */
     internal sealed interface StablePath {
         /** Assigning a receiver also replaces the value reached through its members. */
-        @OptIn(UnsafeDuringIrConstructionAPI::class)
         fun forEachStorage(visit: (IrSymbol) -> Unit) {
             when (this) {
                 is ValuePath -> visit(symbol)
                 is MemberPath -> {
-                    val property = when (val owner = member.owner) {
-                        is IrField -> owner.correspondingPropertySymbol
-                        is IrSimpleFunction -> owner.correspondingPropertySymbol
-                        else -> null
-                    }
-                    visit(property ?: member)
+                    visit(storage)
                     receivers.forEach { it?.forEachStorage(visit) }
                 }
             }
         }
     }
     private data class ValuePath(val symbol: IrSymbol) : StablePath
-    private data class MemberPath(val member: IrSymbol, val receivers: List<StablePath?>) : StablePath
+    // Keep a getter and a direct field read distinct, but invalidate both on a property write.
+    private data class MemberPath(val member: IrSymbol, val receivers: List<StablePath?>, val storage: IrSymbol) : StablePath
 
     /**
      * [expression]이 가리키는 값의 경로. 경로가 아니면 `null`.
@@ -430,16 +424,17 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns, findCl
         is IrGetField -> {
             val receiver = expression.receiver
             val receiverPath = receiver?.let(::receiverPath)
-            if (receiver != null && receiverPath == null) null else MemberPath(expression.symbol, listOf(receiverPath))
+            if (receiver != null && receiverPath == null) null
+            else MemberPath(expression.symbol, listOf(receiverPath), expression.symbol.owner.correspondingPropertySymbol ?: expression.symbol)
         }
         is IrCall -> {
             val function = expression.symbol.owner
-            val getter = function.correspondingPropertySymbol != null && function.parameters.none { it.kind == IrParameterKind.Regular }
-            if (!getter) null
+            val property = function.correspondingPropertySymbol
+            if (property == null || function.parameters.any { it.kind == IrParameterKind.Regular }) null
             else {
                 val receivers = expression.arguments.map { it?.let(::receiverPath) }
                 if (expression.arguments.indices.any { expression.arguments[it] != null && receivers[it] == null }) null
-                else MemberPath(expression.symbol, receivers)
+                else MemberPath(expression.symbol, receivers, property)
             }
         }
         is IrBlock ->

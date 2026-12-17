@@ -130,6 +130,91 @@ class SmartCastControlFlowTest {
         )
     }
 
+    @Test
+    fun nonNullResultsCanNarrowTheReceiverOrSafeCastInput() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.checked
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun cast(x: Any?, f: Boolean, b: Boolean) = if (f || (x as? String) != null) enabled(x) else b
+            fun alias(x: Any?, f: Boolean, b: Boolean): Boolean { val a = x as? String; val y = a; return if (f || null != y) enabled(x) else b }
+            fun member(x: Any?, f: Boolean, b: Boolean) = if (f || (x as? String)?.length != null) enabled(x) else b
+            fun instance(x: Any?, f: Boolean, b: Boolean) = if (f || (x as? String) is CharSequence) enabled(x) else b
+            fun compared(x: Any?, f: Boolean, b: Boolean) = if (f || (x as? String) == "x") enabled(x) else b
+            fun nested(x: String?, f: Boolean, b: Boolean) = if (f || 1 == x?.trim()?.length) checked(x) else b
+            fun floating(x: String?, f: Boolean, b: Boolean) = if (f || x?.length?.toDouble() == 1.0) checked(x) else b
+            fun property(x: String?, f: Boolean, b: Boolean): Boolean { val len: Int? = x?.length; return if (f || len != null) checked(x) else b }
+            fun equal(x: String?, f: Boolean, b: Boolean) = if (f || x == "x".trim()) checked(x) else b
+            fun boolean(x: String?, f: Boolean, b: Boolean) = if (f || x?.isNotEmpty() == true) checked(x) else b
+            fun reversed(x: String?, f: Boolean, b: Boolean) = if (f || false == x?.isEmpty()) checked(x) else b
+            fun fallback(x: Any?, f: Boolean, b: Boolean) = if (f || ((x as? String)?.isNotEmpty() ?: false)) enabled(x) else b
+            fun inverted(x: String?, f: Boolean, b: Boolean) = if (f || !(x?.isEmpty() ?: true)) checked(x) else b
+            fun mismatch(x: String?, f: Boolean, b: Boolean) = if (f || x?.length != 2) checked(x) else b
+            fun nullable(x: String?, f: Boolean, b: Boolean) = if (f || x == ("x" as String?)) checked(x) else b
+            fun explicit(x: Any?, f: Boolean, b: Boolean) = if (f || (x as Any?) != null) enabled(x as Any?) else b
+            fun other(x: String?, f: Boolean, b: Boolean) = if (f || x?.isEmpty() != true) checked(x) else b
+            fun unknown(x: String?, f: Boolean, b: Boolean) = if (f || (x?.isNotEmpty() ?: b)) checked(x) else b
+            fun reassigned(x: Any?, f: Boolean, b: Boolean): Boolean { var y = x as? String; y = if (b) "" else null; return if (f || y != null) enabled(x) else b }
+            fun widened(x: Any?, f: Boolean, b: Boolean) = if (f || (x as? String) != null) enabled(x as Any?) else b
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("cast", "alias", "member", "instance", "compared", "nested", "floating", "property",
+                "equal", "boolean", "reversed", "fallback", "inverted"),
+            stable = listOf("mismatch", "nullable", "explicit", "other", "unknown", "reassigned", "widened"),
+            distinguishingInput = "x", otherInputs = listOf(null, "", "yz"), originalResult = false, narrowedResult = true,
+        )
+    }
+
+    @Test
+    fun nullableContractsRespectTheObservedResultAndOmittedArguments() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            import kotlin.contracts.*
+            @OptIn(ExperimentalContracts::class)
+            fun detect(x: Any?): Boolean? {
+                contract { returns(true) implies (x !is String); returns(false) implies (x is String) }
+                return if (x == null) null else x !is String
+            }
+            @OptIn(ExperimentalContracts::class)
+            fun optional(x: Any? = null, b: Boolean = true): Boolean {
+                contract { returns(true) implies b; returns(true) implies (x != null); returns(true) implies (x is String) }
+                return if (b) x is String else false
+            }
+            @OptIn(ExperimentalContracts::class)
+            fun accepts(x: Any?): Boolean {
+                contract { returns(true) implies (x is String?); returns(false) implies (x !is String?) }
+                return x is String?
+            }
+            @OptIn(ExperimentalContracts::class)
+            fun constant(x: Boolean): Boolean { contract { returns(true) implies true }; return x }
+            fun match(x: Any?, f: Boolean, b: Boolean) = if (f || detect(x) == false) enabled(x) else b
+            fun nullableType(x: Any?, f: Boolean, b: Boolean) = if (f || accepts(x)) enabled(x) else b
+            fun supplied(x: Any?, f: Boolean, b: Boolean) = if (f || optional(x)) enabled(x) else b
+            fun mismatch(x: Any?, f: Boolean, b: Boolean) = if (f || detect(x) != true) enabled(x) else b
+            fun omitted(x: Any?, f: Boolean, b: Boolean) = if (f || optional()) enabled(x) else false
+            fun unrelated(x: Any?, f: Boolean, b: Boolean) = if (f || constant(b)) enabled(x) else b
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("match", "nullableType", "supplied"),
+            stable = listOf("mismatch", "omitted", "unrelated"),
+            distinguishingInput = "x", otherInputs = listOf(null, 7), originalResult = false, narrowedResult = true,
+        )
+    }
+
+    @Test
+    fun loopConditionCanNarrowAReadAfterTheLoop() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun afterDo(x: Any?, f: Boolean, b: Boolean): Boolean { var n = 0; do { if (++n > 1) return b } while (f && x !is String); return enabled(x) }
+            fun afterWhile(x: Any?, f: Boolean, b: Boolean): Boolean { while (f && x !is String) return b; return enabled(x) }
+            fun widened(x: Any?, f: Boolean, b: Boolean): Boolean { var n = 0; do { if (++n > 1) return b } while (f && x !is String); return enabled(x as Any?) }
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("afterDo", "afterWhile"), stable = listOf("widened"),
+            distinguishingInput = "x", otherInputs = listOf(null, 7), originalResult = false, narrowedResult = true,
+            operator = "&&", distinguishingFlag = false,
+        )
+    }
+
     private fun checkCompoundSelections(
         source: String, affected: List<String>, stable: List<String>, distinguishingInput: Any, otherInputs: List<Any?>,
         originalResult: Any, narrowedResult: Any, operator: String = "||", distinguishingFlag: Boolean = true,
@@ -638,15 +723,22 @@ class SmartCastControlFlowTest {
             fun findText(x: Any?): String? { contract { returnsNotNull() implies (x is String) }; return x as? String }
             @OptIn(ExperimentalContracts::class)
             fun nullForText(x: Any?): String? { contract { returns(null) implies (x is String) }; return if (x is String) null else "other" }
+            @OptIn(ExperimentalContracts::class)
+            fun requireText(x: Any?): Boolean { contract { returnsNotNull() implies (x is String) }; require(x is String); return true }
             fun findOrdinary(x: Any?) = x as? String
             fun looksLikeText(x: Any?): Boolean = x is String
             fun unaryType(x: Any?, f: Boolean) = if (!(x is String)) enabled(x) else false
             fun unaryContract(x: Any?, f: Boolean) = if (!isText(x)) enabled(x) else false
             fun equalityType(x: Any?, f: Boolean) = if ((x is String) == false) enabled(x) else false
             fun equalityContract(x: Any?, f: Boolean) = if (isText(x) == false) enabled(x) else false
+            fun failedCast(x: Any?, f: Boolean) = if ((x as? String) == null) enabled(x) else false
+            fun failedCall(x: Any?, f: Boolean) = if ((x as? String)?.length != 1) enabled(x) else false
+            fun failedFloat(x: Any?, f: Boolean) = if ((x as? String)?.length?.toFloat() != 1f) enabled(x) else false
+            fun unrelatedCall(x: Any?, f: Boolean) = if ((x as? String)?.length != 1) enabled(x as Any?) else true
             fun logicalContract(x: Any?, f: Boolean) = if (f || isText(x)) enabled(x) else false
             fun nonNullResult(x: Any?, f: Boolean) = if (f || findText(x) != null) enabled(x) else false
             fun nullResult(x: Any?, f: Boolean) = if (f || nullForText(x) == null) enabled(x) else false
+            fun definiteResult(x: Any?, f: Boolean) = if (f || requireText(x)) enabled(x) else false
             fun widened(x: Any?, f: Boolean) = if (!isText(x)) enabled(x as Any?) else true
             fun ordinary(x: Any?, f: Boolean) = if (f || looksLikeText(x)) enabled(x) else true
             fun ordinaryResult(x: Any?, f: Boolean) = if (f || findOrdinary(x) != null) enabled(x) else true
@@ -654,12 +746,14 @@ class SmartCastControlFlowTest {
         val catalog = File(dir, "sites.tsv")
         val original = compile(source, enabled = false)
         val instrumented = compile(source, catalog)
-        val hand = compile(source.replace("if (!", "if (").replace(" == false", " != false").replace(" || ", " && "), enabled = false)
+        val hand = compile(source.replace("if (!", "if (").replace(" == false", " != false").replace(" || ", " && ")
+            .replace("String) == null", "String) != null").replace(" != 1", " == 1"), enabled = false)
         val mutants = MutantCatalog.read(catalog)
         val operators = listOf(
             Triple("RemoveBooleanNegation", "!", listOf("unaryType", "unaryContract")),
-            Triple("NegateEquality", "==", listOf("equalityType", "equalityContract")),
-            Triple("ReplaceLogical", "||", listOf("logicalContract", "nonNullResult", "nullResult")),
+            Triple("NegateEquality", "==", listOf("equalityType", "equalityContract", "failedCast")),
+            Triple("NegateEquality", "!=", listOf("failedCall", "failedFloat")),
+            Triple("ReplaceLogical", "||", listOf("logicalContract", "nonNullResult", "nullResult", "definiteResult")),
         )
         for ((operator, token, functions) in operators) {
             for (name in functions) {
@@ -673,6 +767,7 @@ class SmartCastControlFlowTest {
         }
         for ((name, operator, token) in listOf(
             Triple("widened", "RemoveBooleanNegation", "!"),
+            Triple("unrelatedCall", "NegateEquality", "!="),
             Triple("ordinary", "ReplaceLogical", "||"),
             Triple("ordinaryResult", "ReplaceLogical", "||"),
         )) {
