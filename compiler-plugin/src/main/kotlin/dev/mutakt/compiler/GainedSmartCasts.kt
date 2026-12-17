@@ -511,8 +511,8 @@ private class GainedSmartCasts(
         return Flow(contract.yes + knownNull, contract.no + nonNullFacts(argument))
     }
 
-    /** A successful safe call proves its receiver was present. A successful safe cast
-     * also proves the input's type. Neither implication holds for a null result. */
+    /** A non-null safe call proves its receiver was present. A non-null cast result
+     * also proves the input's type, even if the cast widened it to a nullable type. */
     private fun nonNullFacts(argument: IrExpression): BitSet {
         var facts = EMPTY
         var value = argument
@@ -523,7 +523,7 @@ private class GainedSmartCasts(
                 is IrContainerExpression -> if (value.origin == IrStatementOrigin.SAFE_CALL)
                     (value.statements.firstOrNull() as? IrVariable)?.initializer else null
                 is IrTypeOperatorCall -> when (value.operator) {
-                    IrTypeOperator.SAFE_CAST -> {
+                    IrTypeOperator.CAST, IrTypeOperator.SAFE_CAST -> {
                         facts += fact(value.argument, value.typeOperand.makeNotNull())
                         value.argument
                     }

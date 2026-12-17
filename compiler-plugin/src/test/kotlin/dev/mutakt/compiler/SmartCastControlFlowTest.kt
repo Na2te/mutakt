@@ -144,22 +144,24 @@ class SmartCastControlFlowTest {
             fun floating(x: String?, f: Boolean, b: Boolean) = if (f || x?.length?.toDouble() == 1.0) checked(x) else b
             fun property(x: String?, f: Boolean, b: Boolean): Boolean { val len: Int? = x?.length; return if (f || len != null) checked(x) else b }
             fun equal(x: String?, f: Boolean, b: Boolean) = if (f || x == "x".trim()) checked(x) else b
+            fun upcast(x: String?, f: Boolean, b: Boolean) = if (f || (x as Any?) != null) checked(x) else b
             fun boolean(x: String?, f: Boolean, b: Boolean) = if (f || x?.isNotEmpty() == true) checked(x) else b
             fun reversed(x: String?, f: Boolean, b: Boolean) = if (f || false == x?.isEmpty()) checked(x) else b
             fun fallback(x: Any?, f: Boolean, b: Boolean) = if (f || ((x as? String)?.isNotEmpty() ?: false)) enabled(x) else b
             fun inverted(x: String?, f: Boolean, b: Boolean) = if (f || !(x?.isEmpty() ?: true)) checked(x) else b
             fun mismatch(x: String?, f: Boolean, b: Boolean) = if (f || x?.length != 2) checked(x) else b
             fun nullable(x: String?, f: Boolean, b: Boolean) = if (f || x == ("x" as String?)) checked(x) else b
-            fun explicit(x: Any?, f: Boolean, b: Boolean) = if (f || (x as Any?) != null) enabled(x as Any?) else b
+            fun explicit(x: String?, f: Boolean, b: Boolean) = if (f || (x as Any?) != null) checked(x as Any?) else b
             fun other(x: String?, f: Boolean, b: Boolean) = if (f || x?.isEmpty() != true) checked(x) else b
             fun unknown(x: String?, f: Boolean, b: Boolean) = if (f || (x?.isNotEmpty() ?: b)) checked(x) else b
+            fun choice(x: Any?, f: Boolean, b: Boolean) = if (f || when (x as? String) { "skip" -> false; else -> true }) enabled(x) else b
             fun reassigned(x: Any?, f: Boolean, b: Boolean): Boolean { var y = x as? String; y = if (b) "" else null; return if (f || y != null) enabled(x) else b }
             fun widened(x: Any?, f: Boolean, b: Boolean) = if (f || (x as? String) != null) enabled(x as Any?) else b
         """.trimIndent()
         checkCompoundSelections(
             source, affected = listOf("cast", "alias", "member", "instance", "compared", "nested", "floating", "property",
-                "equal", "boolean", "reversed", "fallback", "inverted"),
-            stable = listOf("mismatch", "nullable", "explicit", "other", "unknown", "reassigned", "widened"),
+                "equal", "upcast", "boolean", "reversed", "fallback", "inverted"),
+            stable = listOf("mismatch", "nullable", "explicit", "other", "unknown", "choice", "reassigned", "widened"),
             distinguishingInput = "x", otherInputs = listOf(null, "", "yz"), originalResult = false, narrowedResult = true,
         )
     }
@@ -186,16 +188,20 @@ class SmartCastControlFlowTest {
             }
             @OptIn(ExperimentalContracts::class)
             fun constant(x: Boolean): Boolean { contract { returns(true) implies true }; return x }
+            @OptIn(ExperimentalContracts::class)
+            fun present(x: Any?): Boolean { contract { returns(true) implies (x != null) }; return x != null }
             fun match(x: Any?, f: Boolean, b: Boolean) = if (f || detect(x) == false) enabled(x) else b
             fun nullableType(x: Any?, f: Boolean, b: Boolean) = if (f || accepts(x)) enabled(x) else b
             fun supplied(x: Any?, f: Boolean, b: Boolean) = if (f || optional(x)) enabled(x) else b
             fun mismatch(x: Any?, f: Boolean, b: Boolean) = if (f || detect(x) != true) enabled(x) else b
             fun omitted(x: Any?, f: Boolean, b: Boolean) = if (f || optional()) enabled(x) else false
             fun unrelated(x: Any?, f: Boolean, b: Boolean) = if (f || constant(b)) enabled(x) else b
+            fun typeResult(x: Any?, f: Boolean, b: Boolean) = if (f || present(x is String)) enabled(x) else b
+            fun defaulted(x: Any?, f: Boolean, b: Boolean) = if (f || present((x as? String) ?: "other")) enabled(x) else b
         """.trimIndent()
         checkCompoundSelections(
             source, affected = listOf("match", "nullableType", "supplied"),
-            stable = listOf("mismatch", "omitted", "unrelated"),
+            stable = listOf("mismatch", "omitted", "unrelated", "typeResult", "defaulted"),
             distinguishingInput = "x", otherInputs = listOf(null, 7), originalResult = false, narrowedResult = true,
         )
     }
@@ -243,6 +249,35 @@ class SmartCastControlFlowTest {
                 assertEquals(outcomes(edited), outcomes(instrumented), name)
             }
         }
+    }
+
+    @Test
+    fun narrowedBackingFieldsCanChangeTheOverloadInInstanceAndTopLevelGetters() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            class Holder(val flag: Boolean) {
+                val key: Any? = "instance"
+                    get() = if (flag || field is String) enabled(field) else false
+            }
+            var gate = false
+            val shared: Any? = "shared"
+                get() = if (gate || field is String) enabled(field) else false
+            fun instance(f: Boolean) = Holder(f).key
+            fun topLevel(f: Boolean): Any? { gate = f; return shared }
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        val edited = compile(source.replace("||", "&&"), enabled = false)
+        val instrumented = compile(source, catalog)
+        for (name in listOf("instance", "topLevel")) {
+            assertEquals(false, original.call(name, true), name)
+            assertEquals(true, edited.call(name, true), name)
+            for (flag in listOf(true, false)) {
+                assertEquals(original.call(name, flag), instrumented.call(name, flag), name)
+            }
+        }
+        assertEquals(emptyList<Int>(), MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }.map { it.line })
+        assertEquals(listOf(source.position("flag ||", "||"), source.position("gate ||", "||")), skipped("ReplaceLogical"))
     }
 
     @Test
