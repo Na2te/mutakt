@@ -207,15 +207,114 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun definitelyNonNullContractsNarrowNullableTypeArguments() {
+        val source = """
+            @file:OptIn(kotlin.contracts.ExperimentalContracts::class)
+            import kotlin.contracts.*
+            import dev.mutakt.compiler.JavaStrings.checked
+            inline fun <reified T> matches(x: Any?): Boolean {
+                contract { returns(true) implies (x is (T & Any)) }
+                return if (x == null) false else x is T
+            }
+            inline fun <reified T> accepts(x: Any?): Boolean {
+                contract { returns(true) implies (x is T) }
+                return x is T
+            }
+            fun generic(x: Any?, f: Boolean, b: Boolean) = if (f || matches<String?>(x)) checked(x) else b
+            fun nullable(x: String?, f: Boolean, b: Boolean) = if (f || matches<String?>(x)) checked(x) else b
+            fun ordinary(x: String?, f: Boolean, b: Boolean) = if (f || accepts<String?>(x)) checked(x) else b
+            fun widened(x: Any?, f: Boolean, b: Boolean) = if (f || matches<String?>(x)) checked(x as Any?) else b
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("generic", "nullable"), stable = listOf("ordinary", "widened"),
+            distinguishingInput = "x", otherInputs = listOf(null, ""), originalResult = false, narrowedResult = true,
+        )
+    }
+
+    @Test
     fun loopConditionCanNarrowAReadAfterTheLoop() {
         val source = """
             import dev.mutakt.compiler.JavaStrings.enabled
             fun afterDo(x: Any?, f: Boolean, b: Boolean): Boolean { var n = 0; do { if (++n > 1) return b } while (f && x !is String); return enabled(x) }
             fun afterWhile(x: Any?, f: Boolean, b: Boolean): Boolean { while (f && x !is String) return b; return enabled(x) }
+            fun nested(x: Any?, f: Boolean, b: Boolean): Boolean { var n = 0; do { while (b) break; if (++n > 1) return b } while (f && x !is String); return enabled(x) }
+            fun next(x: Any?, f: Boolean, b: Boolean): Boolean { var n = 0; do { if (++n > 1) return b; if (b) continue } while (f && x !is String); return enabled(x) }
+            fun early(x: Any?, f: Boolean, b: Boolean): Boolean { var n = 0; do { if (!f) break; if (++n > 1) return b } while (f && x !is String); return enabled(x) }
+            fun inWhile(x: Any?, f: Boolean, b: Boolean): Boolean { while (f && x !is String) { if (b) break; return false }; return enabled(x) }
+            fun labelled(x: Any?, f: Boolean, b: Boolean): Boolean { var n = 0; outer@ do { while (b) break@outer; if (++n > 1) return b } while (f && x !is String); return enabled(x) }
             fun widened(x: Any?, f: Boolean, b: Boolean): Boolean { var n = 0; do { if (++n > 1) return b } while (f && x !is String); return enabled(x as Any?) }
         """.trimIndent()
         checkCompoundSelections(
-            source, affected = listOf("afterDo", "afterWhile"), stable = listOf("widened"),
+            source, affected = listOf("afterDo", "afterWhile", "nested", "next"),
+            stable = listOf("early", "inWhile", "labelled", "widened"),
+            distinguishingInput = "x", otherInputs = listOf(null, 7), originalResult = false, narrowedResult = true,
+            operator = "&&", distinguishingFlag = false,
+        )
+    }
+
+    @Test
+    fun emptyLoopBodiesAndUnreachableTestsPreserveTheReachableCalls() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun emptyDo(x: Any?, f: Boolean): Boolean { do while (f && x !is String); return enabled(x) }
+            fun emptyWhile(x: Any?, f: Boolean): Boolean { while (f && x !is String); return enabled(x) }
+            fun returns(x: Any?, f: Boolean): Boolean { do { return f } while (f && x !is String); return enabled(x) }
+            fun noExit(x: Any?, f: Boolean): Boolean { while (true) { if (f || x is String) return true; return false }; return enabled(x) }
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        val hand = compile(source.replace("f && x !is", "f || x !is").replace("f || x is", "f && x is"), enabled = false)
+        val instrumented = compile(source, catalog)
+        // These inputs terminate even when the empty loop condition is changed.
+        for (name in listOf("emptyDo", "emptyWhile")) {
+            assertEquals(false, original.call(name, "text", false))
+            assertEquals(false, instrumented.call(name, "text", false))
+            assertEquals(true, hand.call(name, "text", false))
+        }
+        assertEquals(listOf(source.position("fun emptyDo", "&&"), source.position("fun emptyWhile", "&&")), skipped("ReplaceLogical"))
+        val kept = MutantCatalog.read(catalog).single { it.operator == "ReplaceLogical" }
+        assertEquals(source.position("fun noExit", "||"), kept.line to kept.column)
+        for (flag in listOf(false, true)) {
+            assertEquals(flag, instrumented.call("returns", null, flag))
+            assertEquals(original.call("noExit", null, flag), instrumented.call("noExit", null, flag))
+        }
+        activeMutant = kept.id
+        assertEquals(hand.call("noExit", null, true), instrumented.call("noExit", null, true))
+    }
+
+    @Test
+    fun onlyFactsCommonToAllLoopExitsReachTheNextCall() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun direct(x: Any?, f: Boolean, b: Boolean): Boolean { while (true) { if (f || x is String) break; return false }; return enabled(x) }
+            fun conditional(x: Any?, f: Boolean, b: Boolean): Boolean { do { if (f || x is String) break; return false } while (b); return enabled(x) }
+            fun labelled(x: Any?, f: Boolean, b: Boolean): Boolean { outer@ while (true) { while (true) { if (f || x is String) break@outer; return false } }; return enabled(x) }
+            fun choice(x: Any?, f: Boolean, b: Boolean): Boolean { while (true) { when { f || x is String -> break; else -> return false } }; return enabled(x) }
+            fun both(x: Any?, f: Boolean, b: Boolean): Boolean { while (true) { if (b) { if (f || x is String) break; return false }; if (x is String) break; return false }; return enabled(x) }
+            fun inBody(x: Any?, f: Boolean, b: Boolean): Boolean { while (f || x is String) { if (!b) break; return enabled(x) }; return false }
+            fun otherExit(x: Any?, f: Boolean, b: Boolean): Boolean { while (true) { if (!b) break; if (f || x is String) break; return false }; return enabled(x) }
+            fun maySkip(x: Any?, f: Boolean, b: Boolean): Boolean { while (b) { if (f || x is String) break; return false }; return enabled(x) }
+            fun fallThrough(x: Any?, f: Boolean, b: Boolean): Boolean { do { if (f || x is String) break } while (false); return enabled(x) }
+            fun widened(x: Any?, f: Boolean, b: Boolean): Boolean { while (true) { if (f || x is String) break; return b }; return enabled(x as Any?) }
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("direct", "conditional", "labelled", "choice", "both", "inBody"),
+            stable = listOf("otherExit", "maySkip", "fallThrough", "widened"),
+            distinguishingInput = "x", otherInputs = listOf(null, 7), originalResult = false, narrowedResult = true,
+        )
+    }
+
+    @Test
+    fun aContinueMayBypassAGuardButStillEvaluatesTheDoWhileCondition() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun after(x: Any?, f: Boolean, b: Boolean): Boolean { do { if (f && x !is String) return b; if (b) continue } while (false); return enabled(x) }
+            fun beforeBreak(x: Any?, f: Boolean, b: Boolean): Boolean { do { if (f && x !is String) return b; if (b) break } while (false); return enabled(x) }
+            fun afterReturn(x: Any?, f: Boolean, b: Boolean): Boolean { while (true) { if (f && x !is String) return b; break }; return enabled(x) }
+            fun early(x: Any?, f: Boolean, b: Boolean): Boolean { do { if (b) continue; if (f && x !is String) return true } while (false); return enabled(x) }
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("after", "beforeBreak", "afterReturn"), stable = listOf("early"),
             distinguishingInput = "x", otherInputs = listOf(null, 7), originalResult = false, narrowedResult = true,
             operator = "&&", distinguishingFlag = false,
         )

@@ -186,6 +186,7 @@ private fun meetPaths(a: PathFacts?, b: PathFacts?): PathFacts? {
 
 internal class OriginalCodeFacts(
     val unreachable: Set<IrExpression>,
+    val doWhileFallThrough: Set<IrDoWhileLoop>,
     val equivalentBoundaries: Set<IrCall>,
     val zeroReturns: Set<IrReturn>,
 )
@@ -196,7 +197,10 @@ internal fun analyzeOriginalCode(file: IrFile, builtIns: IrBuiltIns, constant: (
     // Without a complete local whose assignments give a fact, or none, it would find nothing new.
     val flags = first.flagResults(file)
     val analysis = if (flags.isEmpty()) first else OriginalReachability(builtIns, constant, flags).apply { analyze(file) }
-    return OriginalCodeFacts(analysis.unreachable, analysis.boundaryCanDiffer.filterValues { !it }.keys, analysis.zeroReturns)
+    return OriginalCodeFacts(
+        analysis.unreachable, analysis.doWhileFallThrough,
+        analysis.boundaryCanDiffer.filterValues { !it }.keys, analysis.zeroReturns,
+    )
 }
 
 @OptIn(UnsafeDuringIrConstructionAPI::class)
@@ -207,6 +211,7 @@ private class OriginalReachability(
     private val guardedWrites: Map<IrValueSymbol, PathFacts?> = emptyMap(),
 ) : IrVisitor<Unit, PathFacts>() {
     val unreachable = mutableSetOf<IrExpression>()
+    val doWhileFallThrough = mutableSetOf<IrDoWhileLoop>()
 
     // Locals that start at an integer literal, with the facts at each assignment to them, for the flag proof below.
     private class FlagInfo(val initial: Long, val visible: Set<IrValueSymbol>) {
@@ -564,7 +569,10 @@ private class OriginalReachability(
             return null
         }
         val onFalse = if (loop is IrDoWhileLoop) {
-            val atTest = joinPaths(body(entry), exits.continues)
+            // A continue can reach the test even if the body never reaches its end.
+            val normal = body(entry)
+            if (normal != null) doWhileFallThrough += loop
+            val atTest = joinPaths(normal, exits.continues)
             if (atTest != null) condition(loop.condition, atTest).no else {
                 loop.condition.acceptVoid(markDead)
                 null

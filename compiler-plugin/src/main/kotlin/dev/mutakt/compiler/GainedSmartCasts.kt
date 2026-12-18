@@ -7,17 +7,12 @@ import org.jetbrains.kotlin.fir.contracts.description.ConeBinaryLogicExpression
 import org.jetbrains.kotlin.fir.contracts.description.ConeBooleanExpression
 import org.jetbrains.kotlin.fir.contracts.description.ConeBooleanValueParameterReference
 import org.jetbrains.kotlin.fir.contracts.description.ConeConditionalEffectDeclaration
-import org.jetbrains.kotlin.fir.contracts.description.ConeContractConstantValues
 import org.jetbrains.kotlin.fir.contracts.description.ConeIsInstancePredicate
 import org.jetbrains.kotlin.fir.contracts.description.ConeIsNullPredicate
 import org.jetbrains.kotlin.fir.contracts.description.ConeLogicalNot
 import org.jetbrains.kotlin.fir.contracts.description.ConeReturnsEffectDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirContractDescriptionOwner
 import org.jetbrains.kotlin.fir.lazy.AbstractFir2IrLazyDeclaration
-import org.jetbrains.kotlin.fir.types.ConeClassLikeType
-import org.jetbrains.kotlin.fir.types.ConeKotlinType
-import org.jetbrains.kotlin.fir.types.ConeTypeParameterType
-import org.jetbrains.kotlin.fir.types.isMarkedNullable
 import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.IrStatement
@@ -26,9 +21,12 @@ import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
+import org.jetbrains.kotlin.ir.expressions.IrBreak
+import org.jetbrains.kotlin.ir.expressions.IrBreakContinue
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrContainerExpression
+import org.jetbrains.kotlin.ir.expressions.IrDoWhileLoop
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetField
@@ -54,8 +52,6 @@ import org.jetbrains.kotlin.ir.types.IrTypeSystemContextImpl
 import org.jetbrains.kotlin.ir.types.isBoolean
 import org.jetbrains.kotlin.ir.types.isNothing
 import org.jetbrains.kotlin.ir.types.makeNotNull
-import org.jetbrains.kotlin.ir.types.makeNullable
-import org.jetbrains.kotlin.ir.types.starProjectedType
 import org.jetbrains.kotlin.ir.util.isElseBranch
 import org.jetbrains.kotlin.ir.util.isNullConst
 import org.jetbrains.kotlin.ir.util.isNullable
@@ -69,6 +65,7 @@ import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.text
 import java.util.BitSet
 import java.util.PriorityQueue
+import java.util.TreeMap
 
 /** A source edit can introduce a smart cast where the original IR has no cast to inspect.
  * For example, in `if (flag || x is String) f(x)`, changing OR to AND lets FIR resolve
@@ -79,8 +76,9 @@ internal fun indexGainedSmartCasts(
     pathOf: (IrExpression) -> SmartCasts.StablePath?,
     changes: MutableSet<IrExpression>,
     findClass: (ClassId) -> IrClassSymbol?,
+    originalCode: OriginalCodeFacts,
 ) {
-    val index = GainedSmartCasts(file, builtIns, pathOf, changes, findClass)
+    val index = GainedSmartCasts(file, builtIns, pathOf, changes, findClass, originalCode)
     file.acceptVoid(index)
     index.analyze()
 }
@@ -119,6 +117,7 @@ private class GainedSmartCasts(
     private val pathOf: (IrExpression) -> SmartCasts.StablePath?,
     private val changes: MutableSet<IrExpression>,
     private val findClass: (ClassId) -> IrClassSymbol?,
+    private val originalCode: OriginalCodeFacts,
 ) : IrVisitorVoid() {
     private data class Fact(val path: SmartCasts.StablePath, val type: IrType)
     // Published bit sets are immutable. Each bit represents a fact with at least one call
@@ -130,6 +129,9 @@ private class GainedSmartCasts(
     private data class Read(val position: Int, val type: IrType)
     private data class Accesses(val reads: IntArray, val writes: IntArray)
     private data class Branch(val truth: Boolean?, val region: IntRange)
+    private class Jump(val instruction: IrBreakContinue, val position: Int) {
+        val guards = mutableListOf<Pair<IrExpression, Branch>>()
+    }
     private data class Original(val flow: Flow, val order: Int)
     private companion object { val EMPTY = BitSet() }
 
@@ -145,6 +147,8 @@ private class GainedSmartCasts(
     private val assignments = hashMapOf<IrSymbol, MutableList<Int>>()
     private val contracts = hashMapOf<IrSimpleFunctionSymbol, List<ConeConditionalEffectDeclaration>>()
     private val branches = linkedMapOf<IrExpression, MutableList<Branch>>()
+    private val loopJumps = hashMapOf<IrLoop, MutableList<Jump>>()
+    private val pendingJumps = TreeMap<Int, Jump>()
     private val rightOperand = hashMapOf<IrExpression, Pair<IrExpression, Branch>>()
     private val originals = hashMapOf<IrExpression, Original>()
     private val parents = hashMapOf<IrExpression, MutableSet<IrExpression>>()
@@ -169,12 +173,21 @@ private class GainedSmartCasts(
                     !element.isEquality()
                 )) element.arguments.forEach(::indexArgument)
             is IrGetField -> indexArgument(element.receiver)
+            is IrBreakContinue -> {
+                val jump = Jump(element, start)
+                loopJumps.getOrPut(element.loop, ::mutableListOf).add(jump)
+                pendingJumps[start] = jump
+            }
         }
         element.acceptChildrenVoid(this)
         ranges[element] = start..position
         when (element) {
             is IrWhen -> inspectWhen(element)
-            is IrWhileLoop -> element.body?.let { inspectBranch(element.condition, true, ranges.getValue(it)) }
+            is IrLoop -> {
+                if (element is IrWhileLoop) element.body?.let { inspectBranch(element.condition, true, ranges.getValue(it)) }
+                // A labelled jump to an outer loop is still pending when we leave the inner loop.
+                for (jump in loopJumps[element].orEmpty()) pendingJumps.remove(jump.position)
+            }
             is IrBlockBody -> inspectContinuations(element.statements)
             is IrContainerExpression -> inspectContinuations(element.statements)
         }
@@ -263,6 +276,12 @@ private class GainedSmartCasts(
         val branch = Branch(truth, region)
         branches.getOrPut(guard, ::mutableListOf).add(branch)
         if (flip != null) rightOperand[flip] = guard to branch
+        // We visit branches inside out. Keep guards up to the target loop, even when
+        // a branch contains only a jump and will be pruned for having no argument reads.
+        if (pendingJumps.isEmpty()) return
+        for (jump in pendingJumps.subMap(region.first, true, region.last, true).values) {
+            jump.guards += guard to branch
+        }
     }
 
     fun analyze() {
@@ -361,9 +380,7 @@ private class GainedSmartCasts(
                 combine(left, right, logical.isOr != editedHere(value))
             } ?: completingBranches(value)
             is IrContainerExpression -> if (value is IrReturnableBlock) Flow() else completingBlock(value)
-            // K2 can wrap a do-while in a block. Carry the condition's false edge through
-            // the enclosing expression to the statements that follow it.
-            is IrLoop -> Flow().adding(condition(value.condition).no)
+            is IrLoop -> loopExit(value)
             is IrTypeOperatorCall -> when (value.operator) {
                 IrTypeOperator.INSTANCEOF, IrTypeOperator.NOT_INSTANCEOF -> {
                     val test = instanceCheck(value.argument, value.typeOperand)
@@ -382,6 +399,35 @@ private class GainedSmartCasts(
             is IrCall -> call(value)
             else -> Flow()
         }
+
+    private fun factsAt(jump: Jump): BitSet {
+        var facts = EMPTY
+        for ((guard, arm) in jump.guards) {
+            val proven = condition(guard).observed(arm)
+            facts += afterWrites(proven, arm.region.first..jump.position)
+        }
+        return facts
+    }
+
+    /** Only facts shared by all exits can change overload resolution after the loop.
+     * A break bypasses the false test. In a do-while, a continue still reaches the
+     * test, possibly bypassing checks at the end of the body. */
+    private fun loopExit(loop: IrLoop): Flow {
+        val jumps = loopJumps[loop].orEmpty()
+        var common: BitSet? = null
+        fun include(facts: BitSet) { common = common?.intersect(facts) ?: facts }
+        if ((loop.condition as? IrConst)?.value != true) {
+            if (loop is IrDoWhileLoop) {
+                if (loop in originalCode.doWhileFallThrough) include(loop.body?.let(::guaranteed) ?: EMPTY)
+                for (jump in jumps) if (jump.instruction !is IrBreak) include(factsAt(jump))
+                common = common?.let { afterWrites(it, loop.condition) }
+            } else include(EMPTY)
+            // K2 does not carry the test's refinement past a loop with a break.
+            if (jumps.none { it.instruction is IrBreak }) common = common?.plus(condition(loop.condition).no)
+        }
+        for (jump in jumps) if (jump.instruction is IrBreak) include(factsAt(jump))
+        return Flow().adding(common ?: EMPTY)
+    }
 
     /** Every earlier statement returned normally before the last expression produced its value.
      * In particular, a subjectful when is a block containing the subject val and the choice. */
@@ -412,9 +458,10 @@ private class GainedSmartCasts(
     }
 
     /** A check on the old value is no proof about the value after an assignment. */
-    private fun afterWrites(facts: BitSet, statement: IrElement): BitSet {
+    private fun afterWrites(facts: BitSet, statement: IrElement) = afterWrites(facts, ranges.getValue(statement))
+
+    private fun afterWrites(facts: BitSet, range: IntRange): BitSet {
         if (facts.isEmpty || assignments.isEmpty()) return facts
-        val range = ranges.getValue(statement)
         var remaining = facts
         var id = facts.nextSetBit(0)
         while (id >= 0) {
@@ -543,19 +590,12 @@ private class GainedSmartCasts(
         var flow = Flow()
         for (effect in effects) {
             val returns = (effect.effect as? ConeReturnsEffectDeclaration)?.value ?: continue
+            val outcome = contractOutcome(returns, testNull, call.type.isNullable()) ?: continue
             val facts = contractCondition(call, effect.condition).yes
-            flow = when (returns) {
-                ConeContractConstantValues.TRUE -> if (testNull) flow else Flow(flow.yes + facts, flow.no)
-                ConeContractConstantValues.FALSE -> if (testNull) flow else Flow(flow.yes, flow.no + facts)
-                ConeContractConstantValues.WILDCARD -> flow.adding(facts)
-                ConeContractConstantValues.NULL -> if (testNull) Flow(flow.yes + facts, flow.no) else flow
-                ConeContractConstantValues.NOT_NULL -> when {
-                    testNull -> Flow(flow.yes, flow.no + facts)
-                    !call.type.isNullable() -> flow.adding(facts)
-                    else -> flow
-                }
-                else -> flow
-            }
+            flow = Flow(
+                if (outcome.onTrue) flow.yes + facts else flow.yes,
+                if (outcome.onFalse) flow.no + facts else flow.no,
+            )
         }
         return flow
     }
@@ -571,25 +611,16 @@ private class GainedSmartCasts(
         } ?: Flow()
         is ConeIsInstancePredicate -> {
             val argument = call.contractArgument(predicate.arg.parameterIndex)
-            val type = call.contractType(predicate.type)
+            val type = resolveContractType(predicate.type, findClass) { name ->
+                val index = call.symbol.owner.typeParameters.indexOfFirst { it.name == name }
+                call.typeArguments.getOrNull(index)
+            }
             if (argument == null || type == null) Flow() else {
                 val test = instanceCheck(argument, type)
                 if (predicate.isNegated) test.reversed() else test
             }
         }
         else -> Flow()
-    }
-
-    private fun IrCall.contractType(type: ConeKotlinType): IrType? {
-        val resolved = when (type) {
-            is ConeClassLikeType -> findClass(type.lookupTag.classId)?.starProjectedType
-            is ConeTypeParameterType -> {
-                val index = symbol.owner.typeParameters.indexOfFirst { it.name == type.lookupTag.name }
-                typeArguments.getOrNull(index)
-            }
-            else -> null
-        } ?: return null
-        return if (type.isMarkedNullable) resolved.makeNullable() else resolved
     }
 
     private fun IrCall.contractArgument(index: Int): IrExpression? {

@@ -54,7 +54,12 @@ import org.jetbrains.kotlin.name.ClassId
  * 다만 `null`도 그대로 다루는 두 쓰임은 셈하지 않음. 참조 타입으로 캐스트한 값을 `?.`·`?:`의 임시 변수에 담는 것
  * (`s?.length`)과 문자열 템플릿에 넣는 것(`"in:$s"`)임. 기본형·값 클래스로의 캐스트는 언박싱이라 늘 셈.
  */
-internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns, findClass: (ClassId) -> IrClassSymbol?) {
+internal class SmartCasts(
+    file: IrFile,
+    private val builtIns: IrBuiltIns,
+    findClass: (ClassId) -> IrClassSymbol?,
+    originalCode: OriginalCodeFacts,
+) {
     private val casted = mutableSetOf<StablePath>()
     private val typeNarrowed = mutableSetOf<StablePath>()
     private val castDependencies = HashMap<IrVariable, Boolean>()
@@ -169,7 +174,7 @@ internal class SmartCasts(file: IrFile, private val builtIns: IrBuiltIns, findCl
             override fun visitField(declaration: IrField) = indexControlFlow(declaration, narrowingReads, types)
             override fun visitAnonymousInitializer(declaration: IrAnonymousInitializer) = indexControlFlow(declaration, narrowingReads, types)
         })
-        indexGainedSmartCasts(file, builtIns, ::receiverPath, flowDependent, findClass)
+        indexGainedSmartCasts(file, builtIns, ::receiverPath, flowDependent, findClass, originalCode)
     }
 
     /** Work on the original IR while the operands and the compiler's implicit casts are still intact. */
