@@ -167,6 +167,205 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun elvisExitsProveTheLeftOperandWasPresentButDoNotForwardItsBooleanContract() {
+        val source = """
+            @file:OptIn(kotlin.contracts.ExperimentalContracts::class)
+            import kotlin.contracts.*
+            import dev.mutakt.compiler.JavaStrings.checked
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun find(x: Any?): String? {
+                contract { returnsNotNull() implies (x is String) }
+                return x as? String
+            }
+            fun detect(x: Any?): Boolean? {
+                contract { returns(true) implies (x is String) }
+                return if (x == null) null else x is String
+            }
+            fun text(s: String) = s.isNotEmpty()
+            fun early(x: String?, f: Boolean, b: Boolean): Boolean { return if (f || (x ?: return false).isNotEmpty()) checked(x) else b }
+            fun cast(x: Any?, f: Boolean, b: Boolean): Boolean { return if (f || text((x as? String) ?: return false)) enabled(x) else b }
+            fun receiver(x: Any?, f: Boolean, b: Boolean): Boolean { return if (f || ((x as? String)?.isNotEmpty() ?: return b)) enabled(x) else b }
+            fun length(x: Any?, f: Boolean, b: Boolean): Boolean { return if (f || (find(x)?.length ?: return b) > 0) enabled(x) else b }
+            fun throws(x: Any?, f: Boolean, b: Boolean) = if (f || (find(x) ?: error("absent")).isNotEmpty()) enabled(x) else b
+            fun constant(x: Any?, f: Boolean, b: Boolean) = if (f || (find(x)?.isNotEmpty() ?: false)) enabled(x) else b
+            fun nullable(x: Any?, f: Boolean, b: Boolean) = if (f || (detect(x) ?: false)) enabled(x) else b
+            fun nullableExit(x: Any?, f: Boolean, b: Boolean): Boolean { return if (f || (detect(x) ?: return b)) enabled(x) else b }
+            fun fallback(x: Any?, f: Boolean, b: Boolean) = if (f || (find(x) ?: "other").isNotEmpty()) enabled(x) else b
+            fun unknown(x: Any?, f: Boolean, b: Boolean) = if (f || (find(x)?.isNotEmpty() ?: b)) enabled(x) else b
+            fun choice(x: Any?, f: Boolean, b: Boolean) = if (f || when (b) { true -> true; else -> x is String }) enabled(x) else b
+            fun widened(x: Any?, f: Boolean, b: Boolean): Boolean { return if (f || (find(x) ?: return b).isNotEmpty()) enabled(x as Any?) else b }
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("early", "cast", "receiver", "length", "throws", "constant"),
+            stable = listOf("nullable", "nullableExit", "fallback", "unknown", "choice", "widened"),
+            distinguishingInput = "x", otherInputs = listOf(null, ""), originalResult = false, narrowedResult = true,
+        )
+    }
+
+    @Test
+    fun observedContractResultsSurviveAliasesAndSafeCalls() {
+        val source = """
+            @file:OptIn(kotlin.contracts.ExperimentalContracts::class)
+            import kotlin.contracts.*
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun detect(x: Any?): Boolean? {
+                contract { returns(true) implies (x is String) }
+                return if (x == null) null else x is String
+            }
+            fun find(x: Any?): String? {
+                contract { returnsNotNull() implies (x is String) }
+                return x as? String
+            }
+            fun absent(x: Any?): CharSequence? {
+                contract { returns(null) implies (x is String) }
+                return if (x is String) null else "other"
+            }
+            fun missing(x: Any?): Boolean { contract { returns(true) implies (x == null) }; return x == null }
+            fun negate(b: Boolean): Boolean { contract { returns(true) implies !b }; return !b }
+            fun alias(x: Any?, f: Boolean, b: Boolean): Boolean { val y = detect(x); return if (f || y == true) enabled(x) else b }
+            fun force(x: Any?, f: Boolean, b: Boolean) = if (f || detect(x)!!) enabled(x) else b
+            fun member(x: Any?, f: Boolean, b: Boolean) = if (f || find(x)?.length == 1) enabled(x) else b
+            fun safeNot(x: Any?, f: Boolean, b: Boolean) = if (f || detect(x)?.not() == false) enabled(x) else b
+            fun wrapped(x: Any?, f: Boolean, b: Boolean): Boolean { val y = detect(x)?.not(); return if (f || y == false) enabled(x) else b }
+            fun nonNull(x: Any?, f: Boolean, b: Boolean): Boolean { val y = find(x); return if (f || y != null) enabled(x) else b }
+            fun nullAlias(x: Any?, f: Boolean, b: Boolean): Boolean { val y = absent(x); val z = y; return if (f || z == null) enabled(x) else b }
+            fun predicate(x: Any?, f: Boolean, b: Boolean) = if (f || missing(absent(x))) enabled(x) else b
+            fun inverse(x: Any?, f: Boolean, b: Boolean) = if (f || negate(x !is String)) enabled(x) else b
+            fun nullSelector(x: Any?, f: Boolean, b: Boolean) = if (f || absent(x)?.length == null) enabled(x) else b
+            fun failedCast(x: Any?, f: Boolean, b: Boolean) = if (f || (absent(x) as? String) == null) enabled(x) else b
+            fun castResult(x: Any?, f: Boolean, b: Boolean) = if (f || (detect(x) as? Boolean) == true) enabled(x) else b
+            fun mismatch(x: Any?, f: Boolean, b: Boolean): Boolean { val y = detect(x); return if (f || y != false) enabled(x) else b }
+            fun changed(x: Any?, f: Boolean, b: Boolean): Boolean { var a = x; val y = find(a); a = 7; return if (f || y != null) enabled(a) else b }
+            fun widened(x: Any?, f: Boolean, b: Boolean) = if (f || detect(x)!!) enabled(x as Any?) else b
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("alias", "force", "member", "safeNot", "wrapped", "nonNull", "nullAlias", "predicate", "inverse"),
+            stable = listOf("nullSelector", "failedCast", "castResult", "mismatch", "changed", "widened"),
+            distinguishingInput = "x", otherInputs = listOf(null, 7, ""), originalResult = false, narrowedResult = true,
+        )
+    }
+
+    @Test
+    fun aSafeCallCanProveASelectorContractOnlyWhenItRan() {
+        val source = """
+            @file:OptIn(kotlin.contracts.ExperimentalContracts::class)
+            import kotlin.contracts.*
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun maybe(b: Boolean): String? = if (b) "yes" else null
+            fun String.find(x: Any?): String? {
+                contract { returnsNotNull() implies (x is String) }
+                return x as? String
+            }
+            fun String.absent(x: Any?): String? {
+                contract { returns(null) implies (x is String) }
+                return if (x is String) null else "other"
+            }
+            fun String.prove(x: Any?): Boolean {
+                contract { returns() implies (x is String) }
+                require(x is String)
+                return true
+            }
+            fun String.detect(x: Any?): Boolean {
+                contract { returns(true) implies (x is String) }
+                return x is String
+            }
+            fun found(x: Any?, f: Boolean, b: Boolean) = if (f || maybe(b)?.find(x) != null) enabled(x) else b
+            fun nested(x: Any?, f: Boolean, b: Boolean) = if (f || maybe(b)?.find(x)?.length == 1) enabled(x) else b
+            fun alias(x: Any?, f: Boolean, b: Boolean): Boolean { val y = maybe(b)?.find(x); return if (f || y != null) enabled(x) else b }
+            fun matching(x: Any?, f: Boolean, b: Boolean) = if (f || maybe(b)?.detect(x) == true) enabled(x) else b
+            fun forced(x: Any?, f: Boolean, b: Boolean) = if (f || maybe(b)?.detect(x)!!) enabled(x) else b
+            fun narrowed(x: Any?, f: Boolean, b: Boolean): Boolean { val y = maybe(b)?.detect(x); if (y !is Boolean) return b; return if (f || y) enabled(x) else b }
+            fun required(x: Any?, f: Boolean, b: Boolean) = if (f || (maybe(b)?.prove(x) ?: false)) enabled(x) else b
+            fun widened(x: Any?, f: Boolean, b: Boolean): Boolean { val y: Any? = maybe(b)?.detect(x); return if (f || y == true) enabled(x) else b }
+            fun maySkip(x: Any?, f: Boolean, b: Boolean) = if (f || (maybe(b)?.prove(x) ?: true)) enabled(x) else b
+            fun eitherNull(x: Any?, f: Boolean, b: Boolean) = if (f || maybe(b)?.absent(x) == null) enabled(x) else b
+            fun elvis(x: Any?, f: Boolean, b: Boolean) = if (f || (maybe(b)?.detect(x) ?: false)) enabled(x) else b
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("found", "nested", "alias", "matching", "forced", "narrowed", "required"),
+            stable = listOf("widened", "maySkip", "eitherNull", "elvis"),
+            distinguishingInput = "x", otherInputs = listOf(null, "", 7), originalResult = false, narrowedResult = true,
+        )
+    }
+
+    @Test
+    fun aSingleAssignmentCanBindAValToAValueOrPredicate() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun predicate(x: Any?, f: Boolean, b: Boolean): Boolean { val y: Boolean; y = x is String; return if (f || y) enabled(x) else b }
+            fun conditional(x: Any?, f: Boolean, b: Boolean): Boolean { val y: Boolean; if (b) y = x is String else return b; return if (f || y) enabled(x) else b }
+            fun nullable(x: Any?, f: Boolean, b: Boolean): Boolean { val y: Boolean? = x is String; return if (f || y == true) enabled(x) else b }
+            fun cast(x: Any?, f: Boolean, b: Boolean): Boolean { val y: String?; y = x as? String; return if (f || y?.isNotEmpty() == true) enabled(x) else b }
+            fun checkAlias(x: Any?, f: Boolean, b: Boolean): Boolean { val y: Any?; y = x; return if (f || y is String) enabled(x) else b }
+            fun useAlias(x: Any?, f: Boolean, b: Boolean): Boolean { val y: Any?; y = x; return if (f || x is String) enabled(y) else b }
+            fun mutable(x: Any?, f: Boolean, b: Boolean): Boolean { var y: Boolean; y = x is String; return if (f || y) enabled(x) else b }
+            fun either(x: Any?, f: Boolean, b: Boolean): Boolean { val y: Boolean; if (b) y = x is String else y = b; return if (f || y) enabled(x) else b }
+            fun different(x: Any?, f: Boolean, b: Boolean): Boolean { val y: Any?; if (b) y = x else y = 7; return if (f || y is String) enabled(x) else b }
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("predicate", "conditional", "nullable", "cast", "checkAlias", "useAlias"),
+            stable = listOf("mutable", "either", "different"),
+            distinguishingInput = "x", otherInputs = listOf(null, 7, ""), originalResult = false, narrowedResult = true,
+        )
+    }
+
+    @Test
+    fun removingAGuardCanInvalidateASmartCastOnADelayedAlias() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            import dev.mutakt.compiler.JavaStrings.checked
+            fun useAlias(x: Any?, f: Boolean, b: Boolean): Boolean { val y: Any?; y = x; return if (f && x is String) enabled(y) else b }
+            fun chain(x: Any?, f: Boolean, b: Boolean): Boolean { val y: Any?; y = x; val z = y; return if (f && x is String) enabled(z) else b }
+            fun nonNull(x: String?, f: Boolean, b: Boolean): Boolean { val y: String?; y = x; return if (f && x != null) checked(y) else b }
+            fun widened(x: Any?, f: Boolean, b: Boolean): Boolean { val y: Any?; y = x; return if (f && x is String) !enabled(y as Any?) else b }
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("useAlias", "chain", "nonNull"), stable = listOf("widened"),
+            distinguishingInput = "x", otherInputs = listOf(null, ""), originalResult = true, narrowedResult = false,
+            operator = "&&",
+        )
+    }
+
+    @Test
+    fun contextParametersAreDistinctFromExtensionReceiversAndRegularArguments() {
+        val source = """
+            @file:OptIn(kotlin.contracts.ExperimentalContracts::class)
+            import kotlin.contracts.*
+            import dev.mutakt.compiler.JavaStrings.enabled
+            context(value: Any?)
+            fun test(take: Boolean): Boolean {
+                contract { returns(true) implies (value is String && take) }
+                return if (take) value is String else false
+            }
+            context(value: Any?)
+            fun check(x: Any?): Boolean { contract { returns(true) implies (x is String) }; return x is String }
+            context(value: Any?)
+            fun Any?.own(): Boolean { contract { returns(true) implies (this@own is String) }; return this is String }
+            context(value: Any?)
+            fun Boolean.extra(): Boolean { contract { returns(true) implies (value is String) }; return value is String }
+            context(value: Any?)
+            fun implicit(f: Boolean, b: Boolean) = if (f || test(b)) enabled(value) else b
+            context(value: Any?)
+            fun regular(f: Boolean, b: Boolean) = if (f || check(value)) enabled(value) else b
+            context(value: Any?)
+            fun receiver(f: Boolean, b: Boolean) = if (f || value.own()) enabled(value) else b
+            context(value: Any?)
+            fun extension(f: Boolean, b: Boolean) = if (f || b.extra()) enabled(value) else b
+            context(value: Any?)
+            fun other(f: Boolean, b: Boolean) = if (f || check("x")) enabled(value) else b
+            context(value: Any?)
+            fun otherReceiver(f: Boolean, b: Boolean) = if (f || "x".own()) enabled(value) else b
+            context(value: Any?)
+            fun widened(f: Boolean, b: Boolean) = if (f || test(b)) enabled(value as Any?) else b
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("implicit", "regular", "receiver", "extension"),
+            stable = listOf("other", "otherReceiver", "widened"),
+            distinguishingInput = "x", otherInputs = listOf(null, 7), originalResult = false, narrowedResult = true,
+        )
+    }
+
+    @Test
     fun nullableContractsRespectTheObservedResultAndOmittedArguments() {
         val source = """
             import dev.mutakt.compiler.JavaStrings.enabled
@@ -339,7 +538,7 @@ class SmartCastControlFlowTest {
         assertEquals(stable.map { source.position("fun $it(", operator) }.toSet(), logical.keys)
         for (name in affected + stable) {
             fun outcomes(loader: ClassLoader) = (otherInputs + distinguishingInput).flatMap { value ->
-                listOf(false, true).flatMap { flag -> listOf(false, true).map { take -> loader.call(name, value, flag, take) } }
+                listOf(false, true).flatMap { flag -> listOf(false, true).map { take -> loader.outcome(name, value, flag, take) } }
             }
             activeMutant = NO_MUTANT
             assertEquals(outcomes(original), outcomes(instrumented), name)
@@ -565,6 +764,7 @@ class SmartCastControlFlowTest {
             import dev.mutakt.compiler.JavaStrings.enabled
             class Box(val key: Any?)
             fun narrowed(x: Any?) = x is String && enabled(x)
+            fun assigned(x: Any?): Boolean { val result: Boolean; result = x is String && enabled(x); return result }
             fun inverse(x: Any?) = x !is String || enabled(x)
             fun inBranch(x: Any?, flag: Boolean): Boolean { if (x is String && flag) return enabled(x); return false }
             fun fromRight(x: Any?, flag: Boolean) = if (flag && x is String) enabled(x) else false
@@ -589,6 +789,8 @@ class SmartCastControlFlowTest {
         val original = compile(source, enabled = false)
         val manual = compile(source.replace("&&", "||"), enabled = false)
         assertEquals(false, manual.call("narrowed", null))
+        assertEquals(false, manual.call("assigned", null))
+        assertEquals(true, instrumented.call("assigned", "x"))
         fun stableResults(loader: ClassLoader) = listOf(null, "x", 42).map { loader.outcome("stable", it) }
         assertEquals(listOf(false, false, false), stableResults(original))
         assertEquals(stableResults(original), stableResults(instrumented))
@@ -624,7 +826,7 @@ class SmartCastControlFlowTest {
         assertEquals(manual.outcome("composite", "a", "b", false), instrumented.outcome("composite", "a", "b", false))
         val affected = listOf(
             "narrowed" to "&&", "inverse" to "||", "inBranch" to "&&", "fromRight" to "&&", "afterExit" to "||",
-            "inLoop" to "&&", "property" to "&&", "whenGuard" to "&&",
+            "assigned" to "&&", "inLoop" to "&&", "property" to "&&", "whenGuard" to "&&",
             "onlyNonNull" to "&&", "reassigned" to "&&",
         )
         val expectedSkips = affected.map { (name, op) -> source.position("fun " + name, op) } +

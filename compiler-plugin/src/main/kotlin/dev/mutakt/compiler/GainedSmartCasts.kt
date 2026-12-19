@@ -10,7 +10,6 @@ import org.jetbrains.kotlin.fir.contracts.description.ConeConditionalEffectDecla
 import org.jetbrains.kotlin.fir.contracts.description.ConeIsInstancePredicate
 import org.jetbrains.kotlin.fir.contracts.description.ConeIsNullPredicate
 import org.jetbrains.kotlin.fir.contracts.description.ConeLogicalNot
-import org.jetbrains.kotlin.fir.contracts.description.ConeReturnsEffectDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirContractDescriptionOwner
 import org.jetbrains.kotlin.fir.lazy.AbstractFir2IrLazyDeclaration
 import org.jetbrains.kotlin.ir.IrBuiltIns
@@ -74,11 +73,12 @@ internal fun indexGainedSmartCasts(
     file: IrFile,
     builtIns: IrBuiltIns,
     pathOf: (IrExpression) -> SmartCasts.StablePath?,
+    immutableSource: (IrGetValue) -> IrExpression?,
     changes: MutableSet<IrExpression>,
     findClass: (ClassId) -> IrClassSymbol?,
     originalCode: OriginalCodeFacts,
 ) {
-    val index = GainedSmartCasts(file, builtIns, pathOf, changes, findClass, originalCode)
+    val index = GainedSmartCasts(file, builtIns, pathOf, immutableSource, changes, findClass, originalCode)
     file.acceptVoid(index)
     index.analyze()
 }
@@ -115,6 +115,7 @@ private class GainedSmartCasts(
     file: IrFile,
     private val builtIns: IrBuiltIns,
     private val pathOf: (IrExpression) -> SmartCasts.StablePath?,
+    private val immutableSource: (IrGetValue) -> IrExpression?,
     private val changes: MutableSet<IrExpression>,
     private val findClass: (ClassId) -> IrClassSymbol?,
     private val originalCode: OriginalCodeFacts,
@@ -387,15 +388,14 @@ private class GainedSmartCasts(
                     withEvaluation(value.argument, if (value.operator == IrTypeOperator.INSTANCEOF) test else test.reversed())
                 }
                 IrTypeOperator.CAST -> withEvaluation(value.argument, Flow().adding(fact(value.argument, value.typeOperand)))
-                IrTypeOperator.IMPLICIT_CAST, IrTypeOperator.IMPLICIT_NOTNULL -> condition(value.argument)
+                IrTypeOperator.IMPLICIT_CAST, IrTypeOperator.IMPLICIT_NOTNULL ->
+                    if (value.type.isBoolean()) observedResult(value.argument) else condition(value.argument)
                 IrTypeOperator.IMPLICIT_COERCION_TO_UNIT -> Flow().adding(guaranteed(value.argument))
                 else -> Flow()
             }
-            is IrGetValue -> {
-                val variable = value.symbol.owner as? IrVariable
-                if (variable != null && !variable.isVar && value.type.isBoolean()) variable.initializer?.let(::condition) ?: Flow()
-                else Flow()
-            }
+            is IrGetValue -> if (value.type.makeNotNull().isBoolean()) {
+                immutableSource(value)?.let { source -> condition(source).atRead(source, value) } ?: Flow()
+            } else Flow()
             is IrCall -> call(value)
             else -> Flow()
         }
@@ -432,17 +432,19 @@ private class GainedSmartCasts(
     /** Every earlier statement returned normally before the last expression produced its value.
      * In particular, a subjectful when is a block containing the subject val and the choice. */
     private fun completingBlock(block: IrContainerExpression): Flow {
-        if (block.origin == IrStatementOrigin.ELVIS && block.type.isBoolean()) {
-            val left = (block.statements.firstOrNull() as? IrVariable)?.initializer
-            val fallback = (block.statements.lastOrNull() as? IrWhen)?.branches?.firstOrNull()?.result as? IrConst
-            // A Boolean result different from a constant fallback had to come from
-            // the non-null left operand. The matching result could come from either.
-            if (left != null && fallback?.value is Boolean) {
-                val result = condition(left)
-                val nonNull = nullCheck(left).no
-                val common = result.yes intersect result.no
-                return if (fallback.value == false) Flow(result.yes + nonNull, common)
-                else Flow(common, result.no + nonNull)
+        if (block.origin == IrStatementOrigin.ELVIS) {
+            val left = block.leadingInitializer()
+            val fallback = block.nullCheckBranches().firstOrNull()?.result
+            if (left != null && fallback != null) {
+                // Returning or throwing on null leaves only the non-null path. A Boolean
+                // constant rules out the null path only for the opposite result. FIR does
+                // not forward returns(true/false) from the left operand through Elvis.
+                if (fallback.type.isNothing()) return withEvaluation(left, Flow().adding(nullCheck(left).no))
+                val constant = (fallback as? IrConst)?.value
+                if (constant is Boolean) {
+                    val nonNull = nullCheck(left).no
+                    return withEvaluation(left, if (constant) Flow(no = nonNull) else Flow(yes = nonNull))
+                }
             }
         }
         var previous = EMPTY
@@ -459,6 +461,12 @@ private class GainedSmartCasts(
 
     /** A check on the old value is no proof about the value after an assignment. */
     private fun afterWrites(facts: BitSet, statement: IrElement) = afterWrites(facts, ranges.getValue(statement))
+
+    private fun Flow.atRead(source: IrExpression, read: IrExpression): Flow {
+        if (source === read) return this
+        val between = ranges.getValue(source).last..ranges.getValue(read).first
+        return Flow(afterWrites(yes, between), afterWrites(no, between))
+    }
 
     private fun afterWrites(facts: BitSet, range: IntRange): BitSet {
         if (facts.isEmpty || assignments.isEmpty()) return facts
@@ -501,15 +509,30 @@ private class GainedSmartCasts(
 
     private fun IrCall.isEquality() = symbol == builtIns.eqeqeqSymbol || NegateEquality.targets(this, builtIns)
 
+    /** A Boolean match or !! proves the selector of a safe call ran. Merely evaluating
+     * the safe call (e.g. before ?: true) does not, even for a returns() contract. */
+    private fun observedResult(value: IrExpression): Flow {
+        var source = value
+        while (source is IrGetValue && source.type.makeNotNull().isBoolean()) {
+            source = immutableSource(source) ?: break
+        }
+        if (source is IrContainerExpression && source.origin == IrStatementOrigin.SAFE_CALL) {
+            val selector = source.nonNullBranch() ?: return Flow()
+            return condition(selector).atRead(source, value)
+        }
+        return condition(value)
+    }
+
     private fun call(value: IrCall): Flow {
         val first = value.arguments.firstOrNull()
-        if (value.symbol == builtIns.booleanNotSymbol && first != null) {
-            val operand = condition(first)
-            return if (RemoveBooleanNegation.targets(value, builtIns) && editedHere(value)) operand else operand.reversed()
-        }
-        if (value.isEquality()) {
+        if (first != null) {
+            if (value.origin == IrStatementOrigin.EXCLEXCL) return observedResult(first).adding(nullCheck(first).no)
+            if (value.symbol == builtIns.booleanNotSymbol) {
+                val operand = observedResult(first)
+                return if (RemoveBooleanNegation.targets(value, builtIns) && editedHere(value)) operand else operand.reversed()
+            }
             val second = value.arguments.getOrNull(1)
-            if (first != null && second != null) {
+            if (second != null && value.isEquality()) {
                 val left = (first as? IrConst)?.value as? Boolean
                 val right = (second as? IrConst)?.value as? Boolean
                 val literal = left ?: right
@@ -517,7 +540,7 @@ private class GainedSmartCasts(
                 val equality = when {
                     literal != null -> {
                         val predicate = if (left != null) second else first
-                        val operand = condition(predicate)
+                        val operand = observedResult(predicate)
                         val matches = if (literal) operand else operand.reversed()
                         if (predicate.type.isNullable()) {
                             // Matching true or false proves the result wasn't null. A mismatch
@@ -542,7 +565,6 @@ private class GainedSmartCasts(
         // enclosing predicate is an ordinary function, e.g. flag || x!!.isNotEmpty().
         var guaranteed = EMPTY
         for (argument in value.arguments) if (argument != null) guaranteed += guaranteed(argument)
-        if (value.origin == IrStatementOrigin.EXCLEXCL && first != null) guaranteed += nullCheck(first).no
         return contractFlow(value).adding(guaranteed)
     }
 
@@ -553,24 +575,31 @@ private class GainedSmartCasts(
     }
 
     private fun nullCheck(argument: IrExpression): Flow {
-        val contract = if (argument is IrCall) contractFlow(argument, testNull = true) else Flow()
-        val knownNull = if (argument.type.isNullable()) fact(argument, builtIns.nothingNType) else EMPTY
-        return Flow(contract.yes + knownNull, contract.no + nonNullFacts(argument))
-    }
-
-    /** A non-null safe call proves its receiver was present. A non-null cast result
-     * also proves the input's type, even if the cast widened it to a nullable type. */
-    private fun nonNullFacts(argument: IrExpression): BitSet {
+        var knownNull = if (argument.type.isNullable()) fact(argument, builtIns.nothingNType) else EMPTY
         var facts = EMPTY
         var value = argument
+        var sameNull = true
         while (true) {
             facts += fact(value, value.type.makeNotNull())
-            value = when (value) {
-                is IrGetValue -> (value.symbol.owner as? IrVariable)?.takeUnless { it.isVar }?.initializer
-                is IrContainerExpression -> if (value.origin == IrStatementOrigin.SAFE_CALL)
-                    (value.statements.firstOrNull() as? IrVariable)?.initializer else null
+            val next = when (value) {
+                is IrCall -> {
+                    val effect = contractFlow(value, testNull = true)
+                    if (sameNull) knownNull += effect.yes
+                    facts += effect.no
+                    null
+                }
+                is IrGetValue -> immutableSource(value)
+                is IrContainerExpression -> if (value.origin == IrStatementOrigin.SAFE_CALL) {
+                    // A non-null result requires a receiver. A null result can come from
+                    // the selector itself, so it cannot prove returns(null) on the receiver.
+                    val selector = value.nonNullBranch()
+                    if (selector is IrCall) facts += contractFlow(selector, testNull = true).no
+                    sameNull = false
+                    value.leadingInitializer()
+                } else null
                 is IrTypeOperatorCall -> when (value.operator) {
                     IrTypeOperator.CAST, IrTypeOperator.SAFE_CAST -> {
+                        if (value.operator == IrTypeOperator.SAFE_CAST) sameNull = false
                         facts += fact(value.argument, value.typeOperand.makeNotNull())
                         value.argument
                     }
@@ -578,8 +607,10 @@ private class GainedSmartCasts(
                     else -> null
                 }
                 else -> null
-            } ?: return facts
+            } ?: break
+            value = next
         }
+        return Flow(knownNull, facts).atRead(value, argument)
     }
 
     private fun contractFlow(call: IrCall, testNull: Boolean = false): Flow {
@@ -589,8 +620,7 @@ private class GainedSmartCasts(
         }
         var flow = Flow()
         for (effect in effects) {
-            val returns = (effect.effect as? ConeReturnsEffectDeclaration)?.value ?: continue
-            val outcome = contractOutcome(returns, testNull, call.type.isNullable()) ?: continue
+            val outcome = contractOutcome(effect.effect, testNull, call.type.isNullable()) ?: continue
             val facts = contractCondition(call, effect.condition).yes
             flow = Flow(
                 if (outcome.onTrue) flow.yes + facts else flow.yes,

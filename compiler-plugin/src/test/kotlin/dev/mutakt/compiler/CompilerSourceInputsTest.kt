@@ -6,9 +6,19 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.declarations.IrVariable
+import org.jetbrains.kotlin.ir.expressions.IrBlock
+import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
+import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.util.NaiveSourceBasedFileEntryImpl
+import org.jetbrains.kotlin.ir.util.isNullConst
+import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
+import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
+import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -54,6 +64,33 @@ class FileWithTabInPath : TestFileRegistrar() {
     }
 }
 
+/** Simulate a preceding plugin folding null?.call() and null ?: fallback in place.
+ * The outer block still carries K2's origin, but no longer ends in an IrWhen. */
+class FoldNullChecks : TestFileRegistrar() {
+    override fun change(file: IrFile) {
+        val folder = Folder()
+        file.acceptVoid(folder)
+        check(folder.folded == 3)
+    }
+
+    private class Folder : IrVisitorVoid() {
+        var folded = 0
+        override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+        override fun visitBlock(expression: IrBlock) {
+            super.visitBlock(expression)
+            if (expression.origin != IrStatementOrigin.ELVIS && expression.origin != IrStatementOrigin.SAFE_CALL) return
+            val statements = expression.statements
+            val input = (statements.first() as IrVariable).initializer!!
+            val choice = statements.last() as IrWhen
+            check(((input as? IrTypeOperatorCall)?.argument ?: input).isNullConst())
+            statements[statements.lastIndex] = choice.branches.first().result
+            // Retain the evaluation of an explicit cast on the left of Elvis.
+            if (input.isNullConst() || expression.origin == IrStatementOrigin.SAFE_CALL) statements.removeAt(0)
+            folded++
+        }
+    }
+}
+
 class CompilerSourceInputsTest {
     @TempDir lateinit var dir: File
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
@@ -61,7 +98,7 @@ class CompilerSourceInputsTest {
     private fun plugin(registrar: Class<out TestFileRegistrar>): File {
         val jar = File(dir, registrar.simpleName + ".jar")
         JarOutputStream(jar.outputStream()).use { stream ->
-            for (type in listOf(TestFileRegistrar::class.java, registrar)) {
+            for (type in listOf(TestFileRegistrar::class.java, registrar) + registrar.declaredClasses) {
                 val entry = type.name.replace('.', '/') + ".class"
                 stream.putNextEntry(JarEntry(entry))
                 checkNotNull(type.classLoader.getResourceAsStream(entry)).use { it.copyTo(stream) }
@@ -72,6 +109,35 @@ class CompilerSourceInputsTest {
             stream.closeEntry()
         }
         return jar
+    }
+
+    @Test
+    fun foldedNullChecksKeepTheRemainingLogicalEdits() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun elvis(x: Any?, f: Boolean, b: Boolean) = if (f || (null ?: b)) enabled(x) else true
+            fun retained(x: Any?, f: Boolean, b: Boolean) = if (f || ((null as Boolean?) ?: b)) enabled(x) else true
+            fun safe(x: Any?, f: Boolean, b: Boolean) = if (f || (null as String?)?.isEmpty() == true) enabled(x) else true
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val original = compile(source, enabled = false)
+        val edited = compile(source.replace("||", "&&"), enabled = false)
+        val instrumented = compile(source, catalog, precedingPlugin = plugin(FoldNullChecks::class.java))
+        val mutants = MutantCatalog.read(catalog)
+        val comparison = mutants.single { it.operator == "NegateEquality" }
+        assertEquals(4, comparison.line)
+        activeMutant = comparison.id
+        assertEquals(false, instrumented.call("safe", "x", false, false))
+        val sites = mutants.filter { it.operator == "ReplaceLogical" }
+        assertEquals(listOf(2, 3, 4), sites.map { it.line })
+        for ((name, site) in listOf("elvis", "retained", "safe").zip(sites)) {
+            for (f in listOf(false, true)) for (b in listOf(false, true)) {
+                activeMutant = NO_MUTANT
+                assertEquals(original.call(name, "x", f, b), instrumented.call(name, "x", f, b), name)
+                activeMutant = site.id
+                assertEquals(edited.call(name, "x", f, b), instrumented.call(name, "x", f, b), name)
+            }
+        }
     }
 
     @Test

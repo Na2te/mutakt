@@ -234,23 +234,45 @@ class FailureIdentityTest {
         assertEquals(listOf(expected.toString()), actual)
     }
 
+    private fun TestDescriptor.child(kind: String, label: String, descriptorType: TestDescriptor.Type, source: TestSource? = null): TestDescriptor =
+        object : AbstractTestDescriptor(uniqueId.append(kind, label), label, source) {
+            override fun getType() = descriptorType
+        }.also(::addChild)
+
+    private fun vintageIdentities(engine: EngineDescriptor): FailureIdentities {
+        val request = LauncherDiscoveryRequestBuilder.request().filters(EngineFilter.includeEngines("junit-vintage")).build()
+        val plan = TestPlan.from(true, listOf(engine), request.configurationParameters, request.outputDirectoryCreator)
+        return FailureIdentities().apply { testPlanExecutionStarted(plan) }
+    }
+
+    @Test
+    fun `a bracketed group keeps its name without a matching Parameterized class source`() {
+        val engine = EngineDescriptor(UniqueId.forEngine("junit-vintage"), "Vintage")
+        val rows = VolatileVintageNames::class.java
+        val ordinary = FailureIdentityTest::class.java
+        val tests = listOf(
+            rows.name to null,
+            "suite" to ClassSource.from(rows),
+            ordinary.name to ClassSource.from(ordinary),
+        ).map { (label, source) ->
+            engine.child("runner", label, TestDescriptor.Type.CONTAINER, source)
+                .child("test", "[named]", TestDescriptor.Type.CONTAINER)
+                .child("test", "verify[named]", TestDescriptor.Type.TEST)
+        }
+        val identities = vintageIdentities(engine)
+        for (test in tests) assertEquals(test.uniqueId.toString(), identities.of(TestIdentifier.from(test)))
+    }
+
     @Test
     fun `only complete brackets identify a Vintage parameter row`() {
         val owner = VolatileVintageNames::class.java
         val engine = EngineDescriptor(UniqueId.forEngine("junit-vintage"), "Vintage")
-        fun TestDescriptor.child(kind: String, label: String, descriptorType: TestDescriptor.Type, source: TestSource? = null): TestDescriptor =
-            object : AbstractTestDescriptor(uniqueId.append(kind, label), label, source) {
-                override fun getType() = descriptorType
-            }.also(::addChild)
-
         val runner = engine.child("runner", owner.name, TestDescriptor.Type.CONTAINER, ClassSource.from(owner))
         val labels = listOf("closing]", "[opening", "[]", "[named]", "plain")
         val tests = labels.map { label ->
             runner.child("test", label, TestDescriptor.Type.CONTAINER).child("test", "verify(Rows)", TestDescriptor.Type.TEST)
         }
-        val request = LauncherDiscoveryRequestBuilder.request().filters(EngineFilter.includeEngines("junit-vintage")).build()
-        val plan = TestPlan.from(true, listOf(engine), request.configurationParameters, request.outputDirectoryCreator)
-        val identities = FailureIdentities().apply { testPlanExecutionStarted(plan) }
+        val identities = vintageIdentities(engine)
         val expected = listOf("closing]", "[opening", "[#2]", "[#3]", "plain").map { label ->
             runner.uniqueId.append("test", label).append("test", "verify(Rows)").toString()
         }

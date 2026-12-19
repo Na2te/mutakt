@@ -11,12 +11,15 @@ import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
+import org.jetbrains.kotlin.ir.expressions.IrBranch
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
+import org.jetbrains.kotlin.ir.expressions.IrContainerExpression
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetObjectValue
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrSetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
@@ -24,6 +27,7 @@ import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
+import org.jetbrains.kotlin.ir.symbols.IrValueSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.IrTypeSystemContextImpl
@@ -42,6 +46,16 @@ import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.name.ClassId
+
+/** K2 lowers both ?. and ?: to a temporary followed by a two-arm null check.
+ * A preceding plugin can simplify the statements while leaving their origin intact. */
+internal fun IrContainerExpression.leadingInitializer(): IrExpression? =
+    (statements.firstOrNull() as? IrVariable)?.initializer
+
+internal fun IrContainerExpression.nullCheckBranches(): List<IrBranch> =
+    (statements.lastOrNull() as? IrWhen)?.branches.orEmpty()
+
+internal fun IrContainerExpression.nonNullBranch(): IrExpression? = nullCheckBranches().lastOrNull()?.result
 
 /**
  * 파일 안에서 널이 될 수 있는 값을 스마트 캐스트로 널이 아닌 타입으로 바꿔 쓴 자리.
@@ -67,6 +81,22 @@ internal class SmartCasts(
 
     /** `val` 별칭마다 한 번 구한 [path]. 앞 값을 여러 번 담는 별칭 사슬도 변수마다 한 번만 따라감. */
     private val aliasPaths = HashMap<IrVariable, StablePath?>()
+
+    // Resolve delayed initializers before caching any alias path that depends on one.
+    // A val with assignments in several branches has no single source.
+    private val deferredValues by lazy(LazyThreadSafetyMode.NONE) {
+        val values = mutableMapOf<IrValueSymbol, IrExpression?>()
+        file.acceptVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                if (element is IrSetValue) {
+                    val local = element.symbol
+                    values[local] = if (local in values) null else element.value
+                }
+                element.acceptChildrenVoid(this)
+            }
+        })
+        values
+    }
 
     init {
         val narrowingReads = mutableMapOf<IrTypeOperatorCall, StablePath>()
@@ -174,7 +204,7 @@ internal class SmartCasts(
             override fun visitField(declaration: IrField) = indexControlFlow(declaration, narrowingReads, types)
             override fun visitAnonymousInitializer(declaration: IrAnonymousInitializer) = indexControlFlow(declaration, narrowingReads, types)
         })
-        indexGainedSmartCasts(file, builtIns, ::receiverPath, flowDependent, findClass, originalCode)
+        indexGainedSmartCasts(file, builtIns, ::receiverPath, ::immutableSource, flowDependent, findClass, originalCode)
     }
 
     /** Work on the original IR while the operands and the compiler's implicit casts are still intact. */
@@ -284,8 +314,7 @@ internal class SmartCasts(
             return dependencies.getOrPut(value) {
                 val direct = lastRead[path(value)] ?: 0
                 val indirect = when (value) {
-                    is IrGetValue -> (value.symbol.owner as? IrVariable)?.takeUnless { it.isVar }
-                        ?.initializer?.let(::lastDependentRead) ?: 0
+                    is IrGetValue -> immutableSource(value)?.let(::lastDependentRead) ?: 0
                     is IrTypeOperatorCall -> lastDependentRead(value.argument)
                     is IrCall -> if (value.origin == IrStatementOrigin.EXCLEXCL || (value.type.isBoolean() && value.canRefineArguments())) {
                         value.arguments.maxOfOrNull(::lastDependentRead) ?: 0
@@ -294,7 +323,7 @@ internal class SmartCasts(
                         maxOf(last, lastDependentRead(branch.condition), lastDependentRead(branch.result))
                     }
                     is IrBlock -> {
-                        val receiver = (value.statements.firstOrNull() as? IrVariable)?.initializer
+                        val receiver = value.leadingInitializer()
                         maxOf(lastDependentRead(receiver), lastDependentRead(value.statements.lastOrNull() as? IrExpression))
                     }
                     else -> 0
@@ -362,7 +391,7 @@ internal class SmartCasts(
         return when {
             value is IrGetValue -> {
                 val variable = value.symbol.owner as? IrVariable ?: return false
-                !variable.isVar && castDependencies.getOrPut(variable) { castedAt(variable.initializer) }
+                castDependencies.getOrPut(variable) { castedAt(immutableSource(variable)) }
             }
             // A successful safe cast establishes both the receiver's type and its non-nullness.
             value is IrTypeOperatorCall && value.operator == IrTypeOperator.SAFE_CAST ->
@@ -382,7 +411,7 @@ internal class SmartCasts(
     private fun readsCasted(expression: IrExpression, path: StablePath?): Boolean {
         if (path != null && path in casted) return true
         if (expression !is IrBlock || expression.origin != IrStatementOrigin.SAFE_CALL) return false
-        val receiver = (expression.statements.firstOrNull() as? IrVariable)?.initializer ?: return false
+        val receiver = expression.leadingInitializer() ?: return false
         val bare = if (receiver is IrTypeOperatorCall && receiver.operator == IrTypeOperator.IMPLICIT_CAST) receiver.argument else receiver
         return readsCasted(bare, receiverPath(receiver))
     }
@@ -444,9 +473,16 @@ internal class SmartCasts(
         }
         is IrBlock ->
             if (expression.origin != IrStatementOrigin.SAFE_CALL) null
-            else (expression.statements.lastOrNull() as? IrWhen)?.branches?.lastOrNull()?.result?.let(::path)
+            else expression.nonNullBranch()?.let(::path)
         else -> null
     }
+
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun immutableSource(value: IrGetValue): IrExpression? =
+        (value.symbol.owner as? IrVariable)?.let(::immutableSource)
+
+    private fun immutableSource(variable: IrVariable): IrExpression? =
+        if (variable.isVar) null else variable.initializer ?: deferredValues[variable.symbol]
 
     /**
      * `val` [variable]이 그대로 담은 값의 경로. `var`이거나 경로가 아닌 값을 담았으면 `null`.
@@ -455,7 +491,7 @@ internal class SmartCasts(
      */
     private fun aliasPath(variable: IrVariable): StablePath? {
         if (variable in aliasPaths) return aliasPaths[variable]
-        val alias = variable.initializer?.takeIf { !variable.isVar }
+        val alias = immutableSource(variable)
         return alias?.let(::receiverPath).also { aliasPaths[variable] = it }
     }
 

@@ -1,7 +1,11 @@
 package dev.mutakt.compiler
 
+import org.jetbrains.kotlin.contracts.description.EventOccurrencesRange
+import org.jetbrains.kotlin.fir.contracts.description.ConeCallsEffectDeclaration
 import org.jetbrains.kotlin.fir.contracts.description.ConeConstantReference
 import org.jetbrains.kotlin.fir.contracts.description.ConeContractConstantValues
+import org.jetbrains.kotlin.fir.contracts.description.ConeReturnsEffectDeclaration
+import org.jetbrains.kotlin.fir.contracts.description.ConeValueParameterReference
 import org.jetbrains.kotlin.fir.types.ConeFlexibleType
 import org.jetbrains.kotlin.fir.types.constructClassLikeType
 import org.jetbrains.kotlin.name.StandardClassIds
@@ -18,9 +22,10 @@ class SmartCastContractsTest {
             nullableBool: ContractOutcome?,
             nullCheck: ContractOutcome?,
         ) {
-            assertEquals(bool, contractOutcome(value, testNull = false, nullable = false))
-            assertEquals(nullableBool, contractOutcome(value, testNull = false, nullable = true))
-            assertEquals(nullCheck, contractOutcome(value, testNull = true, nullable = true))
+            val returns = ConeReturnsEffectDeclaration(value)
+            assertEquals(bool, contractOutcome(returns, testNull = false, nullable = false))
+            assertEquals(nullableBool, contractOutcome(returns, testNull = false, nullable = true))
+            assertEquals(nullCheck, contractOutcome(returns, testNull = true, nullable = true))
         }
         with(ConeContractConstantValues) {
             checkOutcomes(TRUE, ContractOutcome.YES, ContractOutcome.YES, null)
@@ -30,6 +35,9 @@ class SmartCastContractsTest {
             checkOutcomes(NOT_NULL, ContractOutcome.BOTH, null, ContractOutcome.NO)
         }
         checkOutcomes(ConeConstantReference("unknown"), null, null, null)
+        val calls = ConeCallsEffectDeclaration(ConeValueParameterReference(0, "block"), EventOccurrencesRange.EXACTLY_ONCE)
+        assertNull(contractOutcome(calls, testNull = false, nullable = false))
+        assertNull(contractOutcome(calls, testNull = true, nullable = true))
     }
 
     @Test

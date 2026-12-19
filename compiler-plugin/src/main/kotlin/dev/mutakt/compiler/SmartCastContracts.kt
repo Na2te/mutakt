@@ -1,7 +1,8 @@
 package dev.mutakt.compiler
 
-import org.jetbrains.kotlin.fir.contracts.description.ConeConstantReference
 import org.jetbrains.kotlin.fir.contracts.description.ConeContractConstantValues
+import org.jetbrains.kotlin.fir.contracts.description.ConeEffectDeclaration
+import org.jetbrains.kotlin.fir.contracts.description.ConeReturnsEffectDeclaration
 import org.jetbrains.kotlin.fir.types.ConeClassLikeType
 import org.jetbrains.kotlin.fir.types.ConeDefinitelyNotNullType
 import org.jetbrains.kotlin.fir.types.ConeKotlinType
@@ -23,8 +24,8 @@ internal enum class ContractOutcome(val onTrue: Boolean, val onFalse: Boolean) {
 
 /** The test is either the Boolean result itself or its equality to null. A contract
  * that says nothing about this observation must not introduce a type fact. */
-internal fun contractOutcome(returns: ConeConstantReference, testNull: Boolean, nullable: Boolean): ContractOutcome? =
-    when (returns) {
+internal fun contractOutcome(effect: ConeEffectDeclaration, testNull: Boolean, nullable: Boolean): ContractOutcome? =
+    when ((effect as? ConeReturnsEffectDeclaration)?.value) {
         ConeContractConstantValues.TRUE -> if (testNull) null else ContractOutcome.YES
         ConeContractConstantValues.FALSE -> if (testNull) null else ContractOutcome.NO
         ConeContractConstantValues.WILDCARD -> ContractOutcome.BOTH
