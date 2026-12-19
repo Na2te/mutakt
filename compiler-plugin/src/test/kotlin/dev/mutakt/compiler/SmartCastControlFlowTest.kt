@@ -40,6 +40,71 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun reassignmentsAndDisjointTypeChecksKeepTheOriginalOverload() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun local(a: Any, b: Any, flag: Boolean): Boolean {
+                var x: Any = a
+                val match = flag || x is String
+                x = b
+                return if (match) enabled(x) else true
+            }
+            class Holder(var value: Any)
+            fun property(a: Any, b: Any, flag: Boolean): Boolean {
+                val holder = Holder(a)
+                val previous = flag || holder.value is String
+                holder.value = b
+                return if (previous) enabled(holder.value) else true
+            }
+            fun either(x: Any, y: Any, flag: Boolean) =
+                if (flag || (x is String || y is String)) enabled(x) || enabled(y) else true
+        """.trimIndent()
+        val original = compile(source, enabled = false)
+        val edited = compile(source.replace("flag ||", "flag &&"), enabled = false)
+        val catalog = File(dir, "sites.tsv")
+        val instrumented = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        for ((name, marker) in listOf("local" to "val match", "property" to "val previous", "either" to "if (flag")) {
+            val position = source.position(marker, "||")
+            val site = sites.single { (it.line to it.column) == position }
+            assertEquals(false, original.call(name, "a", "b", false), name)
+            assertEquals(true, edited.call(name, "a", "b", false), name)
+            for (x in listOf(7, "a")) for (y in listOf(9, "b")) for (flag in listOf(false, true)) {
+                activeMutant = NO_MUTANT
+                assertEquals(original.call(name, x, y, flag), instrumented.call(name, x, y, flag), name)
+                activeMutant = site.id
+                assertEquals(edited.call(name, x, y, flag), instrumented.call(name, x, y, flag), name)
+            }
+        }
+    }
+
+    @Test
+    fun aDiscardedResultStillEstablishesItsNormalReturnContract() {
+        val source = """
+            @file:OptIn(kotlin.contracts.ExperimentalContracts::class)
+            import dev.mutakt.compiler.JavaStrings.enabled
+            import kotlin.contracts.*
+            fun guard(ok: Boolean): Boolean {
+                contract { returns() implies ok }
+                require(ok)
+                return ok
+            }
+            fun use(x: Any, take: Boolean, flag: Boolean): Boolean {
+                if (take) guard(flag || x is String) else return false
+                return enabled(x)
+            }
+        """.trimIndent()
+        val edited = compile(source.replace("||", "&&"), enabled = false)
+        val catalog = File(dir, "sites.tsv")
+        val instrumented = compile(source, catalog)
+        assertEquals(false, compile(source, enabled = false).call("use", "x", true, true))
+        assertEquals(false, instrumented.call("use", "x", true, true))
+        assertEquals(true, edited.call("use", "x", true, true))
+        assertEquals(emptyList<Mutant>(), MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" })
+        assertEquals(listOf(source.position("if (take)", "||")), skipped("ReplaceLogical"))
+    }
+
+    @Test
     fun logicalEditsPreserveOverloadResolutionAfterAWhenExit() {
         val source = """
             import dev.mutakt.compiler.JavaStrings.enabled
