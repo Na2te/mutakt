@@ -75,19 +75,21 @@ Two constraints came up in the checks at the lower end of the range.
 - With Kotlin 2.4.21, Gradle 8.14.9 and AGP 8.13.2, mutakt rejected mutation testing because it requires AGP 9 with built-in Kotlin.
 - With Kotlin 2.5.0 and AGP 9.5.3, AGP rejected Gradle 9.3.1 during configuration. Use Gradle 9.6.0 or newer. Check [the minimum for each AGP series](https://developer.android.com/build/releases/about-agp#updating-gradle) and [Gradle's JDK requirements](https://docs.gradle.org/current/userguide/compatibility.html).
 
-The broad check compiles the mixed Kotlin/Java library, activates each of four mutants in a local unit
-test and inspects the ordinary AAR. It passed for 8 combinations on mutakt 0.2.1 and 28 on the local
-0.2.2 candidate. The following combinations also passed the full `mutateDebug bundleDebugAar` check with that candidate.
+The direct check compiles the mixed Kotlin/Java library, activates each of four mutants in a local unit
+test and inspects the ordinary AAR. It passed for 8 combinations on mutakt 0.2.1.
 
-| Kotlin | Gradle | AGP | Report |
-|---|---|---|---|
-| 2.4.21 | 9.9.4 | 9.0.1 | 2 killed, 2 survived |
-| 2.5.0 | 9.6.0 | 9.4.1 | 2 killed, 2 survived |
-| 2.5.0 | 9.9.4 | 9.5.3 | 2 killed, 2 survived |
+For the local 0.2.2 candidate we ran both the direct check and `mutateDebug bundleDebugAar` on all
+18 Gradle and AGP pairs in the last column of the [compatibility table](README.md#android-local-unit-tests).
+Each pair passed with Kotlin 2.4.21 and 2.5.0. All 36 reports had the same four verdicts.
 
-The full check runs the mutation runner and verifies the verdict for each operator. These results cover
-sampled versions and the local unit-test path. They do not establish compatibility with device tests,
-release shrinking or intermediate patches.
+| Verdict | Operators |
+|---|---|
+| KILLED | `NegateComparison`, `FalseReturn` |
+| SURVIVED | `ConditionalBoundary`, `TrueReturn` |
+
+Both checks verified that the instrumented class contained mutation gates and the class in the ordinary
+AAR did not. These results cover the listed versions and local unit tests. Device tests, release
+shrinking and other patch versions were outside the scope of these checks.
 
 ### Reproducing a check
 

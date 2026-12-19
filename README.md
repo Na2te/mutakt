@@ -19,27 +19,30 @@ The [Kotlin Gradle plugin](https://kotlinlang.org/docs/gradle-configure-project.
 
 JVM projects do not require AGP. Run Gradle on JDK 17 or newer, choosing a [JDK supported by your Gradle version](https://docs.gradle.org/current/userguide/compatibility.html). For Gradle 8.3, use JDK 17. Test JVMs require Java 11 or newer, or Java 17 or newer for JUnit 6.
 
-**0.2.1** passed the [JVM example](examples/jvm/README.md) with Kotlin 2.4.21 on Gradle 8.3 and 9.9.4. The table lists versions where we checked all four mutation verdicts with the **local 0.2.2 candidate** using the example and independent installation tests.
+**0.2.1** passed the [JVM example](examples/jvm/README.md) with Kotlin 2.4.21 on Gradle 8.3 and 9.9.4. We installed the **local 0.2.2 candidate** in a separate project for each of the 36 combinations below. Each run verified the four expected mutation verdicts and checked that the ordinary JAR contained no mutation gates.
 
-| Kotlin | Gradle versions that passed | Check below the minimum |
+| Kotlin | Gradle versions that passed | JDK running Gradle |
 |---|---|---|
-| 2.4.21 | 8.3, 8.6, 8.10.2, 8.13, 8.14, 8.14.9, 9.0.0, 9.3.1, 9.6.0, 9.9.4 | mutakt rejected mutation testing on 8.2.1 |
-| 2.5.0 | 8.14, 8.14.4, 8.14.9, 9.0.0, 9.3.1, 9.6.0, 9.8.1, 9.9.4 | The Kotlin plugin rejected Gradle 8.13 |
+| 2.4.21 | 8.3, 8.4, 8.5, 8.6, 8.7, 8.8, 8.9, 8.10.2, 8.11.1, 8.12.1, 8.13, 8.14, 8.14.9 | 17 |
+| 2.5.0 | 8.14, 8.14.4, 8.14.9 | 17 |
+| 2.4.21 and 2.5.0 | 9.0.0, 9.1.0, 9.2.1, 9.3.1, 9.4.1, 9.5.0, 9.6.0, 9.7.0, 9.8.1, 9.9.4 | 21 |
+
+We also checked the lower bounds. With Kotlin 2.4.21, mutakt rejected mutation testing on Gradle 8.2.1. With Kotlin 2.5.0, the Kotlin plugin rejected Gradle 8.13 during configuration.
 
 ### Android local unit tests
 
 Use AGP 9 with built-in Kotlin. **Gradle 9.6.0 with AGP 9.2.1 or 9.3.1** passed with Kotlin 2.4.21 on mutakt 0.2.1 and with both Kotlin versions on the 0.2.2 candidate. Either pair lets you keep Gradle and AGP when moving to Kotlin 2.5.0.
 
-Check [AGP's minimum Gradle version](https://developer.android.com/build/releases/about-agp#updating-gradle) first. The two rightmost columns list Gradle versions where we checked all four mutations and the ordinary AAR. See [full mutation runs and reproduction steps](ANDROID.md#compatibility-verification).
+Check [AGP's minimum Gradle version](https://developer.android.com/build/releases/about-agp#updating-gradle) first. The last column lists 18 Gradle and AGP pairs. We ran each pair with both Kotlin versions on the local 0.2.2 candidate. All 36 combinations passed the [direct checks and the full mutation run](ANDROID.md#compatibility-verification), including verification of the ordinary AAR.
 
 | AGP tested | Minimum Gradle | 0.2.1 (Kotlin 2.4.21) | 0.2.2 candidate (both Kotlin versions) |
 |---|---|---|---|
 | 9.0.1 | 9.1.0 | 9.9.4 | 9.1.0, 9.9.4 |
 | 9.1.1 | 9.3.1 | 9.9.4 | 9.3.1, 9.9.4 |
 | 9.2.1 | 9.4.1 | 9.6.0, 9.9.4 | 9.4.1, 9.6.0, 9.9.4 |
-| 9.3.1 | 9.5.0 | 9.6.0 | 9.6.0 |
+| 9.3.1 | 9.5.0 | 9.6.0 | 9.5.0, 9.6.0, 9.7.0, 9.9.4 |
 | 9.3.3 | 9.5.0 | 9.9.4 | 9.5.0, 9.9.4 |
-| 9.4.1 | 9.6.0 | 9.9.4 | 9.6.0, 9.9.4 |
+| 9.4.1 | 9.6.0 | 9.9.4 | 9.6.0, 9.8.1, 9.9.4 |
 | 9.5.3 | 9.6.0 | 9.9.4 | 9.6.0, 9.9.4 |
 
 - With AGP 8.13.2 and Gradle 8.14.9, mutakt rejected mutation testing. The mutakt Android integration requires AGP 9 with built-in Kotlin.
