@@ -79,7 +79,7 @@ internal class MutateFileLock private constructor(
         false
     }
 
-    override fun close() = synchronized(HELD) {
+    override fun close(): Unit = synchronized(HELD) {
         if (HELD[key] !== this) return
         HELD.remove(key)
         // 쥐는 동안에는 이 파일의 어떤 기술자도 닫지 않았음. 놓을 때 잠금을 풀고 두 기술자를 모두 닫음.
@@ -101,7 +101,11 @@ internal class MutateFileLock private constructor(
         private val RETAINED = HashMap<Any, FileChannel>()
 
         /** [file]을 잠금. 다른 프로세스나 이 JVM의 다른 곳이 쥐고 있으면 null. */
-        fun acquire(file: File): MutateFileLock? = synchronized(HELD) {
+        @JvmOverloads
+        fun acquire(
+            file: File,
+            tryLock: (FileChannel, Long, Long, Boolean) -> FileLock? = FileChannel::tryLock,
+        ): MutateFileLock? = synchronized(HELD) {
             val path = file.toPath().toAbsolutePath().normalize()
             Files.createDirectories(path.parent)
             val existing = if (Files.exists(path)) identity(path) else null
@@ -115,7 +119,7 @@ internal class MutateFileLock private constructor(
             var nameCheck: FileChannel? = null
             try {
                 acquired = try {
-                    channel.tryLock(LOCK_POSITION, 1, false)
+                    tryLock(channel, LOCK_POSITION, 1, false)
                 } catch (_: OverlappingFileLockException) {
                     RETAINED[existing ?: runCatching { identity(path) }.getOrElse { path.toString() }] = channel
                     handedOver = true
@@ -132,7 +136,7 @@ internal class MutateFileLock private constructor(
                 }
             } finally {
                 if (!handedOver) {
-                    if (acquired == null && retained != null && existing != null) {
+                    if (acquired == null && retained != null) {
                         // 다시 잠가 보던 채널. 이 JVM의 다른 코드가 아직 쥐고 있을 수 있어 닫지 않고 돌려 둠.
                         RETAINED[existing] = retained
                     } else {

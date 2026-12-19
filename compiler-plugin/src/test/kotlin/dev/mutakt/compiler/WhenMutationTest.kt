@@ -140,7 +140,7 @@ class WhenMutationTest {
 
     @Test
     fun `a null enum subject behaves like the regular build`() {
-        val loader = compile(
+        val source =
             """
             enum class E { A, B, C }
             @Suppress("UNCHECKED_CAST") fun <T> nul(): T = null as T
@@ -153,6 +153,10 @@ class WhenMutationTest {
             fun range(n: Int) = npe { when (nul<E>()) { E.A -> 1; else if n in 1..5 -> 2; else -> 3 } }
             const val BASE = 10
             fun constant() = npe { when (nul<E>()) { E.A -> 1; else if BASE > 5 -> 2; else -> 3 } }
+            const val OFF = false
+            fun negated() = npe { when (nul<E>()) { E.A -> 1; else if !OFF -> 2; else -> 3 } }
+            fun nested() = npe { when (nul<E>()) { E.A -> 1; else if !(if (true) OFF else true) -> 2; else -> 3 } }
+            fun named() = npe { when (nul<E>()) { E.A -> 1; else if E.B.name == "B" -> 2; else -> 3 } }
             class Holder {
                 private val hidden = E.B
                 @JvmField val field = E.B
@@ -165,19 +169,24 @@ class WhenMutationTest {
                 fun ready() = npe { when (nul<E>()) { E.A -> 1; else if ready -> 2; else -> 3 } }
                 fun open() = npe { when (nul<E>()) { E.A -> 1; open -> 2; else -> 3 } }
             }
-            """,
-        )
+            """
+        val regular = compile(source, enabled = false)
+        val loader = compile(source)
 
         // 평소 빌드는 enum `when`의 항목 비교를 분기 앞에서 읽은 `ordinal()`과의 비교로 바꿔 널에서 NPE가 남. 항목 비교를
         // 변이하면 이 읽기가 빠져 `else`로 감. `other()`·`n < 5`·public 프로퍼티처럼 분기 조건에 호출이 남으면 평소 빌드도
-        // 바꾸지 않음. private·`@JvmField`·companion 프로퍼티와 `in 1..5`·상수 비교는 그 전에 백엔드가 필드 읽기나 비교,
-        // 상수로 바꿔 호출이 남지 않음.
+        // 바꾸지 않음. private·`@JvmField`·companion 프로퍼티와 `in 1..5`는 그 전에 백엔드가 필드 읽기나 비교로 바꿈.
+        // 상수 조건을 변이해도 일반 빌드의 ordinal 읽기와 NPE를 보존해야 함.
         assertEquals("NPE", loader.call("entries"))
         assertEquals("NPE", loader.call("mixed"))
         assertEquals(3, loader.call("called"))
         assertEquals(3, loader.call("less", 7))
         assertEquals("NPE", loader.call("range", 7))
-        assertEquals("NPE", loader.call("constant"))
+        assertEquals("NPE", regular.call("constant"))
+        assertEquals(regular.call("constant"), loader.call("constant"))
+        for (name in listOf("negated", "nested", "named")) {
+            assertEquals(regular.call(name), loader.call(name), name)
+        }
         val holder = loader.loadClass("Holder").getConstructor().newInstance()
         for (name in listOf("hidden", "field", "shared", "ready")) {
             assertEquals("NPE", holder.javaClass.getMethod(name).invoke(holder), name)

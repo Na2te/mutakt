@@ -1,5 +1,8 @@
 package dev.mutakt.gradle
 
+import org.gradle.api.tasks.testing.Test as GradleTest
+import org.gradle.api.tasks.testing.TestResult
+import org.gradle.testfixtures.ProjectBuilder
 import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -9,6 +12,8 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
+import java.math.BigDecimal
+import java.math.BigInteger
 
 class TestValueInputsTest {
     @Test
@@ -19,6 +24,126 @@ class TestValueInputsTest {
         assertNotEquals(valueDigest("\uD800"), valueDigest("?"))
         assertNotEquals(valueDigest(intArrayOf(1)), valueDigest(listOf(1)))
         assertNull(valueDigest(Any()))
+    }
+
+    @Test
+    fun `a value nested 32 levels is tracked and one more level is untracked`() {
+        var nested: Any = "leaf"
+        repeat(32) { nested = listOf(nested) }
+
+        assertNotNull(valueDigest(nested))
+        assertNull(valueDigest(listOf(nested)))
+    }
+
+    @Test
+    fun `an opaque child makes the whole collection untracked`() {
+        val opaque = Any()
+        val containers = listOf(
+            mapOf(opaque to 1), mapOf("key" to opaque), setOf(opaque), listOf(opaque), arrayOf(opaque),
+        )
+        for (container in containers) {
+            assertNull(valueDigest(container), container.javaClass.name)
+        }
+    }
+
+    @Test
+    fun `registered providers are read lazily and missing or failing values are untracked`(@TempDir dir: File) {
+        val project = ProjectBuilder.builder().withProjectDir(dir).build()
+        val test = project.tasks.register("test", GradleTest::class.java).get()
+        val changing = project.objects.property(String::class.java)
+        var attempted = false
+        test.inputs.property("changing", changing)
+        test.inputs.property("missing", project.objects.property(String::class.java)).optional(true)
+        test.inputs.property("failing", project.providers.provider<String> {
+            attempted = true
+            error("unavailable")
+        })
+        test.inputs.property("opaqueProvider", project.providers.provider { Any() })
+        test.inputs.property("fixedValue", "fixed")
+        test.inputs.property("opaque", mapOf("nested" to Any()))
+
+        val inputs = TestValueInputs()
+        inputs.bind(test, configurationCache = false)
+        assertFalse(attempted)
+        changing.set("first")
+        val first = inputs.hashes()
+        assertTrue(attempted)
+        assertEquals(valueDigest("first"), first["changing"])
+        assertEquals(valueDigest("fixed"), first["fixedValue"])
+        for (key in listOf("missing", "failing", "opaque", "opaqueProvider")) {
+            assertEquals(UNTRACKED_VALUE, first[key], key)
+        }
+
+        changing.set("second")
+        assertEquals(valueDigest("second"), inputs.hashes()["changing"])
+    }
+
+    @Test
+    fun `a registered input that fails during inspection prevents reuse`(@TempDir dir: File) {
+        val project = ProjectBuilder.builder().withProjectDir(dir).build()
+        val test = project.tasks.register("test", GradleTest::class.java).get()
+        var broken: Throwable? = null
+        var reads = 0
+        val entries = object : AbstractList<String>() {
+            override val size = 1
+            override fun get(index: Int): String {
+                check(index == 0)
+                reads++
+                broken?.let { throw it }
+                return "ready"
+            }
+        }
+        test.inputs.property("entries", entries)
+        fun inspect() = TestValueInputs().apply { bind(test, configurationCache = false) }.hashes()
+
+        for (failure in listOf(IllegalStateException("input unavailable"), NoClassDefFoundError("optional/Input"))) {
+            broken = failure
+            val previousReads = reads
+            assertEquals(UNTRACKED_VALUE, inspect()[""])
+            assertEquals(previousReads + 1, reads)
+        }
+        broken = null
+        val repaired = inspect()
+        assertFalse("" in repaired)
+        assertEquals(valueDigest(listOf("ready")), repaired["entries"])
+    }
+
+    @Test
+    fun `configuration cache tracks a file value source and leaves an opaque provider unevaluated`(@TempDir dir: File) {
+        val project = ProjectBuilder.builder().withProjectDir(dir).build()
+        val test = project.tasks.register("test", GradleTest::class.java).get()
+        val file = project.layout.projectDirectory.file("value.txt")
+        var attempted = false
+        test.inputs.property("fileValue", project.providers.fileContents(file).asText)
+        test.inputs.property("opaque", project.providers.provider {
+            attempted = true
+            "untracked value"
+        })
+
+        val inputs = TestValueInputs()
+        inputs.bind(test, configurationCache = true)
+        file.asFile.writeText("available after configuration")
+        val hashes = inputs.hashes()
+        assertEquals(valueDigest("available after configuration"), hashes["fileValue"])
+        assertEquals(UNTRACKED_VALUE, hashes["opaque"])
+        assertFalse(attempted)
+    }
+
+    @Test
+    fun `scalar and Gradle file types with the same text have distinct hashes`(@TempDir dir: File) {
+        val root = ProjectBuilder.builder().withProjectDir(dir).build().layout.projectDirectory
+        val file = root.file("same")
+        val directory = root.dir("same")
+        assertEquals(file.asFile, directory.asFile)
+
+        val values = listOf(
+            null, "null", true, "true", '1', "1", 1.toByte(), 1.toShort(), 1, 1L, 1f, 1.0,
+            BigInteger.ONE, BigDecimal.ONE, TaskOutcome.SUCCESS, TestResult.ResultType.SUCCESS, "SUCCESS",
+            file.asFile.path, file.asFile, file, directory,
+        )
+        val hashes = values.map { valueDigest(it) }
+        assertFalse(null in hashes)
+        assertEquals(values.size, hashes.toSet().size)
     }
 
     private fun sample(dir: File) = SampleProject(dir, published = true).also { project ->

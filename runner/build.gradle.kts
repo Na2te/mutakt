@@ -2,6 +2,8 @@ plugins {
     alias(libs.plugins.kotlin.jvm)
 }
 
+kotlin.sourceSets.test { kotlin.srcDir(rootProject.file("shared/src/test/kotlin")) }
+
 dependencies {
     // POM에 들어가는 의존성은 사용자 테스트 JVM의 클래스패스에도 덧붙음(MutateTask). 컴파일러 플러그인을 넣으면
     // 사용자 테스트의 ServiceLoader가 그 등록 파일(META-INF/services)까지 찾음.

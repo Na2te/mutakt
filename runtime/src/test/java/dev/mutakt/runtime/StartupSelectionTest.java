@@ -2,6 +2,8 @@ package dev.mutakt.runtime;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -18,8 +20,12 @@ class StartupSelectionTest {
         String classpath = location(Probe.class) + File.pathSeparator + location(MutantSwitch.class);
         for (String startup : new String[] {"", ":app#3"}) {
             File log = new File(directory, "probe.log");
-            Process child = new ProcessBuilder(new File(System.getProperty("java.home"), "bin/java").getPath(),
-                    "-Xbatch", "-Dmutakt.mutant=" + startup, "-cp", classpath, Probe.class.getName(), startup)
+            List<String> command = new ArrayList<>();
+            command.add(new File(System.getProperty("java.home"), "bin/java").getPath());
+            String coverageAgent = System.getProperty("mutakt.testCoverageAgent");
+            if (coverageAgent != null) command.add(coverageAgent);
+            command.addAll(List.of("-Xbatch", "-Dmutakt.mutant=" + startup, "-cp", classpath, Probe.class.getName(), startup));
+            Process child = new ProcessBuilder(command)
                     .redirectErrorStream(true).redirectOutput(log).start();
             if (!child.waitFor(30, TimeUnit.SECONDS)) {
                 child.destroyForcibly().waitFor();

@@ -57,6 +57,20 @@ class RunMetadataTest {
     }
 
     @Test
+    fun emptyAndMalformedReportsCannotBeScoredAgainstAPopulatedCatalog() {
+        val catalog = listOf(":#0")
+        val empty = relation(catalog, emptyList())
+        assertEquals("unavailable", empty["score"])
+        assertEquals("no mutants judged", empty["score_unavailable_reason"])
+        assertEquals("1", empty["unjudged_mutants"])
+
+        val malformed = relation(catalog, listOf(emptyList()))
+        assertEquals("unavailable", malformed["score"])
+        assertEquals("1 report rows are malformed or have an unknown verdict", malformed["score_unavailable_reason"])
+        assertEquals("1", malformed["unjudged_mutants"])
+    }
+
+    @Test
     fun `no mutants is not full coverage and has no score`() {
         val relation = relation(emptyList(), emptyList())
         assertEquals("unavailable", relation["score"])
@@ -217,6 +231,48 @@ class RunMetadataTest {
         for (key in listOf("suspend_return", "dispatch_skipped", "smart_cast_skipped", "compiler_skipped_code")) {
             assertTrue(unverified.getValue(key).startsWith("unknown"), "$key ${unverified[key]}")
         }
+    }
+
+    @Test
+    fun metadataRequiresAnUnambiguousReadableCompilerScope(@TempDir dir: File) {
+        val catalog = dir.resolve("mutants.tsv").apply { writeText(CATALOG_HEADER + "\n") }
+        val (scope, manifest) = scopeFiles(catalog)
+        fun hash(file: File) = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(file.readBytes()))
+        fun metadata(module: String? = ":lib") = CompilerScope.read(catalog, module).entries(emptyMap()).toMap()
+        fun entries(vararg rows: String): Map<String, String> {
+            val header = listOf("kind\tfile\tline\tname\tdetail", "format\t-\t-\t1\t-",
+                "module\t-\t-\t:lib\t-", "catalog_sha256\t-\t-\t${hash(catalog)}\t-")
+            scope.writeText((header + rows).joinToString("\n", postfix = "\n"))
+            manifest.writeText("catalog\t${hash(catalog)}\nscope\t${hash(scope)}\n")
+            return metadata()
+        }
+        val operator = "operator\t-\t-\tTrueReturn\t-"
+        val names = listOf("path\\\\name", "path\\tname", "path\\nname", "path\\rname", "pathname")
+        val verified = entries(operator, *names.map { "source\t$it.kt\t-\t-\tsuppressed" }.toTypedArray())
+        assertEquals("verified", verified["compiler_scope"])
+        assertEquals(names.size.toString(), verified["source_files_suppressed"])
+        assertEquals("unknown: scope module or variant does not match", metadata(null)["compiler_scope"])
+
+        val invalid = listOf(
+            emptyList<String>() to "invalid compiler scope facts",
+            listOf(operator, operator) to "invalid compiler scope facts",
+            listOf(operator, "format\t-\t-\t1\t-") to "legacy or unsupported scope format",
+            listOf(operator, "source\tApp.kt\t-\t-\tother") to "invalid compiler scope facts",
+            listOf(operator, "source\ttruncated") to "invalid scope.tsv row",
+            listOf(operator, "source\tApp\\q.kt\t-\t-\tincluded") to "invalid scope.tsv encoding",
+            listOf(operator, "source\tApp.kt\t-\t-\ttrailing\\") to "invalid scope.tsv encoding",
+        )
+        for ((rows, reason) in invalid) {
+            val invalidEntries = entries(*rows.toTypedArray())
+            assertEquals("unknown: $reason", invalidEntries["compiler_scope"])
+            assertEquals("unknown: $reason", invalidEntries["source_files_included"])
+        }
+        scope.writeText("")
+        assertEquals("unknown: invalid scope.tsv header", metadata()["compiler_scope"])
+        scope.writeBytes(byteArrayOf(0xc3.toByte()))
+        val unreadable = metadata()
+        assertTrue(unreadable.getValue("compiler_scope").startsWith("unknown:"))
+        assertEquals(unreadable["compiler_scope"], unreadable["source_files_included"])
     }
 
     private fun ageProject(dir: File): SampleProject {

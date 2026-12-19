@@ -35,6 +35,14 @@ class SuppressTest {
                 9 to "NegateEquality", 9 to "TrueReturn", 9 to "FalseReturn"),
             MutantCatalog.read(catalog).map { it.line to it.operator },
         )
+        val scope = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+        assertEquals(
+            listOf("function table", "function unused", "class Rules"),
+            scope.filter { it[0] == "suppressed" }.map { it[3] },
+        )
+        val classRange = scope.single { it[0] == "skipped_range" && it[3] == "class Rules" }
+        assertEquals("4", classRange[2])
+        assertEquals("reason=suppressed;column=1;end_line=8;end_column=1", classRange[4])
     }
 
     @Test

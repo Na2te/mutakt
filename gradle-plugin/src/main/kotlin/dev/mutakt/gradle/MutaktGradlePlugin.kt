@@ -23,6 +23,8 @@ import org.gradle.api.tasks.testing.junit.JUnitOptions
 import org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions
 import org.gradle.api.tasks.testing.testng.TestNGOptions
 import org.gradle.util.GradleVersion
+import org.jetbrains.kotlin.buildtools.api.ExperimentalBuildToolsApi
+import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.plugin.KotlinBasePlugin
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
@@ -43,22 +45,22 @@ private val COORDINATES = Properties().apply {
 }
 internal val GROUP = COORDINATES.getProperty("group")
 internal val VERSION = COORDINATES.getProperty("version")
-private val BUILT_FOR_KOTLIN = COORDINATES.getProperty("kotlin")
+private val DEFAULT_KOTLIN = COORDINATES.getProperty("kotlin")
 
-/**
- * 사용자 프로젝트의 Kotlin 버전이 컴파일러 플러그인을 만든 버전과 같은지 확인함.
- *
- * Kotlin 컴파일러 플러그인 API는 안정 API가 아니라 버전이 다르면 컴파일 도중 알아보기 힘든 오류로 깨짐.
- * 그 전에 어떤 버전을 쓰면 되는지 알려 주고 멈춤.
- */
-internal fun checkKotlinVersion(projectKotlin: String, builtFor: String = BUILT_FOR_KOTLIN) {
-    if (projectKotlin != builtFor) {
-        throw GradleException(
-            "mutakt $VERSION supports Kotlin $builtFor only, but this project uses Kotlin $projectKotlin. " +
-                "Use Kotlin $builtFor, or run without -Pmutakt=true.",
-        )
-    }
+// ProjectBuilder locates default-imports.txt relative to Gradle's installation beacon.
+// The runner snapshots individual JARs, so the original installation layout is lost.
+internal fun gradleApiResources(home: File?, version: String, classpath: Collection<File>): List<File> {
+    val lib = home?.resolve("lib") ?: return emptyList()
+    if (lib.resolve("gradle-installation-beacon-$version.jar") !in classpath) return emptyList()
+    return listOfNotNull(lib.resolve("gradle-runtime-api-info-$version.jar").takeIf { it.isFile })
 }
+
+/** Compiler internals can change even in a patch release. Never guess the closest artifact. */
+internal fun compilerArtifactFor(kotlin: String): String =
+    COORDINATES.getProperty("compiler.$kotlin") ?: throw GradleException(
+        "mutakt $VERSION supports Kotlin $DEFAULT_KOTLIN and ${COORDINATES.getProperty("kotlin25")}, " +
+            "but this project uses Kotlin $kotlin. Use a supported version, or run without -Pmutakt=true.",
+    )
 
 /** mutakt 자체 테스트만 쓰는 숨은 Gradle 프로퍼티. 시간 제한에 늘 더하는 여유(밀리초). */
 internal const val TIMEOUT_FLOOR_PROPERTY = "mutakt.internal.timeoutFloorMillis"
@@ -349,7 +351,7 @@ class MutaktGradlePlugin : Plugin<Project> {
             throw GradleException(
                 "mutakt cannot see the Kotlin Gradle plugin from ${target.displayName}. " +
                     "Declare the Kotlin plugin in the same plugins { } block as mutakt, or in the root build file, " +
-                    "for example kotlin(\"jvm\") version \"$BUILT_FOR_KOTLIN\" apply false.",
+                    "for example kotlin(\"jvm\") version \"$DEFAULT_KOTLIN\" apply false.",
                 e,
             )
         }
@@ -386,6 +388,11 @@ class MutaktGradlePlugin : Plugin<Project> {
  * 컴파일러 플러그인 jar와 옵션을 넘김. 지금은 Kotlin/JVM 모듈의 `main` 소스만 변이함.
  */
 class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
+    // One instance per project. Read the version when KGP asks for the artifact, after the build
+    // script has had a chance to set kotlin.compilerVersion (including our own 2.5 build).
+    private var jvmCompilerVersion: Provider<String>? = null
+
+    @OptIn(ExperimentalKotlinGradlePluginApi::class, ExperimentalBuildToolsApi::class)
     override fun apply(target: Project) {
         excludeFromDependencyLocking(target)
         val extension = target.extensions.create("mutakt", MutaktExtension::class.java)
@@ -398,7 +405,8 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         target.plugins.withId("org.jetbrains.kotlin.jvm") { kotlinPlugin ->
             // 변이를 넣은 코드가 `isMutantActive`를 부르므로 런타임이 필요함.
             if (target.mutantsEnabled) {
-                checkKotlinVersion((kotlinPlugin as KotlinBasePlugin).pluginVersion)
+                compilerArtifactFor((kotlinPlugin as KotlinBasePlugin).pluginVersion)
+                jvmCompilerVersion = target.extensions.getByType(KotlinJvmExtension::class.java).compilerVersion
                 createMutantCompilation(target, extension)
             }
             registerMutateTask(target, extension)
@@ -675,6 +683,11 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
                 if (task.useGradleTest.get()) listOf(test.classpath, test.testClassesDirs) else test.taskDependencies
             } })
             task.testClasspath.from(testTask.flatMap { test -> project.provider { test.classpath } })
+            val home = project.gradle.gradleHomeDir
+            val gradleVersion = project.gradle.gradleVersion
+            task.testClasspath.from(testTask.flatMap { it.classpath.elements }.map { files ->
+                gradleApiResources(home, gradleVersion, files.map { it.asFile })
+            })
             task.javaLauncher.convention(testTask.flatMap { it.javaLauncher })
             task.testTargetJava.set(
                 project.provider { testRuntime.attributes.getAttribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE) },
@@ -804,7 +817,7 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
         aggregate.configure { task ->
             // Plugin classes may have separate classloaders in different projects. Exchange only Gradle API types.
             @Suppress("UNCHECKED_CAST")
-            fun <T> values(name: String) = task.property(name) as org.gradle.api.provider.MapProperty<String, T>
+            fun <T : Any> values(name: String) = task.property(name) as org.gradle.api.provider.MapProperty<String, T>
             (task.property("reportFiles") as org.gradle.api.file.ConfigurableFileCollection).from(mutate.flatMap { it.report })
             (task.property("catalogFiles") as org.gradle.api.file.ConfigurableFileCollection).from(
                 mutate.flatMap { it.catalog }.map { listOf(it.asFile) }.orElse(emptyList()),
@@ -836,7 +849,8 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
 
     override fun getCompilerPluginId() = "dev.mutakt"
 
-    override fun getPluginArtifact() = SubpluginArtifact(GROUP, "mutakt-compiler-plugin", VERSION)
+    override fun getPluginArtifact() =
+        SubpluginArtifact(GROUP, compilerArtifactFor(jvmCompilerVersion?.get() ?: DEFAULT_KOTLIN), VERSION)
 
     override fun applyToCompilation(kotlinCompilation: KotlinCompilation<*>): Provider<List<SubpluginOption>> {
         val project = kotlinCompilation.target.project

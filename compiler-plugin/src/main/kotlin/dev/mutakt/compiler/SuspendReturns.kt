@@ -492,7 +492,26 @@ private fun IrSimpleFunction.binaryInlineBody(): InlineBody? {
     if (methods.any { it.access and Opcodes.ACC_STATIC == 0 || it.instructions.size() == 0 ||
             it.instructions.any { op -> op is MethodInsnNode && "NON_LOCAL_RETURN" in op.owner } }) return null
     if (methods.all { method -> method.instructions.none { it.usesContinuation(continuationSlot) } }) return InlineBody.IMMEDIATE
-    return InlineBody.FORWARDER.takeIf { methods.all { m -> m.tryCatchBlocks.isNullOrEmpty() && m.instructions.all { it.isForwardingInstruction(continuationSlot) } } }
+    return InlineBody.FORWARDER.takeIf { methods.all { it.isSuspendForwarder(continuationSlot) } }
+}
+
+/** Kotlin 2.5 can wrap the continuation for an asynchronous stack trace in the regular method.
+ * Elide only this exact helper between the slot load and a tail delegate in our analysis copy.
+ * The inline template and the remaining instructions must still independently pass all checks. */
+internal fun MethodNode.isSuspendForwarder(slot: Int): Boolean {
+    if (!tryCatchBlocks.isNullOrEmpty()) return false
+    for (op in instructions.toArray()) {
+        if (op !is MethodInsnNode || op.opcode != Opcodes.INVOKESTATIC ||
+            op.owner != "kotlin/coroutines/jvm/internal/TailCallAsyncStackTraceEntryKt" ||
+            op.name != "wrapContinuation" ||
+            op.desc != "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I[Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Lkotlin/coroutines/Continuation;"
+        ) continue
+        // The wrapper must be adjacent on both sides. After removing it, the delegate check
+        // in isForwardingInstruction verifies ALOAD and the exact continuation slot.
+        if (op.previous !is VarInsnNode || !op.next.isSuspendDelegate()) return false
+        instructions.remove(op)
+    }
+    return instructions.all { it.isForwardingInstruction(slot) }
 }
 
 private fun AbstractInsnNode.usesContinuation(slot: Int): Boolean = when (this) {

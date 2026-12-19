@@ -3,8 +3,11 @@ package dev.mutakt.gradle
 import org.gradle.testkit.runner.GradleRunner
 import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import java.io.File
 import java.util.Properties
 
@@ -19,8 +22,11 @@ private val COORDINATES = Properties().apply {
  * [SampleProject.gradle]은 쓰지 않음. TestKit이 이 빌드의 클래스를 바로 올려서 플러그인을 publish하지 않아도 통과함.
  */
 class PublishedPluginTest {
-    @Test
-    fun `a project taking mutakt by id and version from a repository runs mutate`(@TempDir dir: File) {
+    @ParameterizedTest
+    @CsvSource("2.4.21, current", "2.5.0, current", "2.5.0, 8.14", "2.5.0, 8.14.9", "2.5.0, 9.8.1")
+    fun `a project taking mutakt by id and version from a repository runs mutate`(
+        kotlin: String, gradle: String, @TempDir dir: File,
+    ) {
         val repo = System.getProperty("mutakt.repo").replace('\\', '/')
         val sample = SampleProject(dir)
         sample.source(
@@ -44,7 +50,7 @@ class PublishedPluginTest {
             "build.gradle.kts",
             """
             plugins {
-                kotlin("jvm") version "${COORDINATES.getProperty("kotlin")}"
+                kotlin("jvm") version "$kotlin"
                 id("io.github.na2te.mutakt") version "${COORDINATES.getProperty("version")}"
             }
             dependencies {
@@ -67,14 +73,45 @@ class PublishedPluginTest {
             """,
         )
 
-        GradleRunner.create()
+        val consumer = GradleRunner.create()
+            .apply { if (gradle != "current") withGradleVersion(gradle) }
             .withProjectDir(dir)
-            .withArguments("mutate", "-Pmutakt=true", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
+            .withArguments("mutate", "-Pmutakt=true", "--configuration-cache", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
+            .withConsumerCoverage(dir)
             .forwardOutput()
-            .build()
+        consumer.build()
+        val repeated = consumer.build()
+        assertTrue("Configuration cache entry reused" in repeated.output, repeated.output)
+        assertEquals(TaskOutcome.UP_TO_DATE, repeated.task(":compileMutaktKotlin")?.outcome)
+        assertEquals(TaskOutcome.UP_TO_DATE, repeated.task(":mutate")?.outcome)
 
+        val scope = File(dir, "build/mutakt/catalog/scope.tsv").readLines()
+        assertEquals("kotlin\t-\t-\t$kotlin\t-", scope.single { it.startsWith("kotlin\t") })
         val statuses = File(dir, "build/mutakt/report.tsv").readLines().map { it.split('\t')[4] }
         assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses)
+    }
+
+    @Test
+    fun `an explicit compiler version selects the artifact even with the older KGP`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        File(dir, "build.gradle.kts").appendText(
+            """
+
+            kotlin {
+                @OptIn(org.jetbrains.kotlin.buildtools.api.ExperimentalBuildToolsApi::class,
+                       org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class)
+                compilerVersion.set("2.5.0")
+                coreLibrariesVersion = "2.5.0"
+            }
+            configurations.matching { it.name.startsWith("kotlinCompilerPluginClasspath") }.configureEach {
+                resolutionStrategy.force("org.jetbrains.kotlin:kotlin-scripting-compiler-embeddable:2.5.0")
+            }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.gradle("compileMutaktKotlin", "-Pmutakt=true").build()
+        val scope = File(dir, "build/mutakt/catalog/scope.tsv").readLines()
+        assertEquals("kotlin\t-\t-\t2.5.0\t-", scope.single { it.startsWith("kotlin\t") })
     }
 
     @Test
@@ -136,6 +173,7 @@ class PublishedPluginTest {
         val result = GradleRunner.create()
             .withProjectDir(dir)
             .withArguments("mutate", "-Pmutakt=true", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
+            .withConsumerCoverage(dir)
             .forwardOutput()
             .build()
 

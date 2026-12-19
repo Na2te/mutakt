@@ -147,6 +147,7 @@ class ReachabilityTest {
             // 오른쪽을 평가할 때 x > 0이므로 <=를 <로 바꿔도 같고, 본문의 x == 7에도 도달하지 않는다.
             Fn("fun contradiction(x: Int): String { if (x > 0 && x <= 0) { $body }; return \"none\" }", conditions - "ConditionalBoundary", ops("ConditionalBoundary", "NegateEquality")),
             Fn("fun contradictionVal(n: Int): String { val x = n; if (x > 0 && x <= 0) { $body }; return \"none\" }", conditions - "ConditionalBoundary", ops("ConditionalBoundary", "NegateEquality")),
+            Fn("fun contradictionLiteralFirst(x: Int): String { if (0 < x && x <= 0) { $body }; return \"none\" }", conditions - "ConditionalBoundary", ops("ConditionalBoundary", "NegateEquality")),
             // `||`로 이으면 항상 참이라 else의 본문이 죽음.
             Fn("fun tautology(x: Int): String { if (x > 0 || x <= 0) { return \"all\" } else { $body } }", conditions, ops("NegateEquality")),
             // 양성 대조군: 둘 다 참일 수 있는 구간, 뒤집힌 비교, 중첩, Int의 양 끝과 그 이웃 구간.
@@ -196,10 +197,11 @@ class ReachabilityTest {
         assertEquals("#4", number(logical("contradiction").id))
 
         // `||`로 바꾼 #4만 본문을 열고, 본문은 그대로임. 평소에는 본문에 들어가지 않음.
-        assertEquals(listOf("none", "none"), listOf(7, 3).map { loader.call("contradiction", it) })
-        for (name in listOf("contradiction", "contradictionVal")) {
+        for (name in listOf("contradiction", "contradictionVal", "contradictionLiteralFirst")) {
+            activeMutant = NO_MUTANT
+            assertEquals(listOf("none", "none", "none"), listOf(7, 3, 0).map { loader.call(name, it) }, name)
             activeMutant = logical(name).id
-            assertEquals(listOf("seven", "other"), listOf(7, 3).map { loader.call(name, it) }, name)
+            assertEquals(listOf("seven", "other", "other"), listOf(7, 3, 0).map { loader.call(name, it) }, name)
         }
         assertEquals("all", loader.call("tautology", 7))
         activeMutant = logical("tautology").id

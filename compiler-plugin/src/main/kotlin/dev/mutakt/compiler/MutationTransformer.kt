@@ -65,10 +65,6 @@ import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.impl.IrTypeOperatorCallImpl
 import org.jetbrains.kotlin.ir.expressions.IrVararg
 import org.jetbrains.kotlin.ir.expressions.IrWhen
-import org.jetbrains.kotlin.ir.interpreter.IrInterpreter
-import org.jetbrains.kotlin.ir.interpreter.checker.EvaluationMode
-import org.jetbrains.kotlin.ir.interpreter.checker.IrInterpreterCheckerData
-import org.jetbrains.kotlin.ir.interpreter.checker.IrInterpreterCommonChecker
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
@@ -191,9 +187,7 @@ class MutationTransformer(
     // power-assert 등이 같은 소스 비교를 여러 갈래에 복사해도 하나의 변이체로 함께 바꿈.
     private val sourceMutants = mutableMapOf<SourceMutation, Int>()
     private lateinit var file: IrFile
-    private val constantChecker = IrInterpreterCommonChecker()
-    private val constantInterpreter by lazy { IrInterpreter(context.irBuiltIns) }
-    private lateinit var constantData: IrInterpreterCheckerData
+    private lateinit var constants: BackendConstants
     private val constantPlans = mutableMapOf<IrExpression, FoldedExpression?>()
 
     /**
@@ -261,7 +255,7 @@ class MutationTransformer(
         scope.add("source", declaration.fileEntry.name, detail = "included")
         file = declaration
         writtenLogic = SourceLogicalOperators(declaration)
-        constantData = IrInterpreterCheckerData(declaration, EvaluationMode.OnlyIntrinsicConst(), context.irBuiltIns)
+        constants = BackendConstants(declaration, context.irBuiltIns)
         constantPlans.clear()
         suspendReturns.clear()
         originalCode = analyzeOriginalCode(declaration, context.irBuiltIns, ::constantValue)
@@ -276,10 +270,11 @@ class MutationTransformer(
                 super.visitCall(expression)
             }
         })
-        smartCasts = SmartCasts(declaration, context.irBuiltIns)
+        val finder = context.finderForSource(declaration)
+        smartCasts = SmartCasts(declaration, context.irBuiltIns, finder::findClass, originalCode)
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
-        val runtime = context.finderForSource(declaration).findClass(MUTANT_SWITCH)
+        val runtime = finder.findClass(MUTANT_SWITCH)
         isMutantActive = runtime?.functions?.singleOrNull { it.owner.name == IS_MUTANT_ACTIVE }
             ?: error("mutakt: mutakt-runtime must be on the compile classpath and match the compiler plugin version (missing $GENERATED_GATE_NAME)")
         selectSuspendResult = runtime.functions.singleOrNull { it.owner.name.asString() == "selectSuspendResult" }
@@ -638,7 +633,7 @@ class MutationTransformer(
             }
 
             override fun visitCall(expression: IrCall) {
-                if (expression in literalCases && expression.startOffset != UNDEFINED_OFFSET && !readsSmartCast(expression)) {
+                if (expression in literalCases && expression.startOffset != UNDEFINED_OFFSET && smartCastOperator(expression) == null) {
                     countSite(expression, 'c')
                 }
                 if (countFolded(expression)) return
@@ -717,7 +712,9 @@ class MutationTransformer(
         markGeneratedComparisons(expression)
         val literal = literalWhens[expression]
         if (literal == null) {
-            val joins = enumGuardJoins.remove(expression).orEmpty().filter { it !in skippedSites && it !in unreachable }
+            val joins = enumGuardJoins.remove(expression).orEmpty().filter {
+                it !in unreachable && logicalOperands(it) != null
+            }
             val owner = owners.lastOrNull()
             if (joins.isEmpty() || owner == null) return transformOrdinaryBlock(expression)
             return DeclarationIrBuilder(context, owner, expression.startOffset, expression.endOffset).irBlock(resultType = expression.type) {
@@ -742,12 +739,12 @@ class MutationTransformer(
         for ((index, branch) in choice.branches.withIndex()) {
             for (case in literal.casesByBranch.getOrNull(index).orEmpty()) {
                 val id = if (case in skippedSites || case.startOffset == UNDEFINED_OFFSET) null
-                    else if (readsSmartCast(case)) null.also { recordSmartCast(case) }
+                    else if (smartCastOperator(case) != null) null.also { recordSmartCast(case, NegateEquality.toString()) }
                     else mutantIndex(case, NegateEquality.toString(), case.symbol).takeUnless { case in unreachable }
                 ids += id
             }
             for (join in literal.joinsByBranch.getOrNull(index).orEmpty()) {
-                if (join !in skippedSites) {
+                if (logicalOperands(join) != null) {
                     val id = mutantIndex(join, ReplaceLogical.toString(), call = null)
                     if (join !in unreachable) joins[join] = id
                 }
@@ -1028,7 +1025,9 @@ class MutationTransformer(
             // 백엔드가 이 `when`을 바꾸지 못하게 막는 호출. `==`면 대상의 상대 쪽, 아니면 조건 전체임.
             val stopper =
                 if (condition.symbol == context.irBuiltIns.eqeqSymbol) condition.otherThan(subject) else condition
-            if (stopper !is IrCall || stopper.isConstant()) continue
+            // Kotlin 2.5 also folds comparisons that lack @IntrinsicConstEvaluation. A folded
+            // guard cannot prevent the eager enum ordinal read in the ordinary build.
+            if (stopper !is IrCall || stopper.isConstant() || constants.folds(stopper)) continue
             if (isCandidatePoint(condition) && !stopper.isPropertyRead()) {
                 sequentialEnumChecks[block] = branch
                 return emptyList()
@@ -1089,10 +1088,10 @@ class MutationTransformer(
         return expression
     }
 
-    /** ConstEvaluationLowering checks calls, concatenations and field reads before their children. */
+    /** Plan edits on the original IR, before a mutation gate changes which expressions Kotlin folds. */
     private fun constantPlan(expression: IrExpression): FoldedExpression? {
         if (!constantPlans.containsKey(expression)) {
-            constantPlans[expression] = if (expression.accept(constantChecker, constantData)) {
+            constantPlans[expression] = if (constants.folds(expression)) {
                 FoldedExpression.collect(expression) { part ->
                     val reachable = part !in unreachable
                     when {
@@ -1112,8 +1111,7 @@ class MutationTransformer(
 
     private fun constantValue(expression: IrExpression): IrConst? {
         if (expression is IrConst) return expression
-        if (!expression.accept(constantChecker, constantData)) return null
-        return constantInterpreter.interpret(expression, file) as? IrConst
+        return constants.value(expression)
     }
 
     private fun foldedMutation(expression: IrExpression): IrExpression? {
@@ -1157,8 +1155,11 @@ class MutationTransformer(
         // 안쪽 호출부터 바꿈. `f(a < b)`라면 `a < b`가 먼저 바뀌고, 그 결과가 `f` 호출의 인자가 됨.
         expression.transformChildrenVoid()
         val owner = owners.lastOrNull() ?: return expression
-        if (isCandidatePoint(expression) && expression !in skippedSites && readsSmartCast(expression)) recordSmartCast(expression)
-        if (!isMutationPoint(expression)) return expression
+        if (!isCandidatePoint(expression) || expression in skippedSites) return expression
+        smartCastOperator(expression)?.let {
+            recordSmartCast(expression, it.toString())
+            return expression
+        }
         val targeting = operators.filter { it.targetsHere(expression) }
         if (expression in unreachable) {
             targeting.forEach { mutantIndex(expression, it.toString(), expression.symbol) }
@@ -1414,6 +1415,10 @@ class MutationTransformer(
      */
     private fun logicalOperands(expression: IrWhen): ReplaceLogical.Operands? {
         if (expression.startOffset == UNDEFINED_OFFSET || expression in generatedComparisons || expression in skippedSites) return null
+        if (smartCasts.changesSmartCast(expression)) {
+            recordSmartCast(expression, ReplaceLogical.toString())
+            return null
+        }
         return ReplaceLogical.operands(expression)
     }
 
@@ -1480,23 +1485,25 @@ class MutationTransformer(
         targets(call, context.irBuiltIns) && !(this == ReplaceArithmetic && call in sameArithmetic)
 
     /** 변이할 호출인지. [isCandidatePoint]이고 크기 상한 때문에 건너뛰기로 하지 않은 것. */
-    private fun isMutationPoint(call: IrCall): Boolean = isCandidatePoint(call) && call !in skippedSites && !readsSmartCast(call)
+    private fun isMutationPoint(call: IrCall): Boolean = isCandidatePoint(call) && call !in skippedSites && smartCastOperator(call) == null
 
-    /**
-     * [call]이 [SmartCasts]가 찾은 값을 읽는 `==`인지. 뒤집으면 널이 아니라고 컴파일한 코드에 `null`이 들어가 손으로 고친
-     * 소스와 다르게 동작할 수 있어 NegateEquality를 만들지 않고 [recordSmartCast]로 남김.
-     */
-    private fun readsSmartCast(call: IrCall): Boolean =
-        ((NegateEquality in operators && NegateEquality.targets(call, context.irBuiltIns)) ||
-            (RemoveBooleanNegation in operators && RemoveBooleanNegation.targets(call, context.irBuiltIns))) &&
-            call.arguments.any { smartCasts.castedAt(it) }
+    /** 손으로 고친 소스에서 이 호출 뒤의 스마트 캐스트나 그에 따른 오버로드 선택이 달라질 수 있는지. */
+    private fun smartCastOperator(call: IrCall): MutationOperator? {
+        val operator = operators.firstOrNull {
+            when (it) {
+                RemoveBooleanNegation, NegateEquality, RemoveUnitCall -> it.targets(call, context.irBuiltIns)
+                else -> false
+            }
+        } ?: return null
+        if (smartCasts.changesSmartCast(call)) return operator
+        return operator.takeIf { it != RemoveUnitCall && call.arguments.any(smartCasts::castedAt) }
+    }
 
-    /** [readsSmartCast]로 뺀 비교를 [scope]에 `smart_cast_skipped`로 남김. 같은 소스 자리는 한 번만. */
-    private fun recordSmartCast(call: IrCall) {
-        if (call.startOffset == UNDEFINED_OFFSET) return
-        val name = if (RemoveBooleanNegation.targets(call, context.irBuiltIns)) RemoveBooleanNegation.toString() else NegateEquality.toString()
-        if (!smartCastRecords.add(SourceMutation(file.fileEntry.name, call.startOffset, call.endOffset, name, call.symbol))) return
-        val position = pointPosition(call, name)
+    /** 소스 위치가 있는 변이 후보만 호출자가 넘김. 복사된 식도 같은 소스 자리에는 한 번만 기록함. */
+    private fun recordSmartCast(expression: IrExpression, name: String) {
+        val point = SourceMutation(file.fileEntry.name, expression.startOffset, expression.endOffset, name, (expression as? IrCall)?.symbol)
+        if (!smartCastRecords.add(point)) return
+        val position = pointPosition(expression, name)
         val column = file.fileEntry.getColumnNumber(position) + 1
         scope.add("smart_cast_skipped", file.fileEntry.name, lineOf(position), name, "column=$column")
     }

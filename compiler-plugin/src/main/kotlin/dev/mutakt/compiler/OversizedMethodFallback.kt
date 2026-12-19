@@ -2,7 +2,6 @@ package dev.mutakt.compiler
 
 import org.jetbrains.kotlin.backend.jvm.extensions.ClassGenerator
 import org.jetbrains.kotlin.backend.jvm.extensions.ClassGeneratorExtension
-import org.jetbrains.kotlin.backend.jvm.extensions.descriptorOrigin
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.codegen.optimization.OptimizationClassBuilder
 import org.jetbrains.kotlin.codegen.optimization.OptimizationMethodVisitor
@@ -11,8 +10,6 @@ import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.util.fileOrNull
-import org.jetbrains.kotlin.resolve.jvm.diagnostics.JvmDeclarationOrigin
-import org.jetbrains.kotlin.resolve.jvm.diagnostics.JvmDeclarationOriginKind
 import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.Handle
 import org.jetbrains.org.objectweb.asm.Type
@@ -37,6 +34,7 @@ import org.jetbrains.org.objectweb.asm.tree.JumpInsnNode
 import org.jetbrains.org.objectweb.asm.tree.LookupSwitchInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MultiANewArrayInsnNode
 import org.jetbrains.org.objectweb.asm.tree.TableSwitchInsnNode
+import org.jetbrains.org.objectweb.asm.tree.TryCatchBlockNode
 import org.jetbrains.org.objectweb.asm.tree.TypeInsnNode
 import org.jetbrains.org.objectweb.asm.tree.VarInsnNode
 import java.io.File
@@ -117,16 +115,14 @@ internal class OversizedMethodFallback(
  * 규칙으로 고른 필수 변환 여부로 사본에 돌려 최종 코드가 JVM 상한 안인지 봄. 실제 출력에는 원래 [MethodNode]를 그대로 넘겨
  * Kotlin이 같은 입력을 한 번 더 최적화함.
  *
- * 아래 빌더가 Kotlin 2.4.21의 `GenerationState`가 CLI와 Gradle 컴파일에 만드는 사슬(`ClassGeneratorAdapter` →
+ * 아래 빌더가 Kotlin의 `GenerationState`가 CLI와 Gradle 컴파일에 만드는 사슬(`ClassGeneratorAdapter` →
  * `ClassNameCollectionClassBuilder` → `OptimizationClassBuilder` → `BinaryClassWriter`)일 때만 만듦. 다른 플러그인의 생성기나 모르는 빌더가 끼면 그 단계가 코드를 바꿀 수 있어 null이고, 기존의
  * 최적화 전 상한으로만 판단함. 공개 API가 없는 연결은 리플렉션으로 읽으며, 읽지 못해도 null임.
  */
 internal class EmittedCode private constructor(private val state: GenerationState) {
     /** 판단하지 못하면(최적화나 쓰기가 실패하면) false라 기존처럼 원본으로 되돌림. [method]는 바꾸지 않음. */
     fun fits(method: MethodNode, declaration: IrFunction?): Boolean = try {
-        // ClassGeneratorAdapter가 아래 빌더에 넘기는 origin과 같음. OptimizationClassBuilder는 이것으로 필수 변환만 할지 정함.
-        val origin = declaration?.descriptorOrigin ?: JvmDeclarationOrigin.NO_ORIGIN
-        val mandatoryOnly = origin.originKind == JvmDeclarationOriginKind.INLINE_VERSION_OF_SUSPEND_FUN
+        val mandatoryOnly = mandatoryOptimizationsOnly(declaration, method.name)
         val exceptions = method.exceptions?.toTypedArray()
         val optimized = MethodNode(Opcodes.ASM9, method.access, method.name, method.desc, method.signature, exceptions)
         method.instructions.resetLabels()
@@ -434,6 +430,7 @@ private fun removeUnreachable(method: MethodNode) {
         if (!reachable[index]) { reachable[index] = true; work += index }
     }
     nodes.firstOrNull()?.let(::reach)
+    val liveRegions = mutableSetOf<TryCatchBlockNode>()
     while (true) {
         while (work.isNotEmpty()) {
             val node = nodes[work.removeLast()]
@@ -445,17 +442,21 @@ private fun removeUnreachable(method: MethodNode) {
                 else -> node.next?.let(::reach)
             }
         }
-        var grown = false
+        // Several disjoint regions can share a handler. Reaching that handler through
+        // one region does not keep the other regions (or their empty labels) alive.
         for (block in method.tryCatchBlocks) {
+            if (block in liveRegions) continue
             val start = method.instructions.indexOf(block.start)
             val end = method.instructions.indexOf(block.end)
-            val handler = method.instructions.indexOf(block.handler)
-            if (!reachable[handler] && (start until end).any { reachable[it] }) { reach(block.handler); grown = true }
+            if ((start until end).any { reachable[it] && nodes[it].opcode >= 0 }) {
+                liveRegions += block
+                reach(block.handler)
+            }
         }
-        if (!grown) break
+        if (work.isEmpty()) break
     }
+    method.tryCatchBlocks.retainAll(liveRegions)
     for ((index, node) in nodes.withIndex()) if (!reachable[index] && node !is LabelNode) method.instructions.remove(node)
-    method.tryCatchBlocks.removeAll { !reachable[nodes.indexOf(it.handler)] }
     var changed = true
     while (changed) {
         changed = false

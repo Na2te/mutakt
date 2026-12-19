@@ -8,10 +8,12 @@ import org.jetbrains.org.objectweb.asm.tree.LabelNode
 import org.jetbrains.org.objectweb.asm.tree.LdcInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodNode
+import org.jetbrains.org.objectweb.asm.tree.TryCatchBlockNode
 import org.jetbrains.org.objectweb.asm.tree.VarInsnNode
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 
 /**
@@ -48,6 +50,97 @@ class FallbackGateReductionTest {
             val reduced = gatesOff(method(number))
             assertNotNull(reduced)
             assertEquals(listOf(Opcodes.ILOAD, Opcodes.IRETURN), opcodes(reduced!!))
+        }
+    }
+
+    @Test
+    fun inverseGateFallsThroughAndOtherBranchTestsAreRejected() {
+        fun branch(opcode: Int): MethodNode {
+            val method = method({ InsnNode(Opcodes.ICONST_2) })
+            val jump = method.instructions.filterIsInstance<JumpInsnNode>().single()
+            method.instructions.set(jump, JumpInsnNode(opcode, jump.label))
+            return method
+        }
+        val original = branch(Opcodes.IFNE)
+        assertEquals(listOf(Opcodes.ICONST_1, Opcodes.IRETURN), opcodes(checkNotNull(gatesOff(original))))
+        assertEquals(setOf(":m#2"), mutantIds(original))
+        assertNull(gatesOff(branch(Opcodes.IFLT)))
+    }
+
+    @Test
+    fun aSharedCatchHandlerKeepsOnlyItsReachableProtectedRange() {
+        val edited = LabelNode()
+        val original = LabelNode()
+        val end = LabelNode()
+        val shared = LabelNode()
+        val unused = LabelNode()
+        val method = MethodNode(Opcodes.ASM9, Opcodes.ACC_STATIC, "divide", "(I)I", null, null).apply {
+            instructions.add(LdcInsnNode(":m"))
+            instructions.add(InsnNode(Opcodes.ICONST_1))
+            instructions.add(gateCall())
+            instructions.add(JumpInsnNode(Opcodes.IFEQ, original))
+            for ((start, numerator) in listOf(edited to Opcodes.ICONST_2, original to Opcodes.ICONST_1)) {
+                instructions.add(start)
+                instructions.add(InsnNode(numerator))
+                instructions.add(VarInsnNode(Opcodes.ILOAD, 0))
+                instructions.add(InsnNode(Opcodes.IDIV))
+                instructions.add(InsnNode(Opcodes.IRETURN))
+            }
+            instructions.add(end)
+            for (handler in listOf(shared, unused)) {
+                instructions.add(handler)
+                instructions.add(InsnNode(Opcodes.POP))
+                instructions.add(InsnNode(Opcodes.ICONST_M1))
+                instructions.add(InsnNode(Opcodes.IRETURN))
+            }
+            tryCatchBlocks.add(TryCatchBlockNode(edited, original, shared, "java/lang/ArithmeticException"))
+            tryCatchBlocks.add(TryCatchBlockNode(edited, original, unused, "java/lang/RuntimeException"))
+            tryCatchBlocks.add(TryCatchBlockNode(original, end, shared, "java/lang/ArithmeticException"))
+        }
+        val reduced = checkNotNull(gatesOff(method))
+        assertEquals(3, method.tryCatchBlocks.size)
+        assertEquals(1, reduced.tryCatchBlocks.size)
+        val region = reduced.tryCatchBlocks.single()
+        assertEquals("java/lang/ArithmeticException", region.type)
+        assertEquals(Opcodes.ICONST_1, region.start.next.opcode)
+        assertEquals(Opcodes.IRETURN, region.end.previous.opcode)
+        assertEquals(Opcodes.POP, region.handler.next.opcode)
+        assertEquals(listOf(Opcodes.ICONST_1, Opcodes.ILOAD, Opcodes.IDIV, Opcodes.IRETURN,
+            Opcodes.POP, Opcodes.ICONST_M1, Opcodes.IRETURN), opcodes(reduced))
+    }
+
+    @Test
+    fun aProtectedGateCanDisappearWhileItsStartLabelStaysReachable() {
+        val method = method({ InsnNode(Opcodes.ICONST_3) })
+        val jump = method.instructions.filterIsInstance<JumpInsnNode>().single()
+        val start = LabelNode()
+        val end = LabelNode()
+        val handler = LabelNode()
+        method.instructions.insert(start)
+        method.instructions.insert(jump, end)
+        method.instructions.set(jump, JumpInsnNode(Opcodes.IFNE, jump.label))
+        method.instructions.add(handler)
+        method.instructions.add(InsnNode(Opcodes.ATHROW))
+        method.tryCatchBlocks.add(TryCatchBlockNode(start, end, handler, null))
+
+        val reduced = checkNotNull(gatesOff(method))
+        assertEquals(0, reduced.tryCatchBlocks.size)
+        assertEquals(listOf(Opcodes.ICONST_1, Opcodes.IRETURN), opcodes(reduced))
+
+        // A NOP has opcode zero and occupies one byte. Unlike a label, it keeps the
+        // range nonempty when comparing the exception table with the original.
+        method.instructions.insertBefore(end, InsnNode(Opcodes.NOP))
+        val padded = checkNotNull(gatesOff(method))
+        assertEquals(1, padded.tryCatchBlocks.size)
+        assertEquals(listOf(Opcodes.NOP, Opcodes.ICONST_1, Opcodes.IRETURN, Opcodes.ATHROW), opcodes(padded))
+    }
+
+    @Test
+    fun nonIntegerGateOperandsCannotBeDecodedOrFolded() {
+        for (value in listOf(LdcInsnNode("3"), IntInsnNode(Opcodes.NEWARRAY, Opcodes.T_INT), InsnNode(Opcodes.ACONST_NULL))) {
+            val gate = method({ value })
+            assertThrows(IllegalStateException::class.java) { mutantIds(gate) }
+            assertNull(gatesOff(gate))
         }
     }
 

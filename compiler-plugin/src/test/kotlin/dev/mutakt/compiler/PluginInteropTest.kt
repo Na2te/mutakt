@@ -1,0 +1,245 @@
+package dev.mutakt.compiler
+
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
+import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
+import org.jetbrains.kotlin.ir.declarations.IrFile
+import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
+import org.jetbrains.kotlin.ir.declarations.IrVariable
+import org.jetbrains.kotlin.ir.expressions.IrBlockBody
+import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrReturn
+import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
+import org.jetbrains.kotlin.ir.expressions.IrWhen
+import org.jetbrains.kotlin.ir.expressions.impl.IrBlockImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrReturnImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrReturnableBlockImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrTypeOperatorCallImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrWhenImpl
+import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+import org.jetbrains.kotlin.ir.symbols.impl.IrReturnableBlockSymbolImpl
+import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
+import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
+import org.jetbrains.kotlin.ir.visitors.acceptVoid
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+
+/** Simulate an earlier plugin wrapping an argument or a predicate without changing its value. */
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+class WrapArguments : TestFileRegistrar() {
+    override fun change(file: IrFile) {
+        for (function in file.declarations.filterIsInstance<IrSimpleFunction>()) {
+            val visitor = Wrapper(function.name.asString())
+            function.acceptVoid(visitor)
+            check(visitor.count == 1)
+        }
+    }
+
+    private class Wrapper(val name: String) : IrVisitorVoid() {
+        lateinit var nothing: IrType
+        var count = 0
+
+        override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+
+        override fun visitReturn(expression: IrReturn) {
+            nothing = expression.type
+            super.visitReturn(expression)
+        }
+
+        override fun visitVariable(declaration: IrVariable) {
+            if (declaration.name.asString() == "copy") {
+                declaration.origin = IrDeclarationOrigin.IR_TEMPORARY_VARIABLE
+                count++
+            }
+            super.visitVariable(declaration)
+        }
+
+        override fun visitCall(expression: IrCall) {
+            super.visitCall(expression)
+            if (name !in listOf("implicit", "returned", "fixed") || expression.symbol.owner.name.asString() != "enabled") return
+            val input = expression.arguments.single()!!
+            expression.arguments[0] = wrap(input)
+            count++
+        }
+
+        override fun visitWhen(expression: IrWhen) {
+            super.visitWhen(expression)
+            if (name == "lost" && expression.origin == IrStatementOrigin.OROR) {
+                val right = expression.branches.last()
+                right.result = wrap(right.result)
+                count++
+            }
+            if (expression.origin != IrStatementOrigin.IF) return
+            val branch = expression.branches.first()
+            if (name == "predicate") {
+                branch.condition = wrap(branch.condition)
+            } else if (name == "mixed") {
+                val choice = branch.condition as? IrWhen ?: return
+                if (choice.origin != IrStatementOrigin.IF) return
+                val symbol = IrReturnableBlockSymbolImpl()
+                val type = choice.type
+                for (arm in choice.branches) {
+                    val result = arm.result
+                    arm.result = IrReturnImpl(result.startOffset, result.endOffset, nothing, symbol, result)
+                }
+                choice.type = nothing
+                branch.condition = IrReturnableBlockImpl(choice.startOffset, choice.endOffset, type, symbol, null, listOf(choice))
+            } else return
+            count++
+        }
+
+        private fun wrap(input: IrExpression): IrExpression = with(input) {
+            when (name) {
+                "implicit" -> {
+                    val block = IrBlockImpl(startOffset, endOffset, type, null, listOf(input))
+                    IrTypeOperatorCallImpl(startOffset, endOffset, type, IrTypeOperator.IMPLICIT_CAST, type, block)
+                }
+                "returned", "predicate", "fixed", "lost" -> {
+                    val symbol = IrReturnableBlockSymbolImpl()
+                    val exit = IrReturnImpl(startOffset, endOffset, nothing, symbol, input)
+                    IrReturnableBlockImpl(startOffset, endOffset, type, symbol, null, listOf(exit))
+                }
+                else -> error(name)
+            }
+        }
+    }
+}
+
+/** An inliner can leave Unit blocks with no value expression, and flatten an if chain. */
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+class InlineStatements : TestFileRegistrar() {
+    override fun change(file: IrFile) {
+        val function = file.declarations.filterIsInstance<IrSimpleFunction>().single()
+        val statements = (function.body as IrBlockBody).statements
+        val unit = statements[0] as IrExpression
+        val declaration = statements[1] as IrVariable
+        statements[0] = IrReturnableBlockImpl(unit.startOffset, unit.endOffset, unit.type, IrReturnableBlockSymbolImpl(), null)
+        statements[1] = IrReturnableBlockImpl(declaration.startOffset, declaration.endOffset, unit.type,
+            IrReturnableBlockSymbolImpl(), null, listOf(declaration))
+        val choice = statements[2] as IrWhen
+        check(choice.branches.size == 3)
+        choice.origin = IrStatementOrigin.IF
+        // A folded if statement has no surviving arms.
+        statements.add(0, IrWhenImpl(unit.startOffset, unit.endOffset, unit.type, IrStatementOrigin.IF))
+    }
+}
+
+/** Generated keys can have no source location even when the rest of a switch does. */
+class SyntheticFirstKey : TestFileRegistrar() {
+    override fun change(file: IrFile) {
+        val visitor = Visitor()
+        file.acceptVoid(visitor)
+        check(visitor.changed == 1)
+    }
+
+    private class Visitor : IrVisitorVoid() {
+        var changed = 0
+        override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+
+        override fun visitWhen(expression: IrWhen) {
+            if (expression.origin == IrStatementOrigin.WHEN) {
+                val key = expression.branches.first().condition as IrCall
+                key.startOffset = UNDEFINED_OFFSET
+                key.endOffset = UNDEFINED_OFFSET
+                changed++
+            }
+            super.visitWhen(expression)
+        }
+    }
+}
+
+class PluginInteropTest {
+    @AfterEach fun reset() { activeMutant = NO_MUTANT }
+
+    @Test
+    fun inlinedUnitStatementsDoNotHideSubsequentGuards(@TempDir dir: File) {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun pick(x: Any?, f: Boolean): Boolean {
+                Unit
+                val ignored = x
+                when { x == null -> return false; x is Int -> return true; else -> Unit }
+                return if (f || x is String) enabled(x) else false
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val original = compile(source, enabled = false)
+        val edited = compile(source.replace("||", "&&"), enabled = false)
+        val instrumented = compile(source, catalog, precedingPlugin = testFilePlugin(dir, InlineStatements::class.java))
+        assertEquals(false, original.call("pick", "x", true))
+        assertEquals(true, edited.call("pick", "x", true))
+        for (x in listOf(null, 3, "x")) for (flag in listOf(false, true)) {
+            assertEquals(original.call("pick", x, flag), instrumented.call("pick", x, flag))
+        }
+        assertEquals(emptyList<Int>(), MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }.map { it.line })
+    }
+
+    @Test
+    fun aGeneratedComparisonDoesNotUseTheLastSourceMutationSlot(@TempDir dir: File) {
+        // The return and 499 source comparisons exactly fill the per-method budget.
+        val keys = (0..499).joinToString("\n") { "$it -> $it" }
+        val source = "fun pick(n: Int) = when (n) {\n$keys\nelse -> -1\n}"
+        val catalog = File(dir, "mutants.tsv")
+        val output = StringBuilder()
+        val loader = compile(source, catalog, output = output, precedingPlugin = testFilePlugin(dir, SyntheticFirstKey::class.java))
+        assertFalse("partly mutated" in output, output.toString())
+        val comparisons = MutantCatalog.read(catalog).filter { it.operator == "NegateEquality" }
+        assertEquals((3..501).toList(), comparisons.map { it.line })
+        assertEquals(0, loader.call("pick", 0))
+        assertEquals(499, loader.call("pick", 499))
+        activeMutant = comparisons.last().id
+        assertEquals(0, loader.call("pick", 0))
+        assertEquals(-1, loader.call("pick", 499))
+        assertEquals(499, loader.call("pick", 500))
+    }
+
+    @Test
+    fun introducedBlocksKeepArgumentOverloadDependencies(@TempDir dir: File) {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun implicit(x: Any?, f: Boolean) = if (f || x is String) enabled(x) else false
+            fun returned(x: Any?, f: Boolean) = if (f || x is String) enabled(x) else false
+            fun predicate(x: Any?, f: Boolean) = if (f || x is String) enabled(x) else false
+            fun fixed(x: Any?, f: Boolean) = if (f || x is String) enabled(x as Any?) else true
+            fun mixed(x: Any?, f: Boolean) = if (if (f) f || x is String else true) enabled(x) else true
+            fun mutable(x: Any?, f: Boolean): Boolean { var copy: Any? = x; return if (f || x is String) enabled(copy) else true }
+            fun lost(x: Any?, f: Boolean) = if (f || x !is String) false else enabled(x)
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val original = compile(source, enabled = false)
+        val edited = compile(source.replace("||", "&&"), enabled = false)
+        val instrumented = compile(source, catalog, precedingPlugin = testFilePlugin(dir, WrapArguments::class.java))
+        val names = listOf("implicit", "returned", "predicate")
+        for (name in names) {
+            assertEquals(false, original.call(name, "input", true), name)
+            assertEquals(true, edited.call(name, "input", true), name)
+            assertEquals(false, instrumented.call(name, "input", true), name)
+        }
+        assertEquals(true, original.call("lost", "input", false))
+        assertEquals(false, edited.call("lost", "input", false))
+        assertEquals(true, instrumented.call("lost", "input", false))
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(listOf(5, 6, 7), logical.map { it.line })
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "smart_cast_skipped" && it[3] == "ReplaceLogical" }
+        assertEquals(listOf("2", "3", "4", "8"), skipped.map { it[2] })
+        for ((name, edit) in listOf("fixed", "mixed", "mutable").zip(logical)) {
+            assertEquals(false, original.call(name, 3, true), name)
+            assertEquals(true, edited.call(name, 3, true), name)
+            for (x in listOf("x", 3, null)) for (flag in listOf(false, true)) {
+                activeMutant = NO_MUTANT
+                assertEquals(original.call(name, x, flag), instrumented.call(name, x, flag), name)
+                activeMutant = edit.id
+                assertEquals(edited.call(name, x, flag), instrumented.call(name, x, flag), name)
+            }
+        }
+    }
+}

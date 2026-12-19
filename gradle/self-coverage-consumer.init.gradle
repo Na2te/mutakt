@@ -1,0 +1,28 @@
+import org.gradle.api.flow.FlowAction
+import org.gradle.api.flow.FlowParameters
+import org.gradle.api.flow.FlowScope
+import javax.inject.Inject
+
+// A published plugin must resolve normally. The TestKit daemon's own agent
+// can see it even when apply() fails before withPlugin callbacks are invoked.
+abstract class ConsumerCoverageFlow {
+    @Inject abstract FlowScope getFlow()
+}
+
+abstract class DumpConsumerCoverage implements FlowAction<FlowParameters.None> {
+    @Override void execute(FlowParameters.None ignored) {
+        def loader = ClassLoader.systemClassLoader
+        def runtime = loader.loadClass('org.jacoco.agent.rt.RT')
+        def agent = runtime.getMethod('getAgent').invoke(null)
+        def api = loader.loadClass('org.jacoco.agent.rt.IAgent')
+        if (api.getMethod('getSessionId').invoke(agent) != 'mutakt-consumer') {
+            throw new GradleException('Missing TestKit consumer coverage agent')
+        }
+        api.getMethod('dump', Boolean.TYPE).invoke(agent, true)
+    }
+}
+
+if (gradle.parent != null || System.getProperty('mutakt.test.configuration') != null) return
+gradle.rootProject { project ->
+    project.objects.newInstance(ConsumerCoverageFlow).flow.always(DumpConsumerCoverage) {}
+}

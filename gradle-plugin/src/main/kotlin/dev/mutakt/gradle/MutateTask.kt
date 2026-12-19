@@ -671,7 +671,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             // JUnit 6은 Java 17 이상에서만 돎. Gradle도 테스트 의존성을 17보다 낮은 Java용으로 고르면 JUnit 6을 받지 않음.
             // 그래서 테스트 JVM이나 그 Java가 17보다 낮으면 JUnit 5 버전을 적음.
             val testJava = javaLauncher.get().metadata.languageVersion.asInt()
-            val junit = if (minOf(testJava, testTargetJava.getOrElse(testJava)) < 17) "5.14.4" else "6.1.3"
+            val junit = if (minOf(testJava, testTargetJava.getOrElse(testJava)) < 17) "5.14.5" else "6.1.3"
             val problem = frameworkProblem?.let {
                 "direct JUnit execution cannot apply $it configured on ${gradleTestSettings.get().getValue("testTask")}; " +
                     "use testExecution.set(\"auto\") or testExecution.set(\"gradle\")"

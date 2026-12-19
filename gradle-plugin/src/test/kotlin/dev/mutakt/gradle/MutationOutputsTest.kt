@@ -146,6 +146,44 @@ class MutationOutputsTest {
     }
 
     @Test
+    fun `an unreadable or malformed fork record prevents reuse until a valid record replaces it`(@TempDir dir: File) {
+        NestedInputRecords(dir).use { records ->
+            val worker = File(records.directory, "worker")
+            assertTrue(worker.mkdir())
+            assertNull(records.merge())
+            assertTrue(worker.delete())
+
+            worker.writeText("=1\ninput=\\u12G4\n")
+            assertNull(records.merge())
+
+            worker.writeText("=1\nrelative.jar=${"a".repeat(64)}\n")
+            assertNull(records.merge())
+
+            worker.writeText("=1\n")
+            assertEquals(emptyMap<String, String>(), records.merge())
+        }
+        assertTrue(dir.listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun `closing unused fork records does not require a working directory`(@TempDir dir: File) {
+        val work = File(dir, "unused")
+        NestedInputRecords(work).close()
+        assertFalse(work.exists())
+    }
+
+    @Test
+    fun `missing fork records cannot be reused and cleanup can be retried`(@TempDir dir: File) {
+        val records = NestedInputRecords(dir)
+        val staging = records.directory
+        assertTrue(staging.delete())
+        assertNull(records.merge())
+        records.close()
+        records.close()
+        assertFalse(staging.exists())
+    }
+
+    @Test
     fun `invalid options and a missing catalog withdraw the last completion and permit a retry`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/A.kt", "fun number(n: Int): Int = n")
@@ -281,6 +319,90 @@ class MutationOutputsTest {
         }
         outputs.withdraw(emptyList())
         assertFalse(report.exists())
+    }
+
+    @Test
+    fun legacyReportsAndFailureLogsMustMatchTheTaskAndTheRecordedProjectPaths(@TempDir dir: File) {
+        val project = File(dir, "project").apply { mkdirs() }
+        val metadata = File(project, "run-metadata.tsv")
+        val report = File(project, "custom.tsv").apply { writeText("old report") }
+        val log = File(project, "custom-failures.tsv").apply { writeText("old diagnostic") }
+        val outside = File(dir, "foreign.tsv").apply { writeText("unrelated data") }
+        val receipt = File(project, "receipt")
+        fun outputs(destination: File = report) = MutationOutputs(":mutate", project, project,
+            File(project, "work"), destination, File(project, "not-judged.txt"), metadata, receipt, log)
+        val legacy = "key\tvalue\nschema\t1\ntask\t:mutate\nstatus\tcompleted\nreport\tcustom.tsv\nfailure_log\tcustom-failures.tsv\n"
+        for (text in listOf(
+            legacy.replace(":mutate", ":other"),
+            legacy.replace("completed", "running"),
+            legacy.replace("custom.tsv", "wrong.tsv"),
+            legacy.replace("custom-failures.tsv", "other-log.tsv"),
+            legacy + "output_fingerprints\ttruncated\n",
+            legacy + "output_fingerprints\t- - - partial\n",
+        )) {
+            metadata.writeText(text)
+            assertThrows(GradleException::class.java) { outputs().withdraw(emptyList()) }
+            assertEquals(text, metadata.readText())
+            assertEquals("old report", report.readText())
+            assertEquals("old diagnostic", log.readText())
+        }
+        metadata.writeText(legacy.replace("custom.tsv", METADATA_EXTERNAL))
+        assertThrows(GradleException::class.java) { outputs(outside).withdraw(emptyList()) }
+        assertEquals("unrelated data", outside.readText())
+        metadata.writeText(legacy)
+        val task = outputs()
+        assertTrue(task.usesPreviousPaths())
+        task.checkDestinations(emptyList())
+        task.rememberCheckedLayout()
+        assertTrue(receipt.isFile)
+        task.withdraw(emptyList())
+        assertFalse(report.exists() || metadata.exists() || log.exists())
+    }
+
+    @Test
+    fun nestedInputChecksRejectMissingUnreadableOrRelocatedFiles(@TempDir dir: File) {
+        val receipt = File(dir, "receipt")
+        val task = MutationOutputs(":mutate", dir, dir, File(dir, "work"), File(dir, "report.tsv"),
+            File(dir, "reason.txt"), File(dir, "metadata.tsv"), receipt)
+        assertFalse(task.nestedInputsUnchanged())
+        receipt.writeText("nestedInputs=1\nbad=\\uXXXX\n")
+        assertFalse(task.nestedInputsUnchanged())
+        val input = File(dir, "nested.jar").apply { writeText("stable") }
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(input.readBytes())
+        fun record(path: String) {
+            val properties = Properties().apply {
+                setProperty("nestedInputs", "1")
+                setProperty("input:$path", java.util.HexFormat.of().formatHex(digest))
+            }
+            receipt.outputStream().use { properties.store(it, null) }
+        }
+        record(input.name)
+        assertFalse(task.nestedInputsUnchanged())
+        record(input.absolutePath)
+        assertTrue(task.nestedInputsUnchanged())
+        input.writeText("modified")
+        assertFalse(task.nestedInputsUnchanged())
+        assertTrue(input.delete())
+        assertFalse(task.nestedInputsUnchanged())
+    }
+
+    @Test
+    fun publicationPreservesFilesThatAppearedAfterWithdrawal(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val report = File(dir, "report.tsv")
+        val failures = File(dir, "failures.tsv")
+        val metadata = File(dir, "run-metadata.tsv")
+        val receipt = File(dir, "receipt")
+        val task = MutationOutputs(":mutate", dir, dir, work, report, File(dir, "reason.txt"), metadata, receipt)
+        task.withdraw(emptyList())
+        task.workingReport.writeText("results")
+        task.workingMetadata.writeText("status\tcompleted")
+        failures.writeText("other publisher")
+        val error = assertThrows(GradleException::class.java) { task.publish() }
+        assertTrue("output appeared" in error.message.orEmpty())
+        assertEquals("other publisher", failures.readText())
+        assertFalse(report.exists() || metadata.exists() || receipt.exists())
+        assertFalse(dir.listFiles().orEmpty().any { it.extension == "part" })
     }
 
     @Test

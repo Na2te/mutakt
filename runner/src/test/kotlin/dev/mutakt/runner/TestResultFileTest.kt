@@ -23,12 +23,36 @@ class TestResultFileTest {
     }
 
     @Test
-    fun `short empty and inconsistent publications are inconclusive`(@TempDir dir: File) {
+    fun `only complete discovery and skip markers carry a test state`(@TempDir dir: File) {
         val result = File(dir, "result.txt")
-        for (invalid in listOf("", "1 1", "0 1 1 5", "0 2 2 1\nx", "0 2 2 3\nx\nx", "0 2 1 8\nshort", "0 0\n",
-            "no-tests-discover", "no-tests-discovered\n")) {
-            result.writeText(invalid)
-            assertInstanceOf(RunResult.InvalidResult::class.java, readTestResult(result), invalid)
+        for ((marker, state) in listOf(
+            "no-test-classes" to RunResult.NoTestClasses,
+            "no-tests-discovered" to RunResult.NoTestsDiscovered,
+            "test-task-skipped" to RunResult.TestTaskSkipped,
+        )) {
+            result.writeText(marker)
+            assertEquals(state, readTestResult(result))
+            for (invalid in listOf(marker.dropLast(1), "$marker\n")) {
+                result.writeText(invalid)
+                assertInstanceOf(RunResult.InvalidResult::class.java, readTestResult(result), invalid)
+            }
+        }
+    }
+
+    @Test
+    fun `invalid counts and incomplete evidence cannot publish a success or failure`(@TempDir dir: File) {
+        val result = File(dir, "result.txt")
+        val invalidResults = mapOf(
+            "invalid test result header" to listOf("", "1", "-1 0", "0 -1", "0 9223372036854775808"),
+            "incomplete test failure payload" to listOf(
+                "0 0\n", "0 0 0 0", "1 1", "0 1 1 5", "0 1 ? 1\nx", "0 1 0 1\nx",
+                "0 1 2 3\nx\ny", "0 1 1 -1\nx", "0 2 1 8\nshort", "0 1 1\nx", "0 1 1 1 9\nx",
+            ),
+            "test failure identifiers do not match the header" to listOf("0 2 2 1\nx", "0 2 2 3\nx\nx", "0 2 2 3\nx\n "),
+        )
+        for ((reason, publications) in invalidResults) for (publication in publications) {
+            result.writeText(publication)
+            assertEquals(RunResult.InvalidResult(reason), readTestResult(result), publication)
         }
     }
 }
