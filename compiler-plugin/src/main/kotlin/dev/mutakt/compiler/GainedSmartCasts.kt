@@ -11,6 +11,7 @@ import org.jetbrains.kotlin.fir.contracts.description.ConeIsInstancePredicate
 import org.jetbrains.kotlin.fir.contracts.description.ConeIsNullPredicate
 import org.jetbrains.kotlin.fir.contracts.description.ConeLogicalNot
 import org.jetbrains.kotlin.fir.declarations.FirContractDescriptionOwner
+import org.jetbrains.kotlin.fir.declarations.FirFunction
 import org.jetbrains.kotlin.fir.lazy.AbstractFir2IrLazyDeclaration
 import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.IrElement
@@ -66,6 +67,13 @@ import java.util.BitSet
 import java.util.PriorityQueue
 import java.util.TreeMap
 
+/** The positions must be sorted. Both endpoints belong to the evaluated region. */
+internal fun IntArray.hasPositionIn(region: IntRange): Boolean {
+    val found = binarySearch(region.first)
+    val first = if (found < 0) found.inv() else found
+    return first < size && this[first] <= region.last
+}
+
 /** A source edit can introduce a smart cast where the original IR has no cast to inspect.
  * For example, in `if (flag || x is String) f(x)`, changing OR to AND lets FIR resolve
  * `f(x)` with a String argument. Reusing the original overload would test a different edit. */
@@ -77,8 +85,9 @@ internal fun indexGainedSmartCasts(
     changes: MutableSet<IrExpression>,
     findClass: (ClassId) -> IrClassSymbol?,
     originalCode: OriginalCodeFacts,
+    blockResults: BlockResults,
 ) {
-    val index = GainedSmartCasts(file, builtIns, pathOf, immutableSource, changes, findClass, originalCode)
+    val index = GainedSmartCasts(file, builtIns, pathOf, immutableSource, changes, findClass, originalCode, blockResults)
     file.acceptVoid(index)
     index.analyze()
 }
@@ -119,6 +128,7 @@ private class GainedSmartCasts(
     private val changes: MutableSet<IrExpression>,
     private val findClass: (ClassId) -> IrClassSymbol?,
     private val originalCode: OriginalCodeFacts,
+    private val blockResults: BlockResults,
 ) : IrVisitorVoid() {
     private data class Fact(val path: SmartCasts.StablePath, val type: IrType)
     // Published bit sets are immutable. Each bit represents a fact with at least one call
@@ -142,7 +152,6 @@ private class GainedSmartCasts(
     private val indexedArguments = mutableSetOf<IrExpression>()
     private val sourceText by lazy(LazyThreadSafetyMode.NONE) { (file.metadata as? FirMetadataSource.File)?.fir?.source.text }
     private val reads = hashMapOf<SmartCasts.StablePath, MutableList<Read>>()
-    private val readPositions = mutableListOf<Int>()
     private val factIds = hashMapOf<Fact, Int>()
     private val accesses = mutableListOf<Accesses>()
     private val assignments = hashMapOf<IrSymbol, MutableList<Int>>()
@@ -163,7 +172,7 @@ private class GainedSmartCasts(
         val start = ++position
         val written = when (element) {
             is IrSetValue -> element.symbol
-            is IrSetField -> element.symbol.owner.correspondingPropertySymbol ?: element.symbol
+            is IrSetField -> element.symbol.storageSymbol()
             is IrCall -> element.symbol.owner.correspondingPropertySymbol?.takeIf { it.owner.setter?.symbol == element.symbol }
             else -> null
         }
@@ -208,7 +217,7 @@ private class GainedSmartCasts(
                 indexArgument(if (element is IrSpreadElement) element.expression else element as IrExpression)
             }
             is IrWhen -> if (ReplaceLogical.operands(value) == null) value.branches.forEach { indexArgument(it.result) }
-            is IrContainerExpression -> if (value !is IrReturnableBlock) indexArgument(value.statements.lastOrNull() as? IrExpression)
+            is IrContainerExpression -> blockResults.forEach(value, ::indexArgument)
             is IrTry -> {
                 indexArgument(value.tryResult)
                 value.catches.forEach { indexArgument(it.result) }
@@ -263,13 +272,15 @@ private class GainedSmartCasts(
         }
     }
 
+    private fun IrStatement.evaluatedExpression() = if (this is IrVariable) initializer else this as? IrExpression
+
     private fun inspectContinuations(statements: List<IrStatement>) {
         if (statements.size < 2) return
         val end = ranges.getValue(statements.last()).last
         for (i in 0 until statements.lastIndex) {
             val statement = statements[i]
             val after = ranges.getValue(statements[i + 1]).first..end
-            val evaluated = if (statement is IrVariable) statement.initializer else statement as? IrExpression
+            val evaluated = statement.evaluatedExpression()
             if (evaluated != null && !evaluated.type.isNothing()) inspectBranch(evaluated, null, after)
         }
     }
@@ -288,20 +299,18 @@ private class GainedSmartCasts(
     fun analyze() {
         // A call can depend on a val whose initializer was visited before the call. Index all
         // value contributions at their original offsets before discarding unrelated regions.
-        for ((value, path) in argumentPaths) {
+        val readPositions = IntArray(argumentPaths.size)
+        for ((index, entry) in argumentPaths.entries.withIndex()) {
+            val (value, path) = entry
             val at = ranges.getValue(value).first
             reads.getOrPut(path, ::mutableListOf).add(Read(at, value.type))
-            readPositions += at
+            readPositions[index] = at
         }
         readPositions.sort()
         reads.values.forEach { it.sortBy(Read::position) }
-        fun unread(region: IntRange): Boolean {
-            val first = insertionIndex(readPositions.binarySearch(region.first))
-            return first == readPositions.size || readPositions[first] > region.last
-        }
-        branches.values.forEach { group -> group.removeAll { unread(it.region) } }
+        branches.values.forEach { group -> group.removeAll { !readPositions.hasPositionIn(it.region) } }
         branches.entries.removeAll { it.value.isEmpty() }
-        rightOperand.entries.removeAll { unread(ranges.getValue(it.value.right)) }
+        rightOperand.entries.removeAll { !readPositions.hasPositionIn(ranges.getValue(it.value.right)) }
         for (guard in branches.keys) condition(guard)
         if (accesses.isEmpty()) return
         // Keep the original condition graph, then propagate one edit at a time. A shared
@@ -345,11 +354,7 @@ private class GainedSmartCasts(
     private fun gains(original: BitSet, edited: BitSet, region: IntRange): Boolean {
         var id = edited.nextSetBit(0)
         while (id >= 0) {
-            if (!original[id]) {
-                val positions = accesses[id].reads
-                val first = insertionIndex(positions.binarySearch(region.first))
-                if (first < positions.size && positions[first] <= region.last) return true
-            }
+            if (!original[id] && accesses[id].reads.hasPositionIn(region)) return true
             id = edited.nextSetBit(id + 1)
         }
         return false
@@ -379,7 +384,12 @@ private class GainedSmartCasts(
                 val right = condition(logical.right)
                 combine(left, right, logical.isOr != editedHere(value))
             } ?: completingBranches(value)
-            is IrContainerExpression -> if (value is IrReturnableBlock) Flow() else completingBlock(value)
+            is IrReturnableBlock -> {
+                var joined: Flow? = null
+                blockResults.forEach(value) { joined = joined.commonWith(condition(it)) }
+                joined ?: Flow()
+            }
+            is IrContainerExpression -> completingBlock(value)
             is IrLoop -> loopExit(value)
             is IrTypeOperatorCall -> when (value.operator) {
                 IrTypeOperator.INSTANCEOF, IrTypeOperator.NOT_INSTANCEOF -> {
@@ -447,13 +457,11 @@ private class GainedSmartCasts(
             }
         }
         var previous = EMPTY
-        for ((index, statement) in block.statements.withIndex()) {
+        for (statement in block.statements) {
             previous = afterWrites(previous, statement)
-            val expression = if (statement is IrVariable) statement.initializer else statement as? IrExpression
-            if (expression != null) {
-                if (index == block.statements.lastIndex && statement is IrExpression) return condition(expression).adding(previous)
-                previous += guaranteed(expression)
-            }
+            val expression = statement.evaluatedExpression() ?: continue
+            if (expression === block.statements.last()) return condition(expression).adding(previous)
+            previous += guaranteed(expression)
         }
         return Flow().adding(previous)
     }
@@ -467,17 +475,12 @@ private class GainedSmartCasts(
         return Flow(afterWrites(yes, between), afterWrites(no, between))
     }
 
-    /** Read and write positions are unique. A hit is itself the first index in the range. */
-    private fun insertionIndex(result: Int): Int = if (result < 0) result.inv() else result
-
     private fun afterWrites(facts: BitSet, range: IntRange): BitSet {
         if (facts.isEmpty || assignments.isEmpty()) return facts
         var remaining = facts
         var id = facts.nextSetBit(0)
         while (id >= 0) {
-            val writes = accesses[id].writes
-            val at = insertionIndex(writes.binarySearch(range.first))
-            if (at < writes.size && writes[at] <= range.last) {
+            if (accesses[id].writes.hasPositionIn(range)) {
                 if (remaining === facts) remaining = facts.clone() as BitSet
                 remaining.clear(id)
             }
@@ -486,25 +489,26 @@ private class GainedSmartCasts(
         return remaining
     }
 
+    private fun Flow?.commonWith(result: Flow): Flow = this?.let {
+        Flow(it.yes intersect result.yes, it.no intersect result.no)
+    } ?: result
+
     /** A return, throw or loop jump cannot reach the statement following this choice.
      * A normally returning arm may itself have required an inner guard to pass. */
     private fun completingBranches(value: IrWhen): Flow {
         if (value.origin != IrStatementOrigin.IF && value.origin != IrStatementOrigin.WHEN) return Flow()
         var precedingConditionsFalse = EMPTY
         var joined: Flow? = null
-        fun include(result: Flow): Flow = joined?.let {
-            Flow(it.yes intersect result.yes, it.no intersect result.no)
-        } ?: result
         for (branch in value.branches) {
             precedingConditionsFalse = afterWrites(precedingConditionsFalse, branch.condition)
             val test = condition(branch.condition)
             if (!branch.result.type.isNothing()) {
-                joined = include(condition(branch.result).adding(afterWrites(precedingConditionsFalse + test.yes, branch.result)))
+                joined = joined.commonWith(condition(branch.result).adding(afterWrites(precedingConditionsFalse + test.yes, branch.result)))
             }
             if (isElseBranch(branch)) return joined ?: Flow()
             precedingConditionsFalse += test.no
         }
-        return include(Flow().adding(precedingConditionsFalse))
+        return joined.commonWith(Flow().adding(precedingConditionsFalse))
     }
 
     private fun IrCall.isEquality() = symbol == builtIns.eqeqeqSymbol || NegateEquality.targets(this, builtIns)
@@ -642,7 +646,10 @@ private class GainedSmartCasts(
         is ConeIsInstancePredicate -> {
             val argument = call.contractArgument(predicate.arg.parameterIndex)
             val type = resolveContractType(predicate.type, findClass) { name ->
-                val index = call.symbol.owner.typeParameters.indexOfFirst { it.name == name }
+                // Contract names refer to FIR. An earlier IR plugin may rename a type
+                // parameter without changing the position of its actual type argument.
+                val declaration = call.firContractOwner() as? FirFunction ?: return@resolveContractType null
+                val index = declaration.typeParameters.indexOfFirst { it.symbol.name == name }
                 call.typeArguments.getOrNull(index)
             }
             if (argument == null || type == null) Flow() else {
@@ -655,11 +662,15 @@ private class GainedSmartCasts(
 
     private fun IrCall.contractArgument(index: Int): IrExpression? {
         val parameters = symbol.owner.parameters
-        // FIR indexes extension receiver as -1, then value parameters followed by context parameters.
-        val parameter = if (index == -1) parameters.firstOrNull { it.kind == IrParameterKind.ExtensionReceiver } else {
-            val regular = parameters.filter { it.kind == IrParameterKind.Regular }
-            regular.getOrNull(index) ?: parameters.filter { it.kind == IrParameterKind.Context }.getOrNull(index - regular.size)
+        // FIR numbers the extension receiver -1, then regular and context parameters.
+        // A plugin may have lowered that receiver to the first regular argument in IR.
+        val values = parameters.filter {
+            it.kind == IrParameterKind.ExtensionReceiver || it.kind == IrParameterKind.Regular
         }
+        val source = firContractOwner() as? FirFunction
+        val slot = if (source?.receiverParameter != null) index + 1 else index
+        val parameter = values.getOrNull(slot)
+            ?: parameters.filter { it.kind == IrParameterKind.Context }.getOrNull(slot - values.size)
         return parameter?.let { arguments[it.indexInParameters] }
     }
 

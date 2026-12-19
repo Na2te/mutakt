@@ -57,11 +57,13 @@ class WhenGuardSourceTest {
             fun suppressed(e: E?) = when (val y = e) { E.B -> "B"; else if @Suppress("mutakt") (y == E.A && y != null) -> "A"; else -> "-" }
             fun dead(e: E?) = if (false) when (val y = e) { E.B -> "B"; else if y == E.A && e != null -> "A"; else -> "-" } else "dead"
             fun literal(n: Int) = when { @Suppress("mutakt") (n == 1 || n == 2) -> "pair"; n == 3 -> "three"; else -> "-" }
+            fun live(e: E, on: Boolean) = when (val y = e) { E.B -> "B"; else if y == E.A && on -> "A"; else -> "-" }
         """.trimIndent()
         val catalog = File(dir, "mutants.tsv")
         val plain = compile(source, enabled = false)
-        val active = compile(source, catalog)
+        val active = compile(source, catalog, followingPlugin = testFilePlugin(dir, CheckGuardStorage::class.java))
         val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertTrue(logical.any { it.line == 6 }, logical.toString())
         assertTrue(logical.none { it.line in listOf(2, 3, 5) }, logical.toString())
         val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
             .filter { it[0] == "smart_cast_skipped" && it[3] == "ReplaceLogical" }

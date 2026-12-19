@@ -19,6 +19,8 @@ import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetObjectValue
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrReturn
+import org.jetbrains.kotlin.ir.expressions.IrReturnableBlock
 import org.jetbrains.kotlin.ir.expressions.IrSetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
@@ -26,6 +28,8 @@ import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
+import org.jetbrains.kotlin.ir.symbols.IrFieldSymbol
+import org.jetbrains.kotlin.ir.symbols.IrReturnableBlockSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.IrValueSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
@@ -57,6 +61,27 @@ internal fun IrContainerExpression.nullCheckBranches(): List<IrBranch> =
 
 internal fun IrContainerExpression.nonNullBranch(): IrExpression? = nullCheckBranches().lastOrNull()?.result
 
+/** Reads and writes must agree about a property's backing field and a standalone field. */
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+internal fun IrFieldSymbol.storageSymbol(): IrSymbol = owner.correspondingPropertySymbol ?: this
+
+/** An earlier IR plugin can wrap an expression in a block with labelled exits. A nested
+ * return contributes only to its target block. Collect those exits once per file. */
+internal class BlockResults {
+    private val exits = mutableMapOf<IrReturnableBlockSymbol, MutableList<IrExpression>>()
+
+    fun record(expression: IrReturn) {
+        val target = expression.returnTargetSymbol as? IrReturnableBlockSymbol ?: return
+        exits.getOrPut(target, ::mutableListOf).add(expression.value)
+    }
+
+    fun forEach(block: IrContainerExpression, visit: (IrExpression) -> Unit) {
+        if (block is IrReturnableBlock) exits[block.symbol].orEmpty().forEach(visit)
+        val last = block.statements.lastOrNull() as? IrExpression ?: return
+        if (!last.type.isNothing()) visit(last)
+    }
+}
+
 /**
  * 파일 안에서 널이 될 수 있는 값을 스마트 캐스트로 널이 아닌 타입으로 바꿔 쓴 자리.
  *
@@ -78,6 +103,7 @@ internal class SmartCasts(
     private val typeNarrowed = mutableSetOf<StablePath>()
     private val castDependencies = HashMap<IrVariable, Boolean>()
     private val flowDependent = mutableSetOf<IrExpression>()
+    private val blockResults = BlockResults()
 
     /** `val` 별칭마다 한 번 구한 [path]. 앞 값을 여러 번 담는 별칭 사슬도 변수마다 한 번만 따라감. */
     private val aliasPaths = HashMap<IrVariable, StablePath?>()
@@ -113,6 +139,11 @@ internal class SmartCasts(
         }
         file.acceptVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+
+            override fun visitReturn(expression: IrReturn) {
+                blockResults.record(expression)
+                super.visitReturn(expression)
+            }
 
             private fun visitStatements(statements: List<IrStatement>) {
                 val prior = guards.size
@@ -209,7 +240,7 @@ internal class SmartCasts(
             override fun visitField(declaration: IrField) = indexControlFlow(declaration, narrowingReads, types)
             override fun visitAnonymousInitializer(declaration: IrAnonymousInitializer) = indexControlFlow(declaration, narrowingReads, types)
         })
-        indexGainedSmartCasts(file, builtIns, ::receiverPath, ::immutableSource, flowDependent, findClass, originalCode)
+        indexGainedSmartCasts(file, builtIns, ::receiverPath, ::immutableSource, flowDependent, findClass, originalCode, blockResults)
     }
 
     /** Work on the original IR while the operands and the compiler's implicit casts are still intact. */
@@ -329,8 +360,11 @@ internal class SmartCasts(
                     is IrWhen -> value.branches.fold(0) { last, branch ->
                         maxOf(last, lastDependentRead(branch.condition), lastDependentRead(branch.result))
                     }
-                    is IrBlock -> maxOf(lastDependentRead(value.leadingInitializer()),
-                        lastDependentRead(value.statements.lastOrNull() as? IrExpression))
+                    is IrContainerExpression -> {
+                        var latest = lastDependentRead(value.leadingInitializer())
+                        blockResults.forEach(value) { latest = maxOf(latest, lastDependentRead(it)) }
+                        latest
+                    }
                     else -> 0
                 }
                 maxOf(direct, indirect)
@@ -424,19 +458,18 @@ internal class SmartCasts(
     /** 스마트 캐스트가 걸릴 수 있는 값의 경로. 변수, 그리고 그 위에서 읽은 프로퍼티·필드·`object`임. */
     internal sealed interface StablePath {
         /** Assigning a receiver also replaces the value reached through its members. */
-        fun forEachStorage(visit: (IrSymbol) -> Unit) {
-            when (this) {
-                is ValuePath -> visit(symbol)
-                is MemberPath -> {
-                    visit(storage)
-                    receivers.forEach { it?.forEachStorage(visit) }
-                }
-            }
+        fun forEachStorage(visit: (IrSymbol) -> Unit)
+    }
+    private data class ValuePath(val symbol: IrSymbol) : StablePath {
+        override fun forEachStorage(visit: (IrSymbol) -> Unit) = visit(symbol)
+    }
+    // Keep a getter and a direct field read distinct, but invalidate both on a property write.
+    private data class MemberPath(val member: IrSymbol, val receivers: List<StablePath?>, val storage: IrSymbol) : StablePath {
+        override fun forEachStorage(visit: (IrSymbol) -> Unit) {
+            visit(storage)
+            receivers.forEach { it?.forEachStorage(visit) }
         }
     }
-    private data class ValuePath(val symbol: IrSymbol) : StablePath
-    // Keep a getter and a direct field read distinct, but invalidate both on a property write.
-    private data class MemberPath(val member: IrSymbol, val receivers: List<StablePath?>, val storage: IrSymbol) : StablePath
 
     /**
      * [expression]이 가리키는 값의 경로. 경로가 아니면 `null`.
@@ -464,7 +497,7 @@ internal class SmartCasts(
             val receiver = expression.receiver
             val receiverPath = receiver?.let(::receiverPath)
             if (receiver != null && receiverPath == null) null
-            else MemberPath(expression.symbol, listOf(receiverPath), expression.symbol.owner.correspondingPropertySymbol ?: expression.symbol)
+            else MemberPath(expression.symbol, listOf(receiverPath), expression.symbol.storageSymbol())
         }
         is IrCall -> {
             val function = expression.symbol.owner

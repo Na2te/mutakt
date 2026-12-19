@@ -7,18 +7,24 @@ import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.declarations.IrParameterKind
+import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.IrWhen
+import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+import org.jetbrains.kotlin.ir.types.isBoolean
 import org.jetbrains.kotlin.ir.util.NaiveSourceBasedFileEntryImpl
 import org.jetbrains.kotlin.ir.util.isNullConst
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
+import org.jetbrains.kotlin.name.Name
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -46,6 +52,18 @@ abstract class TestFileRegistrar : CompilerPluginRegistrar(), IrGenerationExtens
     }
 
     abstract fun change(file: IrFile)
+}
+
+/** Change only the IR signature. The original contract still refers to the source parameters. */
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+class LowerContractSignatures : TestFileRegistrar() {
+    override fun change(file: IrFile) {
+        val functions = file.declarations.filterIsInstance<IrSimpleFunction>().associateBy { it.name.asString() }
+        for (name in listOf("text", "otherText")) {
+            functions.getValue(name).parameters.single { it.kind == IrParameterKind.ExtensionReceiver }.kind = IrParameterKind.Regular
+        }
+        functions.getValue("match").typeParameters.single().name = Name.identifier("Element")
+    }
 }
 
 class FileWithoutMetadata : TestFileRegistrar() {
@@ -91,25 +109,52 @@ class FoldNullChecks : TestFileRegistrar() {
     }
 }
 
+/** A later JVM optimization can erase a redundant store, so check before lowering. */
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+class CheckGuardStorage : TestFileRegistrar() {
+    override fun change(file: IrFile) {
+        val counts = file.declarations.filterIsInstance<IrSimpleFunction>().associate { function ->
+            val counter = Counter()
+            function.acceptVoid(counter)
+            function.name.asString() to counter.stores
+        }
+        check(counts == mapOf("live" to 1, "dead" to 0, "suppressed" to 0, "narrow" to 0, "literal" to 0)) {
+            "Unexpected mutable Boolean temporaries in enum guards: $counts"
+        }
+    }
+
+    private class Counter : IrVisitorVoid() {
+        var stores = 0
+
+        override fun visitElement(element: IrElement) {
+            if (element is IrVariable && element.origin == IrDeclarationOrigin.IR_TEMPORARY_VARIABLE &&
+                element.isVar && element.type.isBoolean()) stores++
+            element.acceptChildrenVoid(this)
+        }
+    }
+}
+
+internal fun testFilePlugin(dir: File, registrar: Class<out TestFileRegistrar>): File {
+    val jar = File(dir, registrar.simpleName + ".jar")
+    JarOutputStream(jar.outputStream()).use { stream ->
+        for (type in listOf(TestFileRegistrar::class.java, registrar) + registrar.declaredClasses) {
+            val entry = type.name.replace('.', '/') + ".class"
+            stream.putNextEntry(JarEntry(entry))
+            checkNotNull(type.classLoader.getResourceAsStream(entry)).use { it.copyTo(stream) }
+            stream.closeEntry()
+        }
+        stream.putNextEntry(JarEntry("META-INF/services/org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar"))
+        stream.write((registrar.name + "\n").toByteArray())
+        stream.closeEntry()
+    }
+    return jar
+}
+
 class CompilerSourceInputsTest {
     @TempDir lateinit var dir: File
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
-    private fun plugin(registrar: Class<out TestFileRegistrar>): File {
-        val jar = File(dir, registrar.simpleName + ".jar")
-        JarOutputStream(jar.outputStream()).use { stream ->
-            for (type in listOf(TestFileRegistrar::class.java, registrar) + registrar.declaredClasses) {
-                val entry = type.name.replace('.', '/') + ".class"
-                stream.putNextEntry(JarEntry(entry))
-                checkNotNull(type.classLoader.getResourceAsStream(entry)).use { it.copyTo(stream) }
-                stream.closeEntry()
-            }
-            stream.putNextEntry(JarEntry("META-INF/services/org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar"))
-            stream.write((registrar.name + "\n").toByteArray())
-            stream.closeEntry()
-        }
-        return jar
-    }
+    private fun plugin(registrar: Class<out TestFileRegistrar>) = testFilePlugin(dir, registrar)
 
     @Test
     fun foldedNullChecksKeepTheRemainingLogicalEdits() {

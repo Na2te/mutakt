@@ -14,6 +14,16 @@ class SmartCastControlFlowTest {
     @TempDir lateinit var dir: File
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
+    @Test
+    fun readAndWriteRegionsIncludeBothEndpoints() {
+        val bounds = listOf(Int.MIN_VALUE, -1, 0, 1, 2, 3, 4, Int.MAX_VALUE)
+        val positions = listOf(intArrayOf(), intArrayOf(1), intArrayOf(0, 2, 2, 4), intArrayOf(Int.MIN_VALUE, Int.MAX_VALUE))
+        for (values in positions) for (start in bounds) for (end in bounds) {
+            val region = start..end
+            assertEquals(values.any { it in region }, values.hasPositionIn(region), "${values.contentToString()} in $region")
+        }
+    }
+
     private fun skipped(operator: String): List<Pair<Int, Int>> =
         File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
             .filter { it[0] == "smart_cast_skipped" && it[3] == operator }
@@ -416,10 +426,12 @@ class SmartCastControlFlowTest {
             fun receiver(x: Any?, f: Boolean, b: Boolean): Boolean { val y = find(x); return if (f && (y?.isNotEmpty() ?: false)) enabled(x) else b }
             fun twice(x: Any?, f: Boolean, b: Boolean): Boolean { var a: Any? = null; a = "old"; a = x; val y = find(a); return if (f && null != y) enabled(a) else b }
             fun arguments(x: Any?, f: Boolean, b: Boolean): Boolean { val y: Any? = if (b) "other" else null; return if (f && check(x as String, y as String)) pair(x, y) else b }
+            fun inspected(x: Any?, f: Boolean, b: Boolean): Boolean { val y = find(x); enabled(x as Any?); return if (f && y != null) enabled(x) else b }
             fun widened(x: Any?, f: Boolean, b: Boolean): Boolean { val y = find(x); return if (f && y != null) !enabled(x as Any?) else b }
         """.trimIndent()
         checkCompoundSelections(
-            source, affected = listOf("late", "chain", "boolean", "forced", "receiver", "twice", "arguments"), stable = listOf("widened"),
+            source, affected = listOf("late", "chain", "boolean", "forced", "receiver", "twice", "arguments", "inspected"),
+            stable = listOf("widened"),
             distinguishingInput = "x", otherInputs = listOf(null, 7, ""), originalResult = true, narrowedResult = false,
             operator = "&&",
         )
@@ -455,6 +467,28 @@ class SmartCastControlFlowTest {
             fun independent(x: Any?, f: Boolean, b: Boolean): Boolean { val previous = find(x) == null; return if (!(x !is String)) enabled(x) else previous }
             fun widened(x: Any?, f: Boolean, b: Boolean) = if (find(x)?.length == 1) !enabled(x as Any?) else b
         """, listOf("onNull", "boolean", "receiver"), listOf("independent", "widened"))
+    }
+
+    @Test
+    fun contractsKeepTheirSourceSlotsAfterSignatureLowering() {
+        val source = """
+            @file:OptIn(kotlin.contracts.ExperimentalContracts::class)
+            import kotlin.contracts.*
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun Any?.text(): Boolean { contract { returns(true) implies (this@text is String) }; return this is String }
+            fun Any?.otherText(y: Any?): Boolean { contract { returns(true) implies (y is String) }; return y is String }
+            inline fun <reified T> match(x: Any?): Boolean { contract { returns(true) implies (x is T) }; return x is T }
+            fun receiver(x: Any?, f: Boolean, b: Boolean) = if (f || x.text()) enabled(x) else b
+            fun regular(x: Any?, f: Boolean, b: Boolean) = if (f || b.otherText(x)) enabled(x) else b
+            fun generic(x: Any?, f: Boolean, b: Boolean) = if (f || match<String>(x)) enabled(x) else b
+            fun unrelated(x: Any?, f: Boolean, b: Boolean) = if (f || x.otherText("known")) enabled(x) else b
+            fun widened(x: Any?, f: Boolean, b: Boolean) = if (f || match<String>(x)) enabled(x as Any?) else b
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("receiver", "regular", "generic"), stable = listOf("unrelated", "widened"),
+            distinguishingInput = "x", otherInputs = listOf(null, 3), originalResult = false, narrowedResult = true,
+            precedingPlugin = testFilePlugin(dir, LowerContractSignatures::class.java),
+        )
     }
 
     @Test
@@ -653,6 +687,7 @@ class SmartCastControlFlowTest {
     private fun checkCompoundSelections(
         source: String, affected: List<String>, stable: List<String>, distinguishingInput: Any, otherInputs: List<Any?>,
         originalResult: Any, narrowedResult: Any, operator: String = "||", distinguishingFlag: Boolean = true,
+        precedingPlugin: File? = null,
     ) {
         val catalog = File(dir, "sites.tsv")
         val original = compile(source, enabled = false)
@@ -660,7 +695,7 @@ class SmartCastControlFlowTest {
         val replacement = mapOf("||" to "&&", "&&" to "||", "==" to "!=", "!=" to "==").getValue(operator)
         val mutation = if (operator == "==" || operator == "!=") "NegateEquality" else "ReplaceLogical"
         val edited = compile(source.replace(operator, replacement), enabled = false)
-        val instrumented = compile(source, catalog)
+        val instrumented = compile(source, catalog, precedingPlugin = precedingPlugin)
         for (name in affected + stable) {
             assertEquals(originalResult, original.call(name, distinguishingInput, distinguishingFlag, true), name)
             val expected = if (name in affected) narrowedResult else originalResult
@@ -680,6 +715,21 @@ class SmartCastControlFlowTest {
                 assertEquals(outcomes(edited), outcomes(instrumented), name)
             }
         }
+    }
+
+    @Test
+    fun replacingAReceiverInvalidatesFactsAboutItsNestedProperties() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            class Box(val key: Any?)
+            class Holder(val box: Box)
+            fun replaced(x: Any?, f: Boolean, b: Boolean): Boolean { var h = Holder(Box(x)); val test = h.box.key is String; h = Holder(Box(7)); return if (f || test) enabled(h.box.key) else b }
+            fun retained(x: Any?, f: Boolean, b: Boolean): Boolean { val h = Holder(Box(x)); val test = h.box.key is String; return if (f || test) enabled(h.box.key) else b }
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("retained"), stable = listOf("replaced"),
+            distinguishingInput = "x", otherInputs = listOf(null, 3), originalResult = false, narrowedResult = true,
+        )
     }
 
     @Test
@@ -774,6 +824,60 @@ class SmartCastControlFlowTest {
         activeMutant = logical.id
         for (input in listOf(null, 7, "x")) for (flag in listOf(false, true)) {
             assertEquals(hand.call("fixedType", input, flag), instrumented.call("fixedType", input, flag))
+        }
+    }
+
+    @Test
+    fun onlyTheExplicitUpcastIsIndependentOfTheGuard() {
+        val source = """
+            fun boxed(x: Any?, f: Boolean) = if (x is Int && f) (x as Any?).toString() else "other"
+            fun checked(x: Any?, f: Boolean) = if (x is String && f) (x as CharSequence).length.toString() else "other"
+            fun widened(x: Any?, f: Boolean) = if (x is String && f) (x as Any?).toString() else "other"
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        val edited = compile(source.replace("&&", "||"), enabled = false)
+        val instrumented = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(listOf(3), sites.map { it.line })
+        assertEquals(listOf(1, 2), skipped("ReplaceLogical").map { it.first })
+        for (x in listOf("abc", null, 3, StringBuilder("xy"))) for (flag in listOf(false, true)) {
+            activeMutant = NO_MUTANT
+            for (name in listOf("boxed", "checked", "widened")) {
+                assertEquals(original.outcome(name, x, flag), instrumented.outcome(name, x, flag), name)
+            }
+            activeMutant = sites.single().id
+            assertEquals(edited.outcome("widened", x, flag), instrumented.outcome("widened", x, flag))
+        }
+    }
+
+    @Test
+    fun conditionsWithTwoReturningArmsDoNotProveFactsForTheNextCall() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun choose(x: Any?, f: Boolean): Boolean {
+                if (f && (if (x is String) return true else return false)) return false
+                return enabled(x)
+            }
+            fun exit(x: Any?, f: Boolean): Boolean {
+                if (x is String && f) return enabled(x) else return false
+                return enabled(x)
+            }
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val original = compile(source, enabled = false)
+        val edited = compile(source.replace("&&", "||"), enabled = false)
+        val instrumented = compile(source, catalog)
+        val site = MutantCatalog.read(catalog).single { it.operator == "ReplaceLogical" }
+        assertEquals(3, site.line)
+        assertEquals(listOf(7), skipped("ReplaceLogical").map { it.first })
+        for (x in listOf(null, 3, "x")) for (flag in listOf(true, false)) {
+            activeMutant = NO_MUTANT
+            for (name in listOf("exit", "choose")) {
+                assertEquals(original.call(name, x, flag), instrumented.call(name, x, flag), name)
+            }
+            activeMutant = site.id
+            assertEquals(edited.call("choose", x, flag), instrumented.call("choose", x, flag))
         }
     }
 

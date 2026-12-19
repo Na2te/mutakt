@@ -50,6 +50,7 @@ private val compilerPluginPaths: String by lazy {
  * @param arguments 컴파일러에 덧붙일 인자. 예: `-Werror`
  * @param enabled 거짓이면 변이하지 않은 평소 빌드를 만들어 동작을 비교함.
  * @param precedingPlugin mutakt보다 먼저 IR을 바꾸는 테스트용 컴파일러 플러그인.
+ * @param followingPlugin mutakt가 만든 IR을 검사하는 테스트용 컴파일러 플러그인.
  */
 fun compile(
     source: String,
@@ -61,6 +62,7 @@ fun compile(
     enabled: Boolean = true,
     additionalClasspath: List<File> = emptyList(),
     precedingPlugin: File? = null,
+    followingPlugin: File? = null,
 ): ClassLoader {
     val root = Files.createDirectories(compileRoot)
     val work = Files.createTempDirectory(root, "source").toFile()
@@ -68,7 +70,7 @@ fun compile(
     val out = File(work, "out")
     val classpath = System.getProperty("java.class.path").split(File.pathSeparator)
     val verification = if (arguments.any { it.startsWith("-Xverify-ir=") }) emptyList() else listOf("-Xverify-ir=error")
-    val plugins = listOfNotNull(precedingPlugin?.path, compilerPluginPaths).map { "-Xplugin=$it" }
+    val plugins = listOfNotNull(precedingPlugin?.path, compilerPluginPaths, followingPlugin?.path).map { "-Xplugin=$it" }
 
     // Invalid IR diagnostics can exceed 100 MiB. Stream them while the compiler still holds its IR.
     val log = File(work, "compiler.log")
