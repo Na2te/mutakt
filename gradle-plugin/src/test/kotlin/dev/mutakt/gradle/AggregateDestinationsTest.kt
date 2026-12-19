@@ -77,6 +77,32 @@ class AggregateDestinationsTest {
     }
 
     @Test
+    fun aggregateReportAndTaskIndexCannotOverwriteEachOther() {
+        val task = aggregate()
+        val index = task.taskReport.get().asFile
+        task.taskReport.set(task.report)
+        val error = assertThrows(GradleException::class.java) { task.aggregate() }
+        assertTrue("aggregate outputs" in error.message.orEmpty())
+        assertEquals("last report", task.report.get().asFile.readText())
+        assertEquals("last tasks", index.readText())
+    }
+
+    @Test
+    fun missingFailureLogConfigurationDoesNotHideCurrentReports() {
+        val task = aggregate()
+        // A task registered by an earlier plugin can supply no failure-log paths.
+        task.failureLogPaths.set(null as Map<String, String>?)
+        assertFalse(task.failureLogPaths.isPresent)
+        val source = File(dir, "empty.tsv").apply { writeText("") }
+        task.reportPaths.put(":empty", source.path)
+        task.current.put(":empty", true)
+        task.aggregate()
+        assertEquals("", task.report.get().asFile.readText())
+        val row = task.taskReport.get().asFile.readLines().drop(1).single().split('\t')
+        assertEquals(listOf(":empty", "true"), row.take(2))
+    }
+
+    @Test
     fun skippedTasksDoNotNeedToHaveCreatedTheirOwnFiles() {
         val task = aggregate()
         val missing = File(dir, "no-report.tsv")

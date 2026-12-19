@@ -57,6 +57,20 @@ class RunMetadataTest {
     }
 
     @Test
+    fun emptyAndMalformedReportsCannotBeScoredAgainstAPopulatedCatalog() {
+        val catalog = listOf(":#0")
+        val empty = relation(catalog, emptyList())
+        assertEquals("unavailable", empty["score"])
+        assertEquals("no mutants judged", empty["score_unavailable_reason"])
+        assertEquals("1", empty["unjudged_mutants"])
+
+        val malformed = relation(catalog, listOf(emptyList()))
+        assertEquals("unavailable", malformed["score"])
+        assertEquals("1 report rows are malformed or have an unknown verdict", malformed["score_unavailable_reason"])
+        assertEquals("1", malformed["unjudged_mutants"])
+    }
+
+    @Test
     fun `no mutants is not full coverage and has no score`() {
         val relation = relation(emptyList(), emptyList())
         assertEquals("unavailable", relation["score"])

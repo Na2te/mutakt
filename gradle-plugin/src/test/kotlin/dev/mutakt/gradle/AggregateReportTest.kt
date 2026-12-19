@@ -79,6 +79,9 @@ class AggregateReportTest {
                 doFirst {
                     val file = moduleReport.get().asFile
                     when (damage.orNull) {
+                        "timeout" -> file.writeText(file.readText().replace("\tSURVIVED\t", "\tTIMED_OUT\t"))
+                        "unresolved" -> file.writeText(file.readText()
+                            .replace("\tKILLED\t", "\tCRASHED\t").replace("\tSURVIVED\t", "\tUNSTABLE\t"))
                         "partial" -> file.writeText(file.readLines().single { it.split('\t')[4] == "KILLED" } + "\n")
                         "missing" -> check(file.delete())
                         else -> Unit
@@ -96,6 +99,16 @@ class AggregateReportTest {
         val rows = aggregate.readLines()
         assertEquals(setOf("KILLED", "SURVIVED"), rows.map { it.split('\t')[4] }.toSet())
 
+        val timeout = run("-PdamagedInput=timeout").build()
+        assertTrue("aggregate 2 unique mutants, 0 unjudged, 0 unresolved, 0 skipped tasks, score 100%" in timeout.output, timeout.output)
+        assertEquals(setOf("KILLED", "TIMED_OUT"), aggregate.readLines().map { it.split('\t')[4] }.toSet())
+
+        module.writeBytes(completeReport)
+        val unresolved = run("-PdamagedInput=unresolved").build()
+        assertTrue("aggregate 2 unique mutants, 0 unjudged, 2 unresolved, 0 skipped tasks, score unavailable" in unresolved.output, unresolved.output)
+        assertEquals(setOf("CRASHED", "UNSTABLE"), aggregate.readLines().map { it.split('\t')[4] }.toSet())
+
+        module.writeBytes(completeReport)
         val partial = run("-PdamagedInput=partial").build()
         assertTrue("aggregate 1 unique mutants, 1 unjudged, 0 unresolved, 0 skipped tasks, score unavailable" in partial.output, partial.output)
         assertEquals(rows.filter { it.split('\t')[4] == "KILLED" }, aggregate.readLines())
