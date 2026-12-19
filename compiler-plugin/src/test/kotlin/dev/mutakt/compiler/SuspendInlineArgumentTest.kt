@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.jetbrains.org.objectweb.asm.ClassReader
+import org.jetbrains.org.objectweb.asm.ClassWriter
 import org.jetbrains.org.objectweb.asm.tree.ClassNode
 import org.jetbrains.org.objectweb.asm.tree.InvokeDynamicInsnNode
 import java.io.File
@@ -223,6 +224,35 @@ class SuspendInlineArgumentTest {
                 assertNull(sink.completed)
             }
         }
+    }
+
+    @Test
+    fun anInlinedReadOfTheCallerContextKeepsTheOriginalContinuation(@TempDir dir: File) {
+        val producer = """
+            package other
+            import kotlin.coroutines.coroutineContext
+            suspend inline fun context() = coroutineContext
+        """.trimIndent()
+        val external = compile(producer, enabled = false) as URLClassLoader
+        val dependency = listOf(File(external.urLs.single().toURI()))
+        // Model a processed dependency with only its public method left. The load of the
+        // continuation slot is then the only clue that this function needs the caller.
+        val binary = File(dependency.single(), "other/SourceKt.class")
+        val node = ClassNode()
+        ClassReader(binary.readBytes()).accept(node, 0)
+        node.methods.removeAll { it.name == "context\$\$forInline" }
+        val writer = ClassWriter(0)
+        node.accept(writer)
+        binary.writeBytes(writer.toByteArray())
+        val source = "suspend fun read(): Any? = other.context()"
+        val catalog = File(dir, "result.tsv")
+        val output = compile(source, catalog, additionalClasspath = dependency) as URLClassLoader
+        val caller = Sink()
+        assertSame(caller.context, URLClassLoader(output.urLs, external).call("read", caller))
+        assertTrue(MutantCatalog.read(catalog).isEmpty())
+        val skips = File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("suspend_return\t") }
+        assertEquals(1, skips.size)
+        assertTrue("inline expansion" in skips.single())
     }
 
     @Test

@@ -380,6 +380,44 @@ class SuspendReturnHolderTest {
     }
 
     @Test
+    fun aSuspendOperandKeepsItsLocalClassesCallableReferencesAndFieldAccesses(@TempDir dir: File) {
+        val src = """
+            $header
+            import dev.mutakt.compiler.JavaFieldFixture
+            @Suppress("mutakt") fun value(x: Any): Int = 7
+            suspend fun field(xs: List<Int>): Int = if (xs.isEmpty()) JavaFieldFixture(7).number else holderLeaf(xs)
+            suspend fun klass(xs: List<Int>): Int {
+                class Local
+                return if (xs.isEmpty()) value(Local::class) else holderLeaf(xs)
+            }
+            suspend fun instance(xs: List<Int>): Int = if (xs.isEmpty()) value(object {}) else holderLeaf(xs)
+            suspend fun reference(xs: List<Int>): Int = if (xs.isEmpty()) value(::value) else holderLeaf(xs)
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val original = compile(src, enabled = false)
+        val edited = compile(src, catalog)
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it[0] == "suspend_return" }
+        val expected = linkedMapOf(
+            "field" to "accesses a field", "klass" to "uses a local class",
+            "instance" to "must keep its JVM identity", "reference" to "must keep its JVM identity",
+        )
+        assertEquals(expected.size, skipped.size, skipped.toString())
+        for ((name, reason) in expected) {
+            val line = src.lines().indexOfFirst { if (name == "klass") "value(Local::class)" in it else "fun $name(" in it } + 1
+            val record = skipped.single { it[2].toInt() == line }
+            assertTrue(reason in record[4], record.toString())
+            for (xs in listOf(emptyList(), listOf(13))) {
+                fun read(loader: ClassLoader) = loader.loadClass("SourceKt").getMethod(name, List::class.java, Continuation::class.java)
+                    .invoke(null, xs, Sink())
+                assertEquals(if (xs.isEmpty()) 7 else 13, read(original), name)
+                assertEquals(read(original), read(edited), name)
+            }
+        }
+        assertTrue(MutantCatalog.read(catalog).none { it.operator == "ZeroReturn" })
+        assertEquals(shape(outputOf(original)), shape(outputOf(edited)))
+    }
+
+    @Test
     fun `a public inline function calls its helper from a consumer in another module and package`(@TempDir dir: File) {
         val producer = """
             package lib
