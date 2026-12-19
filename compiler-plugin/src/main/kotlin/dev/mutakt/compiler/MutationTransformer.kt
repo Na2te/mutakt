@@ -633,7 +633,7 @@ class MutationTransformer(
             }
 
             override fun visitCall(expression: IrCall) {
-                if (expression in literalCases && expression.startOffset != UNDEFINED_OFFSET && !readsSmartCast(expression)) {
+                if (expression in literalCases && expression.startOffset != UNDEFINED_OFFSET && smartCastOperator(expression) == null) {
                     countSite(expression, 'c')
                 }
                 if (countFolded(expression)) return
@@ -713,7 +713,7 @@ class MutationTransformer(
         val literal = literalWhens[expression]
         if (literal == null) {
             val joins = enumGuardJoins.remove(expression).orEmpty().filter {
-                it !in skippedSites && it !in unreachable && !smartCasts.changesSmartCast(it)
+                it !in unreachable && logicalOperands(it) != null
             }
             val owner = owners.lastOrNull()
             if (joins.isEmpty() || owner == null) return transformOrdinaryBlock(expression)
@@ -739,12 +739,12 @@ class MutationTransformer(
         for ((index, branch) in choice.branches.withIndex()) {
             for (case in literal.casesByBranch.getOrNull(index).orEmpty()) {
                 val id = if (case in skippedSites || case.startOffset == UNDEFINED_OFFSET) null
-                    else if (readsSmartCast(case)) null.also { recordSmartCast(case) }
+                    else if (smartCastOperator(case) != null) null.also { recordSmartCast(case, NegateEquality.toString()) }
                     else mutantIndex(case, NegateEquality.toString(), case.symbol).takeUnless { case in unreachable }
                 ids += id
             }
             for (join in literal.joinsByBranch.getOrNull(index).orEmpty()) {
-                if (join !in skippedSites && !skipLogicalSmartCast(join)) {
+                if (logicalOperands(join) != null) {
                     val id = mutantIndex(join, ReplaceLogical.toString(), call = null)
                     if (join !in unreachable) joins[join] = id
                 }
@@ -1155,8 +1155,11 @@ class MutationTransformer(
         // 안쪽 호출부터 바꿈. `f(a < b)`라면 `a < b`가 먼저 바뀌고, 그 결과가 `f` 호출의 인자가 됨.
         expression.transformChildrenVoid()
         val owner = owners.lastOrNull() ?: return expression
-        if (isCandidatePoint(expression) && expression !in skippedSites && readsSmartCast(expression)) recordSmartCast(expression)
-        if (!isMutationPoint(expression)) return expression
+        if (!isCandidatePoint(expression) || expression in skippedSites) return expression
+        smartCastOperator(expression)?.let {
+            recordSmartCast(expression, it.toString())
+            return expression
+        }
         val targeting = operators.filter { it.targetsHere(expression) }
         if (expression in unreachable) {
             targeting.forEach { mutantIndex(expression, it.toString(), expression.symbol) }
@@ -1412,14 +1415,11 @@ class MutationTransformer(
      */
     private fun logicalOperands(expression: IrWhen): ReplaceLogical.Operands? {
         if (expression.startOffset == UNDEFINED_OFFSET || expression in generatedComparisons || expression in skippedSites) return null
-        if (skipLogicalSmartCast(expression)) return null
+        if (smartCasts.changesSmartCast(expression)) {
+            recordSmartCast(expression, ReplaceLogical.toString())
+            return null
+        }
         return ReplaceLogical.operands(expression)
-    }
-
-    private fun skipLogicalSmartCast(expression: IrWhen): Boolean {
-        if (!smartCasts.changesSmartCast(expression)) return false
-        recordSmartCast(expression, ReplaceLogical.toString())
-        return true
     }
 
     /**
@@ -1485,29 +1485,22 @@ class MutationTransformer(
         targets(call, context.irBuiltIns) && !(this == ReplaceArithmetic && call in sameArithmetic)
 
     /** 변이할 호출인지. [isCandidatePoint]이고 크기 상한 때문에 건너뛰기로 하지 않은 것. */
-    private fun isMutationPoint(call: IrCall): Boolean = isCandidatePoint(call) && call !in skippedSites && !readsSmartCast(call)
+    private fun isMutationPoint(call: IrCall): Boolean = isCandidatePoint(call) && call !in skippedSites && smartCastOperator(call) == null
 
     /** 손으로 고친 소스에서 이 호출 뒤의 스마트 캐스트나 그에 따른 오버로드 선택이 달라질 수 있는지. */
-    private fun readsSmartCast(call: IrCall): Boolean = when {
-        RemoveBooleanNegation.targets(call, context.irBuiltIns) -> RemoveBooleanNegation in operators &&
-            (smartCasts.changesSmartCast(call) || call.arguments.any(smartCasts::castedAt))
-        NegateEquality.targets(call, context.irBuiltIns) -> NegateEquality in operators &&
-            (smartCasts.changesSmartCast(call) || call.arguments.any(smartCasts::castedAt))
-        else -> RemoveUnitCall in operators && smartCasts.changesSmartCast(call)
+    private fun smartCastOperator(call: IrCall): MutationOperator? {
+        val operator = operators.firstOrNull {
+            when (it) {
+                RemoveBooleanNegation, NegateEquality, RemoveUnitCall -> it.targets(call, context.irBuiltIns)
+                else -> false
+            }
+        } ?: return null
+        if (smartCasts.changesSmartCast(call)) return operator
+        return operator.takeIf { it != RemoveUnitCall && call.arguments.any(smartCasts::castedAt) }
     }
 
-    /** [readsSmartCast]로 뺀 비교를 [scope]에 `smart_cast_skipped`로 남김. 같은 소스 자리는 한 번만. */
-    private fun recordSmartCast(call: IrCall) {
-        val operator = when {
-            RemoveBooleanNegation.targets(call, context.irBuiltIns) -> RemoveBooleanNegation
-            NegateEquality.targets(call, context.irBuiltIns) -> NegateEquality
-            else -> RemoveUnitCall
-        }
-        recordSmartCast(call, operator.toString())
-    }
-
+    /** 소스 위치가 있는 변이 후보만 호출자가 넘김. 복사된 식도 같은 소스 자리에는 한 번만 기록함. */
     private fun recordSmartCast(expression: IrExpression, name: String) {
-        if (expression.startOffset == UNDEFINED_OFFSET) return
         val point = SourceMutation(file.fileEntry.name, expression.startOffset, expression.endOffset, name, (expression as? IrCall)?.symbol)
         if (!smartCastRecords.add(point)) return
         val position = pointPosition(expression, name)

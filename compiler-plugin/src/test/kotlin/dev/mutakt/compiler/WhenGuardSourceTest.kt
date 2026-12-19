@@ -49,6 +49,32 @@ class WhenGuardSourceTest {
     private val flags = listOf(false, true)
     private fun enums(loader: ClassLoader) = loader.loadClass("E").enumConstants.toList()
 
+    @Test
+    fun enumAndLiteralDispatchKeepSkippedConditionsIntact(@TempDir dir: File) {
+        val source = """
+            enum class E { A, B, C }
+            fun narrow(e: E?) = when (val y = e) { E.B -> "B"; else if y == E.A && y.name.isNotEmpty() -> "A"; else -> "-" }
+            fun suppressed(e: E?) = when (val y = e) { E.B -> "B"; else if @Suppress("mutakt") (y == E.A && y != null) -> "A"; else -> "-" }
+            fun dead(e: E?) = if (false) when (val y = e) { E.B -> "B"; else if y == E.A && e != null -> "A"; else -> "-" } else "dead"
+            fun literal(n: Int) = when { @Suppress("mutakt") (n == 1 || n == 2) -> "pair"; n == 3 -> "three"; else -> "-" }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val plain = compile(source, enabled = false)
+        val active = compile(source, catalog)
+        val logical = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertTrue(logical.none { it.line in listOf(2, 3, 5) }, logical.toString())
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "smart_cast_skipped" && it[3] == "ReplaceLogical" }
+        assertEquals(listOf("2"), skipped.map { it[2] })
+        assertEquals("column=" + (source.lines()[1].indexOf("&&") + 1), skipped.single()[4])
+        for (name in listOf("narrow", "suppressed", "dead")) {
+            fun results(loader: ClassLoader) = (enums(loader) + null).map { loader.outcome(name, it) }
+            assertEquals(results(plain), results(active), name)
+            assertEquals(shape(plain, name), shape(active, name), name)
+        }
+        for (n in 0..4) assertEquals(plain.call("literal", n), active.call("literal", n))
+    }
+
     /** 함수별 호출 인자. 열거값은 호출할 로더의 것이어야 해서 로더를 받음. */
     private val argSets: Map<String, (ClassLoader) -> List<List<Any?>>> = mapOf(
         "written" to { _ -> xs.flatMap { x -> flags.map { listOf(x, it) } } },

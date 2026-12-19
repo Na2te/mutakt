@@ -47,6 +47,14 @@ internal val GROUP = COORDINATES.getProperty("group")
 internal val VERSION = COORDINATES.getProperty("version")
 private val DEFAULT_KOTLIN = COORDINATES.getProperty("kotlin")
 
+// ProjectBuilder locates default-imports.txt relative to Gradle's installation beacon.
+// The runner snapshots individual JARs, so the original installation layout is lost.
+internal fun gradleApiResources(home: File?, version: String, classpath: Collection<File>): List<File> {
+    val lib = home?.resolve("lib") ?: return emptyList()
+    if (lib.resolve("gradle-installation-beacon-$version.jar") !in classpath) return emptyList()
+    return listOfNotNull(lib.resolve("gradle-runtime-api-info-$version.jar").takeIf { it.isFile })
+}
+
 /** Compiler internals can change even in a patch release. Never guess the closest artifact. */
 internal fun compilerArtifactFor(kotlin: String): String =
     COORDINATES.getProperty("compiler.$kotlin") ?: throw GradleException(
@@ -675,6 +683,11 @@ class MutaktKotlinSupportPlugin : KotlinCompilerPluginSupportPlugin {
                 if (task.useGradleTest.get()) listOf(test.classpath, test.testClassesDirs) else test.taskDependencies
             } })
             task.testClasspath.from(testTask.flatMap { test -> project.provider { test.classpath } })
+            val home = project.gradle.gradleHomeDir
+            val gradleVersion = project.gradle.gradleVersion
+            task.testClasspath.from(testTask.flatMap { it.classpath.elements }.map { files ->
+                gradleApiResources(home, gradleVersion, files.map { it.asFile })
+            })
             task.javaLauncher.convention(testTask.flatMap { it.javaLauncher })
             task.testTargetJava.set(
                 project.provider { testRuntime.attributes.getAttribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE) },

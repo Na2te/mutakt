@@ -69,6 +69,7 @@ subprojects {
             if (project.path in setOf(":gradle-plugin", ":runner")) {
                 sourceSets.getByName("main").kotlin.srcDir(rootProject.file("shared/src/main/kotlin"))
                 sourceSets.getByName("test").kotlin.srcDir(rootProject.file("shared/src/lockTest/kotlin"))
+                sourceSets.getByName("test").kotlin.srcDir(rootProject.file("shared/src/jvmTest/kotlin"))
             }
             compilerOptions {
                 jvmTarget.set(JvmTarget.fromTarget("$javaTarget"))

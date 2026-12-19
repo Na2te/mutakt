@@ -118,6 +118,11 @@ internal class SmartCasts(
                 val prior = guards.size
                 for (statement in statements) {
                     statement.acceptVoid(this)
+                    // A single assignment reached unconditionally here can establish its
+                    // own type. An earlier contract on the old value cannot remove it.
+                    if (statement is IrSetValue && deferredValues[statement.symbol] === statement.value) {
+                        guards.addLast(Guard(ValuePath(statement.symbol), statement.value.type, emptyList()))
+                    }
                     // On the path past a guard clause, the test must have selected its other branch.
                     val guard = statement as? IrWhen ?: continue
                     if (guard.origin != IrStatementOrigin.IF || guard.branches.size !in 1..2) continue
@@ -220,7 +225,8 @@ internal class SmartCasts(
             // An explicit ! can be removed. A synthetic negation (for example !=) only flips the guard.
             val removable = RemoveBooleanNegation.targets(condition, builtIns)
             if (removable) links.add(condition)
-            condition.arguments[0]?.let { collectGuards(it, !truth, into, links) }
+            // Boolean.not and the built-in equality have no optional operands.
+            collectGuards(condition.arguments[0]!!, !truth, into, links)
             if (removable) links.removeAt(links.lastIndex)
             return
         }
@@ -243,8 +249,8 @@ internal class SmartCasts(
                 type = condition.typeOperand
             }
             condition is IrCall && condition.symbol == builtIns.eqeqSymbol -> {
-                val left = condition.arguments[0] ?: return
-                val right = condition.arguments[1] ?: return
+                val left = condition.arguments[0]!!
+                val right = condition.arguments[1]!!
                 val leftBoolean = (left as? IrConst)?.value as? Boolean
                 val rightBoolean = (right as? IrConst)?.value as? Boolean
                 val constant = leftBoolean ?: rightBoolean
@@ -273,8 +279,9 @@ internal class SmartCasts(
         return owner.contractDescription != null
     }
 
-    /** A Boolean getter or function with no contract cannot narrow the receiver or arguments. */
-    private fun IrCall.canRefineArguments(): Boolean = symbol == builtIns.booleanNotSymbol ||
+    /** A nullable or non-Boolean result can carry returns(null) or returnsNotNull()
+     * through an alias. An ordinary getter without a contract cannot refine its inputs. */
+    private fun IrCall.canRefineArguments(): Boolean = origin == IrStatementOrigin.EXCLEXCL || symbol == builtIns.booleanNotSymbol ||
         symbol == builtIns.eqeqSymbol || symbol == builtIns.eqeqeqSymbol || mayHaveContract()
 
     /** Comparisons and negation narrow a value through their Boolean result. Merely
@@ -316,16 +323,14 @@ internal class SmartCasts(
                 val indirect = when (value) {
                     is IrGetValue -> immutableSource(value)?.let(::lastDependentRead) ?: 0
                     is IrTypeOperatorCall -> lastDependentRead(value.argument)
-                    is IrCall -> if (value.origin == IrStatementOrigin.EXCLEXCL || (value.type.isBoolean() && value.canRefineArguments())) {
-                        value.arguments.maxOfOrNull(::lastDependentRead) ?: 0
+                    is IrCall -> if (value.canRefineArguments()) {
+                        value.arguments.fold(0) { last, arg -> maxOf(last, lastDependentRead(arg)) }
                     } else 0
                     is IrWhen -> value.branches.fold(0) { last, branch ->
                         maxOf(last, lastDependentRead(branch.condition), lastDependentRead(branch.result))
                     }
-                    is IrBlock -> {
-                        val receiver = value.leadingInitializer()
-                        maxOf(lastDependentRead(receiver), lastDependentRead(value.statements.lastOrNull() as? IrExpression))
-                    }
+                    is IrBlock -> maxOf(lastDependentRead(value.leadingInitializer()),
+                        lastDependentRead(value.statements.lastOrNull() as? IrExpression))
                     else -> 0
                 }
                 maxOf(direct, indirect)
@@ -339,13 +344,13 @@ internal class SmartCasts(
             val end = position.end
             val checked = when (expression) {
                 is IrCall -> {
-                    val read = expression.arguments.maxOfOrNull(::lastDependentRead) ?: 0
+                    val read = expression.arguments.fold(0) { last, arg -> maxOf(last, lastDependentRead(arg)) }
                     if (read > end && expression.canRefineOnReturn()) read else 0
                 }
                 is IrTypeOperatorCall -> if (expression.operator == IrTypeOperator.CAST &&
                     !expression.argument.type.isSubtypeOf(expression.typeOperand, types)) lastDependentRead(expression.argument) else 0
                 is IrWhen -> if (expression.branches.any { it.result.type.isNothing() })
-                    expression.branches.maxOf { lastDependentRead(it.condition) } else 0
+                    expression.branches.fold(0) { last, branch -> maxOf(last, lastDependentRead(branch.condition)) } else 0
                 else -> 0
             }
             val nested = maxOf(checked, checkedDuringEvaluation[expression] ?: 0)
@@ -367,7 +372,7 @@ internal class SmartCasts(
                 }
                 is IrCall -> {
                     val predicate = RemoveBooleanNegation.targets(expression, builtIns) ||
-                        (expression.symbol == builtIns.eqeqSymbol && expression.arguments.any { it?.type?.isBoolean() == true })
+                        NegateEquality.targets(expression, builtIns)
                     if ((predicate || RemoveUnitCall.targets(expression, builtIns)) &&
                         expression.arguments.any { lastDependentRead(it) > end } &&
                         (predicate || expression.mayHaveContract())) flowDependent += expression
@@ -398,7 +403,7 @@ internal class SmartCasts(
                 receiverPath(value.argument) in typeNarrowed || castedAt(value.argument)
             value is IrCall && value.symbol == builtIns.booleanNotSymbol -> castedAt(value.arguments[0])
             value is IrCall && value.type.isBoolean() && value.canRefineArguments() ->
-                value.arguments.any { it != null && it.type.isNullable() && castedAt(it) }
+                value.arguments.any(::castedAt)
             else -> false
         }
     }

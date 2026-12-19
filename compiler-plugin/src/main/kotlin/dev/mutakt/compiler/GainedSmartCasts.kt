@@ -150,7 +150,7 @@ private class GainedSmartCasts(
     private val branches = linkedMapOf<IrExpression, MutableList<Branch>>()
     private val loopJumps = hashMapOf<IrLoop, MutableList<Jump>>()
     private val pendingJumps = TreeMap<Int, Jump>()
-    private val rightOperand = hashMapOf<IrExpression, Pair<IrExpression, Branch>>()
+    private val rightOperand = hashMapOf<IrExpression, ReplaceLogical.Operands>()
     private val originals = hashMapOf<IrExpression, Original>()
     private val parents = hashMapOf<IrExpression, MutableSet<IrExpression>>()
     private val sites = mutableSetOf<IrExpression>()
@@ -205,7 +205,7 @@ private class GainedSmartCasts(
         }
         when (value) {
             is IrVararg -> for (element in value.elements) {
-                indexArgument(if (element is IrSpreadElement) element.expression else element as? IrExpression)
+                indexArgument(if (element is IrSpreadElement) element.expression else element as IrExpression)
             }
             is IrWhen -> if (ReplaceLogical.operands(value) == null) value.branches.forEach { indexArgument(it.result) }
             is IrContainerExpression -> if (value !is IrReturnableBlock) indexArgument(value.statements.lastOrNull() as? IrExpression)
@@ -249,7 +249,8 @@ private class GainedSmartCasts(
 
     private fun inspectWhen(expression: IrWhen) {
         ReplaceLogical.operands(expression)?.let { logical ->
-            inspectBranch(logical.left, !logical.isOr, ranges.getValue(logical.right), expression)
+            rightOperand[expression] = logical
+            inspectBranch(logical.left, !logical.isOr, ranges.getValue(logical.right))
             return
         }
         if (expression.origin != IrStatementOrigin.IF && expression.origin != IrStatementOrigin.WHEN) return
@@ -273,10 +274,9 @@ private class GainedSmartCasts(
         }
     }
 
-    private fun inspectBranch(guard: IrExpression, truth: Boolean?, region: IntRange, flip: IrExpression? = null) {
+    private fun inspectBranch(guard: IrExpression, truth: Boolean?, region: IntRange) {
         val branch = Branch(truth, region)
         branches.getOrPut(guard, ::mutableListOf).add(branch)
-        if (flip != null) rightOperand[flip] = guard to branch
         // We visit branches inside out. Keep guards up to the target loop, even when
         // a branch contains only a jump and will be pruned for having no argument reads.
         if (pendingJumps.isEmpty()) return
@@ -289,19 +289,19 @@ private class GainedSmartCasts(
         // A call can depend on a val whose initializer was visited before the call. Index all
         // value contributions at their original offsets before discarding unrelated regions.
         for ((value, path) in argumentPaths) {
-            val at = ranges[value]?.first ?: continue
+            val at = ranges.getValue(value).first
             reads.getOrPut(path, ::mutableListOf).add(Read(at, value.type))
             readPositions += at
         }
         readPositions.sort()
         reads.values.forEach { it.sortBy(Read::position) }
-        fun unread(branch: Branch): Boolean {
-            val first = readPositions.binarySearch(branch.region.first).let { if (it < 0) it.inv() else it }
-            return first == readPositions.size || readPositions[first] > branch.region.last
+        fun unread(region: IntRange): Boolean {
+            val first = insertionIndex(readPositions.binarySearch(region.first))
+            return first == readPositions.size || readPositions[first] > region.last
         }
-        branches.values.forEach { it.removeAll(::unread) }
+        branches.values.forEach { group -> group.removeAll { unread(it.region) } }
         branches.entries.removeAll { it.value.isEmpty() }
-        rightOperand.entries.removeAll { unread(it.value.second) }
+        rightOperand.entries.removeAll { unread(ranges.getValue(it.value.right)) }
         for (guard in branches.keys) condition(guard)
         if (accesses.isEmpty()) return
         // Keep the original condition graph, then propagate one edit at a time. A shared
@@ -309,11 +309,10 @@ private class GainedSmartCasts(
         // Prefixes of a long chain never retain every other prefix's hypothetical results.
         for (site in sites + rightOperand.keys) {
             if (site in changes) continue
-            val rhs = rightOperand[site]
-            if (rhs != null) {
-                val original = originals.getValue(rhs.first).flow
-                val truth = requireNotNull(rhs.second.truth)
-                if (gains(original.at(truth), original.at(!truth), rhs.second.region)) {
+            val logical = rightOperand[site]
+            if (logical != null) {
+                val original = originals.getValue(logical.left).flow
+                if (gains(original.at(!logical.isOr), original.at(logical.isOr), ranges.getValue(logical.right))) {
                     changes += site
                     continue
                 }
@@ -348,7 +347,7 @@ private class GainedSmartCasts(
         while (id >= 0) {
             if (!original[id]) {
                 val positions = accesses[id].reads
-                val first = positions.binarySearch(region.first).let { if (it < 0) it.inv() else it }
+                val first = insertionIndex(positions.binarySearch(region.first))
                 if (first < positions.size && positions[first] <= region.last) return true
             }
             id = edited.nextSetBit(id + 1)
@@ -468,13 +467,16 @@ private class GainedSmartCasts(
         return Flow(afterWrites(yes, between), afterWrites(no, between))
     }
 
+    /** Read and write positions are unique. A hit is itself the first index in the range. */
+    private fun insertionIndex(result: Int): Int = if (result < 0) result.inv() else result
+
     private fun afterWrites(facts: BitSet, range: IntRange): BitSet {
         if (facts.isEmpty || assignments.isEmpty()) return facts
         var remaining = facts
         var id = facts.nextSetBit(0)
         while (id >= 0) {
             val writes = accesses[id].writes
-            val at = writes.binarySearch(range.first).let { if (it < 0) it.inv() else it }
+            val at = insertionIndex(writes.binarySearch(range.first))
             if (at < writes.size && writes[at] <= range.last) {
                 if (remaining === facts) remaining = facts.clone() as BitSet
                 remaining.clear(id)
@@ -490,21 +492,19 @@ private class GainedSmartCasts(
         if (value.origin != IrStatementOrigin.IF && value.origin != IrStatementOrigin.WHEN) return Flow()
         var precedingConditionsFalse = EMPTY
         var joined: Flow? = null
-        fun include(result: Flow) {
-            val previous = joined
-            joined = if (previous == null) result else Flow(previous.yes intersect result.yes, previous.no intersect result.no)
-        }
+        fun include(result: Flow): Flow = joined?.let {
+            Flow(it.yes intersect result.yes, it.no intersect result.no)
+        } ?: result
         for (branch in value.branches) {
             precedingConditionsFalse = afterWrites(precedingConditionsFalse, branch.condition)
             val test = condition(branch.condition)
             if (!branch.result.type.isNothing()) {
-                include(condition(branch.result).adding(afterWrites(precedingConditionsFalse + test.yes, branch.result)))
+                joined = include(condition(branch.result).adding(afterWrites(precedingConditionsFalse + test.yes, branch.result)))
             }
             if (isElseBranch(branch)) return joined ?: Flow()
             precedingConditionsFalse += test.no
         }
-        include(Flow().adding(precedingConditionsFalse))
-        return requireNotNull(joined)
+        return include(Flow().adding(precedingConditionsFalse))
     }
 
     private fun IrCall.isEquality() = symbol == builtIns.eqeqeqSymbol || NegateEquality.targets(this, builtIns)
