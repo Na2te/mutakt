@@ -327,6 +327,36 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun theOuterRightOperandUsesFactsFromTheEditedInnerCondition() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun both(x: Any?, f: Boolean) = (f || x is String) && enabled(x)
+            fun either(x: Any?, f: Boolean) = (f && x !is String) || enabled(x)
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val plain = compile(source, enabled = false)
+        val inner = compile(source.replace("f || x is", "f && x is").replace("f && x !is", "f || x !is"), enabled = false)
+        val outer = compile(source.replace("x is String) &&", "x is String) ||")
+            .replace("x !is String) ||", "x !is String) &&"), enabled = false)
+        val measured = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }.associateBy { it.line to it.column }
+        assertEquals(listOf(source.position("fun both", "||"), source.position("fun either", "&&")), skipped("ReplaceLogical"))
+        assertEquals(setOf(source.position("fun both", "&&"), source.position("fun either", "||")), sites.keys)
+        for ((name, op) in listOf("both" to "&&", "either" to "||")) {
+            val flag = name == "both"
+            assertEquals(false, plain.call(name, "x", flag), name)
+            assertEquals(true, inner.call(name, "x", flag), name)
+            val site = sites.getValue(source.position("fun $name", op))
+            for (x in listOf(null, 7, "x")) for (f in listOf(false, true)) {
+                activeMutant = NO_MUTANT
+                assertEquals(plain.call(name, x, f), measured.call(name, x, f), name)
+                activeMutant = site.id
+                assertEquals(outer.call(name, x, f), measured.call(name, x, f), name)
+            }
+        }
+    }
+
+    @Test
     fun aNewFactCanChangeOneArgumentWhileTheOtherFactsStayTheSame() {
         val source = """
             import dev.mutakt.compiler.JavaStrings.enabled
@@ -422,8 +452,9 @@ class SmartCastControlFlowTest {
             fun onNull(x: Any?, f: Boolean, b: Boolean) = if (missing(x) == null) enabled(x) else f
             fun boolean(x: Any?, f: Boolean, b: Boolean): Boolean { val y = detect(x); return if (y == true) enabled(x) else f }
             fun receiver(x: Any?, f: Boolean, b: Boolean) = if (find(x)?.length == 1) enabled(x) else f
+            fun independent(x: Any?, f: Boolean, b: Boolean): Boolean { val previous = find(x) == null; return if (!(x !is String)) enabled(x) else previous }
             fun widened(x: Any?, f: Boolean, b: Boolean) = if (find(x)?.length == 1) !enabled(x as Any?) else b
-        """, listOf("onNull", "boolean", "receiver"), listOf("widened"))
+        """, listOf("onNull", "boolean", "receiver"), listOf("independent", "widened"))
     }
 
     @Test
