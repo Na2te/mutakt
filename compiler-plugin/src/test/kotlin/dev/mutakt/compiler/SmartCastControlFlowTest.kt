@@ -1716,6 +1716,59 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun anExternalContractCanProveNonNullEvenWhenItsClassIsOnlyPresentAtRuntime() {
+        fun classes(loader: ClassLoader) = (loader as URLClassLoader).use { File(it.urLs.single().toURI()) }
+        val model = classes(compile("package model; interface Tag", enabled = false))
+        val guards = """
+            @file:OptIn(kotlin.contracts.ExperimentalContracts::class)
+            package guards
+            import model.Tag
+            import kotlin.contracts.*
+            fun tagged(): Any? = object : Tag {}
+            fun isTagged(x: Any?): Boolean {
+                contract { returns(true) implies (x is Tag) }
+                return x is Tag
+            }
+            fun isOther(x: Any?): Boolean {
+                contract { returns(true) implies (x !is Tag?) }
+                return x !is Tag?
+            }
+        """.trimIndent()
+        val library = classes(compile(guards, enabled = false, additionalClasspath = listOf(model)))
+        val source = """
+            import guards.*
+            @JvmName("nullable") fun enabled(x: Any?) = false
+            fun enabled(x: Any) = true
+            fun positive(x: Any?, flag: Boolean) = if (flag || isTagged(x)) enabled(x) else false
+            fun negative(x: Any?, flag: Boolean) = if (flag || isOther(x)) enabled(x) else false
+            fun example() = positive(tagged(), true)
+            fun other() = negative("string", true)
+            fun unrelated(x: Any?, y: Any?, flag: Boolean) = if (flag || isTagged(x)) enabled(y) else false
+        """.trimIndent()
+        fun consumer(text: String, catalog: File? = null): URLClassLoader {
+            val loader = compile(text, catalog, enabled = catalog != null, additionalClasspath = listOf(library)) as URLClassLoader
+            return loader.use {
+                URLClassLoader(it.urLs + library.toURI().toURL() + model.toURI().toURL(), it.parent)
+            }
+        }
+        val catalog = File(dir, "sites.tsv")
+        consumer(source).use { original ->
+            consumer(source.replace("||", "&&")).use { edited ->
+                consumer(source, catalog).use { instrumented ->
+                    for (name in listOf("example", "other")) {
+                        assertEquals(false, original.call(name), name)
+                        assertEquals(false, instrumented.call(name), name)
+                        assertEquals(true, edited.call(name), name)
+                    }
+                }
+            }
+        }
+        val sites = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(listOf(source.position("fun unrelated", "||")), sites.map { it.line to it.column })
+        assertEquals(listOf("positive", "negative").map { source.position("fun $it", "||") }, skipped("ReplaceLogical"))
+    }
+
+    @Test
     fun externalContractsOnArgumentsAndReceiversAreRecognizedWithoutExcludingUnrelatedCalls() {
         val library = """
             package guards

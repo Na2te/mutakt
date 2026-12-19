@@ -13,6 +13,7 @@ import org.jetbrains.kotlin.fir.contracts.description.ConeLogicalNot
 import org.jetbrains.kotlin.fir.declarations.FirContractDescriptionOwner
 import org.jetbrains.kotlin.fir.declarations.FirFunction
 import org.jetbrains.kotlin.fir.lazy.AbstractFir2IrLazyDeclaration
+import org.jetbrains.kotlin.fir.types.isMarkedNullable
 import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.IrStatement
@@ -652,8 +653,14 @@ private class GainedSmartCasts(
                 val index = declaration.typeParameters.indexOfFirst { it.symbol.name == name }
                 call.typeArguments.getOrNull(index)
             }
-            if (argument == null || type == null) Flow() else {
-                val test = instanceCheck(argument, type)
+            if (argument == null) Flow() else {
+                // A dependency can mention a class absent from the consumer's compile classpath.
+                // Even without that class, x is T and x !is T? still prove x is non-null.
+                val test = when {
+                    type != null -> instanceCheck(argument, type)
+                    predicate.type.isMarkedNullable -> Flow(no = nullCheck(argument).no)
+                    else -> Flow(yes = nullCheck(argument).no)
+                }
                 if (predicate.isNegated) test.reversed() else test
             }
         }
