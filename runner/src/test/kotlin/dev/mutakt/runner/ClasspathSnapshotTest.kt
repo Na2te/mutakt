@@ -187,6 +187,30 @@ class ClasspathSnapshotTest {
     }
 
     @Test
+    fun `removing a class or replacing a jar with a directory causes a fresh copy`(@TempDir dir: File) {
+        val classes = File(dir, "classes")
+        val obsolete = classes.file("sample/Old.class", "old")
+        val library = jar(File(dir, "lib.jar"), "sample/Library.class" to "library")
+        for ((entry, staleClass) in listOf(classes to "sample.Old", library to "sample.Library")) {
+            val attempts = mutableListOf<Int>()
+            ClasspathSnapshot.take(listOf(entry), File(dir, "work/cp"), null) { attempt ->
+                attempts.add(attempt)
+                if (attempt == 0) {
+                    assertTrue(if (entry == library) library.delete() else obsolete.delete())
+                    entry.file("sample/New.class", "new")
+                }
+            }.use { snapshot ->
+                assertEquals(listOf(0, 1), attempts)
+                snapshot.requireClasses(listOf("sample.New"))
+                val missing = assertThrows(SnapshotException::class.java) {
+                    snapshot.requireClasses(listOf(staleClass))
+                }
+                assertTrue(staleClass in missing.message!!, missing.message)
+            }
+        }
+    }
+
+    @Test
     fun `test classes that are not in the copy stop the run`(@TempDir dir: File) {
         val classes = File(dir, "build/classes").apply { file("a/ATest.class", "A") }
         val jar = jar(File(dir, "lib.jar"), "b/BTest.class" to "B")
@@ -357,6 +381,11 @@ class ClasspathSnapshotTest {
         assertTrue("cannot read the manifest" in failure.message!!, failure.message)
         assertFalse(File(dir, "work/cp").exists())
 
+        val args = listOf("-javaagent:$malformed=keep=options")
+        ClasspathSnapshot.take(emptyList(), File(dir, "work/cp"), null, javaAgents = javaAgentJars(args)).use {
+            assertEquals(args, it.mapJavaAgents(args))
+        }
+
         // Git LFS 포인터만 남은 jar처럼 zip이 아닌 파일은 테스트 JVM도 건너뛰어 그대로 복사함.
         val pointer = File(dir, "libs/lfs.jar").apply { writeText("version https://git-lfs.github.com/spec/v1\n") }
         take(dir, listOf(pointer)).close()
@@ -497,6 +526,49 @@ class ClasspathSnapshotTest {
         assertEquals(values - "android_resource_apk", (copied.stringPropertyNames() - "android_resource_apk").associateWith { copied.getProperty(it) })
         assertTrue(before.contentEquals(jar.readBytes()), "the original jar was changed")
         snapshot.close()
+    }
+
+    @Test
+    fun `Android paths are never rewritten inside a cached artifact or an agent outside the classpath`(@TempDir dir: File) {
+        val home = File(dir, "gradle-home")
+        val manifest = dir.file("app/build/AndroidManifest.xml", "<manifest/>")
+        val config = TEST_CONFIG to propertiesText(mapOf("android_merged_manifest" to manifest.absolutePath))
+        val cached = storeJar(home, "g/test/1.0", "test.jar", config, attributes = emptyMap())
+        val agent = jar(File(dir, "agent.jar"), config, attributes = mapOf("Premain-Class" to "sample.Agent"))
+        val cachedBytes = cached.readBytes()
+        val agentBytes = agent.readBytes()
+        ClasspathSnapshot.take(
+            listOf(cached), File(dir, "work/cp"), home, javaAgents = listOf(agent), rootDir = dir,
+        ).use { snapshot ->
+            val agentCopy = File(snapshot.mapJavaAgents(listOf("-javaagent:$agent")).single().removePrefix("-javaagent:"))
+            assertEquals(cached.realPath(), snapshot.map(listOf(cached)).single().realPath())
+            assertNotEquals(agent.realPath(), agentCopy.realPath())
+            assertTrue(cachedBytes.contentEquals(cached.readBytes()))
+            assertTrue(agentBytes.contentEquals(agentCopy.readBytes()))
+        }
+    }
+
+    @Test
+    fun `unreadable and unchanged Android test inputs keep their original bytes`(@TempDir dir: File) {
+        val home = File(dir, "gradle-home")
+        val stored = storeJar(home, "g/res/1.0", "res.jar", "r" to "data", attributes = emptyMap())
+        val unmodified = File(dir, "config").apply {
+            file(TEST_CONFIG, propertiesText(mapOf(
+                "android_merged_manifest" to "relative/AndroidManifest.xml",
+                "android_resource_apk" to stored.absolutePath,
+                "android_merged_assets" to "invalid\u0000path",
+            )) + "# keep this comment\n")
+        }
+        val malformed = jar(File(dir, "config.jar"), TEST_CONFIG to "android_merged_resources=\\u00xz")
+        val pointer = dir.file("pointer.jar", "version https://git-lfs.github.com/spec/v1\n")
+        val entries = listOf(unmodified, malformed, pointer)
+        ClasspathSnapshot.take(entries, File(dir, "work/cp"), home, rootDir = dir).use { snapshot ->
+            for ((original, copy) in entries.zip(snapshot.map(entries))) {
+                assertNotEquals(original.realPath(), copy.realPath())
+                fun bytes(f: File) = (if (f.isDirectory) File(f, TEST_CONFIG) else f).readBytes()
+                assertTrue(bytes(original).contentEquals(bytes(copy)), original.name)
+            }
+        }
     }
 
     @Test

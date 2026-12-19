@@ -88,7 +88,10 @@ class NamedVintageGroups
 
 class InheritedVintageNames(index: Int, label: String) : VolatileVintageNames(index, label)
 
-class DelegatingParameterRunner(type: Class<*>) : Parameterized(type)
+class DelegatingParameterRunner(type: Class<*>) : Parameterized(type) {
+    // ParentRunner.validate() is private. Sharing its name does not override a JUnit hook.
+    fun validate() = Unit
+}
 
 @RunWith(DelegatingParameterRunner::class)
 class DelegatingVintageNames(index: Int, label: String) : VolatileVintageNames(index, label)
@@ -243,6 +246,28 @@ class FailureIdentityTest {
         val request = LauncherDiscoveryRequestBuilder.request().filters(EngineFilter.includeEngines("junit-vintage")).build()
         val plan = TestPlan.from(true, listOf(engine), request.configurationParameters, request.outputDirectoryCreator)
         return FailureIdentities().apply { testPlanExecutionStarted(plan) }
+    }
+
+    @Test
+    fun onlyRunnersInheritingTheDefaultParameterRowsUseTheirPosition() {
+        for ((owner, positional) in listOf(
+            VolatileVintageNames::class.java to true,
+            InheritedVintageNames::class.java to true,
+            DelegatingVintageNames::class.java to true,
+            CustomParameterGroups::class.java to false,
+            NamedVintageGroups::class.java to false,
+        )) {
+            val engine = EngineDescriptor(UniqueId.forEngine("junit-vintage"), "Vintage")
+            val runner = engine.child("runner", owner.name, TestDescriptor.Type.CONTAINER, ClassSource.from(owner))
+            runner.child("test", "[first]", TestDescriptor.Type.CONTAINER)
+            val row = runner.child("test", "[second]", TestDescriptor.Type.CONTAINER)
+            val test = row.child("test", "verify[second]", TestDescriptor.Type.TEST)
+            val identities = vintageIdentities(engine)
+            val label = if (positional) "[#1]" else "[second]"
+            val expected = runner.uniqueId.append("test", label)
+            assertEquals(expected.toString(), identities.of(TestIdentifier.from(row)), owner.name)
+            assertEquals(expected.append("test", "verify$label").toString(), identities.of(TestIdentifier.from(test)), owner.name)
+        }
     }
 
     @Test
