@@ -34,6 +34,7 @@ import org.jetbrains.org.objectweb.asm.tree.JumpInsnNode
 import org.jetbrains.org.objectweb.asm.tree.LookupSwitchInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MultiANewArrayInsnNode
 import org.jetbrains.org.objectweb.asm.tree.TableSwitchInsnNode
+import org.jetbrains.org.objectweb.asm.tree.TryCatchBlockNode
 import org.jetbrains.org.objectweb.asm.tree.TypeInsnNode
 import org.jetbrains.org.objectweb.asm.tree.VarInsnNode
 import java.io.File
@@ -429,6 +430,7 @@ private fun removeUnreachable(method: MethodNode) {
         if (!reachable[index]) { reachable[index] = true; work += index }
     }
     nodes.firstOrNull()?.let(::reach)
+    val liveRegions = mutableSetOf<TryCatchBlockNode>()
     while (true) {
         while (work.isNotEmpty()) {
             val node = nodes[work.removeLast()]
@@ -440,17 +442,21 @@ private fun removeUnreachable(method: MethodNode) {
                 else -> node.next?.let(::reach)
             }
         }
-        var grown = false
+        // Several disjoint regions can share a handler. Reaching that handler through
+        // one region does not keep the other regions (or their empty labels) alive.
         for (block in method.tryCatchBlocks) {
+            if (block in liveRegions) continue
             val start = method.instructions.indexOf(block.start)
             val end = method.instructions.indexOf(block.end)
-            val handler = method.instructions.indexOf(block.handler)
-            if (!reachable[handler] && (start until end).any { reachable[it] }) { reach(block.handler); grown = true }
+            if ((start until end).any { reachable[it] && nodes[it].opcode >= 0 }) {
+                liveRegions += block
+                reach(block.handler)
+            }
         }
-        if (!grown) break
+        if (work.isEmpty()) break
     }
+    method.tryCatchBlocks.retainAll(liveRegions)
     for ((index, node) in nodes.withIndex()) if (!reachable[index] && node !is LabelNode) method.instructions.remove(node)
-    method.tryCatchBlocks.removeAll { !reachable[nodes.indexOf(it.handler)] }
     var changed = true
     while (changed) {
         changed = false
