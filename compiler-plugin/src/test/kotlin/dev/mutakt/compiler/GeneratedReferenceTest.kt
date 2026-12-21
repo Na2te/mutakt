@@ -1,0 +1,189 @@
+package dev.mutakt.compiler
+
+import org.jetbrains.org.objectweb.asm.ClassWriter
+import org.jetbrains.org.objectweb.asm.ConstantDynamic
+import org.jetbrains.org.objectweb.asm.Handle
+import org.jetbrains.org.objectweb.asm.Opcodes.*
+import org.jetbrains.org.objectweb.asm.Type
+import org.jetbrains.org.objectweb.asm.tree.MethodNode
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+
+class GeneratedReferenceTest {
+    @TempDir lateinit var dir: File
+
+    private val fieldAccess = ACC_PUBLIC or ACC_STATIC or ACC_FINAL
+
+    private fun helper(
+        access: Int = ACC_PUBLIC or ACC_SYNTHETIC,
+        parent: String = "java/lang/Object",
+        interfaces: Array<String> = emptyArray(),
+        define: ClassWriter.() -> Unit = {},
+    ) = ClassWriter(ClassWriter.COMPUTE_MAXS).apply {
+        visit(V17, access, "Helper", null, parent, interfaces)
+        define()
+        visitEnd()
+    }.toByteArray()
+
+    private fun method(body: MethodNode.() -> Unit) =
+        MethodNode(ASM9, ACC_STATIC, "sample", "()V", null, null).apply {
+            body()
+            visitInsn(RETURN)
+        }
+
+    private fun problem(before: ByteArray, after: ByteArray?, reference: MethodNode): String? {
+        File(dir, "Helper.class").writeBytes(before)
+        val output = if (after == null) emptyMap() else mapOf("Helper.class" to after)
+        return generatedReferenceProblem("Caller", reference, listOf(dir), output)
+    }
+
+    private fun readText(bytes: ByteArray): Any? = object : ClassLoader() {
+        fun load() = defineClass("Helper", bytes, 0, bytes.size)
+    }.load().getField("text").get(null)
+
+    private val readField = method {
+        visitFieldInsn(GETSTATIC, "Helper", "text", "Ljava/lang/String;")
+        visitInsn(POP)
+    }
+
+    @Test
+    fun absentConstantAndTheStringNullAreDifferentGeneratedFieldValues() {
+        fun constant(value: String?) = helper {
+            visitField(fieldAccess, "text", "Ljava/lang/String;", null, value).visitEnd()
+        }
+        val original = constant(null)
+        val changed = constant("null")
+        assertNull(readText(original))
+        assertEquals("null", readText(changed))
+        assertNull(problem(original, original, readField))
+        assertTrue(problem(original, changed, readField).orEmpty().contains("class Helper"))
+    }
+
+    @Test
+    fun addingOrRemovingAStaticInitializerCanChangeASyntheticField() {
+        fun owner(initialize: Boolean, text: String = "ready") = helper(ACC_PUBLIC) {
+            visitField(fieldAccess or ACC_SYNTHETIC, "text", "Ljava/lang/String;", null, null).visitEnd()
+            method {}.accept(this)
+            if (initialize) {
+                visitMethod(ACC_STATIC, "<clinit>", "()V", null, null).apply {
+                    visitCode()
+                    visitLdcInsn(text)
+                    visitFieldInsn(PUTSTATIC, "Helper", "text", "Ljava/lang/String;")
+                    visitInsn(RETURN)
+                    visitMaxs(0, 0)
+                    visitEnd()
+                }
+            }
+        }
+        val original = owner(false)
+        val changed = owner(true)
+        assertNull(readText(original))
+        assertEquals("ready", readText(changed))
+        assertNull(problem(original, original, readField))
+        assertNull(problem(changed, changed, readField))
+        assertTrue(problem(changed, owner(true, "later"), readField).orEmpty().contains("different code"))
+        for ((before, after) in listOf(original to changed, changed to original)) {
+            assertTrue(problem(before, after, readField).orEmpty().contains("initializer of field Helper.text"))
+        }
+    }
+
+    @Test
+    fun restoredCodeRequiresTheSameGeneratedClassShape() {
+        val original = helper()
+        val reference = method { visitLdcInsn(Type.getObjectType("Helper")); visitInsn(POP) }
+        assertNull(problem(original, original, reference))
+        for (changed in listOf(
+            helper(ACC_PUBLIC), helper(parent = "java/lang/Exception"),
+            helper(interfaces = arrayOf("java/io/Serializable")),
+            helper { visitField(fieldAccess, "added", "I", null, 1).visitEnd() },
+            helper { method {}.accept(this) },
+        )) {
+            assertEquals("class Helper, which is generated differently in the mutated output", problem(original, changed, reference))
+        }
+    }
+
+    @Test
+    fun dynamicConstantsAndArraysKeepTheirGeneratedDependencies() {
+        val boot = Handle(H_INVOKESTATIC, "Bootstrap", "resolve",
+            "(Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/Class;[Ljava/lang/Object;)Ljava/lang/Object;", false)
+        fun constant(desc: String, vararg args: Any, bootstrap: Handle = boot) = method {
+            visitLdcInsn(ConstantDynamic("value", desc, bootstrap, *args))
+            visitInsn(POP)
+        }
+        val read = Handle(H_GETSTATIC, "Helper", "text", "Ljava/lang/String;", false)
+        val original = helper { visitField(fieldAccess, "text", "Ljava/lang/String;", null, "saved").visitEnd() }
+        for (ref in listOf(
+            constant("LHelper;"),
+            constant("Ljava/lang/Object;", read),
+            constant("Ljava/lang/Object;", bootstrap = Handle(H_INVOKESTATIC, "Helper", "resolve", boot.desc, false)),
+            constant("Ljava/lang/Object;", Type.getType("[LHelper;")),
+            method {
+                visitInsn(ICONST_1)
+                visitInsn(ICONST_2)
+                visitMultiANewArrayInsn("[[LHelper;", 2)
+                visitInsn(POP)
+            },
+        )) {
+            assertNull(problem(original, original, ref))
+            assertEquals("class Helper, which is missing from the mutated output", problem(original, null, ref))
+        }
+        // A method handle targeting a field of an ordinary owner must still check the field.
+        val owner = helper(ACC_PUBLIC) {
+            visitField(fieldAccess or ACC_SYNTHETIC, "text", "Ljava/lang/String;", null, "saved").visitEnd()
+        }
+        val ref = constant("Ljava/lang/Object;", read)
+        assertNull(problem(owner, owner, ref))
+        assertTrue(problem(owner, helper(ACC_PUBLIC), ref).orEmpty().contains("field Helper.text"))
+        assertTrue(problem(owner, null, ref).orEmpty().contains("class Helper"))
+    }
+
+    @Test
+    fun onlyMatchingSyntheticFieldsMayBeReused() {
+        val flags = fieldAccess or ACC_SYNTHETIC
+        fun owner(access: Int = flags, text: String = "a", desc: String = "Ljava/lang/String;") = helper(ACC_PUBLIC) {
+            visitField(access, "text", desc, null, if (desc == "I") 1 else text).visitEnd()
+        }
+        val original = owner()
+        val renamed = helper(ACC_PUBLIC) { visitField(flags, "other", "Ljava/lang/String;", null, "a").visitEnd() }
+        for (changed in listOf(renamed, owner(flags or ACC_TRANSIENT), owner(text = "b"), owner(desc = "I"))) {
+            assertTrue(problem(original, changed, readField).orEmpty().contains("field Helper.text"))
+        }
+        val member = method {
+            visitVarInsn(ALOAD, 0)
+            visitFieldInsn(GETFIELD, "Helper", "name", "I")
+            visitInsn(POP)
+        }
+        val instance = helper(ACC_PUBLIC) { visitField(ACC_SYNTHETIC, "name", "I", null, null).visitEnd() }
+        assertNull(problem(instance, instance, member))
+    }
+
+    @Test
+    fun aSyntheticMethodWithAnUnrecognizableGateCannotBeSubstituted() {
+        fun owner(gated: Boolean) = helper(ACC_PUBLIC) {
+            visitMethod(ACC_STATIC or ACC_SYNTHETIC, "delegate", "()V", null, null).apply {
+                visitCode()
+                if (gated) {
+                    visitLdcInsn(":app")
+                    visitInsn(ICONST_1)
+                    visitMethodInsn(INVOKESTATIC, "dev/mutakt/runtime/MutantSwitch", GENERATED_GATE_NAME, "(Ljava/lang/String;I)Z", false)
+                    visitInsn(POP)
+                }
+                visitInsn(RETURN)
+                visitMaxs(0, 0)
+                visitEnd()
+            }
+        }
+        val call = method { visitMethodInsn(INVOKESTATIC, "Helper", "delegate", "()V", false) }
+        val original = owner(false)
+        val gated = owner(true)
+        assertTrue(problem(original, null, call).orEmpty().contains("method Helper.delegate"))
+        assertTrue(problem(original, helper(ACC_PUBLIC) { method {}.accept(this) }, call).orEmpty().contains("is missing"))
+        assertTrue(problem(original, gated, call).orEmpty().contains("cannot be reduced"))
+        assertTrue(problem(gated, original, call).orEmpty().contains("different code"))
+        assertNull(problem(gated, gated, call))
+    }
+}

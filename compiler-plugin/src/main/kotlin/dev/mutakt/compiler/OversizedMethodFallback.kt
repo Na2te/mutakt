@@ -189,22 +189,21 @@ internal fun fitsJvmCodeLimit(method: MethodNode): Boolean {
 
 /** 호출 바로 앞의 모듈 문자열과 정수 번호. 라벨/줄 번호를 건너뛰지만 다른 연산을 넘어 추측하지 않음. */
 internal fun mutantIds(method: MethodNode): Set<String> = method.instructions.asSequence().mapNotNull { node ->
-    if (node !is MethodInsnNode || node.owner != "dev/mutakt/runtime/MutantSwitch" || node.name != GENERATED_GATE_NAME)
+    if (node !is MethodInsnNode || node.owner != MUTANT_SWITCH_OWNER || node.name != GENERATED_GATE_NAME)
         return@mapNotNull null
-    fun malformed(): Nothing = error("mutakt: cannot read generated mutation gate in ${method.name}${method.desc}")
-    if (node.opcode != Opcodes.INVOKESTATIC || node.desc != "(Ljava/lang/String;I)Z") malformed()
-    val index = node.previousInstruction() ?: malformed()
-    val module = (index.previousInstruction() as? LdcInsnNode)?.cst as? String ?: malformed()
-    val number = when (index) {
-        is LdcInsnNode -> index.cst as? Int
-        is IntInsnNode -> if (index.opcode == Opcodes.BIPUSH || index.opcode == Opcodes.SIPUSH) index.operand else null
-        else -> if (index.opcode in Opcodes.ICONST_M1..Opcodes.ICONST_5) index.opcode - Opcodes.ICONST_0 else null
-    } ?: malformed()
+    fun malformed() = IllegalStateException("mutakt: cannot read generated mutation gate in ${method.name}${method.desc}")
+    if (!node.hasGateSignature()) throw malformed()
+    val index = node.previousInstruction() ?: throw malformed()
+    val module = (index.previousInstruction() as? LdcInsnNode)?.cst as? String ?: throw malformed()
+    val number = intConstant(index) ?: throw malformed()
     "$module#$number"
 }.toSet()
 
 private fun AbstractInsnNode.previousInstruction(): AbstractInsnNode? =
     generateSequence(previous) { it.previous }.firstOrNull { it.opcode >= 0 }
+
+private fun MethodInsnNode.hasGateSignature(): Boolean =
+    opcode == Opcodes.INVOKESTATIC && desc == "(Ljava/lang/String;I)Z"
 
 /** 상수 풀 인덱스·분기 거리·switch 정렬이 가장 큰 경우. ASM이 나중에 명령을 늘려도 이 상한을 넘지 않음. */
 private fun maximumCodeSize(method: MethodNode): Long = method.instructions.asSequence().sumOf { instruction ->
@@ -331,16 +330,22 @@ private class GeneratedReferenceCheck(private val root: String, private val orig
         val field = before.fields.singleOrNull { it.name == name && it.desc == desc } ?: return
         val synthetic = (field.access and Opcodes.ACC_SYNTHETIC) != 0
         if (!synthetic && '$' !in name) return
-        val now = final(owner)?.fields?.singleOrNull { it.name == name && it.desc == desc }
+        val after = final(owner) ?: return fail("class $owner", "is missing from the mutated output")
+        val now = after.fields.singleOrNull { it.name == name && it.desc == desc }
         if (now == null || now.access != field.access || now.value != field.value) {
             return fail("field $owner.$name", "differs in the mutated class")
         }
         if (synthetic && (field.access and Opcodes.ACC_STATIC) != 0) {
             // 정적 합성 필드의 값은 클래스 초기화 코드가 정함.
-            val old = before.methods.singleOrNull { it.name == "<clinit>" } ?: return
-            val new = final(owner)?.methods?.singleOrNull { it.name == "<clinit>" }
-                ?: return fail("initializer of field $owner.$name", "is missing from the mutated class")
-            if (sameCode(old, new, "initializer of field $owner.$name")) references(owner, old)
+            val old = before.methods.singleOrNull { it.name == "<clinit>" }
+            val new = after.methods.singleOrNull { it.name == "<clinit>" }
+            val initializer = "initializer of field $owner.$name"
+            if (old == null) {
+                if (new != null) fail(initializer, "is only present in the mutated class")
+                return
+            }
+            if (new == null) return fail(initializer, "is missing from the mutated class")
+            if (sameCode(old, new, initializer)) references(owner, old)
         }
     }
 
@@ -348,7 +353,8 @@ private class GeneratedReferenceCheck(private val root: String, private val orig
         if (!visited.add(name)) return
         val before = original(name) ?: return
         val after = final(name) ?: return fail("class $name", "is missing from the mutated output")
-        val fields = { node: ClassNode -> node.fields.map { "${it.name}:${it.desc}:${it.access}:${it.value}" }.sorted() }
+        // Keep the constant's type and nullability. A missing constant and the string "null" differ.
+        fun fields(node: ClassNode) = node.fields.associate { (it.name to it.desc) to (it.access to it.value) }
         val methods = { node: ClassNode -> node.methods.map { it.name + it.desc }.sorted() }
         if (before.access != after.access || before.superName != after.superName || before.interfaces != after.interfaces ||
             fields(before) != fields(after) || methods(before) != methods(after)) {
@@ -403,12 +409,12 @@ internal fun gatesOff(method: MethodNode): MethodNode? {
     method.accept(copy)
     for (node in copy.instructions.toArray()) {
         if (node !is MethodInsnNode || node.owner != MUTANT_SWITCH_OWNER) continue
-        if (node.name != GENERATED_GATE_NAME || node.desc != "(Ljava/lang/String;I)Z") return null
+        if (node.name != GENERATED_GATE_NAME || !node.hasGateSignature()) return null
         // 게이트 네 명령은 사이에 라벨 하나 없이 붙어 있어야 함. 라벨이 있으면 다른 분기나 예외 처리기가 중간으로 들어올 수 있음.
         val number = node.previous ?: return null
         val module = number.previous as? LdcInsnNode ?: return null
         val jump = node.next as? JumpInsnNode ?: return null
-        if (module.cst !is String || !isIntConstant(number)) return null
+        if (module.cst !is String || intConstant(number) == null) return null
         when (jump.opcode) {
             Opcodes.IFEQ -> copy.instructions.insertBefore(module, JumpInsnNode(Opcodes.GOTO, jump.label))
             Opcodes.IFNE -> Unit
@@ -471,9 +477,9 @@ private fun removeUnreachable(method: MethodNode) {
     }
 }
 
-/** 값이 컴파일할 때 정해진 정수를 하나만 쌓는 명령인지. */
-private fun isIntConstant(node: AbstractInsnNode): Boolean = when (node) {
-    is IntInsnNode -> node.opcode == Opcodes.BIPUSH || node.opcode == Opcodes.SIPUSH
-    is LdcInsnNode -> node.cst is Int
-    else -> node.opcode in Opcodes.ICONST_M1..Opcodes.ICONST_5
+/** 정수 하나만 쌓는 명령의 상수 값. 게이트 번호를 읽을 때와 접을 때 같은 규칙을 씀. */
+private fun intConstant(node: AbstractInsnNode): Int? = when (node) {
+    is IntInsnNode -> if (node.opcode == Opcodes.BIPUSH || node.opcode == Opcodes.SIPUSH) node.operand else null
+    is LdcInsnNode -> node.cst as? Int
+    else -> if (node.opcode in Opcodes.ICONST_M1..Opcodes.ICONST_5) node.opcode - Opcodes.ICONST_0 else null
 }

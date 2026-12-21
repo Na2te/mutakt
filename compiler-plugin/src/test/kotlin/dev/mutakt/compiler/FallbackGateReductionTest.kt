@@ -6,8 +6,10 @@ import org.jetbrains.org.objectweb.asm.tree.IntInsnNode
 import org.jetbrains.org.objectweb.asm.tree.JumpInsnNode
 import org.jetbrains.org.objectweb.asm.tree.LabelNode
 import org.jetbrains.org.objectweb.asm.tree.LdcInsnNode
+import org.jetbrains.org.objectweb.asm.tree.LookupSwitchInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodNode
+import org.jetbrains.org.objectweb.asm.tree.TableSwitchInsnNode
 import org.jetbrains.org.objectweb.asm.tree.TryCatchBlockNode
 import org.jetbrains.org.objectweb.asm.tree.VarInsnNode
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -46,8 +48,14 @@ class FallbackGateReductionTest {
 
     @Test
     fun `a gate with a constant number and no label in it is folded to the off path`() {
-        for (number in listOf({ IntInsnNode(Opcodes.BIPUSH, 7) }, { IntInsnNode(Opcodes.SIPUSH, 300) }, { InsnNode(Opcodes.ICONST_3) }, { LdcInsnNode(70000) })) {
-            val reduced = gatesOff(method(number))
+        for ((number, value) in listOf(
+            IntInsnNode(Opcodes.BIPUSH, 7) to 7, IntInsnNode(Opcodes.SIPUSH, 300) to 300,
+            InsnNode(Opcodes.ICONST_3) to 3, LdcInsnNode(70000) to 70000,
+            InsnNode(Opcodes.ICONST_M1) to -1, InsnNode(Opcodes.ICONST_5) to 5,
+        )) {
+            val body = method({ number })
+            assertEquals(setOf(":m#$value"), mutantIds(body))
+            val reduced = gatesOff(body)
             assertNotNull(reduced)
             assertEquals(listOf(Opcodes.ILOAD, Opcodes.IRETURN), opcodes(reduced!!))
         }
@@ -136,6 +144,67 @@ class FallbackGateReductionTest {
     }
 
     @Test
+    fun onlyAStaticGateWithTheExpectedSignatureCanBeFolded() {
+        for ((opcode, desc) in listOf(
+            Opcodes.INVOKEVIRTUAL to gate.desc,
+            Opcodes.INVOKESTATIC to "(Ljava/lang/String;J)Z",
+        )) {
+            val body = method({ InsnNode(Opcodes.ICONST_1) })
+            val call = body.instructions.filterIsInstance<MethodInsnNode>().single()
+            body.instructions.set(call, MethodInsnNode(opcode, gate.owner, gate.name, desc, false))
+            assertThrows(IllegalStateException::class.java) { mutantIds(body) }
+            assertNull(gatesOff(body))
+        }
+    }
+
+    @Test
+    fun malformedOperandsAndUnrelatedCallsDoNotTurnIntoMutationIds() {
+        for (mask in listOf(emptyList(), listOf(InsnNode(Opcodes.ICONST_1)),
+            listOf(InsnNode(Opcodes.ACONST_NULL), InsnNode(Opcodes.ICONST_1)),
+            listOf(LdcInsnNode(10), InsnNode(Opcodes.ICONST_1)))) {
+            val body = method({ InsnNode(Opcodes.ICONST_1) })
+            val call = body.instructions.filterIsInstance<MethodInsnNode>().single()
+            body.instructions.remove(call.previous.previous)
+            body.instructions.remove(call.previous)
+            mask.forEach { body.instructions.insertBefore(call, it) }
+            val error = assertThrows(IllegalStateException::class.java) { mutantIds(body) }
+            assertEquals("mutakt: cannot read generated mutation gate in f(I)I", error.message)
+            assertNull(gatesOff(body))
+        }
+        val body = method({ InsnNode(Opcodes.ICONST_1) })
+        val call = body.instructions.filterIsInstance<MethodInsnNode>().single()
+        call.name = "other"
+        assertEquals(emptySet<String>(), mutantIds(body))
+        assertNull(gatesOff(body))
+        call.name = gate.name
+        call.owner = "Other"
+        assertEquals(emptySet<String>(), mutantIds(body))
+        assertEquals(opcodes(body), opcodes(checkNotNull(gatesOff(body))))
+    }
+
+    @Test
+    fun switchTargetsAndDefaultSurviveGateReduction() {
+        for (table in listOf(true, false)) {
+            val body = method({ InsnNode(Opcodes.ICONST_2) })
+            val first = LabelNode()
+            val second = LabelNode()
+            val fallback = LabelNode()
+            val switch = if (table) TableSwitchInsnNode(0, 1, fallback, first, second)
+                else LookupSwitchInsnNode(fallback, intArrayOf(1, 500), arrayOf(first, second))
+            body.instructions.apply {
+                set(last, switch)
+                for ((label, result) in listOf(first to Opcodes.ICONST_2, second to Opcodes.ICONST_3, fallback to Opcodes.ICONST_4)) {
+                    add(label)
+                    add(InsnNode(result))
+                    add(InsnNode(Opcodes.IRETURN))
+                }
+            }
+            assertEquals(listOf(Opcodes.ILOAD, switch.opcode, Opcodes.ICONST_2, Opcodes.IRETURN,
+                Opcodes.ICONST_3, Opcodes.IRETURN, Opcodes.ICONST_4, Opcodes.IRETURN), opcodes(checkNotNull(gatesOff(body))))
+        }
+    }
+
+    @Test
     fun nonIntegerGateOperandsCannotBeDecodedOrFolded() {
         for (value in listOf(LdcInsnNode("3"), IntInsnNode(Opcodes.NEWARRAY, Opcodes.T_INT), InsnNode(Opcodes.ACONST_NULL))) {
             val gate = method({ value })
@@ -148,7 +217,9 @@ class FallbackGateReductionTest {
     fun `a number that is not a constant or a label inside the gate is not folded`() {
         assertNull(gatesOff(method({ VarInsnNode(Opcodes.ILOAD, 0) })), "the number is read from a variable")
         assertNull(gatesOff(method({ LdcInsnNode("seven") })), "the number is a string")
-        assertNull(gatesOff(method({ InsnNode(Opcodes.ICONST_2) }, listOf(LabelNode()))), "another jump or handler could enter between")
+        val labeled = method({ InsnNode(Opcodes.ICONST_2) }, listOf(LabelNode()))
+        assertEquals(setOf(":m#2"), mutantIds(labeled))
+        assertNull(gatesOff(labeled), "another jump or handler could enter between")
         val stray = MethodNode(Opcodes.ASM9, Opcodes.ACC_STATIC, "g", "()Z", null, null).apply {
             instructions.add(gateCall())
             instructions.add(InsnNode(Opcodes.IRETURN))
