@@ -63,12 +63,13 @@ fun compile(
     additionalClasspath: List<File> = emptyList(),
     precedingPlugin: File? = null,
     followingPlugin: File? = null,
+    compilationClasspath: List<File>? = null,
 ): ClassLoader {
     val root = Files.createDirectories(compileRoot)
     val work = Files.createTempDirectory(root, "source").toFile()
     val src = File(work, "Source.kt").apply { writeText(source) }
     val out = File(work, "out")
-    val classpath = System.getProperty("java.class.path").split(File.pathSeparator)
+    val classpath = compilationClasspath?.map { it.path } ?: System.getProperty("java.class.path").split(File.pathSeparator)
     val verification = if (arguments.any { it.startsWith("-Xverify-ir=") }) emptyList() else listOf("-Xverify-ir=error")
     val plugins = listOfNotNull(precedingPlugin?.path, compilerPluginPaths, followingPlugin?.path).map { "-Xplugin=$it" }
 
@@ -95,7 +96,7 @@ fun compile(
             val prefix = log.inputStream().use { it.readNBytes(MAX_FAILURE_DIAGNOSTIC_BYTES) }
             val omitted = log.length() - prefix.size
             val suffix = if (omitted > 0) "\n[$omitted diagnostic bytes omitted]" else ""
-            "Compilation failed:\n${prefix.toString(Charsets.UTF_8)}$suffix"
+            "Compilation failed ($exit):\n${prefix.toString(Charsets.UTF_8)}$suffix"
         }
         output?.append(log.readText())
     } finally {

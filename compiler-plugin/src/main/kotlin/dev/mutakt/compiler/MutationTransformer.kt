@@ -6,6 +6,7 @@ import org.jetbrains.kotlin.cli.common.messages.CompilerMessageLocation
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.descriptors.ClassKind
+import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.IrStatement
 import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
@@ -69,6 +70,7 @@ import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.types.classifierOrNull
 import org.jetbrains.kotlin.ir.types.getClass
 import org.jetbrains.kotlin.ir.types.isChar
 import org.jetbrains.kotlin.ir.types.isClassWithFqName
@@ -106,11 +108,12 @@ import org.jetbrains.kotlin.resolve.jvm.JAVA_METHOD_HANDLE_FQ_NAME
 import org.jetbrains.kotlin.resolve.jvm.JAVA_VAR_HANDLE_FQ_NAME
 import java.io.File
 
-/** 런타임 모듈의 Java 클래스 `dev.mutakt.runtime.MutantSwitch`. 변이 지점마다 이 클래스의 [IS_MUTANT_ACTIVE]를 부르는 코드를 넣음. */
+/** 런타임 모듈의 Java 클래스 `dev.mutakt.runtime.MutantSwitch`. 변이 지점마다 [GENERATED_GATE_NAME] 호출을 넣음. */
 private val MUTANT_SWITCH = ClassId(FqName("dev.mutakt.runtime"), Name.identifier("MutantSwitch"))
 private val COROUTINE_SUSPENDED = CallableId(FqName("kotlin.coroutines.intrinsics"), Name.identifier("COROUTINE_SUSPENDED"))
 internal const val GENERATED_GATE_NAME = "isGeneratedMutantActive"
-private val IS_MUTANT_ACTIVE = Name.identifier(GENERATED_GATE_NAME)
+private const val SELECT_RESULT = "selectSuspendResult"
+private const val SELECT_KEEPING_MARKER = "selectSuspendResultKeepingMarker"
 
 /** 컴파일러가 상수로 계산해도 된다고 표시한 표준 라이브러리 연산(`Int.plus` 등)에 붙는 애너테이션. */
 private val INTRINSIC_CONST_EVALUATION = FqName("kotlin.internal.IntrinsicConstEvaluation")
@@ -274,15 +277,47 @@ class MutationTransformer(
         smartCasts = SmartCasts(declaration, context.irBuiltIns, finder::findClass, originalCode)
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
-        val runtime = finder.findClass(MUTANT_SWITCH)
-        isMutantActive = runtime?.functions?.singleOrNull { it.owner.name == IS_MUTANT_ACTIVE }
-            ?: error("mutakt: mutakt-runtime must be on the compile classpath and match the compiler plugin version (missing $GENERATED_GATE_NAME)")
-        selectSuspendResult = runtime.functions.singleOrNull { it.owner.name.asString() == "selectSuspendResult" }
-        selectSuspendResultKeepingMarker = runtime.functions.singleOrNull { it.owner.name.asString() == "selectSuspendResultKeepingMarker" }
+        val methods = finder.findClass(MUTANT_SWITCH)
+            ?.takeIf { it.owner.visibility == DescriptorVisibilities.PUBLIC }
+            ?.functions.orEmpty()
+        fun runtimeMethod(name: String, matches: (IrSimpleFunction) -> Boolean) = methods.singleOrNull {
+            val fn = it.owner
+            fn.name.asString() == name && fn.visibility == DescriptorVisibilities.PUBLIC &&
+                fn.parameters.all { p -> p.kind == IrParameterKind.Regular } && matches(fn)
+        }
+        val gate = runtimeMethod(GENERATED_GATE_NAME) { fn ->
+            fn.typeParameters.isEmpty() && fn.returnType == context.irBuiltIns.booleanType &&
+                fn.parameters.size == 2 && fn.parameters[0].type.makeNotNull().isString() &&
+                fn.parameters[1].type == context.irBuiltIns.intType
+        }
+        if (gate == null) {
+            missingRuntimeMethod(GENERATED_GATE_NAME)
+            return declaration
+        }
+        isMutantActive = gate
+        selectSuspendResult = runtimeMethod(SELECT_RESULT) { it.isResultSelector(keepMarker = false) }
+        selectSuspendResultKeepingMarker = runtimeMethod(SELECT_KEEPING_MARKER) { it.isResultSelector(keepMarker = true) }
         suppressExpressions(declaration)
         skipOversizedInitializers(declaration, declaration.name)
         suspendHolder = SuspendReturnHolder(context, declaration)
         return super.visitFile(declaration).also { suspendHolder.attach() }
+    }
+
+    // The generated call supplies a single type argument T. Both value parameters and the
+    // result must use that unbounded T, otherwise erasure or an inserted cast can change the call.
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun IrSimpleFunction.isResultSelector(keepMarker: Boolean): Boolean {
+        val t = typeParameters.singleOrNull() ?: return false
+        if (parameters.size != (if (keepMarker) 4 else 3)) return false
+        return t.superTypes.all { it.classifierOrNull == context.irBuiltIns.anyClass } &&
+            returnType.classifierOrNull == t.symbol && parameters[0].type.classifierOrNull == t.symbol &&
+            parameters[1].type == context.irBuiltIns.booleanType && parameters[2].type.classifierOrNull == t.symbol &&
+            (!keepMarker || parameters[3].type.classifierOrNull == context.irBuiltIns.anyClass)
+    }
+
+    private fun missingRuntimeMethod(name: String) {
+        messages.report(CompilerMessageSeverity.ERROR,
+            "mutakt: missing or incompatible MutantSwitch.$name. Put mutakt-runtime matching the compiler plugin version on the compile classpath.")
     }
 
     override fun visitClass(declaration: IrClass): IrStatement {
@@ -1338,8 +1373,11 @@ class MutationTransformer(
             val marker = if (plan.preserveSuspensionMarker) {
                 context.finderForSource(file).findProperties(COROUTINE_SUSPENDED).single().owner.getter!!.symbol
             } else null
-            val select = (if (marker == null) selectSuspendResult else selectSuspendResultKeepingMarker)
-                ?: error("mutakt: mutakt-runtime must match the compiler plugin version (missing suspend result selector)")
+            val select = if (marker == null) selectSuspendResult else selectSuspendResultKeepingMarker
+            if (select == null) {
+                missingRuntimeMethod(if (marker == null) SELECT_RESULT else SELECT_KEEPING_MARKER)
+                return expression
+            }
             expression.value = with(builder) {
                 targeting.fold<ReturnOperator, IrExpression>(value) { current, operator ->
                     val id = mutantIndex(expression, operator.toString(), null, position)
