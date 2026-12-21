@@ -57,6 +57,16 @@ class RecoveringControlTest {
     }
 }
 
+@EnabledIfSystemProperty(named = MARKER_PROPERTY, matches = ".+")
+class ArchitectureRuleFixture {
+    @Test fun checkDependencies() {
+        throw AssertionError(
+            "Architecture Violation [Priority: MEDIUM]\n" +
+                "Method <app.AgeKt.isAdult(int)> calls method <dev.mutakt.runtime.MutantSwitch.isMutantActive(int)>",
+        )
+    }
+}
+
 /** [MainTest]가 띄웠다가 강제로 끝내는 Gradle 데몬 대역. `mutate` 태스크처럼 받은 인자로 러너를 띄우고 기다림. */
 object FakeGradleDaemon {
     @JvmStatic
@@ -66,6 +76,38 @@ object FakeGradleDaemon {
 }
 
 class MainTest {
+    @Test
+    fun `a competing CLI leaves the running snapshot and report alone`(@TempDir dir: File) {
+        val marker = File(dir, "unexpected-start")
+        val args = runnerArgs(dir, marker)
+        val snapshot = File(dir, "$SNAPSHOT_DIR/active").apply { parentFile.mkdirs(); writeText("in use") }
+        val report = File(dir, "report.tsv").apply { writeText("in progress") }
+        checkNotNull(WorkDirLock.acquire(File(dir, WorkDirLock.FILE_NAME))).use { lock ->
+            val diagnostic = runCli(dir, args, expectedExit = EXIT_WORK_DIR_BUSY)
+            assertTrue("another mutation run is using" in diagnostic, diagnostic)
+            assertTrue(lock.stillHeld())
+            assertEquals("in use", snapshot.readText())
+            assertEquals("in progress", report.readText())
+            assertFalse(marker.exists())
+        }
+    }
+
+    @Test
+    fun `invalid timeout input releases the snapshot before a retry`(@TempDir dir: File) {
+        val marker = File(dir, "unexpected-start")
+        val args = runnerArgs(dir, marker)
+        File(dir, "test-class-names.txt").writeText(" \n\t\n")
+        val diagnostic = runCli(dir, args + listOf("--timeout-floor-millis", "one-second"), expectedExit = 1)
+        assertTrue("one-second" in diagnostic, diagnostic)
+        assertFalse(File(dir, SNAPSHOT_DIR).exists())
+        assertFalse(File(dir, "report.tsv").exists())
+
+        val retry = runCli(dir, args + listOf("--timeout-floor-millis", "1000"), expectedExit = 0)
+        assertTrue("no test classes found" in retry, retry)
+        assertEquals("", File(dir, "report.tsv").readText())
+        assertFalse(marker.exists())
+    }
+
     @Test
     fun `the CLI rejects a damaged catalog before launching tests`(@TempDir dir: File) {
         val marker = File(dir, "unexpected-start")
@@ -121,6 +163,22 @@ class MainTest {
         assertTrue("tests fail without any mutant" in diagnostic, diagnostic)
         assertTrue("check its forkEvery, maxParallelForks, doFirst and doLast" in diagnostic,
             "the direct baseline failure did not identify the Gradle test settings to check")
+        assertFalse("an architecture rule rejects" in diagnostic, diagnostic)
+        assertFalse(File(dir, "report.tsv").exists())
+    }
+
+    @Test
+    fun `the CLI explains a baseline architecture rule that rejects instrumentation`(@TempDir dir: File) {
+        val args = runnerArgs(dir, File(dir, "started")) + listOf(
+            "--log-charset", "UTF-8", "--test-timeout-millis", "30000",
+            "--test-max-parallel-forks", "2", "--test-filter-timeout-multiplier", "2",
+        )
+        File(dir, "classpath.txt").appendText("\n \n")
+        File(dir, "jvm-args.txt").appendText("\u0000")
+        File(dir, "test-class-names.txt").writeText("\n${ArchitectureRuleFixture::class.java.name}\n\t\n")
+        val diagnostic = runCli(dir, args, expectedExit = 1)
+        assertTrue("an architecture rule rejects dev.mutakt.runtime.MutantSwitch" in diagnostic, diagnostic)
+        assertTrue("allow \"dev.mutakt.runtime..\"" in diagnostic, diagnostic)
         assertFalse(File(dir, "report.tsv").exists())
     }
 
