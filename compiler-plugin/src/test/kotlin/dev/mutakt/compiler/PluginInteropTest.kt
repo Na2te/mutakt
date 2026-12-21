@@ -32,6 +32,18 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 
+/** An inlining plugin can leave a local return in the expression evaluated by a suspend return. */
+class WrapSuspendResult : TestFileRegistrar() {
+    override fun change(file: IrFile) {
+        val function = file.declarations.filterIsInstance<IrSimpleFunction>().single()
+        val outer = (function.body as IrBlockBody).statements.single() as IrReturn
+        val result = outer.value
+        val symbol = IrReturnableBlockSymbolImpl()
+        val local = IrReturnImpl(result.startOffset, result.endOffset, outer.type, symbol, result)
+        outer.value = IrReturnableBlockImpl(result.startOffset, result.endOffset, result.type, symbol, null, listOf(local))
+    }
+}
+
 /** Simulate an earlier plugin wrapping an argument or a predicate without changing its value. */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 class WrapArguments : TestFileRegistrar() {

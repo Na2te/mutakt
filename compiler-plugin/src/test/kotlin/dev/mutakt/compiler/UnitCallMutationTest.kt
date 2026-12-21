@@ -224,4 +224,46 @@ class UnitCallMutationTest {
         compile(source, catalog)
         assertEquals(emptyList<Mutant>(), MutantCatalog.read(catalog))
     }
+
+    @Test
+    fun nativeVarargsAreOrdinaryCallsEvenWithAnAnyArrayParameter() {
+        val sample = """
+            val log = StringBuilder()
+            class Sink {
+                external fun send(vararg values: Any?)
+                external fun ints(vararg values: Int)
+                external fun flush()
+            }
+            external fun sendStatic(tag: Int, vararg values: Any?)
+            fun sink(): Sink { log.append("R"); return Sink() }
+            fun arg(index: Int): Int { log.append(index); return index }
+            fun observe(which: Int): String {
+                log.clear()
+                try {
+                    when (which) {
+                        0 -> sink().send(arg(1), null, arg(2))
+                        1 -> sink().ints(arg(3), arg(4))
+                        2 -> sink().flush()
+                        else -> sendStatic(arg(5), arg(6))
+                    }
+                } catch (e: UnsatisfiedLinkError) {
+                    log.append("!")
+                }
+                return log.toString()
+            }
+        """.trimIndent()
+        val catalog = File(temp, "native.tsv")
+        val original = compile(sample, enabled = false)
+        val instrumented = compile(sample, catalog)
+        val calls = MutantCatalog.read(catalog).filter { it.operator == "RemoveUnitCall" }.sortedBy { it.line }
+        assertEquals(4, calls.size)
+        val traces = listOf("R12", "R34", "R", "56")
+        for ((index, trace) in traces.withIndex()) {
+            activeMutant = NO_MUTANT
+            assertEquals("$trace!", original.call("observe", index))
+            assertEquals("$trace!", instrumented.call("observe", index))
+            activeMutant = calls[index].id
+            assertEquals(trace, instrumented.call("observe", index))
+        }
+    }
 }

@@ -181,4 +181,61 @@ class InitializerMutationTest {
         assertTrue(body.groupBy { it.column }.keys.min() < lines[503].indexOf("{") && body.maxOf { it.column } > lines[503].indexOf("{"), "$body")
         assertTrue("500 of 501 mutation points" in output, "$output")
     }
+
+    @Test
+    fun suppressingAnEnumEntryLeavesItsNeighborMutable(@TempDir dir: File) {
+        val source = """
+            @Suppress("mutakt") fun probe() = 0
+            enum class Flag(val on: Boolean) {
+                @Suppress("mutakt") SKIP(probe() > 0),
+                KEEP(probe() > 0)
+            }
+        """.trimIndent()
+        val catalog = File(dir, "enum.tsv")
+        val loader = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog)
+        assertEquals(setOf(4), sites.map { it.line }.toSet())
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("suppressed\t") }
+        assertTrue(skipped.any { it.split('\t')[3] == "enum entry SKIP" }, skipped.toString())
+
+        fun flags(classes: ClassLoader): List<Any?> {
+            val type = classes.loadClass("Flag")
+            return type.enumConstants.map { type.getMethod("getOn").invoke(it) }
+        }
+        val direct = compile(source.replace("KEEP(probe() >", "KEEP(probe() >="), enabled = false)
+        activeMutant = sites.single { it.operator == "ConditionalBoundary" }.id
+        assertEquals(listOf(false, true), flags(direct))
+        assertEquals(flags(direct), flags(loader))
+    }
+
+    @Test
+    fun anOversizedInlineGroupSkipsOnlyTheInitializerThatOwnsIt(@TempDir dir: File) {
+        // All 501 copies of the first comparison share a source location and must stay together.
+        val source = """
+            @Suppress("mutakt") inline fun many(test: () -> Boolean): Boolean {
+                ${"test(); ".repeat(500)}return test()
+            }
+            @Suppress("mutakt") fun value() = 2
+            class Item(x: Int) {
+                val on: Boolean
+                init { on = many { x > 0 } }
+                fun next(y: Int) = y + 1
+            }
+            enum class Option(val on: Boolean) {
+                FIRST(many { value() > 0 }),
+                LAST(value() < 0)
+            }
+            @Suppress("mutakt") fun read(x: Int) = listOf(Item(x).on, Option.FIRST.on, Option.LAST.on, Item(x).next(x))
+        """.trimIndent()
+        val catalog = File(dir, "many.tsv")
+        val loader = compile(source, catalog)
+        val limits = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it[0] == "size_limit" }
+        assertEquals(2, limits.size, limits.toString())
+        assertTrue(limits.all { it[4].startsWith("mutated=0;") }, limits.toString())
+        val sites = MutantCatalog.read(catalog)
+        assertTrue(sites.all { "fun next" in source.lines()[it.line - 1] }, sites.toString())
+        assertEquals(listOf(false, true, false, 0), loader.call("read", -1))
+        activeMutant = sites.single { it.operator == "ReplaceArithmetic" }.id
+        assertEquals(listOf(true, true, false, 2), loader.call("read", 3))
+    }
 }

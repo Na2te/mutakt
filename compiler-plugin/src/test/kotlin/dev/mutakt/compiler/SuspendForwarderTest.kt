@@ -8,7 +8,9 @@ import org.jetbrains.org.objectweb.asm.Type
 import org.jetbrains.org.objectweb.asm.tree.LabelNode
 import org.jetbrains.org.objectweb.asm.tree.MethodNode
 import org.jetbrains.org.objectweb.asm.tree.TryCatchBlockNode
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -207,5 +209,78 @@ class SuspendForwarderTest {
         }
         assertFalse(forwarder(before = mark).isSuspendForwarder(0))
         assertFalse(forwarder(after = mark).isSuspendForwarder(0))
+    }
+
+    @Test
+    fun bothTheEntryPointAndInlineCopyMustBeSafeForTheCaller() {
+        val desc = "($continuation)Ljava/lang/Object;"
+        fun body(name: String = "read", flags: Int = Opcodes.ACC_STATIC, emit: MethodNode.() -> Unit) =
+            MethodNode(Opcodes.ASM9, flags, name, desc, null, null).apply(emit)
+        fun classify(vararg nodes: MethodNode) = classifySuspendBody(nodes.toList(), "read", 0)
+        val immediate = body { visitLdcInsn("done"); visitInsn(Opcodes.ARETURN) }
+        val forward = body { visitVarInsn(Opcodes.ALOAD, 0); delegate(); visitInsn(Opcodes.ARETURN) }
+        val copy = body("read\$\$forInline") {
+            visitVarInsn(Opcodes.ALOAD, 0)
+            marker(Opcodes.ICONST_0)
+            delegate()
+            marker(Opcodes.ICONST_1)
+            visitInsn(Opcodes.ARETURN)
+        }
+        assertEquals(InlineBody.IMMEDIATE, classify(immediate))
+        assertEquals(InlineBody.FORWARDER, classify(forward, copy))
+        assertNull(classify(copy))
+        assertNull(classify(immediate, copy))
+        assertNull(classify(body { }))
+        assertNull(classify(body(flags = Opcodes.ACC_PUBLIC) { visitLdcInsn("done"); visitInsn(Opcodes.ARETURN) }))
+        assertNull(classify(body {
+            visitMethodInsn(Opcodes.INVOKESTATIC, "kotlin/jvm/internal/NON_LOCAL_RETURN", "read", "()V", false)
+            visitLdcInsn("done")
+            visitInsn(Opcodes.ARETURN)
+        }))
+    }
+
+    @Test
+    fun onlyAnExactMarkerAndSelectorPairCanStillCompleteImmediately() {
+        val producer = "kotlin/coroutines/intrinsics/IntrinsicsKt"
+        val runtime = "dev/mutakt/runtime/MutantSwitch"
+        val signature = "(Ljava/lang/Object;ZLjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+        fun result(
+            owner: String = producer, get: Int = Opcodes.INVOKESTATIC, type: String = "()Ljava/lang/Object;",
+            target: String = runtime, call: Int = Opcodes.INVOKESTATIC,
+            name: String = "selectSuspendResultKeepingMarker", desc: String = signature, separate: Boolean = false,
+        ): InlineBody? {
+            val method = MethodNode(Opcodes.ASM9, Opcodes.ACC_STATIC, "read", "($continuation)Ljava/lang/Object;", null, null).apply {
+                visitLdcInsn("value")
+                visitInsn(Opcodes.ICONST_1)
+                visitInsn(Opcodes.ACONST_NULL)
+                visitMethodInsn(get, owner, "getCOROUTINE_SUSPENDED", type, false)
+                if (separate) visitLabel(Label())
+                visitMethodInsn(call, target, name, desc, false)
+                visitInsn(Opcodes.ARETURN)
+            }
+            return classifySuspendBody(listOf(method), "read", 0)
+        }
+        assertEquals(InlineBody.IMMEDIATE, result())
+        assertNull(result(separate = true))
+        assertNull(result(owner = "example/IntrinsicsKt"))
+        assertNull(result(get = Opcodes.INVOKEVIRTUAL))
+        assertNull(result(type = "()Ljava/lang/String;"))
+        assertNull(result(call = Opcodes.INVOKEVIRTUAL))
+        assertNull(result(target = "example/Other"))
+        assertNull(result(name = "selectSuspendResult"))
+        assertNull(result(desc = "(Ljava/lang/Object;)Ljava/lang/Object;"))
+    }
+
+    @Test
+    fun theDelegateMustReadTheCallerSlotAndReturnItsResultUnchanged() {
+        fun accepts(body: MethodNode.() -> Unit) = MethodNode().apply(body).isSuspendForwarder(0)
+        assertFalse(accepts { visitInsn(Opcodes.ACONST_NULL); delegate(); visitInsn(Opcodes.ARETURN) })
+        assertFalse(accepts { visitVarInsn(Opcodes.ALOAD, 2); delegate(); visitInsn(Opcodes.ARETURN) })
+        assertFalse(accepts { visitVarInsn(Opcodes.ASTORE, 0); delegate(); visitInsn(Opcodes.ARETURN) })
+        assertFalse(accepts { visitVarInsn(Opcodes.ALOAD, 0); delegate(); visitInsn(Opcodes.POP); visitInsn(Opcodes.RETURN) })
+        assertFalse(accepts { visitVarInsn(Opcodes.ALOAD, 0); delegate() })
+        assertFalse(accepts { visitVarInsn(Opcodes.ALOAD, 0); delegate(); marker(Opcodes.ICONST_1); visitLabel(Label()); visitInsn(Opcodes.ARETURN) })
+        assertFalse(accepts { visitVarInsn(Opcodes.ALOAD, 0); marker(Opcodes.ICONST_0); visitLabel(Label()); delegate(); visitInsn(Opcodes.ARETURN) })
+        assertFalse(accepts { visitJumpInsn(Opcodes.JSR, Label()) })
     }
 }

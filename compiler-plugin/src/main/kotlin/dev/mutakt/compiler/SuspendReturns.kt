@@ -438,7 +438,7 @@ private class Operand(value: IrElement, target: IrSimpleFunction) : IrVisitorVoi
     }
 }
 
-private enum class InlineBody { IMMEDIATE, FORWARDER, UNKNOWN }
+internal enum class InlineBody { IMMEDIATE, FORWARDER, UNKNOWN }
 
 private var IrSimpleFunction.cachedBinaryBody: InlineBody? by irAttribute(copyByDefault = false)
 
@@ -488,7 +488,13 @@ private fun IrSimpleFunction.binaryInlineBody(): InlineBody? {
             return MethodNode(Opcodes.ASM9, access, name, desc, generic, exceptions).also(methods::add)
         }
     }, ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
-    if (methods.none { it.name == signature.name }) return null
+    return classifySuspendBody(methods, signature.name, continuationSlot)
+}
+
+/** Both JVM entry points can be used by callers. Only classify them together, using
+ * fresh method nodes because the forwarding check removes compiler stack trace wrappers. */
+internal fun classifySuspendBody(methods: List<MethodNode>, name: String, continuationSlot: Int): InlineBody? {
+    if (methods.none { it.name == name }) return null
     if (methods.any { it.access and Opcodes.ACC_STATIC == 0 || it.instructions.size() == 0 ||
             it.instructions.any { op -> op is MethodInsnNode && "NON_LOCAL_RETURN" in op.owner } }) return null
     if (methods.all { method -> method.instructions.none { it.usesContinuation(continuationSlot) } }) return InlineBody.IMMEDIATE

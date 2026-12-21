@@ -321,6 +321,33 @@ class SuspendReturnHolderTest {
     }
 
     @Test
+    fun aLocalBlockReturnStaysInsideTheSuspendOperandAfterResumption(@TempDir dir: File) {
+        val src = "$header\nsuspend fun top(xs: List<Int>): Int = holderLeaf(holderArg(xs))"
+        val catalog = File(dir, "block.tsv")
+        val plugin = testFilePlugin(dir, WrapSuspendResult::class.java)
+        val plain = compile(src, enabled = false, precedingPlugin = plugin)
+        val edited = compile(src.replace("= holderLeaf(holderArg(xs))", "{ holderLeaf(holderArg(xs)); return 0 }"), enabled = false)
+        val instrumented = compile(src, catalog, precedingPlugin = plugin)
+        val site = MutantCatalog.read(catalog).single()
+        assertEquals("ZeroReturn", site.operator)
+        val failure = IllegalStateException("resume failed")
+        fun results(loader: ClassLoader) = listOf(
+            observe(loader, "top", 9),
+            observe(loader, "top", 9, resume = Result.success(17)),
+            observe(loader, "top", 9, resume = Result.failure(failure)),
+        )
+        val original = results(plain)
+        val selected = results(edited)
+        assertNotEquals(original.take(2), selected.take(2))
+        // Replacing the last expression with a statement and a constant can remove tail delegation.
+        assertTrue(original.last().endsWith("sameError=true"))
+        assertTrue(selected.last().endsWith("sameError=true"))
+        assertEquals(original, results(instrumented))
+        activeMutant = site.id
+        assertEquals(selected, results(instrumented))
+    }
+
+    @Test
     fun `helper names do not change when an earlier mutant is added`(@TempDir dir: File) {
         val first = File(dir, "first.tsv")
         val second = File(dir, "second.tsv")
