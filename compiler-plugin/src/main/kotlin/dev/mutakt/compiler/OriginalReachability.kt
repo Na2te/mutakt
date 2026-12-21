@@ -312,6 +312,17 @@ private class OriginalReachability(
     private class LoopJumps(var breaks: PathFacts? = null, var continues: PathFacts? = null)
     private val jumps = mutableMapOf<IrLoop, LoopJumps>()
 
+    // Kotlin inserts these before comparisons, including equality on Byte and Short flags.
+    // Only lossless built-in conversions preserve both equality and ordering.
+    private tailrec fun withoutWidening(expression: IrExpression): IrExpression {
+        if (expression !is IrCall) return expression
+        val input = expression.arguments.singleOrNull() ?: return expression
+        val function = expression.symbol.owner
+        val conversions = integerWidenings[(function.parent as? IrClass)?.symbol] ?: return expression
+        if (function.name.asString() !in conversions) return expression
+        return withoutWidening(input)
+    }
+
     private fun operand(expression: IrExpression): Operand? {
         if (expression.type !in domains) return null
         if (expression is IrGetValue) {
@@ -324,14 +335,8 @@ private class OriginalReachability(
                 init?.takeIf { it.type == expression.type }?.let(::operand) ?: Operand.Read(expression.symbol)
             }
         }
-        // Kotlin widens Byte and Short before comparing them. A lossless built-in conversion preserves the exact rank.
-        if (expression is IrCall && expression.arguments.size == 1) {
-            val function = expression.symbol.owner
-            val conversions = integerWidenings[(function.parent as? IrClass)?.symbol]
-            if (conversions != null && function.name.asString() in conversions) {
-                return expression.arguments[0]?.let(::operand)
-            }
-        }
+        val source = withoutWidening(expression)
+        if (source !== expression) return operand(source)
         val value = when (val literal = constant(expression)?.value) {
             is Boolean -> if (literal) 1L else 0L
             is Char -> literal.code.toLong()
@@ -711,9 +716,11 @@ private class OriginalReachability(
      */
     private fun flagComparison(left: IrExpression, right: IrExpression, accepted: Int, path: PathFacts): Outcomes? {
         if (left.type != right.type) return null
+        val a = withoutWidening(left)
+        val b = withoutWidening(right)
         val (read, literal, orders) = when {
-            left is IrGetValue && flags.containsKey(left.symbol) -> Triple(left, operand(right), accepted)
-            right is IrGetValue && flags.containsKey(right.symbol) -> Triple(right, operand(left), OrderMask.reversed(accepted))
+            a is IrGetValue && flags.containsKey(a.symbol) -> Triple(a, operand(right), accepted)
+            b is IrGetValue && flags.containsKey(b.symbol) -> Triple(b, operand(left), OrderMask.reversed(accepted))
             else -> return null
         }
         if (literal !is Operand.Literal) return null

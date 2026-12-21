@@ -288,4 +288,126 @@ class FlagReachabilityTest {
             }
         }
     }
+
+    @Test
+    fun wideningDoesNotHideALiveEditAtOrAboveTheBooleanCaseLimit(@TempDir dir: File) {
+        val sample = """
+            fun select(a: Boolean, b: Boolean, c: Boolean, d: Boolean, e: Boolean, f: Boolean, g: Boolean, h: Boolean, i: Boolean, x: Int): Int {
+                var left = 0
+                var right = 0
+                if (a || b || c) left = 1
+                if (d || e || f) right = 1
+                if (left > 0 && right > 0) return x + 1
+                if (a || b || c || d || e || f || g || h || i) return x + 2
+                return x + 3
+            }
+        """.trimIndent()
+        val catalog = File(dir, "cases.tsv")
+        val original = compile(sample, enabled = false)
+        val edited = compile(sample.replace("x +", "x -"), enabled = false)
+        val loader = compile(sample, catalog)
+        val sites = MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }
+        assertEquals(3, sites.size)
+        val byResult = sites.associateBy { sample.lines()[it.line - 1].substringAfter("x + ").toInt() }
+        for (mask in 0 until 512) {
+            val args = Array<Any>(10) { if (it == 9) 0 else (mask and (1 shl it)) != 0 }
+            val result = original.call("select", *args) as Int
+            activeMutant = NO_MUTANT
+            assertEquals(result, loader.call("select", *args), "mask=$mask")
+            activeMutant = byResult.getValue(result).id
+            assertEquals(edited.call("select", *args), loader.call("select", *args), "mask=$mask")
+        }
+    }
+
+    @Test
+    fun conflictingWriteConditionsEliminateOnlyImpossibleFlagPairs(@TempDir dir: File) {
+        val sample = """
+            fun choose(a: Boolean, b: Boolean, x: Int, y: Char, z: Char, n: Int): Int {
+                var different: Byte = 0
+                var equal = 0
+                if (a && !b || !a && b) different = 1
+                if (a && b || !a && !b) equal = 1
+                if (different != 0.toByte() && 0 < equal) return n + 99
+                var negative = 0
+                var positive = 0
+                if (x < 0) negative = 1
+                if (x > 0) positive = 1
+                if (0 < negative && positive > 0) return n + 98
+                if (0 < y.compareTo(z) && y <= z) return n + 97
+                if (0 < equal && positive > 0) return n + 1
+                if (different != 0.toByte() && negative > 0) return n + 2
+                return n + 3
+            }
+        """.trimIndent()
+        val catalog = File(dir, "writes.tsv")
+        val loader = compile(sample, catalog)
+        val additions = MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }
+            .associateBy { sample.lines()[it.line - 1].substringAfter("n + ").toInt() }
+        assertEquals(setOf(1, 2, 3), additions.keys)
+        val bools = listOf(true, false)
+        for (a in bools) for (b in bools) for (x in -1..1) for (y in 'a'..'c') {
+            val result = when {
+                a == b && x > 0 -> 1
+                a != b && x < 0 -> 2
+                else -> 3
+            }
+            activeMutant = NO_MUTANT
+            assertEquals(result, loader.call("choose", a, b, x, y, 'b', 0))
+            activeMutant = additions.getValue(result).id
+            assertEquals(-result, loader.call("choose", a, b, x, y, 'b', 0))
+        }
+    }
+
+    @Test
+    fun onlyLosslessPrimitiveConversionsPreserveFlagConditions(@TempDir dir: File) {
+        val sample = """
+            fun toLong(value: Int): Long = if (value == 256) 0L else 1L
+            fun pick(x: Int, n: Int): Int {
+                var wide = 256
+                var small: Short = 0
+                if (x > 0) {
+                    wide = 7
+                    small = 1
+                }
+                if (0L < small.toInt().toLong() && x <= 0) return n + 99
+                if (wide.toByte() == 0.toByte() && x < 0) return n + 1
+                if (toLong(wide) == 0L && x == 0) return n + 2
+                return n + 3
+            }
+        """.trimIndent()
+        val catalog = File(dir, "conversions.tsv")
+        val loader = compile(sample, catalog)
+        val sites = MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }.sortedBy { it.line }
+        assertEquals(3, sites.size)
+        for (x in -1..1) {
+            activeMutant = NO_MUTANT
+            assertEquals(x + 2, loader.call("pick", x, 0))
+            activeMutant = sites[x + 1].id
+            assertEquals(-(x + 2), loader.call("pick", x, 0))
+        }
+    }
+
+    @Test
+    fun mergingMoreThanSixteenRangesRetainsLiveEditsOnBothPaths(@TempDir dir: File) {
+        val values = (1..35 step 2).toList()
+        val sample = """
+            fun pick(x: Int, n: Int): Int {
+                var odd = 0
+                if (${values.joinToString(" || ") { "x == $it" }}) odd = 1
+                if (0 < odd) return n + 1
+                return n + 2
+            }
+        """.trimIndent()
+        val catalog = File(dir, "ranges.tsv")
+        val loader = compile(sample, catalog)
+        val sites = MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }.sortedBy { it.line }
+        assertEquals(2, sites.size)
+        for (x in 0..36) {
+            val expected = if (x in values) 1 else 2
+            activeMutant = NO_MUTANT
+            assertEquals(expected, loader.call("pick", x, 0))
+            activeMutant = sites[expected - 1].id
+            assertEquals(-expected, loader.call("pick", x, 0))
+        }
+    }
 }
