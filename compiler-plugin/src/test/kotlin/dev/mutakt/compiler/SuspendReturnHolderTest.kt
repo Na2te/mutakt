@@ -632,4 +632,77 @@ class SuspendReturnHolderTest {
         checkOutcome(measured, null, 0)
         checkOutcome(measured, failure, null)
     }
+
+    @Test
+    fun nestedClassHelpersCopyOnlyVisibleTypeParameters(@TempDir dir: File) {
+        val source = """
+            @Suppress("mutakt") suspend fun leaf(values: List<*>): Int = values.size
+            class Outer<T> {
+                class Nested<U> {
+                    suspend fun compute(values: List<U>): Int = leaf(values)
+                }
+            }
+            @Suppress("mutakt") suspend fun read() = Outer.Nested<Int>().compute(listOf(3, 5))
+        """.trimIndent()
+        val catalog = File(dir, "nested.tsv")
+        val loader = compile(source, catalog)
+        val helper = loader.loadClass("SourceKt\$mutakt").declaredMethods.single()
+        assertEquals(1, helper.typeParameters.size, helper.toGenericString())
+        val site = MutantCatalog.read(catalog).single()
+        assertEquals("ZeroReturn", site.operator)
+        assertEquals(2, loader.call("read", Sink()))
+        activeMutant = site.id
+        assertEquals(0, loader.call("read", Sink()))
+    }
+
+    @Test
+    fun changingArgumentsKeepValueClassesAndSuspendingConversionsInScope(@TempDir dir: File) {
+        val source = """
+            @JvmInline value class Value(val count: Int)
+            @Suppress("mutakt") suspend fun leaf(arg: Any): Int = 8
+            @Suppress("mutakt") suspend fun convert(x: Int): Int = x
+            @Suppress("mutakt") suspend fun readValue(x: Value): Int = x.count
+            suspend fun byValue(v: Value): Int {
+                var local = v
+                return readValue(local)
+            }
+            suspend fun byCall(n: Int): Int {
+                var local = n
+                return leaf(convert(local))
+            }
+            suspend fun safe(n: Int): Int = convert(n)
+            @Suppress("mutakt") suspend fun read() = listOf(byValue(Value(5)), byCall(7), safe(9))
+        """.trimIndent()
+        val catalog = File(dir, "representation.tsv")
+        val loader = compile(source, catalog)
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("suspend_return\t") }
+        assertEquals(2, skipped.count { "variable that can change" in it }, skipped.toString())
+        val site = MutantCatalog.read(catalog).single { it.operator == "ZeroReturn" }
+        assertTrue("fun safe(" in source.lines()[site.line - 1])
+        assertEquals(listOf(5, 8, 9), loader.call("read", Sink()))
+        activeMutant = site.id
+        assertEquals(listOf(5, 8, 0), loader.call("read", Sink()))
+    }
+
+    @Test
+    fun aNestedCastKeepsItsReifiedTypeInTheCaller(@TempDir dir: File) {
+        val source = """
+            @Suppress("mutakt") suspend fun leaf(x: Any?): Int = 7
+            suspend inline fun <reified T> typed(x: Any?): Int =
+                if (x == null) leaf(x) else leaf(x as List<Map<*, T>>)
+            suspend fun ordinary(x: Any?): Int =
+                if (x == null) leaf(x) else leaf(x as List<Map<*, String>>)
+            @Suppress("mutakt") suspend fun read(x: Any?) = listOf(typed<String>(x), ordinary(x))
+        """.trimIndent()
+        val catalog = File(dir, "types.tsv")
+        val loader = compile(source, catalog)
+        val site = MutantCatalog.read(catalog).single { it.operator == "ZeroReturn" }
+        assertTrue("Map<*, String>" in source.lines()[site.line - 1])
+        for (arg in listOf(null, listOf(mapOf(1 to "a")))) {
+            activeMutant = NO_MUTANT
+            assertEquals(listOf(7, 7), loader.call("read", arg, Sink()))
+            activeMutant = site.id
+            assertEquals(listOf(7, 0), loader.call("read", arg, Sink()))
+        }
+    }
 }

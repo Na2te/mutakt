@@ -254,4 +254,32 @@ class InitializerMutationTest {
             assertEquals(listOf(true, true, false) + values, loader.call("read", 3))
         }
     }
+
+    @Test
+    fun theEnumCompanionSharesTheStaticBudgetWithEntries(@TempDir dir: File) {
+        // The entry takes the first point, leaving 499 slots for an indivisible group of 500.
+        val source = """
+            @Suppress("mutakt") inline fun many(test: () -> Boolean): Boolean {
+                ${"test(); ".repeat(499)}return test()
+            }
+            @Suppress("mutakt") fun value() = 2
+            enum class Option(val ready: Boolean) {
+                FIRST(value() > 0);
+                class Nested { val one = value() + 1 }
+                companion object { val open = many { value() > 0 } }
+            }
+            @Suppress("mutakt") fun observe() = listOf(Option.open, Option.Nested().one)
+        """.trimIndent()
+        val catalog = File(dir, "companion.tsv")
+        val loader = compile(source, catalog)
+        val scope = File(dir, SCOPE_FILE_NAME).readLines()
+        assertTrue(scope.any { it.startsWith("size_limit\t") && "static initializers of Option" in it }, scope.toString())
+        val sites = MutantCatalog.read(catalog)
+        assertEquals(setOf("FIRST(value() > 0);", "class Nested { val one = value() + 1 }"),
+            sites.map { source.lines()[it.line - 1].trim() }.toSet())
+        val site = sites.single { it.operator == "ReplaceArithmetic" }
+        assertEquals(listOf(true, 3), loader.call("observe"))
+        activeMutant = site.id
+        assertEquals(listOf(true, 1), loader.call("observe"))
+    }
 }

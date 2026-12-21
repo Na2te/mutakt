@@ -159,7 +159,8 @@ class CheckGuardStorage : TestFileRegistrar() {
 internal fun testFilePlugin(dir: File, registrar: Class<out CompilerPluginRegistrar>): File {
     val jar = File(dir, registrar.simpleName + ".jar")
     JarOutputStream(jar.outputStream()).use { stream ->
-        for (type in listOf(TestFileRegistrar::class.java, registrar) + registrar.declaredClasses) {
+        val types = listOf(registrar.superclass, registrar)
+        for (type in types + types.flatMap { it.declaredClasses.toList() }) {
             val entry = type.name.replace('.', '/') + ".class"
             stream.putNextEntry(JarEntry(entry))
             checkNotNull(type.classLoader.getResourceAsStream(entry)).use { it.copyTo(stream) }
@@ -173,22 +174,33 @@ internal fun testFilePlugin(dir: File, registrar: Class<out CompilerPluginRegist
 }
 
 /** Exercise the public transformer with a caller-supplied list of call operators. */
-class ComparisonsOnly : CompilerPluginRegistrar() {
-    override val pluginId = "mutakt.test.comparisons"
+abstract class SingleOperatorRegistrar(private val operator: MutationOperator) : CompilerPluginRegistrar() {
+    override val pluginId = "mutakt.test.single-operator"
     override val supportsK2 = true
 
     override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
-        IrGenerationExtension.registerExtension(Transform(configuration))
+        IrGenerationExtension.registerExtension(Transform(configuration, operator))
     }
 
-    private class Transform(private val configuration: CompilerConfiguration) : IrGenerationExtension {
+    private class Transform(
+        private val configuration: CompilerConfiguration,
+        private val operator: MutationOperator,
+    ) : IrGenerationExtension {
         @OptIn(MessageCollectorAccess::class)
         override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
-            val transformer = MutationTransformer(pluginContext, listOf(NegateComparison), messages = configuration.messageCollector)
+            val scope = ScopeRecord()
+            val transformer = MutationTransformer(pluginContext, listOf(operator), messages = configuration.messageCollector, scope = scope)
             moduleFragment.transformChildrenVoid(transformer)
-            check(transformer.mutants.map { it.operator } == listOf("NegateComparison")) { transformer.mutants }
+            check(transformer.mutants.map { it.operator } == listOf(operator.toString())) { transformer.mutants }
+            check("NegateEquality" !in scope.render()) { scope.render() }
         }
     }
+}
+
+class ComparisonsOnly : SingleOperatorRegistrar(NegateComparison)
+
+class CustomEqualityOnly : SingleOperatorRegistrar(Flip) {
+    private data object Flip : MutationOperator by NegateEquality
 }
 
 class CompilerSourceInputsTest {
@@ -306,5 +318,72 @@ class CompilerSourceInputsTest {
             activeMutant = "#0"
             assertEquals(edited.call("choose", x), loader.call("choose", x))
         }
+    }
+
+    @Test
+    fun aCustomOperatorSeesTheWrittenGuardButNotGeneratedKeys() {
+        val source = """
+            enum class Pick { A, B }
+            fun choose(index: Int): String = when (Pick.entries[index]) {
+                Pick.A if index == 0 -> "first"
+                Pick.B -> "second"
+                else -> "unknown"
+            }
+        """.trimIndent()
+        val plugin = testFilePlugin(dir, CustomEqualityOnly::class.java)
+        val loader = compile(source, enabled = false, precedingPlugin = plugin)
+        assertEquals("first", loader.call("choose", 0))
+        assertEquals("second", loader.call("choose", 1))
+        activeMutant = "#0"
+        assertEquals("unknown", loader.call("choose", 0))
+        assertEquals("second", loader.call("choose", 1))
+    }
+
+    @Test
+    fun comparisonOnlyDispatchKeepsNullAndDynamicKeys() {
+        val source = """
+            enum class Mode { A, B }
+            fun choose(key: Mode?, expected: Mode, x: Int): String {
+                val a = when (key) { null if x == 1 -> 1; Mode.B -> 2; else -> 3 }
+                val b = when (key) { expected -> 4; Mode.A -> 8; else -> 16 }
+                val c = if (x == 1) 7 else if (x == 2) 8 else if (x == 3) 9 else 10
+                return if (x > 0) (a + b + c).toString() else "0"
+            }
+            fun runTest(x: Int) = choose(null, Mode.B, x) + "/" + choose(Mode.B, Mode.B, x)
+        """.trimIndent()
+        val plugin = testFilePlugin(dir, ComparisonsOnly::class.java)
+        val loader = compile(source, enabled = false, precedingPlugin = plugin)
+        assertEquals("24/13", loader.call("runTest", 1))
+        assertEquals("27/14", loader.call("runTest", 2))
+        assertEquals("0/0", loader.call("runTest", 0))
+        activeMutant = "#0"
+        assertEquals("0/0", loader.call("runTest", 1))
+        assertEquals("29/16", loader.call("runTest", 0))
+    }
+
+    @Test
+    fun unselectedEqualityDoesNotCreateDispatchExclusions() {
+        val source = """
+            enum class Pick { A, B }
+            @Suppress("mutakt") inline fun key(): Pick {
+                val token = object { val value = Pick.B }
+                return token.value
+            }
+            fun choose(index: Int): String {
+                val value = when (val p = Pick.entries[index]) {
+                    key() -> p == Pick.A
+                    Pick.A -> p == Pick.A
+                    else -> p == Pick.B
+                }
+                return if (index > 0) value.toString() else "first"
+            }
+        """.trimIndent()
+        val plugin = testFilePlugin(dir, ComparisonsOnly::class.java)
+        val loader = compile(source, enabled = false, precedingPlugin = plugin)
+        assertEquals("first", loader.call("choose", 0))
+        assertEquals("false", loader.call("choose", 1))
+        activeMutant = "#0"
+        assertEquals("true", loader.call("choose", 0))
+        assertEquals("first", loader.call("choose", 1))
     }
 }

@@ -286,4 +286,30 @@ class WhenGuardSourceTest {
             }
         }
     }
+
+    @Test
+    fun anInlineGetterAndGuardKeepTheNativeEnumDispatch(@TempDir dir: File) {
+        val source = """
+            enum class Pick { A, B }
+            @Suppress("mutakt") inline val dynamic: Pick
+                get() {
+                    val carrier = object { val key = Pick.A }
+                    return carrier.key
+                }
+            fun choose(index: Int, accepted: Boolean): String =
+                when (Pick.entries[index]) {
+                    dynamic -> "first"
+                    Pick.B if accepted -> "second"
+                    else -> "other"
+                }
+        """.trimIndent()
+        val catalog = File(dir, "getter.tsv")
+        val loader = compile(source, catalog)
+        val scope = File(dir, SCOPE_FILE_NAME).readLines()
+        assertTrue(scope.any { it.startsWith("dispatch_skipped\t") && "declaration in dispatch" in it }, scope.toString())
+        assertTrue(MutantCatalog.read(catalog).none { it.operator == "NegateEquality" })
+        assertEquals("first", loader.call("choose", 0, false))
+        assertEquals("second", loader.call("choose", 1, true))
+        assertEquals("other", loader.call("choose", 1, false))
+    }
 }
