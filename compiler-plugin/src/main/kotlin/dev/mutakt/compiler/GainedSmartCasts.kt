@@ -140,6 +140,7 @@ private class GainedSmartCasts(
     }
     private data class Read(val position: Int, val type: IrType)
     private data class Accesses(val reads: IntArray, val writes: IntArray)
+    private class Contract(val source: FirFunction, val effects: List<ConeConditionalEffectDeclaration>)
     private data class Branch(val truth: Boolean?, val region: IntRange)
     private class Jump(val instruction: IrBreakContinue, val position: Int) {
         val guards = mutableListOf<Pair<IrExpression, Branch>>()
@@ -156,7 +157,7 @@ private class GainedSmartCasts(
     private val factIds = hashMapOf<Fact, Int>()
     private val accesses = mutableListOf<Accesses>()
     private val assignments = hashMapOf<IrSymbol, MutableList<Int>>()
-    private val contracts = hashMapOf<IrSimpleFunctionSymbol, List<ConeConditionalEffectDeclaration>>()
+    private val contracts = hashMapOf<IrSimpleFunctionSymbol, Contract>()
     private val branches = linkedMapOf<IrExpression, MutableList<Branch>>()
     private val loopJumps = hashMapOf<IrLoop, MutableList<Jump>>()
     private val pendingJumps = TreeMap<Int, Jump>()
@@ -619,14 +620,17 @@ private class GainedSmartCasts(
     }
 
     private fun contractFlow(call: IrCall, testNull: Boolean = false): Flow {
-        val effects = contracts.getOrPut(call.symbol) {
-            val description = call.firContractOwner()?.contractDescription as? FirResolvedContractDescription
-            description?.effects.orEmpty().mapNotNull { it.effect as? ConeConditionalEffectDeclaration }
+        val contract = contracts.getOrPut(call.symbol) {
+            val source = call.firContractOwner()
+            if (source !is FirFunction) return Flow()
+            val description = source.contractDescription as? FirResolvedContractDescription
+            val effects = description?.effects.orEmpty().mapNotNull { it.effect as? ConeConditionalEffectDeclaration }
+            Contract(source, effects)
         }
         var flow = Flow()
-        for (effect in effects) {
+        for (effect in contract.effects) {
             val outcome = contractOutcome(effect.effect, testNull, call.type.isNullable()) ?: continue
-            val facts = contractCondition(call, effect.condition).yes
+            val facts = contractCondition(call, contract.source, effect.condition).yes
             flow = Flow(
                 if (outcome.onTrue) flow.yes + facts else flow.yes,
                 if (outcome.onFalse) flow.no + facts else flow.no,
@@ -635,22 +639,23 @@ private class GainedSmartCasts(
         return flow
     }
 
-    private fun contractCondition(call: IrCall, predicate: ConeBooleanExpression): Flow = when (predicate) {
-        is ConeLogicalNot -> contractCondition(call, predicate.arg).reversed()
-        is ConeBinaryLogicExpression -> combine(contractCondition(call, predicate.left), contractCondition(call, predicate.right),
-            predicate.kind == LogicOperationKind.OR)
-        is ConeBooleanValueParameterReference -> call.contractArgument(predicate.parameterIndex)?.let(::condition) ?: Flow()
-        is ConeIsNullPredicate -> call.contractArgument(predicate.arg.parameterIndex)?.let {
+    private fun contractCondition(call: IrCall, source: FirFunction, predicate: ConeBooleanExpression): Flow = when (predicate) {
+        is ConeLogicalNot -> contractCondition(call, source, predicate.arg).reversed()
+        is ConeBinaryLogicExpression -> combine(
+            contractCondition(call, source, predicate.left), contractCondition(call, source, predicate.right),
+            predicate.kind == LogicOperationKind.OR,
+        )
+        is ConeBooleanValueParameterReference -> call.contractArgument(source, predicate.parameterIndex)?.let(::condition) ?: Flow()
+        is ConeIsNullPredicate -> call.contractArgument(source, predicate.arg.parameterIndex)?.let {
             val test = nullCheck(it)
             if (predicate.isNegated) test.reversed() else test
         } ?: Flow()
         is ConeIsInstancePredicate -> {
-            val argument = call.contractArgument(predicate.arg.parameterIndex)
+            val argument = call.contractArgument(source, predicate.arg.parameterIndex)
             val type = resolveContractType(predicate.type, findClass) { name ->
                 // Contract names refer to FIR. An earlier IR plugin may rename a type
                 // parameter without changing the position of its actual type argument.
-                val declaration = call.firContractOwner() as? FirFunction ?: return@resolveContractType null
-                val index = declaration.typeParameters.indexOfFirst { it.symbol.name == name }
+                val index = source.typeParameters.indexOfFirst { it.symbol.name == name }
                 call.typeArguments.getOrNull(index)
             }
             if (argument == null) Flow() else {
@@ -667,18 +672,18 @@ private class GainedSmartCasts(
         else -> Flow()
     }
 
-    private fun IrCall.contractArgument(index: Int): IrExpression? {
-        val parameters = symbol.owner.parameters
-        // FIR numbers the extension receiver -1, then regular and context parameters.
-        // A plugin may have lowered that receiver to the first regular argument in IR.
-        val values = parameters.filter {
-            it.kind == IrParameterKind.ExtensionReceiver || it.kind == IrParameterKind.Regular
+    private fun IrCall.contractArgument(source: FirFunction, index: Int): IrExpression? {
+        // FIR numbers the extension receiver -1, then value parameters, then context parameters.
+        // IR places context arguments before the extension receiver and values. An earlier plugin
+        // can lower either kind to regular parameters without changing that order.
+        val values = source.valueParameters.size
+        val slot = if (index >= values) {
+            index - values
+        } else {
+            source.contextParameters.size + index + (if (source.receiverParameter != null) 1 else 0)
         }
-        val source = firContractOwner() as? FirFunction
-        val slot = if (source?.receiverParameter != null) index + 1 else index
-        val parameter = values.getOrNull(slot)
-            ?: parameters.filter { it.kind == IrParameterKind.Context }.getOrNull(slot - values.size)
-        return parameter?.let { arguments[it.indexInParameters] }
+        val dispatch = symbol.owner.parameters.count { it.kind == IrParameterKind.DispatchReceiver }
+        return arguments.getOrNull(dispatch + slot)
     }
 
     private fun fact(value: IrExpression, type: IrType): BitSet {

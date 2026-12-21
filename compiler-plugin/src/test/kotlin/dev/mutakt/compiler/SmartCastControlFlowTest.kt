@@ -557,6 +557,116 @@ class SmartCastControlFlowTest {
     }
 
     @Test
+    fun contractsFollowTheSourceParameterWhenAPluginLowersContextParameters() {
+        val source = """
+            @file:OptIn(kotlin.contracts.ExperimentalContracts::class)
+            import kotlin.contracts.*
+            import dev.mutakt.compiler.JavaStrings.enabled
+            context(subject: Any?)
+            fun fromContext(other: Any?): Boolean {
+                contract { returns(true) implies (subject is String) }
+                return subject is String
+            }
+            context(subject: Any?)
+            fun fromValue(other: Any?): Boolean {
+                contract { returns(true) implies (other is String) }
+                return other is String
+            }
+            context(subject: Any?)
+            fun contextRead(f: Boolean, b: Boolean) = if (f || fromContext(b)) enabled(subject) else b
+            context(subject: Any?)
+            fun independent(f: Boolean, b: Boolean) = if (f || fromValue("known")) enabled(subject) else b
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("contextRead"), stable = listOf("independent"),
+            distinguishingInput = "x", otherInputs = listOf(null, 7), originalResult = false, narrowedResult = true,
+            precedingPlugin = testFilePlugin(dir, LowerContextParameters::class.java),
+        )
+    }
+
+    @Test
+    fun memberContractsCountTheDispatchReceiverSeparately() {
+        val source = """
+            @file:OptIn(kotlin.contracts.ExperimentalContracts::class)
+            import kotlin.contracts.*
+            import dev.mutakt.compiler.JavaStrings.enabled
+            class Checks {
+                fun matches(x: Any?): Boolean {
+                    contract { returns(true) implies (x is String) }
+                    return x is String
+                }
+            }
+            fun member(x: Any?, f: Boolean, b: Boolean) = if (f || Checks().matches(x)) enabled(x) else b
+            fun unrelated(x: Any?, f: Boolean, b: Boolean) = if (f || Checks().matches("text")) enabled(x) else b
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = listOf("member"), stable = listOf("unrelated"),
+            distinguishingInput = "x", otherInputs = listOf(null, 7), originalResult = false, narrowedResult = true,
+        )
+    }
+
+    @Test
+    fun losingFunctionMetadataMustNotMakeADependentUnitCallRemovable() {
+        val source = """
+            @file:OptIn(kotlin.contracts.ExperimentalContracts::class)
+            import kotlin.contracts.*
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun ensureText(x: Any?) { contract { returns() implies (x is String) }; require(x is String) }
+            fun dependent(x: Any?): Boolean { ensureText(x); return enabled(x) }
+            fun independent(x: Any?): Boolean { ensureText("ok"); return enabled(x) }
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val plugin = testFilePlugin(dir, HideContractMetadata::class.java)
+        val measured = compile(source, catalog, precedingPlugin = plugin)
+        val deleted = compile(source.replace("ensureText(x);", ""), enabled = false)
+        assertEquals(true, measured.call("dependent", "text"))
+        assertEquals(false, deleted.call("dependent", "text"))
+        assertEquals(listOf(source.position("fun dependent", "ensureText")), skipped("RemoveUnitCall"))
+        val calls = MutantCatalog.read(catalog).filter { it.operator == "RemoveUnitCall" }
+        assertEquals(listOf(source.position("fun independent", "ensureText")), calls.map { it.line to it.column })
+    }
+
+    @Test
+    fun comparisonsPassedToAnOrdinaryCallDoNotEstablishALaterSmartCast() {
+        val source = """
+            fun echo(value: Boolean) = value
+            fun structural(x: Any?, f: Boolean, b: Boolean): Boolean { val saved = f || echo(x == null); require(x is String); return if (saved) x.isNotEmpty() else b }
+            fun identity(x: Any?, f: Boolean, b: Boolean): Boolean { val saved = f || echo(x === null); require(x is String); return if (saved) x.isNotEmpty() else b }
+            fun negated(x: Any?, f: Boolean, b: Boolean): Boolean { val saved = f || echo(!(x == null)); require(x is String); return if (saved) x.isNotEmpty() else b }
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = emptyList(), stable = listOf("structural", "identity", "negated"),
+            distinguishingInput = "text", otherInputs = listOf(null, 7, ""), originalResult = true, narrowedResult = true,
+        )
+    }
+
+    @Test
+    fun aBooleanSmartCastUsedOnlyOnTheLeftDoesNotDependOnTheLogicalOperator() {
+        val source = """
+            fun nonNull(x: Boolean?, f: Boolean, b: Boolean): Boolean { requireNotNull(x); return x || f }
+            fun typed(x: Any?, f: Boolean, b: Boolean): Boolean { require(x is Boolean); return x || f }
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = emptyList(), stable = listOf("nonNull", "typed"),
+            distinguishingInput = true, otherInputs = listOf(null, false), originalResult = true, narrowedResult = true,
+        )
+    }
+
+    @Test
+    fun anIndependentWhenExitPreservesEarlierLogicalEditsJustLikeAnIfExit() {
+        val source = """
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun byIf(x: Any?, f: Boolean, b: Boolean): Boolean { val saved = f || x is String; if (x !is String) return b; return if (saved) enabled(x) else false }
+            fun byWhen(x: Any?, f: Boolean, b: Boolean): Boolean { val saved = f || x is String; when { x !is String -> return b }; return if (saved) enabled(x) else false }
+            fun byElse(x: Any?, f: Boolean, b: Boolean): Boolean { val saved = f || x is String; when { x is String -> Unit; else -> return b }; return if (saved) enabled(x) else false }
+        """.trimIndent()
+        checkCompoundSelections(
+            source, affected = emptyList(), stable = listOf("byIf", "byWhen", "byElse"),
+            distinguishingInput = "text", otherInputs = listOf(null, 7, ""), originalResult = true, narrowedResult = true,
+        )
+    }
+
+    @Test
     fun contextParametersAreDistinctFromExtensionReceiversAndRegularArguments() {
         val source = """
             @file:OptIn(kotlin.contracts.ExperimentalContracts::class)

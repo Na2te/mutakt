@@ -66,6 +66,25 @@ class LowerContractSignatures : TestFileRegistrar() {
     }
 }
 
+/** Keep the JVM argument order, but expose context parameters as regular IR parameters. */
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+class LowerContextParameters : TestFileRegistrar() {
+    override fun change(file: IrFile) {
+        for (function in file.declarations.filterIsInstance<IrSimpleFunction>()) {
+            if (function.name.asString() !in listOf("fromContext", "fromValue")) continue
+            function.parameters.single { it.kind == IrParameterKind.Context }.kind = IrParameterKind.Regular
+        }
+    }
+}
+
+class HideContractMetadata : TestFileRegistrar() {
+    override fun change(file: IrFile) {
+        val guard = file.declarations.filterIsInstance<IrSimpleFunction>().single { it.name.asString() == "ensureText" }
+        checkNotNull(guard.metadata)
+        guard.metadata = null
+    }
+}
+
 class FileWithoutMetadata : TestFileRegistrar() {
     override fun change(file: IrFile) {
         checkNotNull(file.metadata)

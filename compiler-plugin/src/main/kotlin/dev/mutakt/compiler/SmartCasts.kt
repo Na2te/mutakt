@@ -154,9 +154,10 @@ internal class SmartCasts(
                     if (statement is IrSetValue && deferredValues[statement.symbol] === statement.value) {
                         guards.addLast(Guard(ValuePath(statement.symbol), statement.value.type, emptyList()))
                     }
-                    // On the path past a guard clause, the test must have selected its other branch.
+                    // A subjectless when with one test and an optional else can guard the
+                    // continuation just like an if. Only one arm may reach the next statement.
                     val guard = statement as? IrWhen ?: continue
-                    if (guard.origin != IrStatementOrigin.IF || guard.branches.size !in 1..2) continue
+                    if (!guard.isSourceConditional() || guard.branches.size !in 1..2) continue
                     val first = guard.branches.first()
                     val second = guard.branches.getOrNull(1)
                     if (second != null && !isElseBranch(second)) continue
@@ -171,9 +172,7 @@ internal class SmartCasts(
             override fun visitBlockBody(body: IrBlockBody) = visitStatements(body.statements)
 
             override fun visitWhen(expression: IrWhen) {
-                if (expression.origin != IrStatementOrigin.IF && expression.origin != IrStatementOrigin.WHEN) {
-                    return super.visitWhen(expression)
-                }
+                if (!expression.isSourceConditional()) return super.visitWhen(expression)
                 var preceding: IrExpression? = null
                 for (branch in expression.branches) {
                     branch.condition.acceptVoid(this)
@@ -247,6 +246,8 @@ internal class SmartCasts(
     fun changesSmartCast(expression: IrExpression): Boolean = expression in flowDependent
 
     private data class Guard(val path: ValuePath, val type: IrType, val links: List<IrExpression>)
+
+    private fun IrWhen.isSourceConditional() = origin == IrStatementOrigin.IF || origin == IrStatementOrigin.WHEN
 
     /** A true conjunction or false disjunction establishes both operand facts. An edit to a
      * link of that guard can invalidate the proof; a later, independent logical edit cannot. */
