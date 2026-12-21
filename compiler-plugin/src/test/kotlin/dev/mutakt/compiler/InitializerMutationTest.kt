@@ -188,13 +188,16 @@ class InitializerMutationTest {
             @Suppress("mutakt") fun probe() = 0
             enum class Flag(val on: Boolean) {
                 @Suppress("mutakt") SKIP(probe() > 0),
-                KEEP(probe() > 0)
+                KEEP(probe() > 0);
+                init { check(probe() == 0) }
+                class Nested
+                @Suppress("mutakt") companion object { val hidden = probe() < 0 }
             }
         """.trimIndent()
         val catalog = File(dir, "enum.tsv")
         val loader = compile(source, catalog)
         val sites = MutantCatalog.read(catalog)
-        assertEquals(setOf(4), sites.map { it.line }.toSet())
+        assertEquals(setOf(4, 5), sites.map { it.line }.toSet())
         val skipped = File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("suppressed\t") }
         assertTrue(skipped.any { it.split('\t')[3] == "enum entry SKIP" }, skipped.toString())
 
@@ -218,14 +221,20 @@ class InitializerMutationTest {
             @Suppress("mutakt") fun value() = 2
             class Item(x: Int) {
                 val on: Boolean
-                init { on = many { x > 0 } }
+                val count: Int
+                init {
+                    on = many { x > 0 }
+                    val offset = { n: Int -> n + 3 }
+                    count = offset(x)
+                }
                 fun next(y: Int) = y + 1
             }
-            enum class Option(val on: Boolean) {
-                FIRST(many { value() > 0 }),
-                LAST(value() < 0)
+            enum class Option(val on: Boolean, val offset: (Int) -> Int) {
+                FIRST(many { value() > 0 }, { n -> n + 7 }),
+                LAST(value() < 0, { it })
             }
-            @Suppress("mutakt") fun read(x: Int) = listOf(Item(x).on, Option.FIRST.on, Option.LAST.on, Item(x).next(x))
+            @Suppress("mutakt") fun read(x: Int) = listOf(Item(x).on, Option.FIRST.on, Option.LAST.on,
+                Item(x).next(x), Item(x).count, Option.FIRST.offset(x))
         """.trimIndent()
         val catalog = File(dir, "many.tsv")
         val loader = compile(source, catalog)
@@ -233,9 +242,16 @@ class InitializerMutationTest {
         assertEquals(2, limits.size, limits.toString())
         assertTrue(limits.all { it[4].startsWith("mutated=0;") }, limits.toString())
         val sites = MutantCatalog.read(catalog)
-        assertTrue(sites.all { "fun next" in source.lines()[it.line - 1] }, sites.toString())
-        assertEquals(listOf(false, true, false, 0), loader.call("read", -1))
-        activeMutant = sites.single { it.operator == "ReplaceArithmetic" }.id
-        assertEquals(listOf(true, true, false, 2), loader.call("read", 3))
+        val changes = sites.filter { it.operator == "ReplaceArithmetic" }.associateBy { site ->
+            source.lines()[site.line - 1].substringAfter(" + ").first().digitToInt()
+        }
+        assertEquals(setOf(1, 3, 7), changes.keys)
+        assertTrue(sites.all { " + " in source.lines()[it.line - 1] }, sites.toString())
+        assertEquals(listOf(false, true, false, 0, 2, 6), loader.call("read", -1))
+        for (selected in listOf(1, 3, 7)) {
+            activeMutant = changes.getValue(selected).id
+            val values = listOf(1, 3, 7).map { if (selected == it) 3 - it else 3 + it }
+            assertEquals(listOf(true, true, false) + values, loader.call("read", 3))
+        }
     }
 }

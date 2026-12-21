@@ -6,6 +6,8 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.config.MessageCollectorAccess
+import org.jetbrains.kotlin.config.messageCollector
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrFile
@@ -24,6 +26,7 @@ import org.jetbrains.kotlin.ir.util.isNullConst
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
+import org.jetbrains.kotlin.ir.visitors.transformChildrenVoid
 import org.jetbrains.kotlin.name.Name
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -153,7 +156,7 @@ class CheckGuardStorage : TestFileRegistrar() {
     }
 }
 
-internal fun testFilePlugin(dir: File, registrar: Class<out TestFileRegistrar>): File {
+internal fun testFilePlugin(dir: File, registrar: Class<out CompilerPluginRegistrar>): File {
     val jar = File(dir, registrar.simpleName + ".jar")
     JarOutputStream(jar.outputStream()).use { stream ->
         for (type in listOf(TestFileRegistrar::class.java, registrar) + registrar.declaredClasses) {
@@ -167,6 +170,25 @@ internal fun testFilePlugin(dir: File, registrar: Class<out TestFileRegistrar>):
         stream.closeEntry()
     }
     return jar
+}
+
+/** Exercise the public transformer with a caller-supplied list of call operators. */
+class ComparisonsOnly : CompilerPluginRegistrar() {
+    override val pluginId = "mutakt.test.comparisons"
+    override val supportsK2 = true
+
+    override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
+        IrGenerationExtension.registerExtension(Transform(configuration))
+    }
+
+    private class Transform(private val configuration: CompilerConfiguration) : IrGenerationExtension {
+        @OptIn(MessageCollectorAccess::class)
+        override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
+            val transformer = MutationTransformer(pluginContext, listOf(NegateComparison), messages = configuration.messageCollector)
+            moduleFragment.transformChildrenVoid(transformer)
+            check(transformer.mutants.map { it.operator } == listOf("NegateComparison")) { transformer.mutants }
+        }
+    }
 }
 
 class CompilerSourceInputsTest {
@@ -261,5 +283,28 @@ class CompilerSourceInputsTest {
         assertFalse(File(dir, "scope.sha256").exists())
         val withoutCatalog = compile(source, arguments = options, precedingPlugin = registrar)
         assertEquals(5, withoutCatalog.call("addOne", 4))
+    }
+
+    @Test
+    fun comparisonOnlyTransformPreservesEqualityDispatchAndArithmetic() {
+        val source = """
+            enum class Mode { A, B }
+            fun choose(x: Int): String {
+                val name = when (x) { 1 -> "a"; 2 -> "b"; else -> "c" }
+                val mode = if (x == 1) Mode.A else Mode.B
+                val suffix = when (mode) { Mode.A -> "A"; Mode.B -> "B" }
+                val other = when { x == 1 -> "!"; x == 2 -> "?"; else -> "." }
+                return name + suffix + other + (if (x + 1 > 2) "yes" else "no")
+            }
+        """.trimIndent()
+        val loader = compile(source, enabled = false, precedingPlugin = testFilePlugin(dir, ComparisonsOnly::class.java))
+        val original = compile(source, enabled = false)
+        val edited = compile(source.replace("> 2", "<= 2"), enabled = false)
+        for (x in 0..3) {
+            activeMutant = NO_MUTANT
+            assertEquals(original.call("choose", x), loader.call("choose", x))
+            activeMutant = "#0"
+            assertEquals(edited.call("choose", x), loader.call("choose", x))
+        }
     }
 }

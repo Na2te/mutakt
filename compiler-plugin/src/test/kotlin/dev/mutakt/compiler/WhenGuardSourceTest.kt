@@ -195,4 +195,95 @@ class WhenGuardSourceTest {
         val ordinal = instructions.any { it is MethodInsnNode && it.name == "ordinal" }
         return switch to ordinal
     }
+
+    @Test
+    fun aNullKeyGuardRunsOnlyAfterTheKeyMatches(@TempDir dir: File) {
+        val header = """
+            enum class Pick { A, B }
+            val trace = StringBuilder()
+            @Suppress("mutakt") fun guard(on: Boolean): Boolean { trace.append("g"); return on }
+            @Suppress("mutakt") fun select(index: Int): Pick? {
+                trace.clear()
+                trace.append("s")
+                return listOf(null, Pick.A, Pick.B)[index]
+            }
+        """.trimIndent()
+        val body = """
+            fun choose(index: Int, on: Boolean): String {
+                val value = when (select(index)) {
+                    null if guard(on) -> "hit"
+                    null -> "empty"
+                    Pick.A -> "first"
+                    else -> "other"
+                }
+                return value + trace.toString()
+            }
+        """.trimIndent()
+        val flipped = """
+            fun choose(index: Int, on: Boolean): String {
+                val item = select(index)
+                val value = when {
+                    item != null && guard(on) -> "hit"
+                    item == null -> "empty"
+                    item == Pick.A -> "first"
+                    else -> "other"
+                }
+                return value + trace.toString()
+            }
+        """.trimIndent()
+        val source = "$header\n$body"
+        val catalog = File(dir, "null-guard.tsv")
+        val original = compile(source, enabled = false)
+        val edited = compile("$header\n$flipped", enabled = false)
+        val measured = compile(source, catalog)
+        val line = source.lines().indexOfFirst { "null if" in it } + 1
+        val site = MutantCatalog.read(catalog).single { it.operator == "NegateEquality" && it.line == line }
+        for (index in 0..2) for (on in listOf(false, true)) {
+            activeMutant = NO_MUTANT
+            assertEquals(original.call("choose", index, on), measured.call("choose", index, on))
+            activeMutant = site.id
+            assertEquals(edited.call("choose", index, on), measured.call("choose", index, on))
+        }
+    }
+
+    @Test
+    fun inlineKeyDeclarationsKeepNativeDispatchAndWrittenShortCircuiting(@TempDir dir: File) {
+        val source = """
+            enum class Pick { A, B, C }
+            val trace = StringBuilder()
+            @Suppress("mutakt") inline fun key(): Pick {
+                val token = object { val value = Pick.B }
+                trace.append("k")
+                return token.value
+            }
+            @Suppress("mutakt") fun test(on: Boolean): Boolean { trace.append("t"); return on }
+            fun choose(index: Int, on: Boolean): String {
+                trace.clear()
+                val value = when (val pick = Pick.entries[index]) {
+                    key() -> pick == Pick.A || test(on)
+                    Pick.A -> test(on)
+                    else -> pick == Pick.C && test(on)
+                }
+                return trace.toString() + value
+            }
+        """.trimIndent()
+        val catalog = File(dir, "inline-key.tsv")
+        val original = compile(source, enabled = false)
+        val measured = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog)
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("dispatch_skipped\t") }
+        assertTrue(skipped.any { "declaration in dispatch" in it }, skipped.toString())
+        for (index in 0..2) for (on in listOf(false, true)) {
+            assertEquals(original.call("choose", index, on), measured.call("choose", index, on))
+        }
+        for (op in listOf("&&", "||")) {
+            val line = source.lines().indexOfFirst { op in it } + 1
+            val site = sites.single { it.operator == "ReplaceLogical" && it.line == line }
+            val edited = compile(source.replace(op, if (op == "&&") "||" else "&&"), enabled = false)
+            activeMutant = site.id
+            for (index in 0..2) for (on in listOf(false, true)) {
+                assertEquals(edited.call("choose", index, on), measured.call("choose", index, on))
+            }
+        }
+    }
 }

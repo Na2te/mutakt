@@ -266,4 +266,40 @@ class UnitCallMutationTest {
             assertEquals(trace, instrumented.call("observe", index))
         }
     }
+
+    @Test
+    fun omittingANativeCallStillEvaluatesItsSpreadArgument() {
+        val source = """
+            import java.util.concurrent.atomic.AtomicReference
+            external fun emit(vararg values: Any?)
+            external fun tag(kind: Int, vararg values: Any?)
+            fun use(kind: Int, missing: Boolean): String {
+                val items = AtomicReference<Array<Any?>>()
+                if (!missing) items.set(arrayOf("text"))
+                try {
+                    if (kind == 0) emit(*items.get())
+                    else tag(3, *items.get())
+                } catch (e: NullPointerException) { return "null" }
+                  catch (e: UnsatisfiedLinkError) { return "called" }
+                return "skipped"
+            }
+        """.trimIndent()
+        val catalog = File(temp, "spread.tsv")
+        val original = compile(source, enabled = false)
+        val loader = compile(source, catalog)
+        val calls = MutantCatalog.read(catalog).filter {
+            it.operator == "RemoveUnitCall" && "*items" in source.lines()[it.line - 1]
+        }.sortedBy { it.line }
+        assertEquals(2, calls.size)
+        for ((i, site) in calls.withIndex()) {
+            activeMutant = NO_MUTANT
+            for (build in listOf(original, loader)) {
+                assertEquals("called", build.call("use", i, false))
+                assertEquals("null", build.call("use", i, true))
+            }
+            activeMutant = site.id
+            assertEquals("skipped", loader.call("use", i, false))
+            assertEquals("null", loader.call("use", i, true))
+        }
+    }
 }
