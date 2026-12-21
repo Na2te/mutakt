@@ -110,13 +110,17 @@ class LogTailEncodingTest {
         val prefix = "x".repeat(8191)
         // 81 41 is a complete MS949 character. Its first byte cannot start a UTF-8 character.
         val native = byteArrayOf(0x81.toByte(), 0x41)
+        val invalid = byteArrayOf(0xff.toByte(), 0x41)
+        // Start each kind of recovery at offset zero within a line, after skipping the first log line.
+        log.writeBytes("skip\n".toByteArray() + native + "!\r\n".toByteArray() + invalid + '\n'.code.toByte())
+        assertEquals(listOf(native.toString(ms949) + "!", "�A"), logTail(log, 2, ms949))
+
         val cut = "... (line cut)"
         log.writeBytes(prefix.toByteArray() + native)
         assertEquals(prefix + cut, logTail(log, 1, ms949).single())
         log.writeBytes(prefix.dropLast(1).toByteArray() + native + 'x'.code.toByte())
         assertEquals(prefix.dropLast(1) + native.toString(ms949) + cut, logTail(log, 1, ms949).single())
         // UTF-8 rejects FF immediately. MS949 needs a second byte to report the error.
-        val invalid = byteArrayOf(0xff.toByte(), 0x41)
         log.writeBytes(prefix.toByteArray() + invalid)
         assertEquals(prefix + "�" + cut, logTail(log, 1).single())
         log.writeBytes(prefix.dropLast(1).toByteArray() + invalid + 'x'.code.toByte())
