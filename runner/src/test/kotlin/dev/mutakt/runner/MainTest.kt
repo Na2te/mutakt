@@ -75,6 +75,57 @@ object FakeGradleDaemon {
     }
 }
 
+class LogTailEncodingTest {
+    @Test
+    fun explicitLogEncodingKeepsOnlyCompleteCharactersAtTheCut(@TempDir dir: File) {
+        val log = File(dir, "cut.log")
+        val limit = 8 * 1024
+        val samples = listOf(Charsets.UTF_8 to "😀", Charset.forName("x-windows-949") to "한", Charset.forName("GB18030") to "😀")
+        for ((encoding, character) in samples) {
+            val bytes = character.toByteArray(encoding)
+            for (kept in 1..bytes.size) {
+                val prefix = "x".repeat(limit - kept)
+                log.writeBytes((prefix + character + "tail\r\n").toByteArray(encoding))
+                val expected = prefix + (if (kept == bytes.size) character else "") + "... (line cut)"
+                assertEquals(expected, logTail(log, 1, explicitCharset = encoding).single(), "$encoding $kept")
+            }
+            // A partial character at the real end of a line is malformed input and must remain visible.
+            log.writeBytes("failing test ".toByteArray() + bytes.copyOf(1))
+            assertEquals("failing test �", logTail(log, 1, explicitCharset = encoding).single())
+        }
+    }
+
+    @Test
+    fun truncatedLogsKeepCorruptBytesInsideThePrefixAndDropOnlyAnIncompleteTail(@TempDir dir: File) {
+        val log = File(dir, "corrupt.log")
+        val prefix = "x".repeat(8190)
+        log.writeBytes(byteArrayOf(0xff.toByte()) + (prefix + "한글").toByteArray())
+        assertEquals("�$prefix... (line cut)", logTail(log, 1, explicitCharset = Charsets.UTF_8).single())
+    }
+
+    @Test
+    fun mixedLogsDistinguishAnIncompleteNativeCharacterFromAnInvalidByte(@TempDir dir: File) {
+        val log = File(dir, "mixed.log")
+        val ms949 = Charset.forName("x-windows-949")
+        val prefix = "x".repeat(8191)
+        // 81 41 is a complete MS949 character. Its first byte cannot start a UTF-8 character.
+        val native = byteArrayOf(0x81.toByte(), 0x41)
+        val cut = "... (line cut)"
+        log.writeBytes(prefix.toByteArray() + native)
+        assertEquals(prefix + cut, logTail(log, 1, ms949).single())
+        log.writeBytes(prefix.dropLast(1).toByteArray() + native + 'x'.code.toByte())
+        assertEquals(prefix.dropLast(1) + native.toString(ms949) + cut, logTail(log, 1, ms949).single())
+        // UTF-8 rejects FF immediately. MS949 needs a second byte to report the error.
+        val invalid = byteArrayOf(0xff.toByte(), 0x41)
+        log.writeBytes(prefix.toByteArray() + invalid)
+        assertEquals(prefix + "�" + cut, logTail(log, 1).single())
+        log.writeBytes(prefix.dropLast(1).toByteArray() + invalid + 'x'.code.toByte())
+        assertEquals(prefix.dropLast(1) + "�A" + cut, logTail(log, 1, ms949).single())
+        log.writeBytes(prefix.toByteArray() + native[0])
+        assertEquals(prefix + "�", logTail(log, 1, ms949).single())
+    }
+}
+
 class MainTest {
     @Test
     fun `a competing CLI leaves the running snapshot and report alone`(@TempDir dir: File) {

@@ -10,6 +10,8 @@ import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import kotlin.math.ceil
 import kotlin.system.exitProcess
 
 /**
@@ -329,8 +331,22 @@ private fun lineHead(file: RandomAccessFile, start: Long, end: Long, fallback: C
     file.readFully(bytes)
     // Windows의 테스트 JVM은 줄을 CRLF로 끝냄.
     val complete = bytes.size.toLong() == end - start
-    val decoded = explicitCharset?.let { bytes.toString(it) } ?: decodeLine(bytes, complete, fallback)
+    val decoded = when {
+        explicitCharset == null -> decodeLine(bytes, complete, fallback)
+        complete -> bytes.toString(explicitCharset)
+        else -> decodePrefix(bytes, explicitCharset)
+    }
     return if (complete) decoded.removeSuffix("\r") else decoded + "... (line cut)"
+}
+
+/** 잘린 줄은 뒤에 바이트가 더 있음. 중간의 오류만 대체하고 끝에서 잘린 글자는 디코더에 남겨 둠. */
+private fun decodePrefix(bytes: ByteArray, charset: Charset): String {
+    val decoder = charset.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPLACE)
+        .onUnmappableCharacter(CodingErrorAction.REPLACE)
+    val chars = CharBuffer.allocate(ceil(bytes.size * decoder.maxCharsPerByte()).toInt())
+    decoder.decode(ByteBuffer.wrap(bytes), chars, false)
+    return chars.flip().toString()
 }
 
 /**
@@ -362,7 +378,8 @@ private fun decodeLine(bytes: ByteArray, complete: Boolean, fallback: Charset): 
                 append(native.second)
                 input.position(start + native.first)
             } else {
-                if (!complete && input.remaining() == 1) break
+                // 줄을 자른 뒤에도 디코더가 더 기다리는 경우만 뺌. 이미 확정된 오류는 대체 문자로 표시함.
+                if (!complete && fallback.newDecoder().decode(input.duplicate(), chars.clear(), false).isUnderflow) break
                 append('\uFFFD')
                 input.position(start + result.length())
             }

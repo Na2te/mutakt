@@ -32,6 +32,111 @@ private fun File.realPath() = toPath().toRealPath()
 
 class ClasspathSnapshotTest {
     @Test
+    fun `class checks combine split test roots without counting agents or directory names as tests`(@TempDir dir: File) {
+        val classes = File(dir, "classes").apply {
+            file("p/A.class", "A")
+            file("p/Folder.class/data", "resource")
+        }
+        val pointer = dir.file("pointer.jar", "git-lfs pointer")
+        val tests = jar(File(dir, "tests.jar"), "p/B.class" to "B", "p/C.class" to "C")
+        val tail = jar(File(dir, "tail.jar"), "p/D.class" to "D")
+        val agent = jar(File(dir, "agent.jar"), "p/Agent.class" to "agent")
+        val classpath = listOf(classes, pointer, tests, tail)
+        ClasspathSnapshot.take(classpath, File(dir, "work/cp"), null, javaAgents = listOf(agent)).use { snapshot ->
+            val unrelated = listOf("-javaagent:$tests=x")
+            assertEquals(unrelated, snapshot.mapJavaAgents(unrelated))
+            val present = listOf("p.C", "p.A", "p.B", "p.C")
+            snapshot.requireClasses(present)
+            snapshot.requireClasses(present + "p.D")
+            val missing = assertThrows(SnapshotException::class.java) {
+                snapshot.requireClasses(listOf("p.Folder", "p.D", "p.Agent") + present + "p.Folder")
+            }
+            assertTrue("[p.Folder, p.Agent] are not in" in missing.message!!, missing.message)
+        }
+    }
+    @Test
+    fun `the snapshot follows the JVM view of versioned test classes and ignores class directories`(@TempDir dir: File) {
+        val version = Runtime.version().feature()
+        val jar = jar(
+            File(dir, "tests.jar"),
+            "META-INF/versions/$version/p/Current.class" to "current",
+            "META-INF/versions/${version + 1}/p/Future.class" to "future",
+            "p/Folder.class/" to "",
+            attributes = mapOf("Multi-Release" to "true"),
+        )
+        val plain = jar(File(dir, "plain.jar"), "META-INF/versions/$version/p/Plain.class" to "plain")
+        val classpath = listOf(jar, plain)
+        take(dir, classpath).use { snapshot ->
+            val urls = snapshot.map(classpath).map { it.toURI().toURL() }.toTypedArray()
+            java.net.URLClassLoader(urls, null).use { loader ->
+                assertEquals("current", loader.getResourceAsStream("p/Current.class")?.bufferedReader()?.use { it.readText() })
+                snapshot.requireClasses(listOf("p.Current"))
+                for (name in listOf("Future", "Plain", "Folder")) {
+                    val error = assertThrows(SnapshotException::class.java) { snapshot.requireClasses(listOf("p.$name")) }
+                    assertTrue("p.$name" in error.message!!)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `new and removed empty resource directories trigger a fresh snapshot`(@TempDir dir: File) {
+        val classes = File(dir, "classes").apply { file("Sample.class", "A") }
+        val resource = File(classes, "empty")
+        val destination = File(dir, "work/cp")
+        for (create in listOf(true, false)) {
+            val attempts = mutableListOf<Int>()
+            ClasspathSnapshot.take(listOf(classes), destination, null) { attempt ->
+                attempts += attempt
+                if (attempt == 0) assertTrue(if (create) resource.mkdir() else resource.delete())
+            }.use { snapshot ->
+                val copy = snapshot.map(listOf(classes)).single()
+                assertEquals(create, File(copy, "empty").isDirectory)
+                assertEquals(listOf(0, 1), attempts)
+                snapshot.requireClasses(listOf("Sample"))
+            }
+        }
+        assertFalse(destination.exists())
+    }
+
+    @Test
+    fun `repeated directory changes fail without keeping partial copies`(@TempDir dir: File) {
+        val classes = File(dir, "classes").apply { mkdirs() }
+        val destination = File(dir, "work/cp")
+        val error = assertThrows(SnapshotException::class.java) {
+            ClasspathSnapshot.take(listOf(classes), destination, null) { attempt ->
+                assertTrue(File(classes, "new$attempt").mkdir())
+            }.close()
+        }
+        assertTrue("new1" in error.message!!, error.message)
+        assertFalse(destination.exists())
+    }
+    @Test
+    @EnabledOnOs(OS.LINUX, OS.MAC)
+    fun `device files are rejected before reading the classpath`(@TempDir dir: File) {
+        val device = File("/dev/null")
+        val failure = assertThrows(SnapshotException::class.java) {
+            take(dir, listOf(device)).close()
+        }
+        assertTrue("neither a file nor a directory" in failure.message!!, failure.message)
+        assertFalse(File(dir, "work/cp").exists())
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a locked copy is reported at close and reclaimed on the next run`(@TempDir dir: File) {
+        val classes = File(dir, "classes").apply { file("A.class", "original") }
+        val snapshot = take(dir, listOf(classes))
+        FileInputStream(File(snapshot.map(listOf(classes)).single(), "A.class")).use {
+            val failure = assertThrows(SnapshotException::class.java) { snapshot.close() }
+            assertTrue(snapshot.copyRoot.path in failure.message!!, failure.message)
+        }
+        take(dir, listOf(classes)).use { it.requireClasses(listOf("A")) }
+        assertFalse(File(dir, "work/cp").exists())
+        assertEquals("original", File(classes, "A.class").readText())
+    }
+
+    @Test
     fun `classpath copies preserve POSIX permissions on standalone and nested files`(@TempDir dir: File) {
         assumeTrue(Files.getFileStore(dir.toPath()).supportsFileAttributeView(PosixFileAttributeView::class.java))
         val resources = File(dir, "resources")
@@ -420,6 +525,7 @@ class ClasspathSnapshotTest {
             "-javaagent:$directory",
             "-javaagent:",
             "-javaagent:=options",
+            "-javaagent:invalid\u0000path.jar=x",
         )
 
         val snapshot = ClasspathSnapshot.take(emptyList(), File(dir, "work/cp"), home, javaAgents = javaAgentJars(args))
@@ -436,6 +542,22 @@ class ClasspathSnapshotTest {
         assertEquals(listOf("0"), File(dir, "work/cp").listFiles()!!.single().list()!!.toList())
         snapshot.close()
         assertTrue(built.isFile && File(directory, "x/X.class").isFile, "an original was changed")
+    }
+
+    @Test
+    fun `blank manifest paths do not prevent copying and verified store agents stay in place`(@TempDir dir: File) {
+        val home = File(dir, "gradle-home")
+        val paths = mapOf("Class-Path" to "  ", "Boot-Class-Path" to "")
+        val stored = storeJar(home, "g/a/1", "a.jar", "p/A.class" to "A", attributes = paths)
+        val built = jar(File(dir, "local.jar"), "p/B.class" to "B", attributes = paths)
+        val args = listOf("-javaagent:$stored", "-javaagent:$built=keep")
+        ClasspathSnapshot.take(listOf(built), File(dir, "work/cp"), home, javaAgents = javaAgentJars(args)).use { snapshot ->
+            val local = snapshot.map(listOf(built)).single()
+            assertTrue(local.realPath().startsWith(snapshot.copyRoot.realPath()))
+            assertEquals(listOf("-javaagent:${stored.realPath()}", "-javaagent:$local=keep"), snapshot.mapJavaAgents(args))
+            snapshot.requireClasses(listOf("p.B"))
+            assertThrows(SnapshotException::class.java) { snapshot.requireClasses(listOf("p.A")) }
+        }
     }
 
     @Test

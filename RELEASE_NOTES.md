@@ -5,5 +5,7 @@
 - Kotlin smart casts can change which overload a source edit calls. mutakt records unsafe mutation sites in `scope.tsv` and excludes them from the score. This can change the mutant count and score for the same source.
 - JUnit Vintage failure verification now distinguishes runners that use standard parameter rows from custom runners that change how tests are identified.
 - The runner preserves a test's temporary files if the recorded process ID is damaged. Previously, another run could delete the active directory during cleanup.
+- Test discovery now checks multi-release JARs against the runner JVM's version and ignores directories named like class files. The runner also retries the classpath copy when an empty resource directory appears or disappears during copying.
+- Truncated failure logs preserve complete characters at the cutoff even when you specify the log encoding.
 
 See the [compatibility tables](README.md#compatibility), [한국어 사용 가이드](README.ko.md) and [Android verification guide](ANDROID.md#compatibility-verification). [Previous release](https://github.com/Na2te/mutakt/releases/tag/v0.2.1)

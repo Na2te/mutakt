@@ -62,7 +62,6 @@ class SuspendForwarderTest {
         assertFalse(template { marker(Opcodes.ICONST_2) }.isSuspendForwarder(0))
         assertFalse(template { marker(Opcodes.ICONST_0, "beforeInlineCall") }.isSuspendForwarder(0))
         assertFalse(template { marker(Opcodes.ICONST_0, desc = "(I)I") }.isSuspendForwarder(0))
-        assertFalse(template { marker(Opcodes.ICONST_1) }.isSuspendForwarder(0))
     }
 
     @Test
@@ -84,6 +83,25 @@ class SuspendForwarderTest {
             visitLabel(resume)
         }.isSuspendForwarder(0))
         assertFalse(template { visitVarInsn(Opcodes.RET, 1) }.isSuspendForwarder(0))
+    }
+
+    @Test
+    fun aTrailingMarkerMustBelongToTheDelegateWhoseResultIsReturned() {
+        fun marked(before: MethodNode.() -> Unit = {}, after: MethodNode.() -> Unit = {}) = MethodNode().apply {
+            visitVarInsn(Opcodes.ALOAD, 0)
+            delegate()
+            before()
+            marker(Opcodes.ICONST_1)
+            after()
+            visitInsn(Opcodes.ARETURN)
+        }.isSuspendForwarder(0)
+
+        assertTrue(marked())
+        assertFalse(marked(before = { visitInsn(Opcodes.NOP) }))
+        assertFalse(marked(after = { visitInsn(Opcodes.NOP) }))
+        assertFalse(marked(after = { marker(Opcodes.ICONST_1) }))
+        // A stray end marker must also be rejected when no return follows it.
+        assertFalse(template { marker(Opcodes.ICONST_1) }.isSuspendForwarder(0))
     }
 
     @Test

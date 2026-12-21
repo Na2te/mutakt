@@ -559,7 +559,8 @@ private fun AbstractInsnNode.isForwardingInstruction(slot: Int): Boolean {
             }
             owner == "kotlin/jvm/internal/InlineMarker" -> isInlineMarker() && when (previous?.opcode) {
                 Opcodes.ICONST_0 -> next.isSuspendDelegate()
-                Opcodes.ICONST_1 -> previous.previous.isSuspendDelegate() && next?.opcode == Opcodes.ARETURN
+                // The delegate itself checks the return following this marker, even at the end of the template.
+                Opcodes.ICONST_1 -> previous.previous.isSuspendDelegate()
                 else -> false
             }
             owner == "kotlin/jvm/internal/Intrinsics" && name == "reifiedOperationMarker" -> {
