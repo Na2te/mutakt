@@ -563,8 +563,11 @@ private fun AbstractInsnNode.isForwardingInstruction(slot: Int): Boolean {
                 else -> false
             }
             owner == "kotlin/jvm/internal/Intrinsics" && name == "reifiedOperationMarker" -> {
-                val kind = previous?.previous?.opcode
-                desc == "(ILjava/lang/String;)V" && (kind == Opcodes.ICONST_3 && next?.opcode == Opcodes.INSTANCEOF ||
+                // The inliner expects an operation id followed by the literal type parameter name.
+                if (opcode != Opcodes.INVOKESTATIC || desc != "(ILjava/lang/String;)V" ||
+                    (previous as? LdcInsnNode)?.cst !is String) return false
+                val kind = previous.previous?.opcode
+                (kind == Opcodes.ICONST_3 && next?.opcode == Opcodes.INSTANCEOF ||
                     kind == Opcodes.ICONST_4 && (next as? LdcInsnNode)?.cst == Type.getType("Ljava/lang/Object;"))
             }
             else -> name != "needClassReification" && name != "getCOROUTINE_SUSPENDED" &&
@@ -589,7 +592,8 @@ private fun AbstractInsnNode?.isSuspendDelegate() = this is MethodInsnNode && (
         opcode == Opcodes.INVOKEINTERFACE && owner == "kotlin/jvm/functions/Function1" && name == "invoke" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;"
 )
 
-private fun AbstractInsnNode?.isInlineMarker() = this is MethodInsnNode && owner == "kotlin/jvm/internal/InlineMarker" && name == "mark" && desc == "(I)V"
+private fun AbstractInsnNode?.isInlineMarker() = this is MethodInsnNode && opcode == Opcodes.INVOKESTATIC &&
+    owner == "kotlin/jvm/internal/InlineMarker" && name == "mark" && desc == "(I)V"
 
 // Kotlin's template can surround the call with ICONST_0/1 and InlineMarker.mark. Keep jump labels visible.
 private fun AbstractInsnNode.followingMarker(constant: Int): AbstractInsnNode? =

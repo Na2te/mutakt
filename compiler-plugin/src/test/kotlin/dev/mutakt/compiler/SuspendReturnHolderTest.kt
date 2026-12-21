@@ -160,7 +160,8 @@ class SuspendReturnHolderTest {
 
     /** [name] 모양을 리플렉션으로 부름. 값 클래스 멤버는 `own-impl` 같은 static 메서드임. */
     private fun invoke(loader: ClassLoader, name: String, xs: List<Any?>, sink: Sink): Any? = when (name) {
-        "top", "guarded", "withLambda" -> loader.loadClass("SourceKt").getMethod(name, List::class.java, Continuation::class.java).invoke(null, xs, sink)
+        "top", "guarded", "withLambda", "defaults", "widened", "generic", "typed", "star" ->
+            loader.loadClass("SourceKt").getMethod(name, List::class.java, Continuation::class.java).invoke(null, xs, sink)
         "load" -> loader.loadClass("Repo").let { it.getMethod(name, List::class.java, Continuation::class.java).invoke(it.getConstructor().newInstance(), xs, sink) }
         "get" -> loader.loadClass("Obj").let { it.getMethod(name, List::class.java, Continuation::class.java).invoke(it.getField("INSTANCE").get(null), xs, sink) }
         "dflt" -> loader.loadClass("Api").getMethod(name, List::class.java, Continuation::class.java)
@@ -500,5 +501,135 @@ class SuspendReturnHolderTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun sharingAndLiftingArgumentsPreserveEvaluationAcrossSuspension(@TempDir dir: File) {
+        val definitions = """
+            $header
+            @Suppress("mutakt") internal suspend fun read(xs: List<Int>, fallback: List<Int> = holderArg(xs)): Int = holderLeaf(fallback)
+            class Box
+            object Token
+            @Suppress("mutakt") suspend fun inspect(xs: List<Int>, a: Any?, b: Any? = null, c: Any? = null, d: Any? = null, e: Any? = null): Int =
+                holderLeaf(xs)
+            class Outer<T>(val xs: List<Int>, val t: T) {
+                inner class Inner<U>(val u: U) {
+                    suspend fun get(): Int = inspect(holderArg(xs), t, u)
+                }
+            }
+            @Suppress("mutakt") suspend fun generic(xs: List<Int>): Int = Outer(xs, 2).Inner("a").get()
+            @Suppress("mutakt") suspend fun typed(xs: List<Int>): Int = lift<Int>(xs)
+        """.trimIndent()
+        val bodies = linkedMapOf(
+            "defaults" to "read(holderArg(xs))",
+            "widened" to "inspect(xs, holderArg(xs), 1, Box(), Token, { 7 })",
+            "star" to "inspect(xs, xs as List<*>)",
+            "lift" to "inspect(xs, xs as List<Map<*, T>>)",
+        )
+        fun source(replace: Boolean) = buildString {
+            appendLine(if (replace) definitions.replace("= inspect(holderArg(xs), t, u)", "{ inspect(holderArg(xs), t, u); return 0 }") else definitions)
+            for ((name, body) in bodies) {
+                val inline = if (name == "lift") "inline fun <reified T>" else "fun"
+                val expression = if (replace) "{ $body; return 0 }" else "= $body"
+                appendLine("suspend $inline $name(xs: List<Int>): Int $expression")
+            }
+        }
+        val catalog = File(dir, "shared.tsv")
+        val original = compile(source(false), enabled = false)
+        val edited = compile(source(true), enabled = false)
+        val instrumented = compile(source(false), catalog)
+        val returns = MutantCatalog.read(catalog).filter { it.operator == "ZeroReturn" }
+        assertEquals(5, returns.size, File(dir, SCOPE_FILE_NAME).readText())
+        val failure = IllegalArgumentException("failure")
+        for ((entry, declaration) in mapOf("defaults" to "defaults", "widened" to "widened",
+            "generic" to "get", "typed" to "lift", "star" to "star")) {
+            val line = source(false).lines().indexOfFirst { " $declaration(" in it && "suspend" in it } + 1
+            val site = returns.single { it.line == line }
+            fun run(loader: ClassLoader) = listOf(
+                observe(loader, entry, 17),
+                observe(loader, entry, 17, resume = Result.success(91)),
+                observe(loader, entry, 17, resume = Result.failure(failure)),
+                observe(loader, entry, 17, failure = failure),
+            )
+            activeMutant = NO_MUTANT
+            val expected = run(original)
+            assertEquals(expected, run(instrumented), entry)
+            val changed = run(edited)
+            assertNotEquals(expected.take(2), changed.take(2), entry)
+            activeMutant = site.id
+            assertEquals(changed, run(instrumented), entry)
+        }
+    }
+
+    @Test
+    fun nestedLocalTypesAndChangingCapturesStayOutOfTheFileHelper(@TempDir dir: File) {
+        val src = """
+            $header
+            @Suppress("mutakt") suspend fun read(xs: List<Int>, token: List<*>): Int = holderLeaf(xs)
+            @Suppress("mutakt") suspend inline fun immediate(n: Int = 19): Int = n
+            suspend fun local(xs: List<Int>): Int {
+                class Local
+                val nested: List<Map<*, List<Local?>>> = emptyList()
+                return read(xs, nested)
+            }
+            suspend fun changing(xs: List<Int>): Int {
+                var result = 1
+                return try { result = holderLeaf(xs); result } finally { result = 0 }
+            }
+            suspend fun omitted(xs: List<Int>): Int = immediate()
+            suspend fun safe(xs: List<Int>): Int {
+                val nested: List<Map<*, List<String?>>> = emptyList()
+                return read(xs, nested)
+            }
+        """.trimIndent()
+        val catalog = File(dir, "local.tsv")
+        val original = compile(src, enabled = false)
+        val measured = compile(src, catalog)
+        val lines = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it[0] == "suspend_return" }
+        for ((text, reason) in mapOf("return read" to "local class", "return try" to "variable", "fun omitted" to "inline expansion")) {
+            val line = src.lines().indexOfFirst { text in it } + 1
+            assertTrue(lines.any { it[2].toInt() == line && reason in it[4] }, lines.toString())
+        }
+        val site = MutantCatalog.read(catalog).single { it.operator == "ZeroReturn" }
+        assertEquals(src.lines().indexOfLast { "return read" in it } + 1, site.line)
+        for (name in listOf("local", "changing", "omitted", "safe")) {
+            fun invoke(loader: ClassLoader) = loader.call(name, listOf(5), Sink())
+            activeMutant = NO_MUTANT
+            val result = invoke(original)
+            assertEquals(result, invoke(measured))
+            activeMutant = site.id
+            assertEquals(if (name == "safe") 0 else result, invoke(measured))
+        }
+    }
+
+    @Test
+    fun immediateResumeFromTheIntrinsicPreservesFailureIdentity(@TempDir dir: File) {
+        val src = """
+            import kotlin.coroutines.*
+            import kotlin.coroutines.intrinsics.*
+            suspend fun dispatch(failure: Throwable?): Int = suspendCoroutineUninterceptedOrReturn { c ->
+                if (failure == null) c.resume(13) else c.resumeWithException(failure)
+                COROUTINE_SUSPENDED
+            }
+        """.trimIndent()
+        val catalog = File(dir, "intrinsic.tsv")
+        val original = compile(src, enabled = false)
+        val measured = compile(src, catalog)
+        val site = MutantCatalog.read(catalog).single { it.operator == "ZeroReturn" }
+        fun checkOutcome(loader: ClassLoader, failure: Throwable?, expected: Int?) {
+            val sink = Sink()
+            assertSame(COROUTINE_SUSPENDED, loader.call("dispatch", failure, sink))
+            assertEquals(1, sink.calls)
+            assertEquals(expected, sink.value)
+            assertSame(failure, sink.error)
+        }
+        val failure = CancellationException("stopped")
+        for (loader in listOf(original, measured)) {
+            checkOutcome(loader, null, 13)
+            checkOutcome(loader, failure, null)
+        }
+        activeMutant = site.id
+        checkOutcome(measured, null, 0)
+        checkOutcome(measured, failure, null)
     }
 }

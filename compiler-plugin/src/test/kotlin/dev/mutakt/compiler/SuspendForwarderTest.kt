@@ -283,4 +283,53 @@ class SuspendForwarderTest {
         assertFalse(accepts { visitVarInsn(Opcodes.ALOAD, 0); marker(Opcodes.ICONST_0); visitLabel(Label()); delegate(); visitInsn(Opcodes.ARETURN) })
         assertFalse(accepts { visitJumpInsn(Opcodes.JSR, Label()) })
     }
+
+    @Test
+    fun aMemberCallCannotActAsACompilerInlineMarker() {
+        fun marked(opcode: Int) = MethodNode().apply {
+            visitVarInsn(Opcodes.ALOAD, 0)
+            visitInsn(Opcodes.ICONST_0)
+            visitMethodInsn(opcode, "kotlin/jvm/internal/InlineMarker", "mark", "(I)V", false)
+            delegate()
+            visitInsn(Opcodes.ARETURN)
+        }.isSuspendForwarder(0)
+        assertTrue(marked(Opcodes.INVOKESTATIC))
+        assertFalse(marked(Opcodes.INVOKEVIRTUAL))
+    }
+
+    @Test
+    fun reifiedChecksRequireAStaticMarkerAndLiteralTypeParameterName() {
+        fun accepts(opcode: Int, argument: MethodNode.() -> Unit) = template {
+            visitInsn(Opcodes.ACONST_NULL)
+            visitInsn(Opcodes.ICONST_3)
+            argument()
+            visitMethodInsn(opcode, "kotlin/jvm/internal/Intrinsics", "reifiedOperationMarker", "(ILjava/lang/String;)V", false)
+            visitTypeInsn(Opcodes.INSTANCEOF, "java/lang/Object")
+            visitInsn(Opcodes.POP)
+        }.isSuspendForwarder(0)
+        assertTrue(accepts(Opcodes.INVOKESTATIC) { visitLdcInsn("T") })
+        assertFalse(accepts(Opcodes.INVOKEVIRTUAL) { visitLdcInsn("T") })
+        assertFalse(accepts(Opcodes.INVOKESTATIC) { visitVarInsn(Opcodes.ALOAD, 1) })
+        assertFalse(accepts(Opcodes.INVOKESTATIC) { visitLdcInsn(1) })
+    }
+
+    @Test
+    fun truncatedAndMisplacedMarkersCannotProveTailDelegation() {
+        fun accepts(body: MethodNode.() -> Unit) = MethodNode().apply(body).isSuspendForwarder(0)
+        fun MethodNode.mark() = visitMethodInsn(Opcodes.INVOKESTATIC, "kotlin/jvm/internal/InlineMarker", "mark", "(I)V", false)
+        fun MethodNode.reify() = visitMethodInsn(Opcodes.INVOKESTATIC, "kotlin/jvm/internal/Intrinsics", "reifiedOperationMarker",
+            "(ILjava/lang/String;)V", false)
+        assertFalse(accepts { mark() })
+        assertFalse(accepts { marker(Opcodes.ICONST_0) })
+        assertFalse(accepts { marker(Opcodes.ICONST_1) })
+        assertFalse(accepts { visitInsn(Opcodes.ICONST_3); visitLdcInsn("T"); reify() })
+        assertFalse(accepts { visitInsn(Opcodes.ICONST_4); visitLdcInsn("T"); reify() })
+        assertFalse(accepts { visitLdcInsn("T"); reify() })
+        assertFalse(accepts { reify() })
+        assertFalse(accepts { visitVarInsn(Opcodes.ALOAD, 0); delegate(); marker(Opcodes.ICONST_1) })
+        assertFalse(accepts { visitVarInsn(Opcodes.ALOAD, 0); delegate(); marker(Opcodes.ICONST_0); visitInsn(Opcodes.ARETURN) })
+        assertFalse(accepts { visitInsn(Opcodes.ACONST_NULL); marker(Opcodes.ICONST_1); visitInsn(Opcodes.ARETURN) })
+        assertFalse(accepts { visitMethodInsn(Opcodes.INVOKEVIRTUAL, "kotlin/jvm/functions/Function0", "invoke", "()Ljava/lang/Object;", false) })
+        assertTrue(template { visitIincInsn(2, 1) }.isSuspendForwarder(0))
+    }
 }
