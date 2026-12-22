@@ -83,6 +83,8 @@ class ReachabilityEdgesTest {
                 operator fun compareTo(other: Amount): Int = other.n
             }
             fun custom(x: Amount) = x - x
+            @Suppress("mutakt") operator fun Boolean.minus(other: Boolean) = if (this == other) 3 else 5
+            fun extension(x: Boolean) = x - x
             fun compare(x: Amount, m: Int): Int {
                 if (x.compareTo(x) > 0) return m + 8
                 return m + 9
@@ -119,5 +121,11 @@ class ReachabilityEdgesTest {
         assertEquals(7, loader.call("custom", amount.newInstance(7)))
         activeMutant = sites.single { it.line == custom && it.operator == "ZeroReturn" }.id
         assertEquals(0, loader.call("custom", amount.newInstance(7)))
+        // Unlike Amount, a Boolean has a known primitive range. The operation is still user-defined.
+        val extension = source.lines().indexOfFirst { "fun extension" in it } + 1
+        activeMutant = NO_MUTANT
+        assertEquals(3, loader.call("extension", true))
+        activeMutant = sites.single { it.line == extension && it.operator == "ZeroReturn" }.id
+        assertEquals(0, loader.call("extension", true))
     }
 }

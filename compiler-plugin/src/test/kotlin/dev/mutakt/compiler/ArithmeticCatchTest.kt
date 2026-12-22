@@ -22,20 +22,23 @@ class ArithmeticCatchTest {
         val throwing = mapOf(
             "divide" to "1 / x",
             "remainder" to "1 % x",
-            "member" to "Amount + x",
-            "extension" to "Other + x",
+            "member" to "amount + x",
+            "extension" to "other + x",
             "argument" to "x + fail()",
             "receiver" to "fail() + x",
         )
         val source = buildString {
             appendLine("@Suppress(\"mutakt\") fun fail(): Int = throw ArithmeticException()")
-            appendLine("object Amount { @Suppress(\"mutakt\") operator fun plus(x: Int): Int = fail() }")
-            appendLine("object Other")
+            appendLine("class Amount { @Suppress(\"mutakt\") operator fun plus(x: Int): Int = fail() }")
+            appendLine("class Other")
             appendLine("@Suppress(\"mutakt\") operator fun Other.plus(x: Int): Int = fail()")
             for ((name, op) in wrapping + throwing) {
                 appendLine("fun $name(x: Int, m: Int): Int {")
                 appendLine("    val b: Byte = 7")
                 appendLine("    val s: Short = 2")
+                // Loading an object inside try would itself be a potential throw site.
+                appendLine("    val amount = Amount()")
+                appendLine("    val other = Other()")
                 appendLine("    try {")
                 appendLine("        if (x < 0) throw ArithmeticException()")
                 appendLine("        val result = $op")
