@@ -163,12 +163,12 @@ class GeneratedReferenceTest {
 
     @Test
     fun aSyntheticMethodWithAnUnrecognizableGateCannotBeSubstituted() {
-        fun owner(gated: Boolean) = helper(ACC_PUBLIC) {
+        fun owner(gated: Boolean, number: Int = ICONST_1) = helper(ACC_PUBLIC) {
             visitMethod(ACC_STATIC or ACC_SYNTHETIC, "delegate", "()V", null, null).apply {
                 visitCode()
                 if (gated) {
                     visitLdcInsn(":app")
-                    visitInsn(ICONST_1)
+                    visitInsn(number)
                     visitMethodInsn(INVOKESTATIC, "dev/mutakt/runtime/MutantSwitch", GENERATED_GATE_NAME, "(Ljava/lang/String;I)Z", false)
                     visitInsn(POP)
                 }
@@ -184,6 +184,7 @@ class GeneratedReferenceTest {
         assertTrue(problem(original, helper(ACC_PUBLIC) { method {}.accept(this) }, call).orEmpty().contains("is missing"))
         assertTrue(problem(original, gated, call).orEmpty().contains("cannot be reduced"))
         assertTrue(problem(gated, original, call).orEmpty().contains("different code"))
+        assertTrue(problem(gated, owner(true, ICONST_2), call).orEmpty().contains("different code"))
         assertNull(problem(gated, gated, call))
     }
 }

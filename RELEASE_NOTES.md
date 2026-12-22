@@ -4,6 +4,7 @@
 - Kotlin/JVM requires Gradle 8.3 or newer with Kotlin 2.4.21, or 8.14 or newer with Kotlin 2.5.0. Android requires AGP 9 with built-in Kotlin. Gradle 9.6.0 with AGP 9.2.1 or 9.3.1 passed with both Kotlin versions.
 - Kotlin smart casts can change which overload a source edit calls. mutakt records unsafe mutation sites in `scope.tsv` and excludes them from the score. This can change the mutant count and score for the same source.
 - mutakt now omits unreachable mutations in exception handlers when the only apparent way to reach them is overflow in built-in integer addition, subtraction or multiplication. It still tracks exceptions from operand evaluation, division, remainder and overloaded operators.
+- When a method exceeds the JVM size limit, mutakt checks inherited synthetic methods and fields before reusing the original bytecode. It stops compilation if the restored code could call a different implementation or read a different generated field.
 - JUnit Vintage failure verification now distinguishes runners that use standard parameter rows from custom runners that change how tests are identified.
 - The runner preserves a test's temporary files if the recorded process ID is damaged. Previously, another run could delete the active directory during cleanup.
 - The runner rejects a test result if it cannot terminate the POSIX process group or the supervisor fails to exit, even if the test already wrote a result.

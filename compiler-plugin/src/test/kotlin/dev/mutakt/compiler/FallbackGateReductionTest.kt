@@ -62,6 +62,13 @@ class FallbackGateReductionTest {
     }
 
     @Test
+    fun aMethodWithoutCodeOrDeclaredExceptionsHasNoGatesToFold() {
+        val method = MethodNode(Opcodes.ASM9, Opcodes.ACC_ABSTRACT, "read", "()V", null, null)
+        method.exceptions = null
+        assertEquals(0, checkNotNull(gatesOff(method)).instructions.size())
+    }
+
+    @Test
     fun inverseGateFallsThroughAndOtherBranchTestsAreRejected() {
         fun branch(opcode: Int): MethodNode {
             val method = method({ InsnNode(Opcodes.ICONST_2) })

@@ -165,6 +165,22 @@ class OversizedFallbackReferencesTest {
     }
 
     @Test
+    fun inheritedSyntheticMethodMustMatchTheOriginal(@TempDir dir: File) {
+        fun source(value: String) = """
+            open class Parent {
+                @JvmSynthetic @Suppress("mutakt") fun cached() = "$value"
+            }
+            class Child : Parent()
+        """.trimIndent() + "\n" + big("", "Child().cached() + total")
+        val original = source("first")
+        val built = build(original)
+        val restored = mutate(built, original, File(dir, "same.tsv"))
+        assertEquals(built.original.call("big", 2), restored.call("big", 2))
+        val message = refused(built, source("second"), dir, withCatalog = true)
+        assertTrue("Parent.cached" in message, message)
+    }
+
+    @Test
     fun `a restored method requires the synthetic method it calls`(@TempDir dir: File) {
         checkMissingMember(dir, "method SourceKt.cache()Ljava/lang/String;") { name ->
             "@JvmSynthetic fun $name(): String = \"cached\"\n" + big("", "$name() + total")

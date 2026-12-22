@@ -141,8 +141,10 @@ internal class EmittedCode private constructor(private val state: GenerationStat
         private const val CONCRETE = "org.jetbrains.kotlin.codegen.AbstractClassBuilder\$Concrete"
         private const val BINARY_WRITER = "org.jetbrains.kotlin.codegen.ClassBuilderFactories\$BinaryClassWriter"
 
-        fun below(generator: ClassGenerator): EmittedCode? = try {
-            fun field(owner: Any, name: String): Any? = owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)
+        private fun readField(owner: Any, name: String): Any? =
+            owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)
+
+        fun below(generator: ClassGenerator, field: (Any, String) -> Any? = ::readField): EmittedCode? = try {
             var builder = if (generator.javaClass.name == ADAPTER) field(generator, "builder") else null
             if (builder?.javaClass?.name == NAME_COLLECTION) builder = field(builder, "delegate")
             val optimizer = builder as? OptimizationClassBuilder
@@ -266,15 +268,20 @@ private class GeneratedReferenceCheck(private val root: String, private val orig
         if (problem == null) problem = "$what, which $reason"
     }
 
-    private fun isGenerated(name: String): Boolean = original(name)?.let {
-        (it.access and Opcodes.ACC_SYNTHETIC) != 0 || it.outerClass != null || name.endsWith("\$WhenMappings")
-    } == true
+    private val ClassNode.parents get() = listOfNotNull(superName) + interfaces
+
+    private fun checkGeneratedClass(name: String) {
+        val node = original(name) ?: return
+        if ((node.access and Opcodes.ACC_SYNTHETIC) != 0 || node.outerClass != null || name.endsWith("\$WhenMappings")) {
+            checkClass(node)
+        }
+    }
 
     /** [method]가 부르는 멤버와 그 설명자·예외 구간·상수에 나오는 클래스 가운데 컴파일러가 만든 것을 하나씩 확인함. */
     private fun references(current: String, method: MethodNode, skip: String? = null) {
         fun types(type: Type) {
             when (type.sort) {
-                Type.OBJECT -> if (isGenerated(type.internalName)) checkClass(type.internalName)
+                Type.OBJECT -> checkGeneratedClass(type.internalName)
                 Type.ARRAY -> types(type.elementType)
                 Type.METHOD -> { type.argumentTypes.forEach(::types); types(type.returnType) }
             }
@@ -284,7 +291,7 @@ private class GeneratedReferenceCheck(private val root: String, private val orig
             internal(owner)
             types(Type.getType(desc))
             if (owner.startsWith("[") || (owner == current && name + desc == skip)) return
-            if (original(owner) != null && !isGenerated(owner)) checkMember(owner, name, desc, isMethod)
+            checkMember(owner, name, desc, isMethod)
         }
         fun handle(handle: Handle) = member(handle.owner, handle.name, handle.desc, handle.tag >= Opcodes.H_INVOKEVIRTUAL)
         fun constant(constant: Any?) {
@@ -320,14 +327,16 @@ private class GeneratedReferenceCheck(private val root: String, private val orig
         val before = original(owner) ?: return
         if (!visited.add("$owner.$name$desc")) return
         if (isMethod) {
-            val old = before.methods.singleOrNull { it.name == name && it.desc == desc } ?: return
+            val old = before.methods.singleOrNull { it.name == name && it.desc == desc }
+                ?: return checkInherited(before, name, desc, isMethod)
             if ((old.access and Opcodes.ACC_SYNTHETIC) == 0 && '$' !in name) return
             val new = final(owner)?.methods?.singleOrNull { it.name == name && it.desc == desc }
                 ?: return fail("method $owner.$name$desc", "is missing from the mutated class")
             if (sameCode(old, new, "method $owner.$name$desc")) references(owner, old)
             return
         }
-        val field = before.fields.singleOrNull { it.name == name && it.desc == desc } ?: return
+        val field = before.fields.singleOrNull { it.name == name && it.desc == desc }
+            ?: return checkInherited(before, name, desc, isMethod)
         val synthetic = (field.access and Opcodes.ACC_SYNTHETIC) != 0
         if (!synthetic && '$' !in name) return
         val after = final(owner) ?: return fail("class $owner", "is missing from the mutated output")
@@ -349,9 +358,25 @@ private class GeneratedReferenceCheck(private val root: String, private val orig
         }
     }
 
-    private fun checkClass(name: String) {
+    // A symbolic reference can name the receiver class even when a parent declares the member.
+    // A new declaration on the receiver would hide the original implementation.
+    private fun checkInherited(before: ClassNode, name: String, desc: String, isMethod: Boolean) {
+        val owner = before.name
+        val after = final(owner) ?: return fail("class $owner", "is missing from the mutated output")
+        val shadowed = if (isMethod) {
+            after.methods.any { it.name == name && it.desc == desc }
+        } else {
+            after.fields.any { it.name == name && it.desc == desc }
+        }
+        if (shadowed || before.parents != after.parents) {
+            return fail("inherited member $owner.$name$desc", "may resolve differently in the mutated class")
+        }
+        for (parent in before.parents) checkMember(parent, name, desc, isMethod)
+    }
+
+    private fun checkClass(before: ClassNode) {
+        val name = before.name
         if (!visited.add(name)) return
-        val before = original(name) ?: return
         val after = final(name) ?: return fail("class $name", "is missing from the mutated output")
         // Keep the constant's type and nullability. A missing constant and the string "null" differ.
         fun fields(node: ClassNode) = node.fields.associate { (it.name to it.desc) to (it.access to it.value) }
@@ -360,6 +385,7 @@ private class GeneratedReferenceCheck(private val root: String, private val orig
             fields(before) != fields(after) || methods(before) != methods(after)) {
             return fail("class $name", "is generated differently in the mutated output")
         }
+        for (parent in before.parents) checkGeneratedClass(parent)
         for (method in before.methods) {
             val counterpart = after.methods.single { it.name == method.name && it.desc == method.desc }
             if (!sameCode(method, counterpart, "class $name method ${method.name}${method.desc}")) return
@@ -422,7 +448,6 @@ internal fun gatesOff(method: MethodNode): MethodNode? {
         }
         for (gone in listOf(module, number, node, jump)) copy.instructions.remove(gone)
     }
-    if (copy.instructions.any { it is MethodInsnNode && it.owner == MUTANT_SWITCH_OWNER }) return null
     removeUnreachable(copy)
     return copy
 }
