@@ -8,15 +8,16 @@ import com.sun.jna.Pointer
 import com.sun.jna.Structure
 import com.sun.jna.WString
 import com.sun.jna.platform.win32.BaseTSD
-import com.sun.jna.platform.win32.Kernel32
 import com.sun.jna.platform.win32.WinNT
 import com.sun.jna.win32.StdCallLibrary
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.InputStream
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
-import kotlin.system.exitProcess
 import kotlin.concurrent.thread
 import kotlin.streams.toList
 
@@ -26,17 +27,27 @@ import kotlin.streams.toList
  * 사용자 JVM/에이전트를 시작하기 전에 Windows Job 또는 POSIX 프로세스 그룹을 만듦. 단순히 descendants()를
  * 나중에 조회하면 이미 끝난 부모의 자식을 놓침. 감독 JVM에는 사용자 JVM 인자를 넘기지 않음.
  */
-internal class ProcessTree private constructor(val process: Process, private val job: WindowsJob?) : AutoCloseable {
+internal class ProcessTree(
+    val process: Process,
+    private val job: WindowsJob?,
+    private val posix: PosixProcesses?,
+) : AutoCloseable {
     override fun close() {
         runCatching { process.outputStream.close() }
-        if (job != null) job.close() else if (!process.waitFor(7, TimeUnit.SECONDS)) {
+        job?.close()
+        var groupFailed = false
+        if (posix != null && !process.waitFor(7, TimeUnit.SECONDS)) {
             // A stuck supervisor still must not keep its descendants alive.
             val descendants = process.descendants().use { it.toList() }
             descendants.forEach { it.destroyForcibly() }
-            PosixProcesses.instance.kill(-process.pid().toInt(), 9)
+            groupFailed = posix.kill(-process.pid().toInt(), 9) != 0
         }
         if (process.isAlive) process.destroyForcibly()
-        process.waitFor(5, TimeUnit.SECONDS)
+        check(process.waitFor(5, TimeUnit.SECONDS)) { "mutakt: test supervisor did not exit" }
+        // Windows forwards the child's own exit status. Only the POSIX supervisor reserves this value.
+        if (posix != null) check(!groupFailed && process.exitValue() != GROUP_CLEANUP_FAILED) {
+            "mutakt: could not terminate the test process group; refusing to use the test result"
+        }
     }
 
     companion object {
@@ -45,7 +56,7 @@ internal class ProcessTree private constructor(val process: Process, private val
             val commandFile = runDir.resolve("command.bin").toFile()
             val javaEnvironment = listOf("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")
             val inherited = ProcessBuilder().environment() + environment
-            DataOutputStream(commandFile.outputStream().buffered()).use { data ->
+            DataOutputStream(BufferedOutputStream(commandFile.outputStream())).use { data ->
                 javaEnvironment.forEach { name -> data.writeUTF(inherited[name] ?: "") }
                 data.writeInt(command.size)
                 command.forEach { arg ->
@@ -59,49 +70,72 @@ internal class ProcessTree private constructor(val process: Process, private val
                 commandFile.absolutePath, ProcessHandle.current().pid().toString(),
             ), runDir.toFile())
             val job = if (Platform.isWindows()) WindowsJob() else null
-            var process: Process? = null
-            try {
-                process = ProcessBuilder(listOf(java.path) + args).redirectErrorStream(true).redirectOutput(output)
+            return launch(job) {
+                ProcessBuilder(listOf(java.path) + args).redirectErrorStream(true).redirectOutput(output)
                     .apply {
                         environment().putAll(environment)
                         javaEnvironment.forEach { environment().remove(it) }
                     }.start()
+            }
+        }
+
+        internal fun launch(job: WindowsJob?, start: () -> Process): ProcessTree {
+            val posix = if (job == null) PosixProcesses.instance else null
+            var process: Process? = null
+            try {
+                process = start()
                 job?.assign(process.pid())
                 // Job에 넣기 전에는 테스트를 시작하지 않음. 러너가 이 사이에 죽으면 파이프 EOF로 감독도 끝남.
                 process.outputStream.write(1)
                 process.outputStream.flush()
-                return ProcessTree(process, job)
+                return ProcessTree(process, job, posix)
             } catch (failure: Throwable) {
-                job?.close()
-                process?.destroyForcibly()
+                // An unassigned supervisor is outside the job even if closing the job succeeds.
+                runCatching { job?.close() }.onFailure(failure::addSuppressed)
+                runCatching { process?.destroyForcibly() }.onFailure(failure::addSuppressed)
                 throw failure
             }
         }
     }
 }
 
+private const val GROUP_CLEANUP_FAILED = 125
+
 /** 별도 JVM에서 실행함. 부모가 강제로 끝나도 POSIX 그룹에 남은 프로세스를 정리함. */
 internal object ProcessTreeMain {
     @JvmStatic
     fun main(args: Array<String>) {
+        val posix = if (Platform.isWindows()) null else PosixProcesses.instance
+        val linux = if (Platform.isLinux()) LinuxProcesses.instance else null
+        ProcessSupervisor(posix, linux, System::exit).run(args, System.`in`)
+    }
+}
+
+internal class ProcessSupervisor(
+    private val posix: PosixProcesses?,
+    private val linux: LinuxProcesses?,
+    private val stop: (Int) -> Unit,
+) {
+    private var terminating = false
+
+    fun run(args: Array<String>, control: InputStream) {
         val commandFile = File(args[0])
-        val posix = !Platform.isWindows()
         val group = ProcessHandle.current().pid().toInt()
-        if (posix) {
-            check(PosixProcesses.instance.setsid() == group) { "mutakt: cannot create test process group" }
-            if (Platform.isLinux()) {
+        if (posix != null) {
+            check(posix.setsid() == group) { "mutakt: cannot create test process group" }
+            if (linux != null) {
                 // Detached Gradle daemons and double-forked helpers are adopted here when their parent exits.
-                check(LinuxProcesses.instance.prctl(36, NativeLong(1), NativeLong(0), NativeLong(0), NativeLong(0)) == 0) {
+                check(linux.prctl(36, NativeLong(1), NativeLong(0), NativeLong(0), NativeLong(0)) == 0) {
                     "mutakt: cannot supervise orphaned test processes"
                 }
             }
             val owner = ProcessHandle.of(args[1].toLong())
-            if (!owner.isPresent) exitProcess(1)
-            owner.get().onExit().thenRun { terminatePosix(group) }
+            if (!owner.isPresent) return stop(1)
+            owner.get().onExit().thenRun { terminatePosix(group, posix) }
         }
-        if (System.`in`.read() != 1) exitProcess(1)
+        if (control.read() != 1) return stop(1)
         val restoredEnvironment = mutableMapOf<String, String>()
-        val command = DataInputStream(commandFile.inputStream().buffered()).use { data ->
+        val command = DataInputStream(BufferedInputStream(commandFile.inputStream())).use { data ->
             listOf("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS").forEach { name ->
                 data.readUTF().takeIf { it.isNotEmpty() }?.let { restoredEnvironment[name] = it }
             }
@@ -115,26 +149,28 @@ internal object ProcessTreeMain {
             .redirectError(ProcessBuilder.Redirect.INHERIT).apply { environment().putAll(restoredEnvironment) }.start()
         // PIPE를 닫아 Gradle Test처럼 available() == 0, read() == -1이 되게 함. Windows NUL과는 다름.
         child.outputStream.close()
-        if (posix) thread(isDaemon = true, name = "mutakt-supervisor-control") {
-            System.`in`.read() // EOF when the runner closes or disappears.
-            terminatePosix(group)
+        if (posix != null) thread(isDaemon = true, name = "mutakt-supervisor-control") {
+            control.read() // EOF when the runner closes or disappears.
+            terminatePosix(group, posix)
         }
         val exit = child.waitFor()
         File(commandFile.parentFile, "exit-code.txt").writeText(exit.toString())
-        if (posix) terminatePosix(group)
-        exitProcess(exit)
+        if (posix != null) terminatePosix(group, posix) else if (exit != 0) stop(exit)
     }
 
     @Synchronized
-    internal fun terminatePosix(group: Int, posix: PosixProcesses = PosixProcesses.instance): Nothing {
+    private fun terminatePosix(group: Int, api: PosixProcesses) {
+        // Owner exit, control EOF and child exit can race. Only one may signal the group.
+        if (terminating) return
+        terminating = true
         try {
-            if (Platform.isLinux()) {
-                ProcessCleanup().drainLinuxChildren(ProcessHandle.current(), LinuxProcesses.instance)
+            if (linux != null) {
+                ProcessCleanup().drainLinuxChildren(ProcessHandle.current(), linux)
             }
         } finally {
-            posix.kill(-group, 9)
+            // A successful SIGKILL also terminates this supervisor. A failed one must invalidate any published result.
+            stop(if (api.kill(-group, 9) == 0) 1 else GROUP_CLEANUP_FAILED)
         }
-        exitProcess(1)
     }
 }
 
@@ -187,7 +223,9 @@ internal interface PosixProcesses : Library {
     }
 }
 
-private interface JobApi : StdCallLibrary {
+internal interface JobApi : StdCallLibrary {
+    fun OpenProcess(access: Int, inherit: Boolean, pid: Int): WinNT.HANDLE?
+    fun CloseHandle(handle: WinNT.HANDLE): Boolean
     fun CreateJobObjectW(attributes: Pointer?, name: WString?): WinNT.HANDLE?
     fun SetInformationJobObject(job: WinNT.HANDLE, type: Int, info: Structure, size: Int): Boolean
     fun AssignProcessToJobObject(job: WinNT.HANDLE, process: WinNT.HANDLE): Boolean
@@ -230,27 +268,26 @@ internal class JobAccounting : Structure() {
     @JvmField var terminated = 0
 }
 
-internal class WindowsJob : AutoCloseable {
-    private val api = Native.load("kernel32", JobApi::class.java)
+internal class WindowsJob(private val api: JobApi = Native.load("kernel32", JobApi::class.java)) : AutoCloseable {
     private val handle = checkNotNull(api.CreateJobObjectW(null, null)) { "mutakt: CreateJobObject: ${Native.getLastError()}" }
 
     init {
         val limits = ExtendedJobLimits()
         if (!api.SetInformationJobObject(handle, 9, limits, limits.size())) {
             val error = Native.getLastError()
-            Kernel32.INSTANCE.CloseHandle(handle)
+            api.CloseHandle(handle)
             error("mutakt: SetInformationJobObject: $error")
         }
     }
 
     fun assign(pid: Long) {
-        val process = checkNotNull(Kernel32.INSTANCE.OpenProcess(0x0100 or 0x0001, false, pid.toInt())) {
+        val process = checkNotNull(api.OpenProcess(0x0100 or 0x0001, false, pid.toInt())) {
             "mutakt: OpenProcess: ${Native.getLastError()}"
         }
         try {
             check(api.AssignProcessToJobObject(handle, process)) { "mutakt: AssignProcessToJobObject: ${Native.getLastError()}" }
         } finally {
-            Kernel32.INSTANCE.CloseHandle(process)
+            api.CloseHandle(process)
         }
     }
 
@@ -265,7 +302,7 @@ internal class WindowsJob : AutoCloseable {
                 accounting.active
             }
         } finally {
-            Kernel32.INSTANCE.CloseHandle(handle)
+            api.CloseHandle(handle)
         }
     }
 }
