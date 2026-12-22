@@ -195,6 +195,40 @@ class TestFrameworkParityTest {
     }
 
     @Test
+    fun `direct TestNG discovery respects the test tasks empty selection policy`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\n" + """
+            dependencies {
+                testImplementation("org.testng:testng:7.10.2")
+                testRuntimeOnly("org.junit.support:testng-engine:1.0.6")
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            tasks.test {
+                useTestNG()
+                failOnNoDiscoveredTests.set(!providers.gradleProperty("allowEmpty").isPresent)
+            }
+            mutakt { testExecution.set("junit") }
+        """.trimIndent())
+        sample.source("src/main/kotlin/Feature.kt", "fun feature() = true")
+        val helper = sample.source("src/test/java/Helper.java", "public class Helper {}")
+        val report = File(dir, "build/mutakt/report.tsv")
+
+        sample.gradle("test", "-PallowEmpty").build()
+        sample.gradle("mutate", "-Pmutakt=true", "-PallowEmpty").build()
+        assertEquals("", report.readText())
+        val ordinary = sample.gradle("test").buildAndFail().output
+        assertTrue("did not discover any tests" in ordinary, ordinary)
+        val strict = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+        assertTrue("no tests were discovered, and the test task requires a match" in strict, strict)
+        assertFalse(report.exists())
+
+        // With no test classes Gradle skips discovery altogether.
+        helper.delete()
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals("", report.readText())
+    }
+
+    @Test
     fun `TestNG inheritance judges only the classes selected by ordinary Gradle`(@TempDir dir: File) {
         val sample = SampleProject(dir, published = true)
         File(dir, "build.gradle.kts").appendText("\n" + """

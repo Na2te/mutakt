@@ -81,9 +81,7 @@ private enum class NativeFramework(val engine: String, val provider: String, val
         try {
             val registered = loader.getResources(TEST_ENGINE_SERVICE).asSequence().any { url ->
                 val connection = url.openConnection().apply { useCaches = false }
-                connection.getInputStream().bufferedReader().useLines { lines ->
-                    lines.any { it.substringBefore('#').trim() == provider }
-                }
+                connection.getInputStream().hasEngineProvider { it == provider }
             }
             val adapter = try {
                 loader.versionOf(provider)

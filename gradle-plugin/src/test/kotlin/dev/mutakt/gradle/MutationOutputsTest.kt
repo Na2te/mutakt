@@ -197,6 +197,7 @@ class MutationOutputsTest {
                 when (providers.gradleProperty("invalid").orNull) {
                     "forks" -> maxParallelForks.set(0)
                     "repeats" -> failureRepeats.set(0)
+                    "tooManyRepeats" -> failureRepeats.set(6)
                     "budget" -> maxConcurrentTestProcesses.set(0)
                 }
             }
@@ -209,12 +210,13 @@ class MutationOutputsTest {
         val reason = File(dir, "build/mutakt/not-judged.txt")
         val scope = File(dir, "build/mutakt/catalog/scope.tsv")
         val args = arrayOf("mutateAggregate", "--configuration-cache")
-        for (invalid in listOf("forks", "repeats", "budget", "catalog")) {
+        for (invalid in listOf("forks", "repeats", "tooManyRepeats", "budget", "catalog")) {
             sample.gradle(*args, "-Pmutakt=true").build()
             assertTrue("status\tcompleted" in marker.readText())
             assertTrue(report.isFile)
             val flags = if (invalid == "catalog") emptyArray() else arrayOf("-Pmutakt=true", "-Pinvalid=$invalid")
             val failure = sample.gradle(*args, *flags, "--continue").buildAndFail()
+            if (invalid == "tooManyRepeats") assertTrue("failureRepeats must be between 1 and 5, but was 6" in failure.output, failure.output)
             assertFalse("aggregate 1 unique mutants" in failure.output, failure.output)
             assertFalse(report.exists() || marker.exists() || reason.exists(), invalid)
         }

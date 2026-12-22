@@ -69,10 +69,10 @@ internal class TaskCatalog private constructor(val points: Map<String, SourcePoi
  * an invalid or duplicate-ID catalog (even when the report is empty), duplicate IDs inside the report, report IDs
  * missing from the task's own catalog, and IDs naming another source point than the catalog's are rejected here.
  */
-internal fun checkTaskReport(task: String, catalog: TaskCatalog?, reportLines: List<String>) {
+internal fun checkTaskReport(task: String, catalog: TaskCatalog?, reportLines: List<String>): List<List<String>> {
     catalog?.problem?.let { throw GradleException("mutakt: invalid catalog for $task: $it") }
     val seen = HashSet<String>()
-    for ((index, line) in reportLines.filter { it.isNotBlank() }.withIndex()) {
+    return reportLines.filter { it.isNotBlank() }.mapIndexed { index, line ->
         val row = line.split('\t')
         reportRowProblem(row)?.let { throw GradleException("mutakt: malformed mutation report row ${index + 1} of task $task: $it") }
         val id = row[0]
@@ -82,6 +82,7 @@ internal fun checkTaskReport(task: String, catalog: TaskCatalog?, reportLines: L
         if (expected != row.sourcePoint(5)) {
             throw GradleException("mutakt: catalog identity conflict for mutant $id: operator, file, line and column must agree (task $task)")
         }
+        row
     }
 }
 

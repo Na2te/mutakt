@@ -294,10 +294,19 @@ class RunMetadataTest {
         .associate { it.substringBefore('\t') to it.substringAfter('\t') }
 
     @Test
-    fun `a summary cannot point users to a surviving mutant from another file`(@TempDir dir: File) {
+    fun `verified scope shows only a known project relative source path`() {
+        val metadata = mapOf("compiler_scope" to "verified", "target_project" to "none")
+        for (file in listOf(null, "unknown", "external", "none")) {
+            val lines = scopeSummaryLines(if (file == null) metadata else metadata + ("scope_file" to file))
+            assertTrue(lines.any { "source project unknown" in it })
+            assertFalse(lines.any { "source details in" in it })
+        }
+        val root = metadata + mapOf("task" to ":mutate", "scope_file" to "build/scope.tsv")
+        assertTrue(scopeSummaryLines(root).any { "source details in build/scope.tsv (relative to source project :)" in it })
+    }
+
+    private fun summaryProject(dir: File): SampleProject {
         val sample = SampleProject(dir)
-        File(dir, "catalog.tsv").writeText("$CATALOG_HEADER\n:#0\tOp\tA.kt\t1\t1\n")
-        File(dir, "report.tsv").writeText(":#0\tOp\tB.kt\t1\tSURVIVED\t1\n")
         File(dir, "build.gradle.kts").appendText("""
 
             tasks.register<dev.mutakt.gradle.MutateSummaryTask>("checkSummary") {
@@ -305,12 +314,34 @@ class RunMetadataTest {
                 report.set(layout.projectDirectory.file("report.tsv"))
                 notJudged.set(layout.projectDirectory.file("reason.txt"))
                 runMetadata.set(layout.projectDirectory.file("metadata.tsv"))
+                failureLog.set(layout.projectDirectory.file("missing.log"))
                 projectDir.set(layout.projectDirectory.asFile)
             }
         """)
+        return sample
+    }
+
+    @Test
+    fun `a summary cannot point users to a surviving mutant from another file`(@TempDir dir: File) {
+        val sample = summaryProject(dir)
+        File(dir, "catalog.tsv").writeText("$CATALOG_HEADER\n:#0\tOp\tA.kt\t1\t1\n")
+        File(dir, "report.tsv").writeText(":#0\tOp\tB.kt\t1\tSURVIVED\t1\n")
         val output = sample.gradle("checkSummary").build().output
         assertTrue("score unavailable" in output && "different source point" in output, output)
         assertFalse("1 survived" in output || "B.kt:1:1" in output, output)
+    }
+
+    @Test
+    fun `a summary of a truncated report never claims a perfect score`(@TempDir dir: File) {
+        val sample = summaryProject(dir)
+        File(dir, "catalog.tsv").writeText("$CATALOG_HEADER\n:#0\tOp\tA.kt\t1\t1\n:#1\tOp\tA.kt\t2\t1\n")
+        File(dir, "report.tsv").writeText("\n:#0\tOp\tA.kt\t1\tKILLED\t1\n\n")
+        File(dir, "metadata.tsv").writeText("key\tvalue\nstatus\tcompleted\nfailure_log\tmissing.log\n")
+
+        val output = sample.gradle("checkSummary").build().output
+
+        assertTrue("score unavailable" in output && "no report row" in output, output)
+        assertFalse("score 100%" in output || "assertion failure log at" in output, output)
     }
 
     @ParameterizedTest(name = "{0}")
@@ -442,6 +473,21 @@ class RunMetadataTest {
         val failed = sample.gradle("mutate", "-Pmutakt=true").buildAndFail()
         assertTrue("invalid catalog" in failed.output && "invalid header" in failed.output, failed.output)
         assertFalse(File(dir, "build/mutakt/report.tsv").exists())
+    }
+
+    @Test
+    fun `a large test suite records its full size and only the first twenty names`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { enabled = false }\n")
+        sample.source("src/main/kotlin/Feature.kt", "fun feature() = true")
+        val classes = (1..21).map { "Check" + it.toString().padStart(2, '0') }
+        sample.source("src/test/kotlin/Checks.kt", classes.joinToString("\n") { "class $it" })
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        val metadata = File(dir, "build/mutakt/run-metadata.tsv")
+        val entries = values(metadata)
+        assertEquals("21", entries["test_class_count"])
+        assertEquals(classes.take(20).joinToString(",") + ",...", entries["test_classes"])
     }
 
     @Test
