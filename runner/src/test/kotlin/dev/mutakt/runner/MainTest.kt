@@ -14,6 +14,7 @@ import java.nio.file.Files
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.SPARSE
 import java.nio.file.StandardOpenOption.WRITE
+import java.util.Properties
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlin.streams.toList
@@ -21,8 +22,8 @@ import kotlin.streams.toList
 private val java = ProcessHandle.current().info().command().get()
 private val classpath = System.getProperty("java.class.path")
 
-private fun runnerCommand(args: List<String>): List<String> =
-    listOfNotNull(java, System.getProperty("mutakt.testCoverageAgent"), "-cp", classpath, "dev.mutakt.runner.MainKt") + args
+private fun runnerCommand(args: List<String>, main: String = "dev.mutakt.runner.MainKt"): List<String> =
+    listOfNotNull(java, System.getProperty("mutakt.testCoverageAgent"), "-cp", classpath, main) + args
 
 /** [EndlessTest]가 시작 표식을 남길 파일의 경로를 넘기는 시스템 프로퍼티. */
 private const val MARKER_PROPERTY = "mutakt.test.marker"
@@ -72,6 +73,17 @@ object FakeGradleDaemon {
     @JvmStatic
     fun main(args: Array<String>) {
         ProcessBuilder(args.toList()).inheritIO().start().waitFor()
+    }
+}
+
+/** Detect a normal exit, which would let shutdown hooks block the runner after its owner disappeared. */
+internal object RunnerWithShutdownMarker {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val marker = File(args.first())
+        Runtime.getRuntime().addShutdownHook(Thread { marker.writeText("hook") })
+        Class.forName("dev.mutakt.runner.MainKt").getMethod("main", Array<String>::class.java)
+            .invoke(null, args.drop(1).toTypedArray())
     }
 }
 
@@ -352,9 +364,39 @@ class MainTest {
     }
 
     @Test
+    @EnabledIfSystemProperty(named = "mutakt.testGradleHome", matches = ".+")
+    fun `a skipped nested Gradle test writes an empty report and the reason`(@TempDir dir: File) {
+        val project = File(dir, "project").apply { mkdir() }
+        File(project, "settings.gradle").writeText("rootProject.name = 'skipped'")
+        File(project, "build.gradle").writeText("plugins { id 'java' }\ntest { onlyIf { false } }")
+        val config = File(dir, "test.properties")
+        val settings = Properties().apply {
+            setProperty("gradleHome", System.getProperty("mutakt.testGradleHome"))
+            setProperty("gradleJava", java)
+            setProperty("gradleUserHome", File(dir, "gradle-home").path)
+            setProperty("projectDir", project.path)
+            setProperty("testTask", ":test")
+            setProperty("testWorkingDir", project.path)
+            setProperty("testJava", java)
+            setProperty("maxWorkers", "1")
+            setProperty("offline", "true")
+        }
+        config.outputStream().use { settings.store(it, null) }
+        val reason = File(dir, "not-judged.txt")
+        val args = runnerArgs(dir, File(dir, "marker")) +
+            listOf("--gradle-test-configuration", config.path, "--not-judged", reason.path)
+        runCli(dir, args, expectedExit = 0, timeoutSeconds = 180)
+        assertEquals("", File(dir, "report.tsv").readText())
+        assertTrue("onlyIf condition is false, so 1 mutant is not judged" in reason.readText())
+        assertFalse(File(dir, "marker").exists())
+    }
+
+    @Test
     fun `the runner and its test JVM end when Gradle is killed`(@TempDir dir: File) {
         val marker = File(dir, "marker")
-        val daemonCommand = listOf(java, "-cp", classpath, FakeGradleDaemon::class.java.name) + runnerCommand(runnerArgs(dir, marker))
+        val hook = File(dir, "shutdown")
+        val command = runnerCommand(listOf(hook.path) + runnerArgs(dir, marker), RunnerWithShutdownMarker::class.java.name)
+        val daemonCommand = listOf(java, "-cp", classpath, FakeGradleDaemon::class.java.name) + command
         val gradle = ProcessBuilder(daemonCommand).redirectErrorStream(true).redirectOutput(Redirect.DISCARD).start()
         // 기준 실행 중에 Gradle을 끝냄. 기준 실행에는 시간 제한이 없어서 러너가 Gradle을 지켜보지 않으면 계속 기다림.
         val started = try {
@@ -368,6 +410,8 @@ class MainTest {
         val left = started.filter { it.isAlive }
         destroyAll(left)
         assertEquals(emptyList<ProcessHandle>(), left, "the runner or its test JVM kept running after Gradle ended")
+        assertFalse(hook.exists(), "the abandoned runner started shutdown hooks")
+        assertFalse(File(dir, "report.tsv").exists(), "the abandoned runner reported a verdict")
     }
 
     @Test
@@ -453,12 +497,12 @@ class MainTest {
         assertTrue(line.endsWith("... (line cut)"), line.takeLast(80))
     }
 
-    private fun runCli(dir: File, args: List<String>, expectedExit: Int): String {
+    private fun runCli(dir: File, args: List<String>, expectedExit: Int, timeoutSeconds: Long = 30): String {
         val output = File(dir, "console")
         val runner = ProcessBuilder(runnerCommand(args))
             .redirectErrorStream(true).redirectOutput(output).start()
         try {
-            assertTrue(runner.waitFor(30, TimeUnit.SECONDS))
+            assertTrue(runner.waitFor(timeoutSeconds, TimeUnit.SECONDS))
             val diagnostic = output.readText()
             assertEquals(expectedExit, runner.exitValue(), diagnostic)
             return diagnostic

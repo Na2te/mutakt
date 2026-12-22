@@ -27,7 +27,10 @@ dependencies {
     testRuntimeOnly("org.junit.support:testng-engine:1.0.6")
 }
 
+val testGradleHome = gradle.gradleHomeDir
 tasks.test {
+    // Run the CLI against this distribution offline, without downloading another Gradle in the test.
+    testGradleHome?.let { systemProperty("mutakt.testGradleHome", it.absolutePath) }
     // JUnit 4·TestNG 테스트는 따로 띄운 테스트 JVM에서만 돎.
     useJUnitPlatform { excludeEngines("junit-vintage", "testng") }
     systemProperty("junit.jupiter.execution.timeout.default", "10m")

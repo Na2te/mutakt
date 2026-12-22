@@ -10,11 +10,14 @@ import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionReference
 import org.jetbrains.kotlin.ir.expressions.IrReturn
+import org.jetbrains.kotlin.ir.expressions.IrRichFunctionReference
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.expressions.impl.IrBlockImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrFunctionReferenceImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrReturnImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrReturnableBlockImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrTypeOperatorCallImpl
@@ -31,6 +34,8 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.EmptyCoroutineContext
 
 /** An inlining plugin can leave a local return in the expression evaluated by a suspend return. */
 class WrapSuspendResult : TestFileRegistrar() {
@@ -165,6 +170,56 @@ class SyntheticFirstKey : TestFileRegistrar() {
             }
             super.visitWhen(expression)
         }
+    }
+}
+
+/** A preceding plugin can still supply a plain bound reference even when the frontend uses rich references. */
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+class PlainBoundReference : TestFileRegistrar() {
+    override fun change(file: IrFile) {
+        val visitor = Visitor()
+        file.acceptVoid(visitor)
+        check(visitor.count == 1)
+    }
+
+    private class Visitor : IrVisitorVoid() {
+        var count = 0
+        override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+
+        override fun visitCall(expression: IrCall) {
+            if (expression.symbol.owner.name.asString() == "read") {
+                val argument = expression.arguments.single()
+                if (argument is IrRichFunctionReference) {
+                    val target = checkNotNull(argument.reflectionTargetSymbol)
+                    expression.arguments[0] = IrFunctionReferenceImpl(
+                        argument.startOffset, argument.endOffset, argument.type, target, 0, target, argument.origin,
+                    ).apply { arguments[0] = argument.boundValues.single() }
+                }
+                check(expression.arguments.single() is IrFunctionReference)
+                count++
+            }
+            super.visitCall(expression)
+        }
+    }
+}
+
+class BoundReferenceTest {
+    @Test
+    fun `a suspending receiver of a plain bound reference must remain in its original return`(@TempDir dir: File) {
+        val source = """
+            class Box { fun get(): Int = 9 }
+            suspend fun box(): Box = Box()
+            fun read(cb: () -> Int) = cb()
+            suspend fun ordinary(x: Boolean): Int = if (x) 3 else 2
+            suspend fun derived(x: Boolean): Int = if (x) read(box()::get) else 2
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val code = compile(source, catalog, precedingPlugin = testFilePlugin(dir, PlainBoundReference::class.java))
+        val lines = MutantCatalog.read(catalog).filter { it.operator == "ZeroReturn" }.map { it.line }
+        assertEquals(listOf(4), lines.filter { it >= 4 })
+        val caller = Continuation<Int>(EmptyCoroutineContext) { error("neither branch should suspend") }
+        assertEquals(9, code.call("derived", true, caller))
+        assertEquals(2, code.call("derived", false, caller))
     }
 }
 
