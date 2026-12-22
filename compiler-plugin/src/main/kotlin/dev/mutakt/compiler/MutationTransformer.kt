@@ -1486,22 +1486,9 @@ class MutationTransformer(
      */
     private fun pointPosition(expression: IrExpression, operator: String): Int {
         if (operator !in BINARY_POINT_OPERATORS) return expression.startOffset
-        val operands = when (expression) {
-            is IrWhen -> ReplaceLogical.operands(expression)?.let { it.left to it.right }
-            is IrCall -> binaryOperands(expression)
-            else -> null
-        } ?: return expression.startOffset
+        val operands = binarySourceOperands(expression) ?: return expression.startOffset
         return writtenLogic.operatorOffset(operands.first.endOffset, minOf(operands.second.startOffset, expression.endOffset))
             ?: expression.startOffset
-    }
-
-    /** 이항 연산 호출의 두 피연산자. `compareTo`를 거치는 `a < b`는 `compareTo(a, b) < 0`이라 안쪽 호출의 것임. */
-    private fun binaryOperands(call: IrCall): Pair<IrExpression, IrExpression>? {
-        val left = call.arguments.getOrNull(0) ?: return null
-        val right = call.arguments.getOrNull(1) ?: return null
-        if (call.arguments.size != 2) return null
-        if (left.endOffset in 0..right.startOffset) return left to right
-        return (left as? IrCall)?.let(::binaryOperands)
     }
 
     /** [GENERATED_GATE_NAME] 호출. [OversizedMethodFallback]이 바로 앞의 두 상수로 번호를 읽음. */
@@ -1640,4 +1627,17 @@ class MutationTransformer(
         val owner = parent as? IrClass ?: return false
         return owner.kind == ClassKind.OBJECT && !owner.isCompanion && hasAnnotation(JVM_STATIC)
     }
+}
+
+/** 소스에서 연산자를 찾을 두 피연산자. `a < b`가 `compareTo(a, b) < 0`으로 바뀌면 안쪽 호출을 따라감. */
+internal fun binarySourceOperands(expression: IrExpression): Pair<IrExpression, IrExpression>? {
+    if (expression is IrWhen) return ReplaceLogical.operands(expression)?.let { it.left to it.right }
+    var call = expression as? IrCall ?: return null
+    while (call.arguments.size == 2) {
+        val left = call.arguments[0] ?: return null
+        val right = call.arguments[1] ?: return null
+        if (left.endOffset in 0..right.startOffset) return left to right
+        call = left as? IrCall ?: return null
+    }
+    return null
 }

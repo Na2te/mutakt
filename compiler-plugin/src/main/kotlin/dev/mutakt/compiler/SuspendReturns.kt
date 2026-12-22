@@ -67,6 +67,7 @@ import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.isInlineParameter
 import org.jetbrains.kotlin.ir.util.isLocal
 import org.jetbrains.kotlin.ir.util.isNullable
+import org.jetbrains.kotlin.ir.util.isReifiedTypeParameter
 import org.jetbrains.kotlin.ir.util.remapTypes
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
@@ -362,10 +363,14 @@ private fun IrExpression.holderProblem(whole: Boolean): String? {
     return problem
 }
 
+/** Walk explicit type arguments only. A star projection does not refer to a type in the caller. */
+private fun IrType.anySimpleType(matches: (IrSimpleType) -> Boolean): Boolean {
+    if (this !is IrSimpleType) return false
+    return matches(this) || arguments.any { it is IrTypeProjection && it.type.anySimpleType(matches) }
+}
+
 @OptIn(UnsafeDuringIrConstructionAPI::class)
-private fun IrType.mentionsLocalClass(): Boolean =
-    (classifierOrNull?.owner as? IrClass)?.isLocal == true ||
-        (this as? IrSimpleType)?.arguments?.any { (it as? IrTypeProjection)?.type?.mentionsLocalClass() == true } == true
+private fun IrType.mentionsLocalClass() = anySimpleType { (it.classifier.owner as? IrClass)?.isLocal == true }
 
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 private class Operand(value: IrElement, target: IrSimpleFunction) : IrVisitorVoid() {
@@ -628,6 +633,4 @@ private fun IrFunctionAccessExpression.usesReifiedOperation() =
     symbol.owner.typeParameters.any { it.isReified && typeArguments[it.index]?.usesReifiedType() == true }
 
 @OptIn(UnsafeDuringIrConstructionAPI::class)
-private fun IrType.usesReifiedType(): Boolean =
-    (classifierOrNull?.owner as? IrTypeParameter)?.isReified == true ||
-        (this as? IrSimpleType)?.arguments?.any { (it as? IrTypeProjection)?.type?.usesReifiedType() == true } == true
+internal fun IrType.usesReifiedType() = anySimpleType { it.isReifiedTypeParameter }
