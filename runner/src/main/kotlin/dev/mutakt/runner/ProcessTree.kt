@@ -126,27 +126,50 @@ internal object ProcessTreeMain {
     }
 
     @Synchronized
-    private fun terminatePosix(group: Int): Nothing {
+    internal fun terminatePosix(group: Int, posix: PosixProcesses = PosixProcesses.instance): Nothing {
         try {
             if (Platform.isLinux()) {
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                do {
-                    val descendants = ProcessHandle.current().descendants().use { it.toList() }
-                    descendants.forEach { it.destroyForcibly() }
-                    // The JVM reaps its direct Process; Linux also requires us to reap adopted descendants.
-                    while (LinuxProcesses.instance.waitpid(-1, null, 1) > 0) { }
-                    if (ProcessHandle.current().descendants().use { it.count() } == 0L) break
-                    Thread.sleep(10)
-                } while (System.nanoTime() < deadline)
+                ProcessCleanup().drainLinuxChildren(ProcessHandle.current(), LinuxProcesses.instance)
             }
         } finally {
-            PosixProcesses.instance.kill(-group, 9)
+            posix.kill(-group, 9)
         }
         exitProcess(1)
     }
 }
 
-private interface LinuxProcesses : Library {
+internal class ProcessCleanup(
+    private val nanoTime: () -> Long = System::nanoTime,
+    private val sleep: (Long) -> Unit = Thread::sleep,
+) {
+    fun drainLinuxChildren(supervisor: ProcessHandle, linux: LinuxProcesses) {
+        // The final process-group signal follows even if adopted children outlive the deadline.
+        await {
+            val descendants = supervisor.descendants().use { it.toList() }
+            descendants.forEach { it.destroyForcibly() }
+            // Only positive waitpid results consumed an adopted child. Zero means one is still running.
+            while (linux.waitpid(-1, null, 1) > 0) { }
+            // A helper may have forked again since we took the first snapshot.
+            supervisor.descendants().use { it.count() } == 0L
+        }
+    }
+
+    fun awaitWindowsJob(activeProcesses: () -> Int) {
+        check(await { activeProcesses() == 0 }) { "mutakt: test processes did not exit after terminating their job" }
+    }
+
+    /** Compare elapsed time so a signed nanoTime wrap cannot end cleanup early. */
+    private fun await(finished: () -> Boolean): Boolean {
+        val started = nanoTime()
+        do {
+            if (finished()) return true
+            sleep(10)
+        } while (nanoTime() - started < TimeUnit.SECONDS.toNanos(5))
+        return false
+    }
+}
+
+internal interface LinuxProcesses : Library {
     fun prctl(option: Int, second: NativeLong, third: NativeLong, fourth: NativeLong, fifth: NativeLong): Int
     fun waitpid(pid: Int, status: Pointer?, options: Int): Int
 
@@ -235,15 +258,12 @@ internal class WindowsJob : AutoCloseable {
         try {
             check(api.TerminateJobObject(handle, 1)) { "mutakt: TerminateJobObject: ${Native.getLastError()}" }
             val accounting = JobAccounting()
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            do {
+            ProcessCleanup().awaitWindowsJob {
                 check(api.QueryInformationJobObject(handle, 1, accounting, accounting.size(), null)) {
                     "mutakt: QueryInformationJobObject: ${Native.getLastError()}"
                 }
-                if (accounting.active == 0) return
-                Thread.sleep(10)
-            } while (System.nanoTime() < deadline)
-            error("mutakt: test processes did not exit after terminating their job")
+                accounting.active
+            }
         } finally {
             Kernel32.INSTANCE.CloseHandle(handle)
         }

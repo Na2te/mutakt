@@ -124,6 +124,33 @@ class ClasspathSnapshotTest {
 
     @Test
     @EnabledOnOs(OS.WINDOWS)
+    fun `cleanup of a locked classpath preserves the original validation error or warns on success`(@TempDir dir: File) {
+        val classes = File(dir, "classes").apply { file("A.class", "original") }
+        val warnings = mutableListOf<String>()
+        for (valid in listOf(false, true)) {
+            val snapshot = take(dir, listOf(classes))
+            FileInputStream(File(snapshot.map(listOf(classes)).single(), "A.class")).use {
+                if (valid) {
+                    snapshot.requireClasses(listOf("A"))
+                    snapshot.closeAfterRun(null, warnings::add)
+                    assertTrue(warnings.single().startsWith("mutakt: could not delete the classpath copy:"))
+                    assertTrue(snapshot.copyRoot.path in warnings.single())
+                } else {
+                    val error = assertThrows(SnapshotException::class.java) { snapshot.requireClasses(listOf("Missing")) }
+                    snapshot.closeAfterRun(error, warnings::add)
+                    assertTrue("Missing" in error.message!!)
+                    assertTrue(error.suppressed.single() is SnapshotException)
+                    assertTrue(snapshot.copyRoot.path in error.suppressed.single().message!!)
+                    assertTrue(warnings.isEmpty())
+                }
+            }
+        }
+        take(dir, listOf(classes)).close()
+        assertFalse(File(dir, "work/cp").exists())
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
     fun `a locked copy is reported at close and reclaimed on the next run`(@TempDir dir: File) {
         val classes = File(dir, "classes").apply { file("A.class", "original") }
         val snapshot = take(dir, listOf(classes))

@@ -11,6 +11,23 @@ import java.io.File
 import java.util.UUID
 import javax.tools.ToolProvider
 
+class JUnit4HierarchyTest {
+    @Test
+    fun `a root class and a cyclic superclass lookup both end without finding a test`() {
+        val root = Any::class.java.getResourceAsStream("/java/lang/Object.class")!!.use { it.readBytes() }
+        assertFalse(isGradleJUnit4Test("java/lang/Object") { root })
+
+        val child = java.util.ArrayList::class.java.getResourceAsStream("/java/util/ArrayList.class")!!.use { it.readBytes() }
+        val requests = mutableListOf<String>()
+        assertFalse(isGradleJUnit4Test("java/util/ArrayList") { name ->
+            check(name !in requests) { "revisited $name" }
+            requests += name
+            child
+        })
+        assertEquals(listOf("java/util/ArrayList", "java/util/AbstractList"), requests)
+    }
+}
+
 /**
  * `useJUnit()`의 `test`처럼 JUnit 4 클래스를 고르는지 봄. 테스트 컴파일 클래스패스에만 있는 타입(`testCompileOnly`)은
  * 컴파일한 뒤 클래스 파일을 지워 흉내 냄.

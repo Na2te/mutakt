@@ -168,6 +168,57 @@ class SyntheticFirstKey : TestFileRegistrar() {
     }
 }
 
+/** A preceding plugin lowers `if (a) true else b` to the same IR shape as a short-circuit disjunction. */
+class LowerBooleanIf : TestFileRegistrar() {
+    override fun change(file: IrFile) {
+        val visitor = Visitor()
+        file.acceptVoid(visitor)
+        check(visitor.lowered == 1)
+    }
+
+    private class Visitor : IrVisitorVoid() {
+        var lowered = 0
+        override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+        override fun visitWhen(expression: IrWhen) {
+            if (expression.origin == IrStatementOrigin.IF) {
+                expression.origin = IrStatementOrigin.OROR
+                lowered++
+            }
+            super.visitWhen(expression)
+        }
+    }
+}
+
+class SourceLogicalOperatorTest {
+    @AfterEach fun reset() { activeMutant = NO_MUTANT }
+
+    @Test
+    fun `only an operator written outside comments is a logical mutation site`(@TempDir dir: File) {
+        val source = """
+            fun generated(x: Int) = when {
+                (if (x == 1) true /* || */ else x == 2) -> 7
+                x == 3 -> 8
+                else -> 9
+            }
+            fun written(x: Int) = when {
+                x == 1 /* || */ || x == 2 -> 7
+                x == 3 -> 8
+                else -> 9
+            }
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        val code = compile(source, catalog, precedingPlugin = testFilePlugin(dir, LowerBooleanIf::class.java))
+        val sites = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(listOf(7), sites.map { it.line })
+        val inputs = listOf(1, 2, 3, 4)
+        val expected = listOf(7, 7, 8, 9)
+        for (name in listOf("generated", "written")) assertEquals(expected, inputs.map { code.call(name, it) })
+        activeMutant = sites.single().id
+        assertEquals(expected, inputs.map { code.call("generated", it) })
+        assertEquals(listOf(9, 9, 8, 9), inputs.map { code.call("written", it) })
+    }
+}
+
 class PluginInteropTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 

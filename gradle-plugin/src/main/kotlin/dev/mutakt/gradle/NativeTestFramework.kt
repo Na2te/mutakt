@@ -85,7 +85,11 @@ private enum class NativeFramework(val engine: String, val provider: String, val
                     lines.any { it.substringBefore('#').trim() == provider }
                 }
             }
-            val adapter = loader.versionOf(provider)
+            val adapter = try {
+                loader.versionOf(provider)
+            } catch (_: InvalidModuleDescriptorException) {
+                return "unknown $nativeName adapter version"
+            }
             val supported = if (this == JUNIT4) adapter?.substringBefore('.') in listOf("5", "6") else adapter == "1.0.6"
             if (!registered || !supported) return "$nativeName without a verified '$engine' JUnit Platform engine"
             val version = loader.versionOf(api)
@@ -95,7 +99,7 @@ private enum class NativeFramework(val engine: String, val provider: String, val
         } catch (_: IOException) {
             return "unreadable $nativeName test runtime"
         } catch (_: InvalidModuleDescriptorException) {
-            return "unknown $nativeName adapter version"
+            return "unknown $nativeName version"
         } catch (_: IllegalArgumentException) {
             return "unknown $nativeName version"
         }

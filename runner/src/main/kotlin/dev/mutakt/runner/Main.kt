@@ -120,7 +120,7 @@ fun main(args: Array<String>) {
                 options["--test-class-names-file"]?.let { taken.requireClasses(File(it).readLines().filter(String::isNotBlank)) }
                 gradle?.useSnapshot(taken)
             } catch (e: Throwable) {
-                taken.close()
+                taken.closeAfterRun(e)
                 throw e
             }
         }
@@ -140,17 +140,21 @@ fun main(args: Array<String>) {
         failure = e
         throw e
     } finally {
-        try {
-            snapshot.close()
-        } catch (e: Throwable) {
-            // 남은 복사본은 다음 러너가 시작할 때 지움. 판정은 그대로 두되 알림.
-            failure?.addSuppressed(e) ?: System.err.println("mutakt: could not delete the classpath copy: ${e.message}")
-        }
+        snapshot.closeAfterRun(failure)
     }
     // 잠금을 잃은 채 끝나면 판정의 성패와 상관없이 잃었다고 알림. 끝까지 쥐었을 때만 정상으로 끝나고, `mutate`는 그때만
     // 결과를 내놓음.
     lockWatch.check()
     if (status != 0) exitProcess(status)
+}
+
+/** 복사본 검증이나 판정에서 난 오류를 보존함. 남은 복사본은 다음 러너가 시작할 때 지움. */
+internal fun ClasspathSnapshot.closeAfterRun(failure: Throwable?, warn: (String) -> Unit = System.err::println) {
+    try {
+        close()
+    } catch (e: Throwable) {
+        failure?.addSuppressed(e) ?: warn("mutakt: could not delete the classpath copy: ${e.message}")
+    }
 }
 
 /** 변이체를 판정함. 처리한 실패는 1을, 그 밖에는 0을 돌려줌. 결과 파일에 쓰기 직전마다 [checkLocks]로 잠금을 확인함. */

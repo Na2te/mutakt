@@ -5,12 +5,123 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
+import java.io.FileInputStream
+import java.net.URI
+import java.nio.file.FileSystems
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.DosFileAttributes
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 class RunTempDirectoriesTest {
     @TempDir lateinit var base: Path
+
+    @Test
+    fun `a file system without user attributes cannot prove ownership of a run`() {
+        val archive = URI.create("jar:" + base.resolve("runs.zip").toUri())
+        FileSystems.newFileSystem(archive, mapOf("create" to "true")).use { fs ->
+            val run = Files.createDirectory(fs.getPath("/run"))
+            assertFalse(RunTempDirectories.writeToken(run, "0123456789abcdef".repeat(2)))
+            assertNull(RunTempDirectories.readToken(run))
+            deleteUnsharedReadOnlyEntry(run, attributes(run))
+            assertTrue(Files.isDirectory(run))
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `an interrupted cleanup preserves the interrupt and leaves the locked file for a retry`() {
+        val file = Files.writeString(base.resolve("busy"), "test")
+        FileInputStream(file.toFile()).use {
+            val result = FutureTask {
+                val removed = RunTempDirectories.deleteUntil(file, System.nanoTime() + TimeUnit.SECONDS.toNanos(15))
+                removed to Thread.currentThread().isInterrupted
+            }
+            val worker = Thread(result, "cleanup-test").apply { start() }
+            try {
+                val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (worker.state != Thread.State.TIMED_WAITING && !result.isDone && System.nanoTime() < limit) Thread.sleep(1)
+                assertEquals(Thread.State.TIMED_WAITING, worker.state)
+                worker.interrupt()
+                assertEquals(false to true, result.get(5, TimeUnit.SECONDS))
+                assertTrue(Files.exists(file))
+            } finally {
+                worker.interrupt()
+                worker.join(5_000)
+            }
+        }
+        assertTrue(RunTempDirectories.deleteUntil(file, RunTempDirectories.deadlineAfterOneSecond()))
+        assertFalse(Files.exists(file))
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `an additional hard link prevents treating the file as private to the run`() {
+        val original = Files.writeString(base.resolve("original"), "resource")
+        assertEquals(1, WindowsFiles.linkCount(original))
+        val alias = Files.createLink(base.resolve("link"), original)
+        assertEquals(2, WindowsFiles.linkCount(original))
+        assertEquals(2, WindowsFiles.linkCount(alias))
+        Files.setAttribute(original, "dos:readonly", true)
+        try {
+            deleteUnsharedReadOnlyEntry(alias, attributes(alias))
+            assertTrue(Files.isSameFile(original, alias))
+            assertTrue(Files.readAttributes(original, DosFileAttributes::class.java).isReadOnly)
+        } finally {
+            Files.setAttribute(original, "dos:readonly", false)
+        }
+        val stale = attributes(alias)
+        Files.delete(alias)
+        deleteUnsharedReadOnlyEntry(alias, stale)
+        assertNull(WindowsFiles.linkCount(alias))
+        assertEquals(1, WindowsFiles.linkCount(original))
+    }
+
+    private fun attributes(entry: Path) =
+        Files.readAttributes(entry, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a volume without native read-only deletion falls back for nested files`() {
+        val folder = Files.createDirectory(base.resolve("old"))
+        val entry = Files.createFile(folder.resolve("private"))
+        Files.setAttribute(entry, "dos:readonly", true)
+        val attempts = mutableListOf<Path>()
+        deleteWithoutFollowingLinks(folder) { path ->
+            attempts.add(path)
+            false
+        }
+        assertEquals(listOf(entry), attempts)
+        assertTrue(Files.notExists(folder))
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `legacy cleanup removes private read-only files and directories and leaves reparse points alone`() {
+        val file = Files.createFile(base.resolve("private"))
+        val directory = Files.createDirectory(base.resolve("empty"))
+        for (entry in listOf(file, directory)) {
+            Files.setAttribute(entry, "dos:readonly", true)
+            val original = attributes(entry)
+            // NTFS junctions are reported as other directories. Creating a real symlink can require elevation.
+            for (symbolic in listOf(true, false)) {
+                val link = object : BasicFileAttributes by original {
+                    override fun isSymbolicLink() = symbolic
+                    override fun isOther() = !symbolic
+                }
+                deleteUnsharedReadOnlyEntry(entry, link)
+                assertTrue(Files.readAttributes(entry, DosFileAttributes::class.java).isReadOnly)
+            }
+            deleteUnsharedReadOnlyEntry(entry, original)
+            assertTrue(Files.notExists(entry))
+        }
+    }
 
     @Test
     fun `an unreadable owner id cannot turn a running test into an abandoned one`() {
