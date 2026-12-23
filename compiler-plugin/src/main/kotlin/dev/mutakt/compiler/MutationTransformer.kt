@@ -57,6 +57,7 @@ import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetObjectValue
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrRichCallableReference
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrReturn
 import org.jetbrains.kotlin.ir.expressions.IrSetValue
@@ -329,6 +330,14 @@ class MutationTransformer(
         return super.visitClass(declaration)
     }
 
+    // Kotlin 2.5 can mark a reference's generated invoke adapter as LOCAL_FUNCTION_FOR_LAMBDA.
+    // Only the bound expressions, e.g. make(!flag) in make(!flag)::send, come from the caller.
+    override fun visitRichCallableReference(expression: IrRichCallableReference<*>): IrExpression {
+        val bound = expression.boundValues
+        for (i in bound.indices) bound[i] = bound[i].transform(this, null)
+        return expression
+    }
+
     override fun visitFunction(declaration: IrFunction): IrStatement {
         if (declaration.origin !in MUTABLE_ORIGINS) return declaration
         if (declaration.isSuppressed()) {
@@ -430,6 +439,10 @@ class MutationTransformer(
 
             override fun visitClass(declaration: IrClass) {
                 separate += declaration
+            }
+
+            override fun visitRichCallableReference(expression: IrRichCallableReference<*>) {
+                for (value in expression.boundValues) value.acceptVoid(this)
             }
 
             override fun visitFunction(declaration: IrFunction) {

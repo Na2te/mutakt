@@ -12,6 +12,35 @@ class UnitCallMutationTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT; JavaUnitCalls.log.setLength(0) }
 
     @Test
+    fun `callable references keep their receivers and only explicit calls can be removed`() {
+        val catalog = File(temp, "references.tsv")
+        val loader = compile("""
+            val trace = StringBuilder()
+            fun send(x: String) { trace.append(x) }
+            class Sink { fun write(x: String) { trace.append(x) } }
+            fun sink(flag: Boolean): Sink { trace.append(flag); return Sink() }
+            fun observe(flag: Boolean): String {
+                trace.clear()
+                listOf("A").forEach(::send)
+                "B".let(sink(!flag)::write)
+                listOf("C").forEach { send(it) }
+                send("D")
+                return trace.toString()
+            }
+        """.trimIndent(), catalog)
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(
+            listOf(8 to "RemoveBooleanNegation", 9 to "RemoveUnitCall", 10 to "RemoveUnitCall"),
+            mutants.map { it.line to it.operator },
+        )
+        assertEquals("AtrueBCD", loader.call("observe", false))
+        for ((mutant, expected) in mutants.zip(listOf("AfalseBCD", "AtrueBD", "AtrueBC"))) {
+            activeMutant = mutant.id
+            assertEquals(expected, loader.call("observe", false))
+        }
+    }
+
+    @Test
     fun `user Unit calls preserve receiver and argument order while omitting invocation`() {
         val catalog = File(temp, "mutants.tsv")
         val loader = compile("""
