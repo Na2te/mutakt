@@ -1142,11 +1142,30 @@ class MutationRunnerTest {
     @Test
     fun `a baseline stopped by the task timeout is told apart from a JVM that ended without results`(@TempDir dir: File) {
         val failure = assertThrows<BaselineFailedException> {
-            MutationRunner({ _, _ -> RunResult.StoppedByGradle(GradleStop.TASK_TIMEOUT, 5_000) }, testTimeoutMillis = 5_000)
+            MutationRunner({ _, _ -> RunResult.StoppedByGradle(GradleStop.TASK_TIMEOUT, 5_000) }, testTimeoutMillis = 10_000)
                 .run(mutants, File(dir, "report.tsv"))
         }
         assertTrue("did not finish within 5s" in failure.message!!, failure.message)
         assertFalse("System.exit" in failure.message!!, failure.message)
+    }
+
+    @Test
+    fun `a Gradle timeout without a recorded duration uses the configured limit when available`(@TempDir dir: File) {
+        val stopped = RunResult.StoppedByGradle(GradleStop.TASK_TIMEOUT, null)
+        val report = File(dir, "report.tsv")
+        fun message(limit: Long?): String {
+            val failure = assertThrows<BaselineFailedException> {
+                MutationRunner({ _, _ -> stopped }, testTimeoutMillis = limit).run(mutants, report)
+            }
+            assertFalse(report.exists())
+            return failure.message!!
+        }
+
+        val configured = message(125)
+        assertTrue("did not finish within 125ms" in configured, configured)
+        val unknown = message(null)
+        assertTrue("test task timed out" in unknown, unknown)
+        assertFalse("null" in unknown, unknown)
     }
 
     @Test

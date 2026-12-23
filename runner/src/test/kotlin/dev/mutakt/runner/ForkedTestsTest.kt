@@ -64,9 +64,10 @@ object FakeTestRun {
             }
             "2" -> exitProcess(0)
             // 별도 빌드가 태스크 시간 제한으로 스스로 멈춤: 클래스패스 기록과 멈춤 기록을 남기고 결과 없이 끝남.
-            "gradle-task-timeout" -> {
+            "gradle-task-timeout", "gradle-task-timeout-malformed" -> {
                 File(result.parentFile, CLASSPATH_CHECK).writeText("ok")
-                File(result.parentFile, GRADLE_STOP).writeText("task-timeout	5000")
+                val duration = if (mutant == "gradle-task-timeout") "5000" else "bad"
+                File(result.parentFile, GRADLE_STOP).writeText("task-timeout\t$duration")
                 exitProcess(1)
             }
             // 멈춤 기록을 남기고도 JVM이 늦게 끝남: 러너의 제한에 걸려 죽어도 시간 초과가 아니라 Gradle의 멈춤으로 읽어야 함.
@@ -865,6 +866,7 @@ class ForkedTestsTest {
             workDir = dir, rootDir = dir, mainClass = FakeTestRun::class.java.name, requireClasspathCheck = true,
         )
         assertEquals(RunResult.StoppedByGradle(GradleStop.TASK_TIMEOUT, 5_000), tests.run("gradle-task-timeout", 30_000))
+        assertEquals(RunResult.StoppedByGradle(GradleStop.TASK_TIMEOUT, null), tests.run("gradle-task-timeout-malformed", 30_000))
         assertEquals(RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null), tests.run("gradle-lock-timeout", 30_000))
         // 멈춤 기록 없이 끝난 실행은 테스트 전에 끝난 `Crashed`임.
         assertEquals(RunResult.Crashed(0, beforeTests = true), tests.run("2", 30_000))
