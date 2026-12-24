@@ -5,8 +5,11 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.io.RandomAccessFile
 import java.lang.ProcessBuilder.Redirect
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
@@ -495,6 +498,22 @@ class MainTest {
 
         assertTrue(line.startsWith("Failure: � diagnostic "), line.take(80))
         assertTrue(line.endsWith("... (line cut)"), line.takeLast(80))
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `reading the last lines stops before the locked beginning of a log`(@TempDir dir: File) {
+        val log = File(dir, "running.log")
+        val tail = "\nfirst\nlast".toByteArray()
+        RandomAccessFile(log, "rw").use { writer ->
+            // Windows rejects reads in a region locked for writing, even from another handle in the same JVM.
+            writer.setLength(128 * 1024L)
+            writer.seek(writer.length() - tail.size)
+            writer.write(tail)
+            writer.channel.lock(0, 64 * 1024L, false).use {
+                assertEquals(listOf("first", "last"), logTail(log, 2))
+            }
+        }
     }
 
     private fun runCli(dir: File, args: List<String>, expectedExit: Int, timeoutSeconds: Long = 30): String {

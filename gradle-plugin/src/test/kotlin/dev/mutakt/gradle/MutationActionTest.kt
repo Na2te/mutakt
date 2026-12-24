@@ -4,6 +4,7 @@ import org.gradle.api.GradleException
 import org.gradle.api.logging.Logger
 import org.gradle.process.ExecOperations
 import org.gradle.testfixtures.ProjectBuilder
+import org.gradle.jvm.toolchain.JavaToolchainService
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -11,6 +12,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.util.Properties
 import javax.inject.Inject
 import javax.tools.ToolProvider
 
@@ -135,6 +137,7 @@ class MutationActionTest {
             writeText("""
                 package example;
                 class Helper {}
+                class alpha { @org.testng.annotations.BeforeSuite public void prepare() {} }
                 class Setup { @org.testng.annotations.BeforeSuite public void prepare() {} }
             """.trimIndent())
         }
@@ -149,6 +152,8 @@ class MutationActionTest {
         task.failOnEmptyDiscovery.set(false)
         task.mutate()
         assertEquals("0", task.metadata()["test_class_count"])
+        // Mixed case distinguishes reproducible order from native Windows enumeration.
+        File(compiled, "example/alpha.class").copyTo(File(pkg, "alpha.class"))
         File(compiled, "example/Setup.class").copyTo(File(pkg, "Setup.class"))
         File(classes, "module-info.class").createNewFile()
         File(pkg, "Other.txt").createNewFile()
@@ -156,12 +161,12 @@ class MutationActionTest {
         task.testDryRun.set(true)
         task.mutate()
         assertEquals("junit", task.metadata()["execution_mode"])
-        assertEquals("example.Setup", task.metadata()["test_classes"])
+        assertEquals("example.Setup,example.alpha", task.metadata()["test_classes"])
         task.autoTestNG.set(true)
         assertTrue(task.runsGradleTest.get())
         task.mutate()
         assertEquals("gradle", task.metadata()["execution_mode"])
-        assertEquals("example.Helper,example.Setup", task.metadata()["test_classes"])
+        assertEquals("example.Helper,example.Setup,example.alpha", task.metadata()["test_classes"])
     }
 
     @Test
@@ -192,5 +197,128 @@ class MutationActionTest {
         assertEquals("0", task.metadata()["catalog_mutants"])
         assertTrue("mutakt: no mutation points found, nothing to test" in task.output.lines)
         assertFalse(task.notJudged.get().asFile.exists())
+    }
+
+    private fun Mutation.prepareRunner(gradle: Boolean) {
+        catalogWithPoint()
+        project.pluginManager.apply("java-base")
+        javaLauncher.set(project.extensions.getByType(JavaToolchainService::class.java).launcherFor {})
+        useGradleTest.set(gradle)
+        testWorkingDir.set(dir)
+        testClassesDirs.from(classes)
+        failOnEmptyDiscovery.set(true)
+        processEnvironment.set(mapOf("MUTAKT_TEST_ENV" to "outer", "MUTAKT_REMOVED" to "drop"))
+        removedTestEnvironment.set(setOf("MUTAKT_REMOVED"))
+        testEnvironment.set(mapOf("MUTAKT_TEST_ENV" to "inner"))
+        gradleTestSettings.set(mapOf("testTask" to ":test", "initScript.count" to "1", "initScript.0" to "user.gradle"))
+        File(classes, "Example.class").apply { parentFile.mkdirs(); createNewFile() }
+    }
+
+    /** The runner records the environment passed by the task and produces one ordinary report row. */
+    private fun Mutation.installRunner() {
+        val runner = File(dir, "runner")
+        val source = File(dir, "MainKt.java").apply {
+            writeText("""
+                package dev.mutakt.runner;
+                import java.nio.file.*;
+                import java.util.Arrays;
+
+                public class MainKt {
+                    public static void main(String[] args) throws Exception {
+                        var options = Arrays.asList(args);
+                        var report = Path.of(options.get(options.indexOf("--report") + 1));
+                        Files.writeString(Path.of("runner-env"), System.getenv("MUTAKT_TEST_ENV") + "/" + System.getenv("MUTAKT_REMOVED"));
+                        Files.createDirectories(report.getParent());
+                        Files.writeString(report, ":lib#0\tTrueReturn\tA.kt\t1\tKILLED\t4\texample\n");
+                    }
+                }
+            """.trimIndent())
+        }
+        assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-proc:none", "-d", runner.path, source.path))
+        runnerClasspath.from(runner)
+    }
+
+    @Test
+    fun `nested runs carry the test inputs and isolate coverage output from the outer build`() {
+        val task = task().apply {
+            prepareRunner(gradle = true)
+            installRunner()
+            testExecutionSettings.set(listOf("onlyIf"))
+            testClasspath.from(classes)
+            ignoredTestFilterPatterns.set(listOf("example.*"))
+            testForkEvery.set(5L)
+            jacocoAgent.set(File(dir, "isolated.jar"))
+            testJvmArgs.set(listOf(
+                "-javaagent:jacocoagent.jar=destfile=original.exec,,includes=example.*,output=file,dumponexit=true,classdumpdir=out",
+                "-javaagent:jacoco-coverage-agent-1.jar=excludes=internal.*",
+                "-Dinput=preserved",
+            ))
+        }
+
+        task.mutate()
+
+        assertEquals("outer/drop", File(dir, "runner-env").readText())
+        val config = Properties().apply { File(task.temporaryDir, "gradle-test.properties").inputStream().use { load(it) } }
+        fun entries(name: String) = List(config.getProperty("$name.count").toInt()) { config.getProperty("$name.$it") }
+        assertEquals(":test", config.getProperty("testTask"))
+        assertEquals(listOf("MUTAKT_TEST_ENV=inner"), entries("environment"))
+        assertEquals(listOf(classes.path), entries("testClasspath"))
+        assertEquals(listOf(classes.path), entries("testClassesDir"))
+        assertEquals(listOf(File(dir, "runner").path), entries("runnerClasspath"))
+        assertEquals(listOf(
+            "-javaagent:${File(dir, "isolated.jar").path}=includes=example.*,output=none,dumponexit=false",
+            "-javaagent:jacoco-coverage-agent-1.jar=excludes=internal.*,output=none,dumponexit=false",
+            "-Dinput=preserved",
+        ), entries("jvmArg"))
+        val scripts = entries("initScript")
+        assertEquals("user.gradle", scripts.first())
+        assertEquals(3, scripts.size)
+        assertTrue(scripts.drop(1).all { File(it).isFile })
+        assertTrue(task.output.lines.any { "separate Gradle build" in it && "onlyIf" in it })
+        assertFalse(task.output.lines.any { "not applied" in it || "at once" in it })
+        assertEquals("gradle", task.metadata()["execution_mode"])
+        assertEquals("100%", task.metadata()["score"])
+    }
+
+    @Test
+    fun `direct runs pass the test environment and warn only about ignored settings`() {
+        val task = task().apply {
+            prepareRunner(gradle = false)
+            installRunner()
+            testClasspath.from(classes)
+            val service = File(classes, "META-INF/services/org.junit.platform.engine.TestEngine")
+            service.parentFile.mkdirs()
+            service.writeText("example.Engine\n")
+            testExecutionSettings.set(listOf("forkEvery", "filter", "onlyIf"))
+            ignoredTestFilterPatterns.set(listOf("example.*"))
+            testForkEvery.set(3L)
+            maxParallelForks.set(2)
+        }
+
+        task.mutate()
+
+        assertEquals("inner/null", File(dir, "runner-env").readText())
+        assertFalse(File(task.temporaryDir, "gradle-test.properties").exists())
+        assertTrue(task.output.lines.any { "up to 2 test JVMs" in it })
+        assertTrue(task.output.lines.any { "test filter" in it && "not applied" in it })
+        assertTrue(task.output.lines.any { "forkEvery" in it && "not applied" in it })
+        val warning = task.output.lines.single { "direct JUnit execution does not apply" in it }
+        assertTrue("onlyIf" in warning)
+        assertFalse("forkEvery" in warning || "filter" in warning)
+        assertTrue(task.output.lines.any { "judging 1 mutant" in it })
+        assertTrue(task.report.get().asFile.readText().contains("KILLED"))
+        assertEquals("100%", task.metadata()["score"])
+    }
+
+    @Test
+    fun `direct execution explains both a missing engine and a framework the runner cannot use`() {
+        val task = task().apply { prepareRunner(gradle = false) }
+        val missing = assertThrows<GradleException> { task.mutate() }
+        assertTrue("no JUnit Platform test engine" in missing.message.orEmpty())
+
+        task.directFrameworkProblem.set("custom framework")
+        val framework = assertThrows<GradleException> { task.mutate() }
+        assertTrue("cannot apply custom framework configured on :test" in framework.message.orEmpty())
+        assertFalse(task.report.get().asFile.exists())
     }
 }
