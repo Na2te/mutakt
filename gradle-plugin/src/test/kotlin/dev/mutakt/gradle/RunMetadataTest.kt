@@ -283,6 +283,23 @@ class RunMetadataTest {
         assertEquals(names.size.toString(), verified["source_files_suppressed"])
         assertEquals("unknown: scope module or variant does not match", metadata(null)["compiler_scope"])
 
+        catalog.appendText(":lib#0\tTrueReturn\tApp.kt\t8\t5\n:lib#1\tTrueReturn\tApp.kt\t12\t5\n")
+        val mixed = entries(
+            operator, "source\tApp.kt\t-\t-\tincluded", "source\tOther.kt\t-\t-\texcluded",
+            "source\tHidden.kt\t-\t-\tsuppressed", "suppressed\tHidden.kt\t-\tfile\t-",
+            "suppressed\tApp.kt\t3\ta\t-", "suppressed\tApp.kt\t4\tb\t-",
+            "partial\tApp.kt\t8\t:lib#0\tfirst;column=5", "partial\tApp.kt\t8\t:lib#0\tsecond;column=5",
+            "partial\tApp.kt\t12\t:lib#1\tthird;column=5",
+        )
+        assertEquals("TrueReturn", mixed["operator_contract"])
+        assertEquals("1", mixed["source_files_included"])
+        assertEquals("1", mixed["source_files_excluded"])
+        assertEquals("1", mixed["source_files_suppressed"])
+        assertEquals("2", mixed["suppressed_declarations"])
+        assertEquals("2", mixed["partial_mutants"])
+        val verdicts = CompilerScope.read(catalog, ":lib").entries(mapOf(":lib#0" to "KILLED")).toMap()
+        assertEquals("KILLED=1,NOT_JUDGED=1", verdicts["partial_verdicts"])
+
         val invalid = listOf(
             emptyList<String>() to "invalid compiler scope facts",
             listOf(operator, operator) to "invalid compiler scope facts",
