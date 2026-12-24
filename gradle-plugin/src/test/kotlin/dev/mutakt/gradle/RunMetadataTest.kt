@@ -161,6 +161,36 @@ class RunMetadataTest {
     }
 
     @Test
+    fun scoringRequiresTheCatalogFileForTheReportedMutant(@TempDir dir: File) {
+        val catalog = dir.resolve("mutants.tsv")
+        val rows = listOf(row(":#0", "KILLED"))
+        fun score(file: File?) = reportRelationship(file.readTaskCatalog(), rows, null).entries.toMap().getValue("score")
+
+        assertEquals("unavailable", score(null))
+        assertEquals("unavailable", score(dir))
+        assertEquals("unavailable", score(catalog))
+        catalog.writeText(catalogFile(listOf(catalogRow(":#0"))).joinToString("\n"))
+        assertEquals("100%", score(catalog))
+        catalog.writeText(catalogFile(listOf(catalogRow(":#1"))).joinToString("\n"))
+        assertEquals("unavailable", score(catalog))
+    }
+
+    @Test
+    fun metadataTruncationPreservesCompleteCharactersAtTheLimit() {
+        val prefix = "가".repeat(METADATA_VALUE_LIMIT - 1)
+        val exact = prefix + "a"
+        val pair = "\uD83E\uDDEA"
+        val exactWithPair = prefix.dropLast(1) + pair
+        fun value(text: String) = renderRunMetadata(listOf("name" to text)).lines()[1].substringAfter('\t')
+
+        assertEquals(exact, value(exact))
+        assertEquals(exactWithPair, value(exactWithPair))
+        assertEquals(exact + "...(truncated)", value(exact + "b"))
+        assertEquals(exactWithPair + "...(truncated)", value(exactWithPair + "b"))
+        assertEquals(prefix + "...(truncated)", value(prefix + pair))
+    }
+
+    @Test
     fun `rendering escapes control characters and bounds long values`() {
         val text = renderRunMetadata(listOf("a" to "x\ty\nz\\", "long" to "q".repeat(METADATA_VALUE_LIMIT + 50)))
         val lines = text.lines().filter { it.isNotEmpty() }

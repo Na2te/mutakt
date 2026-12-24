@@ -32,6 +32,12 @@ private fun File.realPath() = toPath().toRealPath()
 
 class ClasspathSnapshotTest {
     @Test
+    fun `agent options without a jar path do not become snapshot inputs`() {
+        val args = listOf("-javaagent:", "-javaagent:=orphan", "-javaagent:one.jar=a=b", "-javaagent:two.jar")
+        assertEquals(listOf(File("one.jar"), File("two.jar")), javaAgentJars(args))
+    }
+
+    @Test
     fun `class checks combine split test roots without counting agents or directory names as tests`(@TempDir dir: File) {
         val classes = File(dir, "classes").apply {
             file("p/A.class", "A")

@@ -379,6 +379,20 @@ class FailureIdentityTest {
     }
 
     @Test
+    fun `only TestNG invocation nodes derive their identity from parallel row values`() {
+        for ((engine, segment) in listOf("other" to "invoc", "testng" to "method")) {
+            val parent = TestNgDescriptor(UniqueId.forEngine(engine).append("class", "Rows"), "Rows")
+            val identities = FailureIdentities()
+            val tests = (0..1).map { index ->
+                val node = parent.child(segment, "[$index] case-$index", TestDescriptor.Type.TEST)
+                TestIdentifier.from(node)
+            }
+            for (test in tests) Thread { identities.executionStarted(test) }.apply { start() }.join()
+            for (test in tests) assertEquals(test.uniqueId, identities.of(test))
+        }
+    }
+
+    @Test
     fun `identities of many parallel TestNG rows take time linear in the rows`() {
         val rows = 10_000
         val method = UniqueId.forEngine("testng").append("class", "Rows").append("method", "check()")

@@ -7,8 +7,36 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.nio.file.Files
 
 class NestedRunTempDirectoryTest {
+    @Test
+    fun `opening a custom temp parent reclaims an abandoned fork only while it still owns the directory`(@TempDir dir: File) {
+        val prepared = dir.resolve("prepared").apply { mkdirs() }
+        for (reassigned in listOf(false, true)) {
+            val parent = Files.createDirectory(dir.resolve("forks-$reassigned").toPath())
+            val old = RunTempDirectories(parent).create()
+            val payload = Files.writeString(old.resolve("payload"), "old data")
+            val ledger = requireNotNull(RunTempDirectories.ledgerFor(parent))
+            val record = Files.newDirectoryStream(ledger).use { it.single() }
+            val fields = record.fileName.toString().split('_').toMutableList()
+            // The recorded PID now belongs to a newer process.
+            fields[2] = "1"
+            val stale = Files.move(record, record.resolveSibling(fields.joinToString("_")))
+            if (reassigned) {
+                val token = fields.last()
+                val replacement = (if (token.first() == 'a') "b" else "a") + token.drop(1)
+                assertTrue(RunTempDirectories.writeToken(old, replacement))
+            }
+
+            NestedRunTempDirectory.open(listOf("-Djava.io.tmpdir=$parent"), dir, prepared).use { fork ->
+                assertEquals(parent, fork.directory.parentFile.toPath())
+                assertFalse(Files.exists(stale))
+                assertEquals(reassigned, Files.exists(payload))
+            }
+        }
+    }
+
     @Test
     fun `the nested build keeps the outer runner's directory when the parent is unchanged`(@TempDir dir: File) {
         val prepared = dir.resolve("outer/run").apply { mkdirs() }
