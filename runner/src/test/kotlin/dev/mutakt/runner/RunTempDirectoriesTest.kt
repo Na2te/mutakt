@@ -89,6 +89,24 @@ class RunTempDirectoriesTest {
 
     @Test
     @EnabledOnOs(OS.WINDOWS)
+    fun `read-only deletion reports the actual outcome and preserves the other hard link`() {
+        val original = Files.writeString(base.resolve("original"), "keep")
+        val alias = Files.createLink(base.resolve("alias"), original)
+        Files.setAttribute(original, "dos:readonly", true)
+        try {
+            // A volume without native read-only deletion may leave the alias in place.
+            val deleted = WindowsFiles.deleteIgnoringReadOnly(alias)
+            assertEquals(Files.notExists(alias, LinkOption.NOFOLLOW_LINKS), deleted)
+            assertFalse(WindowsFiles.deleteIgnoringReadOnly(base.resolve("missing")))
+            assertEquals("keep", Files.readString(original))
+            assertTrue(Files.readAttributes(original, DosFileAttributes::class.java).isReadOnly)
+        } finally {
+            Files.setAttribute(original, "dos:readonly", false)
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
     fun `a volume without native read-only deletion falls back for nested files`() {
         val folder = Files.createDirectory(base.resolve("old"))
         val entry = Files.createFile(folder.resolve("private"))
