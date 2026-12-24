@@ -110,7 +110,9 @@ class JUnit4SelectionTest {
         assertFalse(selected("Outer\$Inner"))
         // Gradle은 찾지 못한 상위 클래스를 테스트가 아니라고 봄.
         assertFalse(selected("MissingParent"))
+        assertFalse(isGradleJUnit4Test("InheritsTest") { if (it == "AbstractBase") null else classFile(it) })
         // Gradle은 읽지 못한 클래스 파일을 테스트로 봄. JUnit이 그 오류를 알림.
+        assertTrue(isGradleJUnit4Test("InheritsTest") { if (it == "AbstractBase") byteArrayOf(1, 2, 3) else classFile(it) })
         assertTrue(isGradleJUnit4Test("Broken") { byteArrayOf(1, 2, 3) })
         assertTrue(selected("MissingCandidate"), "the engine must report a named candidate that disappeared")
         // Kotlin이 만든 클래스 파일.

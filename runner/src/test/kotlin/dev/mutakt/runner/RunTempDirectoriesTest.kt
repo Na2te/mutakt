@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
@@ -121,6 +122,58 @@ class RunTempDirectoriesTest {
             deleteUnsharedReadOnlyEntry(entry, original)
             assertTrue(Files.notExists(entry))
         }
+    }
+
+    @Test
+    fun `releasing a run removes its own record and keeps a concurrent run`() {
+        val dirs = RunTempDirectories(base)
+        val first = dirs.create()
+        val second = dirs.create()
+        val ledger = requireNotNull(RunTempDirectories.ledgerFor(base))
+        dirs.release(first)
+        assertFalse(Files.exists(first))
+        assertTrue(Files.isDirectory(second))
+        val remaining = Files.newDirectoryStream(ledger).use { it.single() }
+        assertEquals(second.fileName.toString(), remaining.fileName.toString().substringBefore('_'))
+    }
+
+    @Test
+    fun `a file at the ledger path is preserved and disables tracking`() {
+        val path = requireNotNull(RunTempDirectories.ledgerFor(base))
+        Files.writeString(path, "unrelated")
+        val dirs = RunTempDirectories(base)
+        assertFalse(dirs.tracked)
+        val run = dirs.create()
+        assertTrue(Files.isDirectory(run))
+        dirs.release(run)
+        assertFalse(Files.exists(run))
+        assertEquals("unrelated", Files.readString(path))
+    }
+
+    @Test
+    fun `a record from an earlier process requires both the directory identity and its token`() {
+        assumeTrue(ProcessHandle.current().info().startInstant().isPresent)
+        val dirs = RunTempDirectories(base)
+        val ledger = requireNotNull(RunTempDirectories.ledgerFor(base))
+        fun reclaim(change: (MutableList<String>) -> Unit): Path {
+            val run = dirs.create()
+            val file = Files.writeString(run.resolve("result"), "data")
+            val record = Files.newDirectoryStream(ledger).use { it.single() }
+            val parts = record.fileName.toString().split('_').toMutableList()
+            // Same PID, but a start time long before the current process.
+            parts[2] = "1"
+            change(parts)
+            val stale = Files.move(record, record.resolveSibling(parts.joinToString("_")))
+            dirs.reclaimAbandoned()
+            assertFalse(Files.exists(stale))
+            return file
+        }
+        fun changed(value: String) = value.replaceFirstChar { if (it == '0') '1' else '0' }
+        val differentDirectory = reclaim { it[4] = changed(it[4]) }
+        val differentToken = reclaim { it[5] = changed(it[5]) }
+        assertEquals("data", Files.readString(differentDirectory))
+        assertEquals("data", Files.readString(differentToken))
+        assertFalse(Files.exists(reclaim {}))
     }
 
     @Test

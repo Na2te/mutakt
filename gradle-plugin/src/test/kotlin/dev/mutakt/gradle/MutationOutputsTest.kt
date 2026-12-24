@@ -41,6 +41,46 @@ class MutationOutputsTest {
         assertTrue(outputs.workingFailures.delete())
         assertThrows(GradleException::class.java) { outputs.publish() }
         assertTrue(defaults.listFiles().orEmpty().isEmpty())
+
+        val atLimit = "a".repeat(1_048_576)
+        stageFailures(outputs, atLimit)
+        outputs.publish()
+        assertEquals(atLimit, File(defaults, "failures.tsv").readText())
+    }
+
+    @Test
+    fun `withdrawal clears crash logs from the previous run and leaves unrelated logs`(@TempDir dir: File) {
+        val work = File(dir, "work")
+        val crashes = File(work, "crashes").apply { mkdirs() }
+        val crash = File(crashes, "a".repeat(64) + ".log").apply { writeText("crash") }
+        val other = File(crashes, "notes.log").apply { writeText("keep") }
+        val outputs = MutationOutputs(":mutate", dir, dir, work, File(dir, "report.tsv"),
+            File(dir, "reason"), File(dir, "run-metadata.tsv"), File(dir, "receipt"))
+        outputs.withdraw(emptyList())
+        assertFalse(crash.exists())
+        assertEquals("keep", other.readText())
+    }
+
+    @Test
+    fun `matching report bytes at a different path do not transfer ownership`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdirs() }
+        val original = File(dir, "report.tsv")
+        val copy = File(dir, "copy.tsv")
+        val marker = File(dir, "run-metadata.tsv")
+        fun outputs(report: File) = MutationOutputs(":mutate", dir, dir, work, report,
+            File(dir, "reason"), marker, File(dir, "receipt"))
+        val task = outputs(original)
+        task.workingReport.writeText("same content")
+        val incomplete = "key\tvalue\nstatus\tcompleted"
+        task.workingMetadata.writeText(incomplete)
+        task.publish()
+        assertEquals(incomplete, marker.readText())
+        assertTrue(task.usesPreviousPaths())
+        original.copyTo(copy)
+        assertFalse(outputs(copy).usesPreviousPaths())
+        assertThrows(GradleException::class.java) { outputs(copy).withdraw(emptyList()) }
+        assertEquals("same content", original.readText())
+        assertEquals("same content", copy.readText())
     }
 
     @Test
@@ -351,12 +391,21 @@ class MutationOutputsTest {
         metadata.writeText(legacy.replace("custom.tsv", METADATA_EXTERNAL))
         assertThrows(GradleException::class.java) { outputs(outside).withdraw(emptyList()) }
         assertEquals("unrelated data", outside.readText())
+        val atLimit = (legacy + "extra\t").padEnd(1_048_575, 'x') + "\n"
+        metadata.writeText(atLimit)
+        outputs().checkDestinations(emptyList())
+        metadata.appendText("\n")
+        assertThrows(GradleException::class.java) { outputs().checkDestinations(emptyList()) }
         metadata.writeText(legacy)
         val task = outputs()
         assertTrue(task.usesPreviousPaths())
         task.checkDestinations(emptyList())
         task.rememberCheckedLayout()
         assertTrue(receipt.isFile)
+        report.writeText("replacement")
+        assertThrows(GradleException::class.java) { task.withdraw(emptyList()) }
+        assertEquals("replacement", report.readText())
+        report.writeText("old report")
         task.withdraw(emptyList())
         assertFalse(report.exists() || metadata.exists() || log.exists())
     }

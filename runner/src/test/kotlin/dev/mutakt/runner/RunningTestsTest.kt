@@ -27,11 +27,12 @@ class RunningTestsTest {
     fun `the checkpoint lists exactly the tests still running`(@TempDir dir: File) {
         val file = File(dir, "running-tests.txt")
         val running = RunningTests(file)
-        val first = test(1, "a much longer first name\twith a tab")
+        val name = "a much longer first name\twith a tab\r\nand a literal \\n"
+        val first = test(1, name)
         val second = test(2)
         running.executionStarted(first)
         running.executionStarted(second)
-        assertEquals(listOf("[engine:fake]/[test:#1] a much longer first name\twith a tab", "[engine:fake]/[test:#2] test 2"), recorded(file))
+        assertEquals(listOf("[engine:fake]/[test:#1] $name", "[engine:fake]/[test:#2] test 2"), recorded(file))
         running.executionFinished(first, TestExecutionResult.successful())
         assertEquals(listOf("[engine:fake]/[test:#2] test 2"), recorded(file))
         running.executionFinished(second, TestExecutionResult.successful())

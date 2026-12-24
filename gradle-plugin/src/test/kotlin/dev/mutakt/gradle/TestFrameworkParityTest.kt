@@ -16,6 +16,36 @@ import java.util.jar.JarOutputStream
 
 class TestFrameworkParityTest {
     @Test
+    fun `TestNG selects concrete tests annotated directly or through an abstract superclass`(@TempDir dir: File) {
+        val annotation = File(dir, "Test.java").apply {
+            writeText("package org.testng.annotations; public @interface Test {}")
+        }
+        val source = File(dir, "Examples.java").apply {
+            writeText("""
+                package fixture;
+                import org.testng.annotations.Test;
+                @Test class Direct { public void check() {} }
+                @Test abstract class Base { public void check() {} }
+                class Child extends Base {}
+                class Helper implements Runnable {
+                    static final int COUNT = 3;
+                    static final float SCALE = 0.5f;
+                    int count;
+                    public void run() { count += COUNT; }
+                    void forward(Runnable action) { action.run(); }
+                }
+            """.trimIndent())
+        }
+        val compiler = javax.tools.ToolProvider.getSystemJavaCompiler()
+        assertEquals(0, compiler.run(null, null, null, "-d", dir.path, annotation.path, source.path))
+        val candidates = listOf("fixture/Direct", "fixture/Base", "fixture/Child", "fixture/Helper")
+            .associateWith { File(dir, "$it.class") }
+        val selected = gradleTestNGSelection(candidates) { null }
+        assertEquals(listOf("fixture.Direct", "fixture.Child"), selected.classes)
+        assertEquals(null, selected.outsideEngine)
+    }
+
+    @Test
     fun `TestNG inherits hooks from the first matching superclass on its classpath`(@TempDir dir: File) {
         val compiler = javax.tools.ToolProvider.getSystemJavaCompiler()
         val src = File(dir, "src")
@@ -95,7 +125,12 @@ class TestFrameworkParityTest {
     }
 
     @ParameterizedTest
-    @CsvSource("xml,TestNG suite XML", "dsl,TestNG suite XML", "listener,TestNG listeners", "order,TestNG ordering")
+    @CsvSource(
+        "xml,TestNG suite XML", "dsl,TestNG suite XML", "listener,TestNG listeners", "order,TestNG ordering",
+        "parallel,TestNG parallel execution", "threads,TestNG parallel execution",
+        "factory,TestNG thread pool factory", "pool,TestNG suite thread pool",
+        "policy,TestNG suite settings", "suite,TestNG suite settings", "name,TestNG suite settings",
+    )
     fun `native TestNG selection requires the Gradle test task`(option: String, reason: String, @TempDir dir: File) {
         val project = ProjectBuilder.builder().withProjectDir(dir).build()
         val test = project.tasks.create("test", org.gradle.api.tasks.testing.Test::class.java)
@@ -105,6 +140,13 @@ class TestFrameworkParityTest {
                 "dsl" -> options.suiteXmlBuilder()
                 "listener" -> options.listeners.add("example.Listener")
                 "order" -> options.isPreserveOrder = true
+                "parallel" -> options.parallel = "methods"
+                "threads" -> options.threadCount = 2
+                "factory" -> options.threadPoolFactoryClass = "example.Factory"
+                "pool" -> options.suiteThreadPoolSize.set(2)
+                "policy" -> options.configFailurePolicy = "continue"
+                "suite" -> options.suiteName = "custom suite"
+                "name" -> options.testName = "custom test"
             }
         }
         assertEquals(reason, directFrameworkProblem(test))

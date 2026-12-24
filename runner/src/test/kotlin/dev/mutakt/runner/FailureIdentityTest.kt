@@ -2,6 +2,7 @@ package dev.mutakt.runner
 
 import org.junit.Assume.assumeTrue
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.DynamicTest
@@ -249,6 +250,14 @@ class FailureIdentityTest {
     }
 
     @Test
+    fun `a discovered container distinguishes an empty suite from an engine with no candidates`() {
+        val engine = EngineDescriptor(UniqueId.forEngine("junit-vintage"), "Vintage")
+        assertTrue(vintageIdentities(engine).hasOnlyEngineRoots)
+        engine.child("runner", "EmptySuite", TestDescriptor.Type.CONTAINER)
+        assertFalse(vintageIdentities(engine).hasOnlyEngineRoots)
+    }
+
+    @Test
     fun onlyRunnersInheritingTheDefaultParameterRowsUseTheirPosition() {
         for ((owner, positional) in listOf(
             VolatileVintageNames::class.java to true,
@@ -376,6 +385,28 @@ class FailureIdentityTest {
     fun `sequential TestNG rows keep the invocation number`(@TempDir dir: File) {
         val failure = failedTests(dir, SequentialTestNgRows::class.java, ROWS_PROPERTY to "Alpha,Beta", FAILING_ROW_PROPERTY to "Beta").single()
         assertTrue(failure.startsWith("[engine:testng]/") && failure.endsWith("/[invoc:1]"), failure)
+    }
+
+    @Test
+    fun `repeated TestNG values lose their identity only across worker threads`() {
+        val method = UniqueId.forEngine("testng").append("class", "Rows").append("method", "check()")
+        val parent = TestNgDescriptor(method, "check")
+        fun row(index: Int) = TestIdentifier.from(
+            TestNgDescriptor(method.append("invoc", "$index"), "[$index] same").also(parent::addChild),
+        )
+        val first = row(0)
+        val second = row(1)
+        val sequential = FailureIdentities()
+        sequential.executionStarted(first)
+        sequential.executionStarted(second)
+        assertEquals(first.uniqueId, sequential.of(first))
+        assertEquals(second.uniqueId, sequential.of(second))
+
+        val parallel = FailureIdentities()
+        parallel.executionStarted(first)
+        Thread { parallel.executionStarted(second) }.apply { start() }.join()
+        assertEquals(NO_STABLE_IDENTITY + first.uniqueId, parallel.of(first))
+        assertEquals(NO_STABLE_IDENTITY + second.uniqueId, parallel.of(second))
     }
 
     @Test

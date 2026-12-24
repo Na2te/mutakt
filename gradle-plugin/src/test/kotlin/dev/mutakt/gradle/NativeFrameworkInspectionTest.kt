@@ -30,6 +30,28 @@ class NativeFrameworkInspectionTest {
     }
 
     @Test
+    fun `native filters require Gradle even before adapter inspection`() {
+        val project = ProjectBuilder.builder().withProjectDir(dir).build()
+        fun task(name: String) = project.tasks.register(name, GradleTest::class.java).get()
+        val include = task("include").apply { useJUnit { it.includeCategories("example.Fast") } }
+        val exclude = task("exclude").apply { useJUnit { it.excludeCategories("example.Slow") } }
+        val groups = task("groups").apply { useTestNG { it.includeGroups("fast") } }
+        assertEquals("JUnit 4 categories", directFrameworkProblem(include, checkAdapter = false))
+        assertEquals("JUnit 4 categories", directFrameworkProblem(exclude, checkAdapter = false))
+        assertEquals("TestNG groups", directFrameworkProblem(groups, checkAdapter = false))
+    }
+
+    @Test
+    fun `disabling native class discovery requires Gradle even without filters`() {
+        val project = ProjectBuilder.builder().withProjectDir(dir).build()
+        val test = project.tasks.register("test", GradleTest::class.java).get()
+        test.useTestNG()
+        assertNull(directFrameworkProblem(test, checkAdapter = false))
+        test.isScanForTestClasses = false
+        assertEquals("scanForTestClasses=false", directFrameworkProblem(test, checkAdapter = false))
+    }
+
+    @Test
     fun `an unresolved classpath is deferred to the native test task only when inspecting adapters`() {
         val project = ProjectBuilder.builder().withProjectDir(dir).build()
         val test = project.tasks.create("test", GradleTest::class.java)
@@ -47,7 +69,12 @@ class NativeFrameworkInspectionTest {
 
     private val vintage = "org.junit.vintage.engine.VintageTestEngine"
 
-    private fun archive(name: String, version: String?, adapter: Boolean): File {
+    private fun archive(
+        name: String,
+        version: String?,
+        adapter: Boolean,
+        className: String = if (adapter) vintage else "org.junit.Test",
+    ): File {
         val file = File(dir, name)
         val manifest = Manifest().apply {
             mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
@@ -59,11 +86,40 @@ class NativeFrameworkInspectionTest {
                 jar.write(text.toByteArray())
                 jar.closeEntry()
             }
-            if (adapter) entry("META-INF/services/org.junit.platform.engine.TestEngine", vintage)
-            entry(if (adapter) vintage.replace('.', '/') + ".class" else "org/junit/Test.class", "metadata only")
+            if (adapter) entry("META-INF/services/org.junit.platform.engine.TestEngine", className)
+            entry(className.replace('.', '/') + ".class", "metadata only")
             if (version == null) entry("module-info.class", "not a module descriptor")
         }
         return file
+    }
+
+    @Test
+    fun `only the verified TestNG adapter version permits a direct run`() {
+        val project = ProjectBuilder.builder().withProjectDir(dir).build()
+        val test = project.tasks.register("test", GradleTest::class.java).get()
+        test.useTestNG()
+        val engine = "org.junit.support.testng.engine.TestNGTestEngine"
+        val api = archive("testng.jar", "7.10.2", adapter = false, className = "org.testng.TestNG")
+        test.classpath = project.files(archive("verified.jar", "1.0.6", adapter = true, className = engine), api)
+        assertNull(directFrameworkProblem(test))
+        test.classpath = project.files(archive("older.jar", "1.0.5", adapter = true, className = engine), api)
+        assertEquals("TestNG without a verified 'testng' JUnit Platform engine", directFrameworkProblem(test))
+    }
+
+    @Test
+    fun `Vintage accepts JUnit 4 at the minimum version and rejects older versions`() {
+        val project = ProjectBuilder.builder().withProjectDir(dir).build()
+        val test = project.tasks.register("test", GradleTest::class.java).get()
+        test.useJUnit()
+        val engine = archive("vintage.jar", "6.1.3", true)
+        val minimum = archive("minimum.jar", "4.12", false)
+        val older = archive("older.jar", "4.11", false)
+        test.classpath = project.files(engine, minimum, older)
+        assertNull(directFrameworkProblem(test))
+        test.classpath = project.files(engine, older, minimum)
+        assertEquals("JUnit 4 version 4.11 ('junit-vintage' requires 4.12 or newer)", directFrameworkProblem(test))
+        test.classpath = project.files(archive("unsupported.jar", "4.0", true), minimum)
+        assertEquals("JUnit 4 without a verified 'junit-vintage' JUnit Platform engine", directFrameworkProblem(test))
     }
 
     @Test

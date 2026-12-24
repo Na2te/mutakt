@@ -22,6 +22,7 @@ class TestValueInputsTest {
         assertNotEquals(valueDigest(listOf(1, 2)), valueDigest(listOf(2, 1)))
         assertNotEquals(valueDigest(1), valueDigest("1"))
         assertNotEquals(valueDigest("\uD800"), valueDigest("?"))
+        assertNotEquals(valueDigest("가"), valueDigest("관"), "only the high byte differs")
         assertNotEquals(valueDigest(intArrayOf(1)), valueDigest(listOf(1)))
         assertNull(valueDigest(Any()))
     }
