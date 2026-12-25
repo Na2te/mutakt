@@ -11,6 +11,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 import java.util.Properties
 import javax.inject.Inject
@@ -280,8 +282,9 @@ class MutationActionTest {
         assertEquals("100%", task.metadata()["score"])
     }
 
-    @Test
-    fun `direct runs pass the test environment and warn only about ignored settings`() {
+    @ParameterizedTest
+    @ValueSource(longs = [0, 3])
+    fun `direct runs pass the test environment and warn only about ignored settings`(forkEvery: Long) {
         val task = task().apply {
             prepareRunner(gradle = false)
             installRunner()
@@ -291,7 +294,7 @@ class MutationActionTest {
             service.writeText("example.Engine\n")
             testExecutionSettings.set(listOf("forkEvery", "filter", "onlyIf"))
             ignoredTestFilterPatterns.set(listOf("example.*"))
-            testForkEvery.set(3L)
+            testForkEvery.set(forkEvery)
             maxParallelForks.set(2)
         }
 
@@ -301,24 +304,30 @@ class MutationActionTest {
         assertFalse(File(task.temporaryDir, "gradle-test.properties").exists())
         assertTrue(task.output.lines.any { "up to 2 test JVMs" in it })
         assertTrue(task.output.lines.any { "test filter" in it && "not applied" in it })
-        assertTrue(task.output.lines.any { "forkEvery" in it && "not applied" in it })
+        assertEquals(forkEvery > 0, task.output.lines.any { "forkEvery" in it && "not applied" in it })
         val warning = task.output.lines.single { "direct JUnit execution does not apply" in it }
         assertTrue("onlyIf" in warning)
         assertFalse("forkEvery" in warning || "filter" in warning)
-        assertTrue(task.output.lines.any { "judging 1 mutant" in it })
+        assertTrue(task.output.lines.any { "judging 1 mutant;" in it })
         assertTrue(task.report.get().asFile.readText().contains("KILLED"))
         assertEquals("100%", task.metadata()["score"])
     }
 
     @Test
     fun `direct execution explains both a missing engine and a framework the runner cannot use`() {
-        val task = task().apply { prepareRunner(gradle = false) }
+        val task = task().apply {
+            prepareRunner(gradle = false)
+            testTargetJava.set(16)
+        }
         val missing = assertThrows<GradleException> { task.mutate() }
         assertTrue("no JUnit Platform test engine" in missing.message.orEmpty())
+        assertTrue("org.junit.jupiter:junit-jupiter:5." in missing.message.orEmpty())
 
+        task.testTargetJava.set(17)
         task.directFrameworkProblem.set("custom framework")
         val framework = assertThrows<GradleException> { task.mutate() }
         assertTrue("cannot apply custom framework configured on :test" in framework.message.orEmpty())
+        assertTrue("org.junit.jupiter:junit-jupiter:6." in framework.message.orEmpty())
         assertFalse(task.report.get().asFile.exists())
     }
 }

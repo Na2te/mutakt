@@ -34,6 +34,9 @@ object FakeTestRun {
     fun main(args: Array<String>) {
         val result = File(args.toList().chunked(2).associate { (name, value) -> name to value }.getValue("--result"))
         val mutant = System.getProperty(MUTANT_PROPERTY)
+        if (mutant == NO_MUTANT && java.lang.Boolean.getBoolean("mutakt.test.failBaseline")) {
+            return writeTestResult(result, 0, 1, listOf("baseline failure"))
+        }
         if (mutant.startsWith("capped-crash-") && !File(result.parentFile.parentFile, "finish").isFile) {
             println("x".repeat(100_000) + mutant)
             exitProcess(19)
@@ -287,10 +290,17 @@ class ForkedTestsTest {
         val tests = forkedTests(dir, maxParallelForks = 2, warn = { warnings.add(it) })
         val ids = (0 until CRASH_LOG_LIMIT + 3).map { "capped-crash-$it" }
         val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
-        try {
-            ids.map { id -> pool.submit<RunResult> { tests.run(id, 30_000) } }.forEach {
+        fun crash(batch: List<String>) {
+            batch.map { id -> pool.submit<RunResult> { tests.run(id, 30_000) } }.forEach {
                 assertEquals(RunResult.Crashed(19), it.get())
             }
+        }
+        try {
+            crash(ids.take(CRASH_LOG_LIMIT))
+            assertTrue(warnings.none { "further crash output is omitted" in it })
+            crash(listOf(ids[CRASH_LOG_LIMIT]))
+            assertEquals(1, warnings.count { "further crash output is omitted" in it })
+            crash(ids.drop(CRASH_LOG_LIMIT + 1))
         } finally { pool.shutdownNow() }
         assertEquals(1, warnings.count { "further crash output is omitted" in it })
         val folder = File(dir, "crashes")
@@ -343,6 +353,19 @@ class ForkedTestsTest {
         assertEquals(65_536L, log.length())
         assertTrue(log.readText().contains("diagnostic tail retained"))
         assertTrue(tests.testsRunningWhenInterrupted("noisy-crash").any { log.absolutePath in it })
+    }
+
+    @Test
+    fun `a failed baseline and a passing mutant do not create an assertion log`(@TempDir dir: File) {
+        val tests = forkedTests(dir, jvmArgs = listOf("-Dmutakt.test.failBaseline=true"))
+        val log = File(dir, "failures.tsv")
+        assertEquals(RunResult.Finished(0, 1, listOf("baseline failure")), tests.run(NO_MUTANT, null))
+        tests.writeFailureLog(log)
+        assertFalse(log.exists())
+
+        assertEquals(RunResult.Finished(2, 0), tests.run("passing", 30_000))
+        tests.writeFailureLog(log)
+        assertFalse(log.exists())
     }
 
     @Test
@@ -944,7 +967,10 @@ class ForkedTestsTest {
             warn = { warnings += it },
         )
 
-        repeat(2) { assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("timeout-not-cleared", 30_000)) }
+        repeat(2) {
+            assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("timeout-not-cleared", 30_000))
+            assertEquals(1, warnings.size, "the first affected run should warn and subsequent runs should stay quiet")
+        }
 
         val warning = warnings.single()
         assertTrue("could not remove the timeout of the test task" in warning && "property is final" in warning, warning)

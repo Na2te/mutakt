@@ -211,6 +211,7 @@ class MainTest {
             assertTrue(runner.waitFor(90, TimeUnit.SECONDS))
             assertEquals(0, runner.exitValue(), output.readText())
         } finally { if (runner.isAlive) runner.destroyForcibly().waitFor() }
+        assertTrue("mutakt: judged 1 of 1 mutant" in output.readLines(), output.readText())
         assertEquals(Status.UNSTABLE, MutationReport.read(File(dir, "report.tsv")).single().status)
         assertTrue("private control message" !in File(dir, "baseline.log").readText())
         val rows = log.readLines().drop(1).map { it.split('\t') }
@@ -231,6 +232,7 @@ class MainTest {
 
         val diagnostic = runCli(dir, args, expectedExit = 1)
         assertTrue("tests fail without any mutant" in diagnostic, diagnostic)
+        assertTrue("full output of the test run without mutants: ${File(dir, "baseline.log")}" in diagnostic, diagnostic)
         assertTrue("check its forkEvery, maxParallelForks, doFirst and doLast" in diagnostic,
             "the direct baseline failure did not identify the Gradle test settings to check")
         assertFalse("an architecture rule rejects" in diagnostic, diagnostic)

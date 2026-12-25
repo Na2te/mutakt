@@ -265,8 +265,12 @@ class WorkDirLockTest {
             assertTrue(WorkDirLock.stillHeldElsewhere(lockFile, "not its value"))
             assertEquals("BUSY", probe(lockFile), "checking the lock released it")
 
+            val alias = Files.createLink(File(dir, "alias.lock").toPath(), lockFile.toPath()).toFile()
+            assertTrue(WorkDirLock.stillHeldElsewhere(alias, "not its value"))
             Files.delete(lockFile.toPath())
             assertFalse(held.stillHeld(), "a deleted lock file still counts as held")
+            assertFalse(WorkDirLock.stillHeldElsewhere(alias, "not its value"),
+                "a hard link to the old file must not hide the loss of the locked path")
             lockFile.writeText("a new file of the same name")
             assertFalse(held.stillHeld(), "a new file of the same name counts as the held one")
         }
