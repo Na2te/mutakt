@@ -1,6 +1,5 @@
 package dev.mutakt.gradle
 
-import org.gradle.testkit.runner.GradleRunner
 import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -245,7 +244,7 @@ class AndroidMutationTest {
 
     private fun androidGradle(dir: File, agp: String, vararg args: String) = androidRunner(dir, agp, *args).build()
 
-    private fun androidRunner(dir: File, agp: String, vararg args: String) = GradleRunner.create().withProjectDir(dir).withArguments(
+    private fun androidRunner(dir: File, agp: String, vararg args: String) = testKitRunner().withProjectDir(dir).withArguments(
         *args, "-PmutaktVersion=${Properties().apply { AndroidMutationTest::class.java.getResourceAsStream("/mutakt.properties")!!.use(::load) }.getProperty("version")}",
         "-PmutaktRepository=${File(System.getProperty("mutakt.repo")).toURI()}",
         "-PagpVersion=$agp", "--configuration-cache", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace",

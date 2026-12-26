@@ -41,16 +41,23 @@ jobs:
         run: >-
           ./gradlew.bat ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }}
           :gradle-plugin:test --tests dev.mutakt.gradle.IsolationTest --tests dev.mutakt.gradle.MutateLockFilesTest
+          --tests 'dev.mutakt.gradle.MutationOutputsTest.a locked report*'
           :runner:test --tests dev.mutakt.runner.ForkedTestsTest --tests dev.mutakt.runner.ProcessTreeTest
           --tests dev.mutakt.runner.ClasspathSnapshotTest --tests dev.mutakt.runner.LogTailEncodingTest
           --tests dev.mutakt.runner.RunTempDirectoriesTest --tests dev.mutakt.runner.RunOwnerTest
-          --tests dev.mutakt.runner.WorkDirLockTest --stacktrace
+          --tests dev.mutakt.runner.WorkDirLockTest --tests dev.mutakt.runner.CleanupDeadlineTest
+          --tests 'dev.mutakt.runner.MainTest.reading the last lines*'
+          :compiler-plugin:test --tests 'dev.mutakt.compiler.ExcludedSourcesTest.on Windows*'
+          :compiler-plugin-25:test --tests 'dev.mutakt.compiler.ExcludedSourcesTest.on Windows*'
+          --stacktrace
       - uses: actions/upload-artifact@v7
         if: env.MUTAKT_SELF_COVERAGE == 'true'
         with:
           name: coverage-windows
           if-no-files-found: error
           path: |
+            compiler-plugin/build/jacoco/test.exec
+            compiler-plugin-25/build/jacoco/test.exec
             gradle-plugin/build/jacoco/test.exec
             runner/build/jacoco/test.exec
       - uses: actions/upload-artifact@v7
@@ -305,7 +312,7 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --pattern 'coverage-*' --dir coverage-data
           {
             for module in compiler-plugin compiler-plugin-25 runner runtime; do echo "coverage-build/$module/build/jacoco/test.exec"; done
-            for module in gradle-plugin runner; do echo "coverage-windows/$module/build/jacoco/test.exec"; done
+            for module in compiler-plugin compiler-plugin-25 gradle-plugin runner; do echo "coverage-windows/$module/build/jacoco/test.exec"; done
             for shard in {1..8}; do echo "coverage-gradle-$shard/test.exec"; done
             echo "coverage-android/test.exec"
             echo "coverage-android-consumer/consumer.exec"

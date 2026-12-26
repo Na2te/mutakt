@@ -1,6 +1,5 @@
 package dev.mutakt.gradle
 
-import org.gradle.testkit.runner.GradleRunner
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -80,7 +79,7 @@ class KotlinPluginVisibilityTest {
     }
 
     private fun gradle(dir: File, vararg args: String) =
-        GradleRunner.create().withProjectDir(dir).withArguments(*args, *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
+        testKitRunner().withProjectDir(dir).withArguments(*args, *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
             .withConsumerCoverage(dir)
             .forwardOutput()
 }

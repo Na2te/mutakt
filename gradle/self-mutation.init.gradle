@@ -58,7 +58,11 @@ gradle.beforeProject { project ->
                 }
             }
             if (project.path == ':gradle-plugin' && arguments['mutakt'] == 'true') {
-                project.tasks.named('test').configure { systemProperty('mutakt.selfTestKit', 'true') }
+                def testKitHome = gradle.gradleHomeDir.absolutePath
+                project.tasks.named('test').configure {
+                    systemProperty('mutakt.selfTestKit', 'true')
+                    systemProperty('mutakt.testKitGradleHome', testKitHome)
+                }
                 project.tasks.named('mutate').configure {
                     doFirst {
                         logger.warn('Self-test scope: TestKit projects loading a published plugin still exercise its ordinary JAR. Read the full module score with this gap in mind.')

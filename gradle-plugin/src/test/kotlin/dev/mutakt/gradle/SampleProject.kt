@@ -69,7 +69,7 @@ class SampleProject(
         writeText(text.trimIndent())
     }
 
-    fun gradle(vararg args: String) = GradleRunner.create()
+    fun gradle(vararg args: String) = testKitRunner()
         .withProjectDir(dir)
         .withArguments(*args, *floorArgs(timeoutFloorMillis), "--stacktrace")
         .apply {
@@ -89,6 +89,12 @@ class SampleProject(
             }
         }
         .forwardOutput()
+}
+
+// A frozen test classpath moves the TestKit JAR outside the Gradle installation.
+// Set the default before a compatibility test requests a specific version.
+internal fun testKitRunner(): GradleRunner = GradleRunner.create().apply {
+    System.getProperty("mutakt.testKitGradleHome")?.let { withGradleInstallation(File(it)) }
 }
 
 // Consumers load the real JAR (or a deliberate subset of the plugin classpath).

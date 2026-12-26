@@ -1,6 +1,5 @@
 package dev.mutakt.gradle
 
-import org.gradle.testkit.runner.GradleRunner
 import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -73,7 +72,7 @@ class PublishedPluginTest {
             """,
         )
 
-        val consumer = GradleRunner.create()
+        val consumer = testKitRunner()
             .apply { if (gradle != "current") withGradleVersion(gradle) }
             .withProjectDir(dir)
             .withArguments("mutate", "-Pmutakt=true", "--configuration-cache", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
@@ -170,7 +169,7 @@ class PublishedPluginTest {
             )
         }
 
-        val result = GradleRunner.create()
+        val result = testKitRunner()
             .withProjectDir(dir)
             .withArguments("mutate", "-Pmutakt=true", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
             .withConsumerCoverage(dir)
