@@ -13,6 +13,31 @@ import java.util.HexFormat
 /** 컴파일러가 변이 범위를 카탈로그 옆 `scope.tsv`에 남기는지 봄. */
 class ScopeRecordTest {
     @Test
+    fun skippedRangesContainOnlyConsecutivePositiveSourceLines() {
+        val record = ScopeRecord()
+        record.skippedLines("Sample.kt", "empty", "size_limit", sequenceOf(-1, 0))
+        record.skippedLines("Sample.kt", "f", "size_limit", sequenceOf(5, 1, 0, 2, 2, -1, 4, 8))
+
+        assertEquals(listOf(
+            "skipped_range\tSample.kt\t1\tf\treason=size_limit;end_line=2",
+            "skipped_range\tSample.kt\t4\tf\treason=size_limit;end_line=5",
+            "skipped_range\tSample.kt\t8\tf\treason=size_limit;end_line=8",
+        ), record.render().lineSequence().drop(1).filter { it.isNotEmpty() }.toList())
+    }
+
+    @Test
+    fun appendingWithoutAnEarlierRecordWritesTheHeaderExactlyOnce(@TempDir dir: File) {
+        val target = dir.resolve("nested/$SCOPE_FILE_NAME")
+        ScopeFile.append(target, "source", "First.kt")
+        ScopeFile.append(target, "source", "Second.kt")
+        assertEquals(listOf(
+            "kind\tfile\tline\tname\tdetail",
+            "source\tFirst.kt\t-\t-\t-",
+            "source\tSecond.kt\t-\t-\t-",
+        ), target.readLines())
+    }
+
+    @Test
     fun manifestIdentifiesBothFilesFromTheLatestCompilation(@TempDir dir: File) {
         val catalog = dir.resolve("mutants.tsv")
         val scope = dir.resolve("scope.tsv")

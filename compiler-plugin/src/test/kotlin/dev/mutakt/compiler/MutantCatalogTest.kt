@@ -35,6 +35,21 @@ class MutantCatalogTest {
     }
 
     @Test
+    fun namedArithmeticPointsAtTheMethodEvenAcrossCommentsAndSafeCalls(@TempDir dir: File) {
+        val source = """
+            fun direct(n: Int) = (n) /* + */ . /* - */ plus(2)
+            fun safe(n: Int?) = n?.minus(2)
+            fun grouped(n: Int) = ((n)) /* * */ + (2)
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        compile(source, catalog)
+        val points = MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }
+        val tokens = listOf("plus", "minus", "+")
+        val expected = source.lines().mapIndexed { index, line -> index + 1 to line.indexOf(tokens[index]) + 1 }
+        assertEquals(expected, points.map { it.line to it.column })
+    }
+
+    @Test
     fun `operators whose left operands start together point at their own tokens`(@TempDir dir: File) {
         val source = """
             fun inner(y: Int, x: Int): Int = y * x + 1

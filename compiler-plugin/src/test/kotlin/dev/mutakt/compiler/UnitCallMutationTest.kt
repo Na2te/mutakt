@@ -255,6 +255,24 @@ class UnitCallMutationTest {
     }
 
     @Test
+    fun onlyTheUserCallCanBeRemovedWhenItDelegatesToTheStandardLibrary() {
+        val catalog = File(temp, "sort.tsv")
+        val loader = compile("""
+            fun arrange(values: IntArray) { values.sort() }
+            fun runSort(values: IntArray) { arrange(values) }
+        """.trimIndent(), catalog)
+
+        val site = MutantCatalog.read(catalog).single()
+        assertEquals("RemoveUnitCall", site.operator)
+        assertEquals(2, site.line)
+        fun sortedBy(name: String) = intArrayOf(2, 1).also { loader.call(name, it) }.toList()
+        assertEquals(listOf(1, 2), sortedBy("runSort"))
+        activeMutant = site.id
+        assertEquals(listOf(2, 1), sortedBy("runSort"))
+        assertEquals(listOf(1, 2), sortedBy("arrange"))
+    }
+
+    @Test
     fun nativeVarargsAreOrdinaryCallsEvenWithAnAnyArrayParameter() {
         val sample = """
             val log = StringBuilder()

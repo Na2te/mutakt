@@ -248,6 +248,32 @@ class SourceLogicalOperatorTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
+    fun missingSourceTextDoesNotTurnACommaIntoALogicalOperator(@TempDir dir: File) {
+        val catalog = File(dir, "keys.tsv")
+        val code = compile("""
+            fun select(x: Int) = when (x) {
+                1, 2 -> "match"
+                else -> "miss"
+            }
+            fun compare(x: Int) = when {
+                x == 1 || x == 2 -> "match"
+                else -> "miss"
+            }
+        """.trimIndent(), catalog, precedingPlugin = testFilePlugin(dir, FileWithoutMetadata::class.java))
+
+        // Without source text neither IR shape proves that the user wrote a logical operator.
+        val sites = MutantCatalog.read(catalog)
+        assertEquals(List(4) { "NegateEquality" }, sites.map { it.operator })
+        for ((index, name) in listOf("select", "compare").withIndex()) {
+            fun results() = (1..3).map { code.call(name, it) }
+            activeMutant = NO_MUTANT
+            assertEquals(listOf("match", "match", "miss"), results())
+            activeMutant = sites[index * 2].id
+            assertEquals(listOf("miss", "match", "match"), results())
+        }
+    }
+
+    @Test
     fun `only an operator written outside comments is a logical mutation site`(@TempDir dir: File) {
         val source = """
             fun generated(x: Int) = when {

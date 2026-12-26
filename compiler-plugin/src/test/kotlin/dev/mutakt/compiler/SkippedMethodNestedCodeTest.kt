@@ -43,6 +43,34 @@ class SkippedMethodNestedCodeTest {
     private fun lineOf(tag: String) = lines.indexOfFirst { it.trimEnd().endsWith("// $tag") } + 1
 
     @Test
+    fun aBoundReceiverKeepsItsLambdaWhenForwardedInlineCopiesExceedTheLimit(@TempDir dir: File) {
+        val sample = """
+            @Suppress("mutakt") inline fun copies(test: () -> Boolean): Boolean {
+                ${"test(); ".repeat(500)}return test()
+            }
+            @Suppress("mutakt") inline fun forward(test: () -> Boolean) = copies(test)
+            class Box(val f: (Int) -> Int) {
+                @Suppress("mutakt") fun apply(n: Int) = f(n)
+            }
+            fun bound(x: Int): (Int) -> Int {
+                forward { x > 0 }
+                return Box { n -> n + 3 }::apply
+            }
+            @Suppress("mutakt") fun read(x: Int) = bound(x)(x)
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val output = StringBuilder()
+        val loader = compile(sample, catalog, output = output)
+        assertTrue("function bound not mutated: 501 mutation points" in output, "$output")
+        val site = MutantCatalog.read(catalog).single()
+        assertEquals("ReplaceArithmetic", site.operator)
+        assertTrue("n + 3" in sample.lines()[site.line - 1])
+        assertEquals(8, loader.call("read", 5))
+        activeMutant = site.id
+        assertEquals(2, loader.call("read", 5))
+    }
+
+    @Test
     fun `lambdas and classes inside a skipped method get their own budget while inline bodies stay skipped`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         val output = StringBuilder()
