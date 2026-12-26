@@ -143,6 +143,15 @@ class RunTempDirectoriesTest {
     }
 
     @Test
+    fun `short run names always use four base 36 digits starting with a nonzero decimal digit`() {
+        val format = Regex("[1-9][0-9a-z]{3}")
+        repeat(128) {
+            val name = RunTempDirectories.createShortTempDirectory(base).fileName.toString()
+            assertTrue(format.matches(name), name)
+        }
+    }
+
+    @Test
     fun `releasing a run removes its own record and keeps a concurrent run`() {
         val dirs = RunTempDirectories(base)
         val first = dirs.create()
@@ -192,6 +201,24 @@ class RunTempDirectoriesTest {
         assertEquals("data", Files.readString(differentDirectory))
         assertEquals("data", Files.readString(differentToken))
         assertFalse(Files.exists(reclaim {}))
+    }
+
+    @Test
+    fun `an extra field invalidates an otherwise matching stale record`() {
+        assumeTrue(ProcessHandle.current().info().startInstant().isPresent)
+        val dirs = RunTempDirectories(base)
+        val run = dirs.create()
+        val work = Files.writeString(run.resolve("result"), "keep")
+        val ledger = requireNotNull(RunTempDirectories.ledgerFor(base))
+        val record = Files.newDirectoryStream(ledger).use { it.single() }
+        val parts = record.fileName.toString().split('_').toMutableList()
+        parts[2] = "1"
+        val malformed = Files.move(record, record.resolveSibling(parts.joinToString("_") + "_extra"))
+
+        dirs.reclaimAbandoned()
+
+        assertTrue(Files.exists(malformed))
+        assertEquals("keep", Files.readString(work))
     }
 
     @Test

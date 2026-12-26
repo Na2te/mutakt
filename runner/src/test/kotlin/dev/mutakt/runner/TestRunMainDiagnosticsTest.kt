@@ -129,7 +129,7 @@ class TestRunMainDiagnosticsTest {
     }
 
     @Test
-    fun `ordinary mutant failures keep the test identity exception class and test line only`(@TempDir dir: File) {
+    fun `mutant and control failures keep the same test details with distinct record types`(@TempDir dir: File) {
         val testClass = ReplacesOutputBeforeFailure::class.java.name
         val names = File(dir, "names.txt").apply { writeText(testClass) }
         val tests = runnerFixtureProcess(
@@ -139,12 +139,16 @@ class TestRunMainDiagnosticsTest {
         )
         val failed = tests.run(":#0", 30_000) as RunResult.Finished
         assertEquals(1, failed.failed)
+        assertEquals(failed, tests.runControl(":#0", 30_000))
         val log = File(dir, "failures.tsv")
         tests.writeFailureLog(log)
         assertTrue(log.isFile, "a valid failing result returned without its assertion diagnostics")
-        val row = log.readLines().drop(1).single().split('\t')
+        val rows = log.readLines().drop(1).map { it.split('\t') }
+        assertEquals(listOf("failure", "control_failure"), rows.map { it.first() })
+        val row = rows.first()
         assertEquals(listOf("failure", ":#0", "1", escapeField(failed.failedTests.single()), "java.lang.AssertionError"), row.take(5))
         assertTrue(row.last().matches(Regex(Regex.escape(testClass) + ":[1-9][0-9]*")), row.toString())
+        assertEquals(row.drop(1), rows.last().drop(1))
     }
 
     @Test
