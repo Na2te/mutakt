@@ -256,6 +256,41 @@ class InitializerMutationTest {
     }
 
     @Test
+    fun enumInstanceEntryAndCompanionEachReportAnOversizedInitializerOnce(@TempDir dir: File) {
+        val source = """
+            @Suppress("mutakt") inline fun many(test: () -> Boolean): Boolean {
+                ${"test(); ".repeat(500)}return test()
+            }
+            @Suppress("mutakt") fun value() = 2
+            enum class Option {
+                FIRST {
+                    val specific = many { value() > 0 }
+                    override fun enabled() = specific
+                };
+                abstract fun enabled(): Boolean
+                val instance = many { value() > 0 }
+                companion object { val shared = many { value() > 0 } }
+                fun next(n: Int) = n + 1
+            }
+            @Suppress("mutakt") fun observe() = with(Option.FIRST) {
+                listOf(enabled(), instance, Option.shared, next(3))
+            }
+        """.trimIndent()
+        val catalog = File(dir, "initializers.tsv")
+        val loader = compile(source, catalog)
+        val limits = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it[0] == "size_limit" }
+        assertEquals(3, limits.size, limits.toString())
+        assertTrue(limits.all { it[4].startsWith("mutated=0;") }, limits.toString())
+        assertEquals(1, limits.count { it[3] == "static initializers of Option" })
+        assertEquals(1, limits.count { it[3] == "initializers of Option" })
+        val sites = MutantCatalog.read(catalog)
+        assertTrue(sites.none { "many {" in source.lines()[it.line - 1] }, sites.toString())
+        assertEquals(listOf(true, true, true, 4), loader.call("observe"))
+        activeMutant = sites.single { it.operator == "ReplaceArithmetic" }.id
+        assertEquals(listOf(true, true, true, 2), loader.call("observe"))
+    }
+
+    @Test
     fun theEnumCompanionSharesTheStaticBudgetWithEntries(@TempDir dir: File) {
         // The entry takes the first point, leaving 499 slots for an indivisible group of 500.
         val source = """

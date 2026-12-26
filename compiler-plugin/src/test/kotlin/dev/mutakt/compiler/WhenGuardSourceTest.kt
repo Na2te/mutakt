@@ -305,8 +305,12 @@ class WhenGuardSourceTest {
         """.trimIndent()
         val catalog = File(dir, "getter.tsv")
         val loader = compile(source, catalog)
-        val scope = File(dir, SCOPE_FILE_NAME).readLines()
-        assertTrue(scope.any { it.startsWith("dispatch_skipped\t") && "declaration in dispatch" in it }, scope.toString())
+        val scope = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+        val key = source.lines().indexOfFirst { "dynamic ->" in it }
+        val skipped = scope.single { it[0] == "dispatch_skipped" && it[2].toInt() == key + 1 }
+        val column = source.lines()[key].indexOf("dynamic") + 1
+        assertTrue(skipped[4].startsWith("column=$column;"), skipped.toString())
+        assertTrue("declaration in dispatch" in skipped[4], skipped.toString())
         assertTrue(MutantCatalog.read(catalog).none { it.operator == "NegateEquality" })
         assertEquals("first", loader.call("choose", 0, false))
         assertEquals("second", loader.call("choose", 1, true))

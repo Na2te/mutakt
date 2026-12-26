@@ -113,6 +113,22 @@ class CrossModuleMutationTest {
         assertEquals(rows, report.readLines().map { it.split('\t') })
     }
 
+    @Test
+    fun `a direct dependency must also apply the mutation plugin`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        sample.module("core")
+        sample.source("core/build.gradle.kts", """plugins { kotlin("jvm") }""")
+        File(dir, "build.gradle.kts").appendText("""
+
+            dependencies { testImplementation(project(":core")) }
+            mutakt { targetProject.set(":core") }
+        """.trimIndent())
+
+        val result = sample.gradle("mutate", "-Pmutakt=true").buildAndFail()
+        assertTrue("mutakt: targetProject :core must apply Kotlin/JVM and io.github.na2te.mutakt" in result.output, result.output)
+        assertFalse(File(dir, "build/mutakt/report.tsv").exists())
+    }
+
     @ParameterizedTest
     @ValueSource(strings = [":missing", ":other"])
     fun `invalid target project is rejected before judging`(target: String, @TempDir dir: File) {

@@ -243,7 +243,9 @@ class SuspendReturnAbiTest {
         assertEquals(false, loader.call("useType", 4, Sink()))
         assertEquals(emptyList<String>(), sites("fun forward", "ZeroReturn").map { it.id })
         val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it.first() == "suspend_return" }
-        assertEquals(listOf(src.lines().indexOfFirst { "fun forward" in it } + 1), skipped.map { it[2].toInt() })
+        val forward = src.lines().indexOfFirst { "fun forward" in it }
+        assertEquals(listOf(forward + 1), skipped.map { it[2].toInt() })
+        assertEquals("column=${src.lines()[forward].indexOf("block()") + 1}", skipped.single()[3])
     }
 
     @Test

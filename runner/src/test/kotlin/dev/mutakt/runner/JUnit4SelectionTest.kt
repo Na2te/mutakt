@@ -1,5 +1,6 @@
 package dev.mutakt.runner
 
+import dev.mutakt.jvm.annotatedHelper
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -12,6 +13,16 @@ import java.util.UUID
 import javax.tools.ToolProvider
 
 class JUnit4HierarchyTest {
+    @Test
+    fun `an unknown constant or annotation tag keeps the unreadable JUnit candidate`() {
+        fun selected(bytes: ByteArray) = isGradleJUnit4Test("fixture/Helper") { name ->
+            bytes.takeIf { name == "fixture/Helper" }
+        }
+        assertFalse(selected(annotatedHelper()))
+        assertTrue(selected(annotatedHelper(longTag = 0)))
+        assertTrue(selected(annotatedHelper(valueTag = '?')))
+    }
+
     @Test
     fun `a root class and a cyclic superclass lookup both end without finding a test`() {
         val root = Any::class.java.getResourceAsStream("/java/lang/Object.class")!!.use { it.readBytes() }

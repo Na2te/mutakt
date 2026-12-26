@@ -205,6 +205,35 @@ class AndroidMutationTest {
         assertFalse(File(dir, "android-test-ran").exists())
     }
 
+    @Test
+    fun `mutate fails when all Android local unit tests are disabled`(@TempDir dir: File) {
+        prepareExample(dir)
+        File(dir, "build.gradle.kts").appendText("""
+
+            androidComponents.beforeVariants { variant ->
+                variant.hostTests.values.forEach { it.enable = false }
+            }
+        """.trimIndent())
+        val result = androidRunner(dir, "9.4.1", "mutate", "-Pmutakt=true").buildAndFail()
+        assertTrue("mutakt: no Android local unit-test variants are enabled" in result.output, result.output)
+        assertFalse(File(dir, "build/mutakt/debug/report.tsv").exists())
+    }
+
+    @Test
+    fun `mutation requires Android built-in Kotlin`(@TempDir dir: File) {
+        prepareExample(dir)
+        val result = androidRunner(dir, "9.2.1", "mutate", "-Pmutakt=true", "-Pandroid.builtInKotlin=false").buildAndFail()
+        assertTrue("mutakt Android support requires AGP 9 with built-in Kotlin enabled" in result.output, result.output)
+    }
+
+    @Test
+    fun `Android consumers cannot select a JVM mutation target`(@TempDir dir: File) {
+        prepareExample(dir)
+        File(dir, "build.gradle.kts").appendText("\nmutakt { targetProject.set(\":core\") }\n")
+        val result = androidRunner(dir, "9.4.1", "mutate", "-Pmutakt=true").buildAndFail()
+        assertTrue("mutakt: targetProject is supported only in Kotlin/JVM consumer projects" in result.output, result.output)
+    }
+
     private fun prepareExample(dir: File) {
         val sdk = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
         assumeTrue(sdk != null && File(sdk, "platforms/android-36/android.jar").isFile, "requires Android SDK platform 36")
@@ -214,11 +243,13 @@ class AndroidMutationTest {
         }
     }
 
-    private fun androidGradle(dir: File, agp: String, vararg args: String) = GradleRunner.create().withProjectDir(dir).withArguments(
+    private fun androidGradle(dir: File, agp: String, vararg args: String) = androidRunner(dir, agp, *args).build()
+
+    private fun androidRunner(dir: File, agp: String, vararg args: String) = GradleRunner.create().withProjectDir(dir).withArguments(
         *args, "-PmutaktVersion=${Properties().apply { AndroidMutationTest::class.java.getResourceAsStream("/mutakt.properties")!!.use(::load) }.getProperty("version")}",
         "-PmutaktRepository=${File(System.getProperty("mutakt.repo")).toURI()}",
         "-PagpVersion=$agp", "--configuration-cache", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace",
-    ).withConsumerCoverage(dir).forwardOutput().build()
+    ).withConsumerCoverage(dir).forwardOutput()
 
     private fun ordinaryReportFiles(dir: File) = listOf("build/reports/tests", "build/test-results").flatMap { relative ->
         File(dir, relative).walkTopDown().filter { it.isFile }.toList()

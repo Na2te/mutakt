@@ -1,5 +1,6 @@
 package dev.mutakt.gradle
 
+import dev.mutakt.jvm.annotatedHelper
 import org.gradle.testkit.runner.TaskOutcome
 import org.gradle.testfixtures.ProjectBuilder
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -13,6 +14,20 @@ import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
+
+class TestNGClassFileTest {
+    @Test
+    fun `an unknown constant or annotation tag keeps the unreadable TestNG candidate`(@TempDir dir: File) {
+        val file = File(dir, "Helper.class")
+        fun selected(bytes: ByteArray): List<String> {
+            file.writeBytes(bytes)
+            return gradleTestNGSelection(mapOf("fixture/Helper" to file)) { null }.classes
+        }
+        assertTrue(selected(annotatedHelper()).isEmpty())
+        assertEquals(listOf("fixture.Helper"), selected(annotatedHelper(longTag = 0)))
+        assertEquals(listOf("fixture.Helper"), selected(annotatedHelper(valueTag = '?')))
+    }
+}
 
 class TestFrameworkParityTest {
     @Test
