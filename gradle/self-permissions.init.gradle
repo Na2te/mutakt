@@ -1,0 +1,53 @@
+// Use with self-mutation.init.gradle on a POSIX file system. Keep the module's full catalog intact.
+gradle.projectsEvaluated {
+    def runner = gradle.rootProject.project(':runner')
+    def source = runner.file('src/main/kotlin/dev/mutakt/runner/ClasspathSnapshot.kt')
+    def results = runner.layout.buildDirectory.dir('mutakt').get().asFile
+    def catalogFile = new File(results, 'catalog/mutants.tsv')
+    // A subset does not have the compiler's full scope manifest. Do not copy or modify it.
+    def subset = new File(results, 'permissions.tsv')
+    def select = runner.tasks.register('selectPermissionMutations') {
+        dependsOn runner.tasks.named('mutaktClasses')
+        inputs.files(catalogFile, source)
+        outputs.file(subset)
+        doLast {
+            def lines = source.readLines('UTF-8')
+            def catalog = catalogFile.readLines('UTF-8')
+            def selected = catalog.drop(1).findAll { row ->
+                def fields = row.split('\t')
+                fields[1] == 'RemoveUnitCall' && new File(fields[2]).canonicalFile == source.canonicalFile &&
+                    lines[fields[3].toInteger() - 1].substring(fields[4].toInteger() - 1).startsWith('copyPermissions(')
+            }
+            if (selected.size() != 2) {
+                throw new GradleException("Expected permission checks for a nested and a standalone file, got $selected")
+            }
+            subset.setText(([catalog.first()] + selected).join('\n') + '\n', 'UTF-8')
+        }
+    }
+    runner.tasks.named('test').configure {
+        filter.includeTestsMatching('dev.mutakt.runner.ClasspathSnapshotTest.classpath copies preserve POSIX permissions*')
+    }
+    runner.tasks.named('mutate').configure {
+        dependsOn select
+        catalog.fileValue(subset)
+        maxParallelForks.set(1)
+        timeoutFloorMillis.set(90000L)
+    }
+    runner.tasks.register('checkPermissionMutations') {
+        group = 'verification'
+        description = 'Verify that dropping either POSIX permission copy fails the runner test'
+        dependsOn runner.tasks.named('mutate')
+        doLast {
+            def expected = subset.readLines('UTF-8').drop(1)
+            def actual = new File(results, 'report.tsv').readLines('UTF-8').collect { row ->
+                def fields = row.split('\t')
+                if (fields.size() < 7 || fields[4] != 'KILLED' ||
+                    !fields[6].startsWith('dev.mutakt.runner.ClasspathSnapshotTest#classpath copies preserve POSIX permissions')) {
+                    throw new GradleException("Expected ClasspathSnapshotTest to kill both permission mutations, got $row")
+                }
+                [fields[0], fields[1], fields[2], fields[3], fields[5]].join('\t')
+            }
+            if (actual.sort() != expected.sort()) throw new GradleException('Mismatched permission mutation report')
+        }
+    }
+}
