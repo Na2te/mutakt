@@ -186,6 +186,7 @@ private fun meetPaths(a: PathFacts?, b: PathFacts?): PathFacts? {
 
 internal class OriginalCodeFacts(
     val unreachable: Set<IrExpression>,
+    val doWhileFallThrough: Set<IrDoWhileLoop>,
     val equivalentBoundaries: Set<IrCall>,
     val zeroReturns: Set<IrReturn>,
 )
@@ -196,7 +197,10 @@ internal fun analyzeOriginalCode(file: IrFile, builtIns: IrBuiltIns, constant: (
     // Without a complete local whose assignments give a fact, or none, it would find nothing new.
     val flags = first.flagResults(file)
     val analysis = if (flags.isEmpty()) first else OriginalReachability(builtIns, constant, flags).apply { analyze(file) }
-    return OriginalCodeFacts(analysis.unreachable, analysis.boundaryCanDiffer.filterValues { !it }.keys, analysis.zeroReturns)
+    return OriginalCodeFacts(
+        analysis.unreachable, analysis.doWhileFallThrough,
+        analysis.boundaryCanDiffer.filterValues { !it }.keys, analysis.zeroReturns,
+    )
 }
 
 @OptIn(UnsafeDuringIrConstructionAPI::class)
@@ -207,6 +211,7 @@ private class OriginalReachability(
     private val guardedWrites: Map<IrValueSymbol, PathFacts?> = emptyMap(),
 ) : IrVisitor<Unit, PathFacts>() {
     val unreachable = mutableSetOf<IrExpression>()
+    val doWhileFallThrough = mutableSetOf<IrDoWhileLoop>()
 
     // Locals that start at an integer literal, with the facts at each assignment to them, for the flag proof below.
     private class FlagInfo(val initial: Long, val visible: Set<IrValueSymbol>) {
@@ -295,8 +300,11 @@ private class OriginalReachability(
         builtIns.shortClass to setOf("toInt", "toLong"),
         builtIns.intClass to setOf("toLong"),
     )
-    private val subtractionOwners = setOf(builtIns.byteClass, builtIns.shortClass, builtIns.intClass, builtIns.longClass)
+    private val integerOwners = setOf(builtIns.byteClass, builtIns.shortClass, builtIns.intClass, builtIns.longClass)
+    private val wrappingArithmetic = setOf("plus", "minus", "times")
     private val orderedCompareToOwners = integerWidenings.keys + setOf(builtIns.longClass, builtIns.charClass, builtIns.booleanClass)
+
+    private fun IrFunction.isIntegerMember() = (parent as? IrClass)?.symbol in integerOwners
 
     private sealed interface Operand {
         data class Literal(val value: Long) : Operand
@@ -306,6 +314,17 @@ private class OriginalReachability(
     private val stableReads = mutableMapOf<IrValueSymbol, Operand>()
     private class LoopJumps(var breaks: PathFacts? = null, var continues: PathFacts? = null)
     private val jumps = mutableMapOf<IrLoop, LoopJumps>()
+
+    // Kotlin inserts these before comparisons, including equality on Byte and Short flags.
+    // Only lossless built-in conversions preserve both equality and ordering.
+    private tailrec fun withoutWidening(expression: IrExpression): IrExpression {
+        if (expression !is IrCall) return expression
+        val input = expression.arguments.singleOrNull() ?: return expression
+        val function = expression.symbol.owner
+        val conversions = integerWidenings[(function.parent as? IrClass)?.symbol] ?: return expression
+        if (function.name.asString() !in conversions) return expression
+        return withoutWidening(input)
+    }
 
     private fun operand(expression: IrExpression): Operand? {
         if (expression.type !in domains) return null
@@ -319,14 +338,8 @@ private class OriginalReachability(
                 init?.takeIf { it.type == expression.type }?.let(::operand) ?: Operand.Read(expression.symbol)
             }
         }
-        // Kotlin widens Byte and Short before comparing them. A lossless built-in conversion preserves the exact rank.
-        if (expression is IrCall && expression.arguments.size == 1) {
-            val function = expression.symbol.owner
-            val conversions = integerWidenings[(function.parent as? IrClass)?.symbol]
-            if (conversions != null && function.name.asString() in conversions) {
-                return expression.arguments[0]?.let(::operand)
-            }
-        }
+        val source = withoutWidening(expression)
+        if (source !== expression) return operand(source)
         val value = when (val literal = constant(expression)?.value) {
             is Boolean -> if (literal) 1L else 0L
             is Char -> literal.code.toLong()
@@ -365,13 +378,13 @@ private class OriginalReachability(
 
     /**
      * Whether evaluating [node] itself, after its operands, can throw. Only a small set cannot: constants, reads of
-     * locals, assignments, plain control flow, an explicit discard or type test, and built-in comparisons of primitives.
-     * Everything else is assumed to throw: any call (arithmetic and conversions included), cast (an implicit one too,
-     * since a forged generic value fails there), unboxing, field access or initializer.
+     * locals, assignments, plain control flow, an explicit discard or type test, built-in comparisons and wrapping integer
+     * arithmetic. Other calls, unboxing, field accesses and casts may throw. Even an implicit cast
+     * can fail on a forged generic value.
      */
     private fun mayThrow(node: IrStatement): Boolean = when (node) {
         is IrConst, is IrSetValue, is IrReturn, is IrBreakContinue, is IrWhen, is IrLoop, is IrContainerExpression,
-        is IrVariable, is IrBlockBody, is IrTry -> false
+        is IrTry -> false
         is IrGetValue -> (node.symbol.owner as? IrVariable)?.isLateinit == true
         is IrTypeOperatorCall -> node.operator !in setOf(
             IrTypeOperator.IMPLICIT_COERCION_TO_UNIT, IrTypeOperator.INSTANCEOF, IrTypeOperator.NOT_INSTANCEOF,
@@ -379,6 +392,8 @@ private class OriginalReachability(
         is IrCall -> when {
             node.symbol in inertFunctions -> false
             node.symbol == builtIns.eqeqSymbol -> node.arguments.any { it?.type !in domains }
+            // Overflow wraps. Operands have their own throw sites, including calls and unboxing.
+            node.symbol.owner.name.asString() in wrappingArithmetic -> !node.symbol.owner.isIntegerMember()
             else -> true
         }
         else -> true
@@ -417,13 +432,15 @@ private class OriginalReachability(
         if (expression !is IrCall || expression.arguments.size != 2) return false
         if (expression.type != builtIns.intType && expression.type != builtIns.longType) return false
         val function = expression.symbol.owner
-        if (function.name.asString() != "minus" || (function.parent as? IrClass)?.symbol !in subtractionOwners) return false
+        if (function.name.asString() != "minus" || !function.isIntegerMember()) return false
         val left = operand(expression.arguments[0] ?: return false) ?: return false
         return left == operand(expression.arguments[1] ?: return false)
     }
 
     override fun visitElement(element: IrElement, data: PathFacts) = element.acceptChildren(this, data)
 
+    // A property initializer or a parameter default can enter directly through the visitor.
+    // Use the same transfer rules as for expressions reached from a block.
     override fun visitExpression(expression: IrExpression, data: PathFacts) { afterStatement(expression, data) }
 
     override fun visitFunction(declaration: IrFunction, data: PathFacts) {
@@ -435,10 +452,6 @@ private class OriginalReachability(
 
     override fun visitBlockBody(body: IrBlockBody, data: PathFacts) {
         sequence(body.statements, data)
-    }
-
-    override fun visitContainerExpression(expression: IrContainerExpression, data: PathFacts) {
-        sequence(expression.statements, data)
     }
 
     private fun sequence(statements: List<IrStatement>, entry: PathFacts): PathFacts? {
@@ -550,10 +563,6 @@ private class OriginalReachability(
         else target.continues = joinPaths(target.continues, data)
     }
 
-    override fun visitLoop(loop: IrLoop, data: PathFacts) {
-        afterLoop(loop, data)
-    }
-
     private fun afterLoop(loop: IrLoop, entry: PathFacts): PathFacts? {
         val exits = LoopJumps()
         jumps[loop] = exits
@@ -564,7 +573,10 @@ private class OriginalReachability(
             return null
         }
         val onFalse = if (loop is IrDoWhileLoop) {
-            val atTest = joinPaths(body(entry), exits.continues)
+            // A continue can reach the test even if the body never reaches its end.
+            val normal = body(entry)
+            if (normal != null) doWhileFallThrough += loop
+            val atTest = joinPaths(normal, exits.continues)
             if (atTest != null) condition(loop.condition, atTest).no else {
                 loop.condition.acceptVoid(markDead)
                 null
@@ -577,10 +589,6 @@ private class OriginalReachability(
         }
         jumps.remove(loop)
         return joinPaths(onFalse, exits.breaks)
-    }
-
-    override fun visitTry(aTry: IrTry, data: PathFacts) {
-        afterTry(aTry, data)
     }
 
     private fun afterTry(aTry: IrTry, entry: PathFacts): PathFacts? {
@@ -620,10 +628,6 @@ private class OriginalReachability(
             exits.continues = joinPaths(exits.continues, meetPaths(jump.second, afterCleanup))
         }
         return meetPaths(normal, afterCleanup)
-    }
-
-    override fun visitWhen(expression: IrWhen, data: PathFacts) {
-        visitBranches(expression, data) { body, matched -> body.accept(this, matched) }
     }
 
     private inline fun visitBranches(choice: IrWhen, entry: PathFacts, onMatch: (IrExpression, PathFacts) -> Unit): PathFacts? {
@@ -703,9 +707,11 @@ private class OriginalReachability(
      */
     private fun flagComparison(left: IrExpression, right: IrExpression, accepted: Int, path: PathFacts): Outcomes? {
         if (left.type != right.type) return null
+        val a = withoutWidening(left)
+        val b = withoutWidening(right)
         val (read, literal, orders) = when {
-            left is IrGetValue && flags.containsKey(left.symbol) -> Triple(left, operand(right), accepted)
-            right is IrGetValue && flags.containsKey(right.symbol) -> Triple(right, operand(left), OrderMask.reversed(accepted))
+            a is IrGetValue && flags.containsKey(a.symbol) -> Triple(a, operand(right), accepted)
+            b is IrGetValue && flags.containsKey(b.symbol) -> Triple(b, operand(left), OrderMask.reversed(accepted))
             else -> return null
         }
         if (literal !is Operand.Literal) return null

@@ -9,6 +9,8 @@ import org.gradle.api.provider.SetProperty
 import org.gradle.api.tasks.*
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
 
 /** Aggregate only reports executed or verified up-to-date in this build. */
 @DisableCachingByDefault(because = "Selection depends on mutation tasks executed in this invocation")
@@ -34,30 +36,45 @@ abstract class MutateAggregateTask : DefaultTask() {
     fun aggregate() {
         val target = report.get().asFile
         val metadata = taskReport.get().asFile
-        val runMetadataFiles = metadataPaths.get().values.map { File(it).canonicalFile }
+        val metadataFiles = metadataPaths.get()
+        val reports = reportPaths.get().toSortedMap()
+        val reasons = reasonPaths.get()
+        val failureLogs = failureLogPaths.orNull.orEmpty()
         val compilerFiles = catalogFiles.files + catalogFiles.files.flatMap(::scopeFiles)
-        val failureLogs = failureLogPaths.orNull.orEmpty().values.map(::File)
-        val inputs = (reportFiles.files + compilerFiles + reasonFiles.files + failureLogs).map { it.canonicalFile }.toSet() + runMetadataFiles
+        // A report and a failure log from different tasks cannot share storage either.
+        // File keys keep the common case linear. Providers without keys still support isSameFile.
+        val destinations = mutableSetOf<File>()
+        val byKey = mutableMapOf<Any?, MutableList<File>>()
+        fun register(file: File): Boolean {
+            if (!destinations.add(file)) return false
+            if (!file.isFile) return true
+            val key = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java).fileKey()
+            val group = byKey.getOrPut(key, ::mutableListOf)
+            if (group.any { Files.isSameFile(it.toPath(), file.toPath()) }) return false
+            group.add(file)
+            return true
+        }
+        fun requireDistinct(paths: Collection<String>, role: String) {
+            for (path in paths) {
+                val file = File(path).canonicalFile
+                if (!register(file)) {
+                    throw GradleException("mutakt: mutation tasks must use distinct $role before aggregation: $file")
+                }
+            }
+        }
+        requireDistinct(metadataFiles.values, "run metadata files")
+        requireDistinct(failureLogs.values, "failure logs")
+        requireDistinct(reports.values, "report destinations")
+        requireDistinct(reasons.values, "not-judged reason files")
+        val inputs = reportFiles.files + compilerFiles + reasonFiles.files + destinations
         fun same(left: File, right: File) = left.canonicalFile == right.canonicalFile ||
-            (left.isFile && right.isFile && java.nio.file.Files.isSameFile(left.toPath(), right.toPath()))
+            (left.isFile && right.isFile && Files.isSameFile(left.toPath(), right.toPath()))
         if (inputs.any { same(target, it) || same(metadata, it) } || same(target, metadata)) {
             throw GradleException("mutakt: aggregate outputs must not overwrite input reports, catalogs or each other")
-        }
-        val metadataFiles = metadataPaths.get()
-        if (runMetadataFiles.distinct().size != runMetadataFiles.size) {
-            throw GradleException("mutakt: mutation tasks must use distinct run metadata files before aggregation")
-        }
-        if (failureLogs.distinctBy { it.canonicalFile }.size != failureLogs.size) {
-            throw GradleException("mutakt: mutation tasks must use distinct failure logs before aggregation")
-        }
-        val reports = reportPaths.get().toSortedMap()
-        if (reports.values.map { File(it).canonicalFile }.distinct().size != reports.size) {
-            throw GradleException("mutakt: mutation tasks must use distinct report destinations before aggregation")
         }
         target.delete()
         metadata.delete()
         val catalogs = catalogPaths.get()
-        val reasons = reasonPaths.get()
         val selected = current.get()
         val lines = mutableListOf<String>()
         val expected = mutableMapOf<String, SourcePoint>()

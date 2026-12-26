@@ -1,11 +1,15 @@
 package dev.mutakt.runner
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.io.RandomAccessFile
 import java.lang.ProcessBuilder.Redirect
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
@@ -13,12 +17,16 @@ import java.nio.file.Files
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.SPARSE
 import java.nio.file.StandardOpenOption.WRITE
+import java.util.Properties
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlin.streams.toList
 
 private val java = ProcessHandle.current().info().command().get()
 private val classpath = System.getProperty("java.class.path")
+
+private fun runnerCommand(args: List<String>, main: String = "dev.mutakt.runner.MainKt"): List<String> =
+    listOfNotNull(java, System.getProperty("mutakt.testCoverageAgent"), "-cp", classpath, main) + args
 
 /** [EndlessTest]가 시작 표식을 남길 파일의 경로를 넘기는 시스템 프로퍼티. */
 private const val MARKER_PROPERTY = "mutakt.test.marker"
@@ -53,27 +61,157 @@ class RecoveringControlTest {
     }
 }
 
+@EnabledIfSystemProperty(named = MARKER_PROPERTY, matches = ".+")
+class ArchitectureRuleFixture {
+    @Test fun checkDependencies() {
+        throw AssertionError(
+            "Architecture Violation [Priority: MEDIUM]\n" +
+                "Method <app.AgeKt.isAdult(int)> calls method <dev.mutakt.runtime.MutantSwitch.isMutantActive(int)>",
+        )
+    }
+}
+
 /** [MainTest]가 띄웠다가 강제로 끝내는 Gradle 데몬 대역. `mutate` 태스크처럼 받은 인자로 러너를 띄우고 기다림. */
 object FakeGradleDaemon {
     @JvmStatic
     fun main(args: Array<String>) {
-        ProcessBuilder(listOf(java, "-cp", classpath, "dev.mutakt.runner.MainKt") + args).inheritIO().start().waitFor()
+        ProcessBuilder(args.toList()).inheritIO().start().waitFor()
+    }
+}
+
+/** Detect a normal exit, which would let shutdown hooks block the runner after its owner disappeared. */
+internal object RunnerWithShutdownMarker {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val marker = File(args.first())
+        Runtime.getRuntime().addShutdownHook(Thread { marker.writeText("hook") })
+        Class.forName("dev.mutakt.runner.MainKt").getMethod("main", Array<String>::class.java)
+            .invoke(null, args.drop(1).toTypedArray())
+    }
+}
+
+class LogTailEncodingTest {
+    @Test
+    fun explicitLogEncodingKeepsOnlyCompleteCharactersAtTheCut(@TempDir dir: File) {
+        val log = File(dir, "cut.log")
+        val limit = 8 * 1024
+        val samples = listOf(Charsets.UTF_8 to "😀", Charset.forName("x-windows-949") to "한", Charset.forName("GB18030") to "😀")
+        for ((encoding, character) in samples) {
+            val bytes = character.toByteArray(encoding)
+            for (kept in 1..bytes.size) {
+                val prefix = "x".repeat(limit - kept)
+                log.writeBytes((prefix + character + "tail\r\n").toByteArray(encoding))
+                val expected = prefix + (if (kept == bytes.size) character else "") + "... (line cut)"
+                assertEquals(expected, logTail(log, 1, explicitCharset = encoding).single(), "$encoding $kept")
+            }
+            // A partial character at the real end of a line is malformed input and must remain visible.
+            log.writeBytes("failing test ".toByteArray() + bytes.copyOf(1))
+            assertEquals("failing test �", logTail(log, 1, explicitCharset = encoding).single())
+        }
+    }
+
+    @Test
+    fun truncatedLogsKeepCorruptBytesInsideThePrefixAndDropOnlyAnIncompleteTail(@TempDir dir: File) {
+        val log = File(dir, "corrupt.log")
+        val prefix = "x".repeat(8190)
+        log.writeBytes(byteArrayOf(0xff.toByte()) + (prefix + "한글").toByteArray())
+        assertEquals("�$prefix... (line cut)", logTail(log, 1, explicitCharset = Charsets.UTF_8).single())
+    }
+
+    @Test
+    fun mixedLogsDistinguishAnIncompleteNativeCharacterFromAnInvalidByte(@TempDir dir: File) {
+        val log = File(dir, "mixed.log")
+        val ms949 = Charset.forName("x-windows-949")
+        val prefix = "x".repeat(8191)
+        // 81 41 is a complete MS949 character. Its first byte cannot start a UTF-8 character.
+        val native = byteArrayOf(0x81.toByte(), 0x41)
+        val invalid = byteArrayOf(0xff.toByte(), 0x41)
+        // Start each kind of recovery at offset zero within a line, after skipping the first log line.
+        log.writeBytes("skip\n".toByteArray() + native + "!\r\n".toByteArray() + invalid + '\n'.code.toByte())
+        assertEquals(listOf(native.toString(ms949) + "!", "�A"), logTail(log, 2, ms949))
+
+        val cut = "... (line cut)"
+        log.writeBytes(prefix.toByteArray() + native)
+        assertEquals(prefix + cut, logTail(log, 1, ms949).single())
+        log.writeBytes(prefix.dropLast(1).toByteArray() + native + 'x'.code.toByte())
+        assertEquals(prefix.dropLast(1) + native.toString(ms949) + cut, logTail(log, 1, ms949).single())
+        // UTF-8 rejects FF immediately. MS949 needs a second byte to report the error.
+        log.writeBytes(prefix.toByteArray() + invalid)
+        assertEquals(prefix + "�" + cut, logTail(log, 1).single())
+        log.writeBytes(prefix.dropLast(1).toByteArray() + invalid + 'x'.code.toByte())
+        assertEquals(prefix.dropLast(1) + "�A" + cut, logTail(log, 1, ms949).single())
+        log.writeBytes(prefix.toByteArray() + native[0])
+        assertEquals(prefix + "�", logTail(log, 1, ms949).single())
     }
 }
 
 class MainTest {
+    @Test
+    fun `a competing CLI leaves the running snapshot and report alone`(@TempDir dir: File) {
+        val marker = File(dir, "unexpected-start")
+        val args = runnerArgs(dir, marker)
+        val snapshot = File(dir, "$SNAPSHOT_DIR/active").apply { parentFile.mkdirs(); writeText("in use") }
+        val report = File(dir, "report.tsv").apply { writeText("in progress") }
+        checkNotNull(WorkDirLock.acquire(File(dir, WorkDirLock.FILE_NAME))).use { lock ->
+            val diagnostic = runCli(dir, args, expectedExit = EXIT_WORK_DIR_BUSY)
+            assertTrue("another mutation run is using" in diagnostic, diagnostic)
+            assertTrue(lock.stillHeld())
+            assertEquals("in use", snapshot.readText())
+            assertEquals("in progress", report.readText())
+            assertFalse(marker.exists())
+        }
+    }
+
+    @Test
+    fun `invalid timeout input releases the snapshot before a retry`(@TempDir dir: File) {
+        val marker = File(dir, "unexpected-start")
+        val args = runnerArgs(dir, marker)
+        File(dir, "test-class-names.txt").writeText(" \n\t\n")
+        val diagnostic = runCli(dir, args + listOf("--timeout-floor-millis", "one-second"), expectedExit = 1)
+        assertTrue("one-second" in diagnostic, diagnostic)
+        assertFalse(File(dir, SNAPSHOT_DIR).exists())
+        assertFalse(File(dir, "report.tsv").exists())
+
+        val retry = runCli(dir, args + listOf("--timeout-floor-millis", "1000"), expectedExit = 0)
+        assertTrue("no test classes found" in retry, retry)
+        assertEquals("", File(dir, "report.tsv").readText())
+        assertFalse(marker.exists())
+    }
+
+    @Test
+    fun `the CLI rejects a damaged catalog before launching tests`(@TempDir dir: File) {
+        val marker = File(dir, "unexpected-start")
+        val args = runnerArgs(dir, marker)
+        File(dir, "mutants.tsv").appendText(":#0\tZeroReturn\tB.kt\t2\t1\n")
+        val diagnostic = runCli(dir, args, expectedExit = 1)
+        assertTrue("line 3" in diagnostic && "more than once" in diagnostic, diagnostic)
+        assertFalse(File(dir, "report.tsv").exists())
+        assertFalse(marker.exists())
+    }
+
+    @Test
+    fun `a multibyte log newline is rejected before launching tests`(@TempDir dir: File) {
+        val marker = File(dir, "unexpected-start")
+        val args = runnerArgs(dir, marker) + listOf("--log-charset", "UTF-16")
+        val diagnostic = runCli(dir, args, expectedExit = 1)
+        assertTrue("logCharset must use ASCII-compatible line breaks" in diagnostic, diagnostic)
+        assertFalse(File(dir, "report.tsv").exists())
+        assertFalse(marker.exists())
+    }
+
     @Test
     fun `a passing recovery retains the failed verification control and its owning mutant`(@TempDir dir: File) {
         val log = File(dir, "failures.tsv")
         val args = runnerArgs(dir, File(dir, "pending")) + listOf("--failure-log", log.path)
         File(dir, "test-class-names.txt").writeText(RecoveringControlTest::class.java.name)
         val output = File(dir, "console")
-        val runner = ProcessBuilder(listOf(java, "-cp", classpath, "dev.mutakt.runner.MainKt") + args)
+        val runner = ProcessBuilder(runnerCommand(args))
             .redirectErrorStream(true).redirectOutput(output).start()
         try {
             assertTrue(runner.waitFor(90, TimeUnit.SECONDS))
             assertEquals(0, runner.exitValue(), output.readText())
         } finally { if (runner.isAlive) runner.destroyForcibly().waitFor() }
+        assertTrue("mutakt: judged 1 of 1 mutant" in output.readLines(), output.readText())
         assertEquals(Status.UNSTABLE, MutationReport.read(File(dir, "report.tsv")).single().status)
         assertTrue("private control message" !in File(dir, "baseline.log").readText())
         val rows = log.readLines().drop(1).map { it.split('\t') }
@@ -87,6 +225,89 @@ class MainTest {
     }
 
     @Test
+    fun `a failed direct baseline reports the Gradle test settings to check`(@TempDir dir: File) {
+        val marker = File(dir, "fail-control").apply { createNewFile() }
+        val args = runnerArgs(dir, marker)
+        File(dir, "test-class-names.txt").writeText(RecoveringControlTest::class.java.name)
+
+        val diagnostic = runCli(dir, args, expectedExit = 1)
+        assertTrue("tests fail without any mutant" in diagnostic, diagnostic)
+        assertTrue("full output of the test run without mutants: ${File(dir, "baseline.log")}" in diagnostic, diagnostic)
+        assertTrue("check its forkEvery, maxParallelForks, doFirst and doLast" in diagnostic,
+            "the direct baseline failure did not identify the Gradle test settings to check")
+        assertFalse("an architecture rule rejects" in diagnostic, diagnostic)
+        assertFalse(File(dir, "report.tsv").exists())
+    }
+
+    @Test
+    fun `the CLI explains a baseline architecture rule that rejects instrumentation`(@TempDir dir: File) {
+        val args = runnerArgs(dir, File(dir, "started")) + listOf(
+            "--log-charset", "UTF-8", "--test-timeout-millis", "30000",
+            "--test-max-parallel-forks", "2", "--test-filter-timeout-multiplier", "2",
+        )
+        File(dir, "classpath.txt").appendText("\n \n")
+        File(dir, "jvm-args.txt").appendText("\u0000")
+        File(dir, "test-class-names.txt").writeText("\n${ArchitectureRuleFixture::class.java.name}\n\t\n")
+        val diagnostic = runCli(dir, args, expectedExit = 1)
+        assertTrue("an architecture rule rejects dev.mutakt.runtime.MutantSwitch" in diagnostic, diagnostic)
+        assertTrue("allow \"dev.mutakt.runtime..\"" in diagnostic, diagnostic)
+        assertFalse(File(dir, "report.tsv").exists())
+    }
+
+    @Test
+    fun `the CLI reports missing test classes and applies the configured empty discovery policy`(@TempDir dir: File) {
+        val empty = File(dir, "empty").apply { mkdirs() }
+        val reason = File(empty, "details/not-judged.txt")
+        val emptyArgs = runnerArgs(empty, File(empty, "started")) + listOf("--not-judged", reason.path)
+        File(empty, "test-class-names.txt").writeText("")
+        val noClasses = runCli(empty, emptyArgs, expectedExit = 0)
+        assertEquals("no test classes found, so 1 mutant is not judged", reason.readText())
+        assertTrue(reason.readText() in noClasses, noClasses)
+        assertEquals("", File(empty, "report.tsv").readText())
+
+        val helper = File(dir, "helper").apply { mkdirs() }
+        val helperReason = File(helper, "details/not-judged.txt")
+        val args = runnerArgs(helper, File(helper, "started")) + listOf("--not-judged", helperReason.path)
+        File(helper, "test-class-names.txt").writeText(FakeRunIdChild::class.java.name)
+        File(helper, "mutants.tsv").appendText(":#1\tNegateComparison\tA.kt\t2\t1\n")
+        val strict = runCli(helper, args, expectedExit = 1)
+        assertTrue("no tests were discovered, and the test task requires a match" in strict, strict)
+        assertFalse(helperReason.exists())
+        assertFalse(File(helper, "report.tsv").exists())
+
+        val allowed = runCli(helper, args + listOf("--fail-on-empty-discovery", "false"), expectedExit = 0)
+        assertEquals("no test classes with runnable tests were discovered, so 2 mutants are not judged", helperReason.readText())
+        assertTrue(helperReason.readText() in allowed, allowed)
+        assertEquals("", File(helper, "report.tsv").readText())
+    }
+
+    @Test
+    fun `allowing empty discovery still reports a failure in the engine root`(@TempDir dir: File) {
+        val reason = File(dir, "not-judged.txt")
+        val args = runnerArgs(dir, File(dir, "started")) + listOf(
+            "--include-engines", "startup-failure", "--fail-on-empty-discovery", "false", "--not-judged", reason.path,
+        )
+        File(dir, "classpath.txt").appendText("\n" + startupFailureEngineClasspath(dir).absolutePath)
+        File(dir, "test-class-names.txt").writeText(FakeRunIdChild::class.java.name)
+        val diagnostic = runCli(dir, args, expectedExit = 1)
+        assertTrue("tests fail without any mutant" in diagnostic, diagnostic)
+        assertTrue("engine startup failed" in diagnostic, diagnostic)
+        assertFalse(reason.exists())
+        assertFalse(File(dir, "report.tsv").exists())
+    }
+
+    @Test
+    fun `a selected class missing from the copy fails before the baseline and releases the snapshot`(@TempDir dir: File) {
+        val args = runnerArgs(dir, File(dir, "started"))
+        File(dir, "test-class-names.txt").writeText("sample.MissingTest")
+        val diagnostic = runCli(dir, args, expectedExit = 1)
+        assertTrue("test classes [sample.MissingTest] are not in the test classpath mutakt copied" in diagnostic, diagnostic)
+        assertFalse(File(dir, SNAPSHOT_DIR).exists())
+        assertFalse(File(dir, "baseline.log").exists())
+        assertFalse(File(dir, "report.tsv").exists())
+    }
+
+    @Test
     fun `standalone runner protects a catalog that looks like a previous crash log`(@TempDir dir: File) {
         val args = runnerArgs(dir, File(dir, "started")).toMutableList()
         val catalog = File(dir, "crashes/" + "a".repeat(64) + ".log").apply {
@@ -94,15 +315,34 @@ class MainTest {
             writeText("authorized input")
         }
         args[args.indexOf("--catalog") + 1] = catalog.path
-        val output = File(dir, "console")
-        val runner = ProcessBuilder(listOf(java, "-cp", classpath, "dev.mutakt.runner.MainKt") + args)
-            .redirectErrorStream(true).redirectOutput(output).start()
-        try {
-            assertTrue(runner.waitFor(30, TimeUnit.SECONDS))
-            assertEquals(1, runner.exitValue())
-            assertTrue("outside the crash log directory" in output.readText())
-            assertEquals("authorized input", catalog.readText())
-        } finally { if (runner.isAlive) runner.destroyForcibly().waitFor() }
+        val diagnostic = runCli(dir, args, expectedExit = 1)
+        assertTrue("outside the crash log directory" in diagnostic, diagnostic)
+        assertEquals("authorized input", catalog.readText())
+    }
+
+    @Test
+    fun `standalone runner preserves existing files and rejects aliased diagnostic outputs`(@TempDir dir: File) {
+        val args = runnerArgs(dir, File(dir, "started"))
+        File(dir, "test-class-names.txt").writeText("")
+        val existing = File(dir, "failures.tsv").apply { writeText("previous results\n") }
+        val unused = File(dir, "new-failures.tsv")
+        val checksum = File(dir, "failures.sha256")
+        val report = File(dir, "report.tsv")
+        val reportAlias = File(dir, "./report.tsv")
+
+        fun rejects(log: File, digest: File, conflict: File) {
+            val diagnostics = listOf("--failure-log", log.path, "--failure-log-checksum", digest.path)
+            val diagnostic = runCli(dir, args + diagnostics, expectedExit = 1)
+            assertTrue("the assertion failure log requires a separate unused file: $conflict" in diagnostic, diagnostic)
+            assertFalse(File(dir, "baseline.log").exists(), "the baseline started")
+            assertFalse(report.exists(), "the runner wrote its report")
+        }
+        rejects(existing, checksum, existing)
+        assertEquals("previous results\n", existing.readText())
+        assertFalse(checksum.exists())
+
+        rejects(unused, reportAlias, reportAlias)
+        assertFalse(unused.exists())
     }
 
     @Test
@@ -129,9 +369,39 @@ class MainTest {
     }
 
     @Test
+    @EnabledIfSystemProperty(named = "mutakt.testGradleHome", matches = ".+")
+    fun `a skipped nested Gradle test writes an empty report and the reason`(@TempDir dir: File) {
+        val project = File(dir, "project").apply { mkdir() }
+        File(project, "settings.gradle").writeText("rootProject.name = 'skipped'")
+        File(project, "build.gradle").writeText("plugins { id 'java' }\ntest { onlyIf { false } }")
+        val config = File(dir, "test.properties")
+        val settings = Properties().apply {
+            setProperty("gradleHome", System.getProperty("mutakt.testGradleHome"))
+            setProperty("gradleJava", java)
+            setProperty("gradleUserHome", File(dir, "gradle-home").path)
+            setProperty("projectDir", project.path)
+            setProperty("testTask", ":test")
+            setProperty("testWorkingDir", project.path)
+            setProperty("testJava", java)
+            setProperty("maxWorkers", "1")
+            setProperty("offline", "true")
+        }
+        config.outputStream().use { settings.store(it, null) }
+        val reason = File(dir, "not-judged.txt")
+        val args = runnerArgs(dir, File(dir, "marker")) +
+            listOf("--gradle-test-configuration", config.path, "--not-judged", reason.path)
+        runCli(dir, args, expectedExit = 0, timeoutSeconds = 180)
+        assertEquals("", File(dir, "report.tsv").readText())
+        assertTrue("onlyIf condition is false, so 1 mutant is not judged" in reason.readText())
+        assertFalse(File(dir, "marker").exists())
+    }
+
+    @Test
     fun `the runner and its test JVM end when Gradle is killed`(@TempDir dir: File) {
         val marker = File(dir, "marker")
-        val daemonCommand = listOf(java, "-cp", classpath, FakeGradleDaemon::class.java.name) + runnerArgs(dir, marker)
+        val hook = File(dir, "shutdown")
+        val command = runnerCommand(listOf(hook.path) + runnerArgs(dir, marker), RunnerWithShutdownMarker::class.java.name)
+        val daemonCommand = listOf(java, "-cp", classpath, FakeGradleDaemon::class.java.name) + command
         val gradle = ProcessBuilder(daemonCommand).redirectErrorStream(true).redirectOutput(Redirect.DISCARD).start()
         // 기준 실행 중에 Gradle을 끝냄. 기준 실행에는 시간 제한이 없어서 러너가 Gradle을 지켜보지 않으면 계속 기다림.
         val started = try {
@@ -145,6 +415,8 @@ class MainTest {
         val left = started.filter { it.isAlive }
         destroyAll(left)
         assertEquals(emptyList<ProcessHandle>(), left, "the runner or its test JVM kept running after Gradle ended")
+        assertFalse(hook.exists(), "the abandoned runner started shutdown hooks")
+        assertFalse(File(dir, "report.tsv").exists(), "the abandoned runner reported a verdict")
     }
 
     @Test
@@ -230,13 +502,44 @@ class MainTest {
         assertTrue(line.endsWith("... (line cut)"), line.takeLast(80))
     }
 
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `reading the last lines stops before the locked beginning of a log`(@TempDir dir: File) {
+        val log = File(dir, "running.log")
+        val tail = "\nfirst\nlast".toByteArray()
+        RandomAccessFile(log, "rw").use { writer ->
+            // Windows rejects reads in a region locked for writing, even from another handle in the same JVM.
+            writer.setLength(128 * 1024L)
+            writer.seek(writer.length() - tail.size)
+            writer.write(tail)
+            writer.channel.lock(0, 64 * 1024L, false).use {
+                assertEquals(listOf("first", "last"), logTail(log, 2))
+            }
+        }
+    }
+
+    private fun runCli(dir: File, args: List<String>, expectedExit: Int, timeoutSeconds: Long = 30): String {
+        val output = File(dir, "console")
+        val runner = ProcessBuilder(runnerCommand(args))
+            .redirectErrorStream(true).redirectOutput(output).start()
+        try {
+            assertTrue(runner.waitFor(timeoutSeconds, TimeUnit.SECONDS))
+            val diagnostic = output.readText()
+            assertEquals(expectedExit, runner.exitValue(), diagnostic)
+            return diagnostic
+        } finally { if (runner.isAlive) runner.destroyForcibly().waitFor() }
+    }
+
     private fun runnerArgs(dir: File, marker: File): List<String> {
         // 변이체가 없으면 러너가 기준 실행 없이 끝남. 러너는 목록을 읽기만 해서 컴파일러 플러그인의 형식대로 직접 씀.
         val catalog = File(dir, "mutants.tsv")
             .apply { writeText("id\toperator\tfile\tline\tcolumn\n:#0\tNegateComparison\tA.kt\t1\t1\n") }
         val classpathFile = File(dir, "classpath.txt").apply { writeText(classpath.replace(File.pathSeparator, "\n")) }
         // 강제로 끝난 러너가 남기는 임시 디렉터리가 시스템 임시 디렉터리에 쌓이지 않게 [dir] 안에 둠.
-        val jvmArgsFile = File(dir, "jvm-args.txt").apply { writeText("-D$MARKER_PROPERTY=$marker\u0000-Djava.io.tmpdir=$dir") }
+        val jvmArgsFile = File(dir, "jvm-args.txt").apply {
+            val args = listOfNotNull("-D$MARKER_PROPERTY=$marker", "-Djava.io.tmpdir=$dir", System.getProperty("mutakt.testCoverageAgent"))
+            writeText(args.joinToString("\u0000"))
+        }
         val classNamesFile = File(dir, "test-class-names.txt").apply { writeText(EndlessTest::class.java.name) }
         return listOf(
             "--catalog", catalog.path, "--report", File(dir, "report.tsv").path,

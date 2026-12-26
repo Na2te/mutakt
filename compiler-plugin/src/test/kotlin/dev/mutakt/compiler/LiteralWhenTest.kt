@@ -516,4 +516,64 @@ class LiteralWhenTest {
         assertEquals("four", loader.call("statement", 0))
         assertEquals("none", loader.call("statement", 4))
     }
+
+    @Test
+    fun anUnreachableSwitchDoesNotHideTheLiveSwitchAfterIt(@TempDir dir: File) {
+        val source = """
+            fun classify(x: Int, key: Int): String {
+                if (x > 0 && x <= 0) {
+                    return when {
+                        key == 1 || key == 2 -> "dead"
+                        key == 3 -> "unused"
+                        else -> "impossible"
+                    }
+                }
+                return when (key) {
+                    1, 2 -> "low"
+                    3 -> "high"
+                    else -> "other"
+                }
+            }
+        """.trimIndent()
+        val catalog = File(dir, "unreachable.tsv")
+        val loader = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog)
+        assertTrue(sites.none { it.line in 3..7 }, sites.toString())
+        val comparisons = sites.filter { it.operator == "NegateEquality" }
+        assertEquals(listOf(10, 10, 11), comparisons.map { it.line })
+        for (x in -1..1) for (key in 0..4) {
+            activeMutant = NO_MUTANT
+            fun label(n: Int?) = when (n) { 1, 2 -> "low"; 3 -> "high"; else -> "other" }
+            assertEquals(label(key), loader.call("classify", x, key))
+            for ((index, site) in comparisons.withIndex()) {
+                activeMutant = site.id
+                val first = (1..3).firstOrNull { if (it == index + 1) key != it else key == it }
+                assertEquals(label(first), loader.call("classify", x, key))
+            }
+        }
+    }
+
+    @Test
+    fun constantSwitchKeysCountOnceAtThePointLimit(@TempDir dir: File) {
+        // The three additions in the keys fold before switch lowering. Counting them again
+        // would displace the last comparisons from a method with exactly 500 sites.
+        val source = """
+            fun choose(x: Int): String {
+                var z = x
+                ${"z += 1; ".repeat(497)}
+                return if (z == 1 + 2) "A" else if (z == 2 + 3) "B" else if (z == 3 + 4) "C" else "D"
+            }
+        """.trimIndent()
+        val catalog = File(dir, "keys.tsv")
+        val loader = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog)
+        assertEquals(497, sites.count { it.operator == "ReplaceArithmetic" })
+        val keys = sites.filter { it.operator == "NegateEquality" }
+        assertEquals(3, keys.size)
+        assertTrue(File(dir, SCOPE_FILE_NAME).readLines().none { it.startsWith("size_limit\t") })
+        assertEquals("A", loader.call("choose", 3 - 497))
+        assertEquals("C", loader.call("choose", 7 - 497))
+        activeMutant = keys.maxBy { it.column }.id
+        assertEquals("D", loader.call("choose", 7 - 497))
+    }
 }

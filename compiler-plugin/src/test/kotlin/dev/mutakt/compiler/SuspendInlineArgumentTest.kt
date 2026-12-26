@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.jetbrains.org.objectweb.asm.ClassReader
+import org.jetbrains.org.objectweb.asm.ClassWriter
 import org.jetbrains.org.objectweb.asm.tree.ClassNode
 import org.jetbrains.org.objectweb.asm.tree.InvokeDynamicInsnNode
 import java.io.File
@@ -153,6 +154,54 @@ class SuspendInlineArgumentTest {
     }
 
     @Test
+    fun `a binary suspend call preserves the reified type used for an observable argument`(@TempDir dir: File) {
+        val library = compile("""
+            package other
+            import kotlin.coroutines.intrinsics.*
+            suspend fun consume(code: Int, trace: MutableList<Int>): Int {
+                trace.add(code)
+                return suspendCoroutineUninterceptedOrReturn { if (code < 0) COROUTINE_SUSPENDED else code }
+            }
+            suspend inline fun <reified T> dispatch(value: Any?, trace: MutableList<Int>): Int =
+                consume(if (value is T) 7 else 9, trace)
+        """.trimIndent(), enabled = false) as URLClassLoader
+        val source = """
+            import other.dispatch
+            suspend inline fun <reified R> forward(x: Any?, trace: MutableList<Int>): Int = dispatch<R>(x, trace)
+            @Suppress("mutakt") suspend fun strings(x: Any?, trace: MutableList<Int>) = forward<String>(x, trace)
+            suspend fun concrete(x: Any?, trace: MutableList<Int>): Int = dispatch<String>(x, trace)
+        """.trimIndent()
+        val catalog = File(dir, "sites.tsv")
+        fun client(text: String, enabled: Boolean): URLClassLoader {
+            val compiled = compile(text, catalog.takeIf { enabled }, enabled = enabled,
+                additionalClasspath = listOf(File(library.urLs.single().toURI()))) as URLClassLoader
+            return URLClassLoader(compiled.urLs, library)
+        }
+        val original = client(source, false)
+        val measured = client(source, true)
+        val edited = client(source.replace("= dispatch<R>(x, trace)", "{ dispatch<R>(x, trace); return 0 }"), false)
+        val concreteLine = source.lines().indexOfFirst { "fun concrete(" in it } + 1
+        val sites = MutantCatalog.read(catalog).filter { it.operator == "ZeroReturn" }
+        assertEquals(listOf(concreteLine), sites.map { it.line })
+        val forwardLine = source.lines().indexOfFirst { "fun <reified R> forward(" in it } + 1
+        val skips = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it[0] == "suspend_return" }
+        assertEquals(listOf(forwardLine), skips.map { it[2].toInt() })
+        for (input in listOf(null, 42, "text")) {
+            val argument = if (input is String) 7 else 9
+            fun probe(loader: ClassLoader, name: String): Pair<Any?, List<Int>> {
+                val trace = mutableListOf<Int>()
+                return loader.call(name, input, trace, Sink()) to trace
+            }
+            activeMutant = NO_MUTANT
+            assertEquals(argument to listOf(argument), probe(original, "strings"))
+            assertEquals(probe(original, "strings"), probe(measured, "strings"))
+            assertEquals(0 to listOf(argument), probe(edited, "strings"))
+            activeMutant = sites.single().id
+            assertEquals(0 to listOf(argument), probe(measured, "concrete"))
+        }
+    }
+
+    @Test
     fun `the suspended marker passes through two instrumented modules without hiding either return`(@TempDir dir: File) {
         val base = compile("package leaf\nsuspend inline fun <T> first(xs: List<T>): T = xs[0]", enabled = false) as URLClassLoader
         val middleCatalog = File(dir, "middle/mutants.tsv")
@@ -175,6 +224,35 @@ class SuspendInlineArgumentTest {
                 assertNull(sink.completed)
             }
         }
+    }
+
+    @Test
+    fun anInlinedReadOfTheCallerContextKeepsTheOriginalContinuation(@TempDir dir: File) {
+        val producer = """
+            package other
+            import kotlin.coroutines.coroutineContext
+            suspend inline fun context() = coroutineContext
+        """.trimIndent()
+        val external = compile(producer, enabled = false) as URLClassLoader
+        val dependency = listOf(File(external.urLs.single().toURI()))
+        // Model a processed dependency with only its public method left. The load of the
+        // continuation slot is then the only clue that this function needs the caller.
+        val binary = File(dependency.single(), "other/SourceKt.class")
+        val node = ClassNode()
+        ClassReader(binary.readBytes()).accept(node, 0)
+        node.methods.removeAll { it.name == "context\$\$forInline" }
+        val writer = ClassWriter(0)
+        node.accept(writer)
+        binary.writeBytes(writer.toByteArray())
+        val source = "suspend fun read(): Any? = other.context()"
+        val catalog = File(dir, "result.tsv")
+        val output = compile(source, catalog, additionalClasspath = dependency) as URLClassLoader
+        val caller = Sink()
+        assertSame(caller.context, URLClassLoader(output.urLs, external).call("read", caller))
+        assertTrue(MutantCatalog.read(catalog).isEmpty())
+        val skips = File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("suspend_return\t") }
+        assertEquals(1, skips.size)
+        assertTrue("inline expansion" in skips.single())
     }
 
     @Test

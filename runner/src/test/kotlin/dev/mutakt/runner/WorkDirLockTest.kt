@@ -1,5 +1,7 @@
 package dev.mutakt.runner
 
+import dev.mutakt.testing.checkLockFailures
+import dev.mutakt.testing.checkLockHandoff
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
@@ -67,6 +69,14 @@ internal const val PROBE_BUSY = 3
 
 class WorkDirLockTest {
     @Test
+    fun `a change of lock owner preserves other byte ranges`(@TempDir dir: File) =
+        checkLockHandoff(dir) { WorkDirLock.acquire(it) }
+
+    @Test
+    fun `failed lock attempts preserve ownership and permit retries`(@TempDir dir: File) =
+        checkLockFailures(dir) { file, tryLock -> WorkDirLock.acquire(file, tryLock) }
+
+    @Test
     fun `a held lock stays held for other processes, also after failed attempts in this JVM`(@TempDir dir: File) {
         // POSIX의 잠금은 프로세스에 걸려, 같은 파일의 기술자를 하나라도 닫으면 풀림. 잡은 뒤 이름 확인이나 같은 JVM의 실패한
         // 시도가 기술자를 닫으면 다른 프로세스가 잡을 수 있게 됨. 같은 JVM 안에서는 보이지 않아 다른 프로세스로 확인함.
@@ -114,10 +124,7 @@ class WorkDirLockTest {
     private fun probe(lockFile: File): String {
         val output = File.createTempFile("probe", ".txt", lockFile.parentFile.parentFile)
         try {
-            val process = ProcessBuilder(
-                ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
-                LockProbe::class.java.name, lockFile.path,
-            ).redirectErrorStream(true).redirectOutput(output).start()
+            val process = java(LockProbe::class.java.name, lockFile.path).redirectOutput(output).start()
             if (!process.waitFor(60, TimeUnit.SECONDS)) {
                 process.destroyForcibly().waitFor()
                 error("the probe did not finish: ${output.readText()}")
@@ -258,8 +265,12 @@ class WorkDirLockTest {
             assertTrue(WorkDirLock.stillHeldElsewhere(lockFile, "not its value"))
             assertEquals("BUSY", probe(lockFile), "checking the lock released it")
 
+            val alias = Files.createLink(File(dir, "alias.lock").toPath(), lockFile.toPath()).toFile()
+            assertTrue(WorkDirLock.stillHeldElsewhere(alias, "not its value"))
             Files.delete(lockFile.toPath())
             assertFalse(held.stillHeld(), "a deleted lock file still counts as held")
+            assertFalse(WorkDirLock.stillHeldElsewhere(alias, "not its value"),
+                "a hard link to the old file must not hide the loss of the locked path")
             lockFile.writeText("a new file of the same name")
             assertFalse(held.stillHeld(), "a new file of the same name counts as the held one")
         }
@@ -381,7 +392,10 @@ class WorkDirLockTest {
         .associate { it.relativeTo(work).invariantSeparatorsPath to runCatching { it.readText() }.getOrDefault("<unreadable>") }
 
     private fun java(vararg args: String) = ProcessBuilder(
-        listOf(ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path")) + args,
+        listOfNotNull(
+            ProcessHandle.current().info().command().get(), System.getProperty("mutakt.testCoverageAgent"),
+            "-cp", System.getProperty("java.class.path"),
+        ) + args,
     ).redirectErrorStream(true)
 
     private fun waitForMarker(dir: File): File {

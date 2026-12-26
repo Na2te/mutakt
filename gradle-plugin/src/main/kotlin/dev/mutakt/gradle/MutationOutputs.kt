@@ -263,10 +263,11 @@ internal class MutationOutputs(
     } catch (_: IllegalArgumentException) {
         false
     }
+}
 
-    private fun digest(file: File): String {
-        val hash = MessageDigest.getInstance("SHA-256")
-        DigestInputStream(file.inputStream(), hash).use { it.transferTo(OutputStream.nullOutputStream()) }
-        return HexFormat.of().formatHex(hash.digest())
-    }
+/** 입력과 출력 모두 파일 크기에 관계없이 버퍼 단위로 읽음. */
+internal fun digest(file: File): String {
+    val hash = MessageDigest.getInstance("SHA-256")
+    DigestInputStream(file.inputStream(), hash).use { it.transferTo(OutputStream.nullOutputStream()) }
+    return HexFormat.of().formatHex(hash.digest())
 }

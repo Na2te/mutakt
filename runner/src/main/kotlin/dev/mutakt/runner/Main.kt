@@ -10,6 +10,8 @@ import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import kotlin.math.ceil
 import kotlin.system.exitProcess
 
 /**
@@ -118,7 +120,7 @@ fun main(args: Array<String>) {
                 options["--test-class-names-file"]?.let { taken.requireClasses(File(it).readLines().filter(String::isNotBlank)) }
                 gradle?.useSnapshot(taken)
             } catch (e: Throwable) {
-                taken.close()
+                taken.closeAfterRun(e)
                 throw e
             }
         }
@@ -138,17 +140,21 @@ fun main(args: Array<String>) {
         failure = e
         throw e
     } finally {
-        try {
-            snapshot.close()
-        } catch (e: Throwable) {
-            // 남은 복사본은 다음 러너가 시작할 때 지움. 판정은 그대로 두되 알림.
-            failure?.addSuppressed(e) ?: System.err.println("mutakt: could not delete the classpath copy: ${e.message}")
-        }
+        snapshot.closeAfterRun(failure)
     }
     // 잠금을 잃은 채 끝나면 판정의 성패와 상관없이 잃었다고 알림. 끝까지 쥐었을 때만 정상으로 끝나고, `mutate`는 그때만
     // 결과를 내놓음.
     lockWatch.check()
     if (status != 0) exitProcess(status)
+}
+
+/** 복사본 검증이나 판정에서 난 오류를 보존함. 남은 복사본은 다음 러너가 시작할 때 지움. */
+internal fun ClasspathSnapshot.closeAfterRun(failure: Throwable?, warn: (String) -> Unit = System.err::println) {
+    try {
+        close()
+    } catch (e: Throwable) {
+        failure?.addSuppressed(e) ?: warn("mutakt: could not delete the classpath copy: ${e.message}")
+    }
 }
 
 /** 변이체를 판정함. 처리한 실패는 1을, 그 밖에는 0을 돌려줌. 결과 파일에 쓰기 직전마다 [checkLocks]로 잠금을 확인함. */
@@ -329,8 +335,22 @@ private fun lineHead(file: RandomAccessFile, start: Long, end: Long, fallback: C
     file.readFully(bytes)
     // Windows의 테스트 JVM은 줄을 CRLF로 끝냄.
     val complete = bytes.size.toLong() == end - start
-    val decoded = explicitCharset?.let { bytes.toString(it) } ?: decodeLine(bytes, complete, fallback)
+    val decoded = when {
+        explicitCharset == null -> decodeLine(bytes, complete, fallback)
+        complete -> bytes.toString(explicitCharset)
+        else -> decodePrefix(bytes, explicitCharset)
+    }
     return if (complete) decoded.removeSuffix("\r") else decoded + "... (line cut)"
+}
+
+/** 잘린 줄은 뒤에 바이트가 더 있음. 중간의 오류만 대체하고 끝에서 잘린 글자는 디코더에 남겨 둠. */
+private fun decodePrefix(bytes: ByteArray, charset: Charset): String {
+    val decoder = charset.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPLACE)
+        .onUnmappableCharacter(CodingErrorAction.REPLACE)
+    val chars = CharBuffer.allocate(ceil(bytes.size * decoder.maxCharsPerByte()).toInt())
+    decoder.decode(ByteBuffer.wrap(bytes), chars, false)
+    return chars.flip().toString()
 }
 
 /**
@@ -362,7 +382,8 @@ private fun decodeLine(bytes: ByteArray, complete: Boolean, fallback: Charset): 
                 append(native.second)
                 input.position(start + native.first)
             } else {
-                if (!complete && input.remaining() == 1) break
+                // 줄을 자른 뒤에도 디코더가 더 기다리는 경우만 뺌. 이미 확정된 오류는 대체 문자로 표시함.
+                if (!complete && fallback.newDecoder().decode(input.duplicate(), chars.clear(), false).isUnderflow) break
                 append('\uFFFD')
                 input.position(start + result.length())
             }

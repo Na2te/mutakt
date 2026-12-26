@@ -16,7 +16,6 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
 import kotlin.random.Random
 
 /**
@@ -238,19 +237,6 @@ internal class RunTempDirectories(
 
         private fun hash(text: String) =
             MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
-
-        /**
-         * [pid]·[start]로 기록한 러너가 아직 살아 있을 수 있는지. 시작 시각을 모르면 살아 있다고 봄. 다른 실행의 디렉터리를
-         * 지우는 것보다 남기는 편이 안전함.
-         */
-        fun ownerAlive(pid: String, start: String): Boolean {
-            val handle = pid.toLongOrNull()?.let { ProcessHandle.of(it).orElse(null) } ?: return false
-            if (!handle.isAlive) return false
-            val recorded = start.toLongOrNull() ?: return true
-            val actual = handle.info().startInstant().orElse(null)?.toEpochMilli() ?: return true
-            // 시작 시각을 읽는 방법에 따라 조금 어긋날 수 있어 1초 안이면 같은 프로세스로 봄.
-            return abs(actual - recorded) < 1000
-        }
 
         fun deadlineAfter(millis: Long) = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis)
 

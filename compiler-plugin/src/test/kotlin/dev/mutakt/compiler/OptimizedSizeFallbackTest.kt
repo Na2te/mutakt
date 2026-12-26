@@ -130,6 +130,40 @@ class OptimizedSizeFallbackTest {
         }
     }
 
+    @Test
+    fun restoredCopiesOfSharedInlineMutantsRemainInTheCatalog(@TempDir dir: File) {
+        val source = """
+            @Suppress("NOTHING_TO_INLINE") inline fun adjusted(x: Int): Int = x + 1 // shared
+            fun small(x: Int): Int = adjusted(x)
+        """.trimIndent() + "\n" + source(80).replace(
+            "listOf(1, 2, 3).count(a)", "listOf(1, 2, 3).count(a) + adjusted(x)"
+        )
+        val original = compile(source, enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val protected = compile(source, catalog, module = ":app", arguments = protection(original))
+        val records = scope(catalog)
+        val fallback = records.single { it[0] == "bytecode_fallback" }
+        assertEquals("SourceKt.g(I)I", fallback[3])
+        val eliminated = records.filter { it[0] == "eliminated" }.map { it[3] }.toSet()
+        assertTrue(eliminated.isNotEmpty())
+        assertEquals(eliminated.size, fallback[4].substringAfter(";removed=").toInt())
+
+        val shared = MutantCatalog.read(catalog).filter { it.line == lineOf(source, "shared") }
+        assertEquals(setOf("ReplaceArithmetic", "ZeroReturn"), shared.map { it.operator }.toSet())
+        val partial = records.filter { it[0] == "partial" }.map { it[3] to it[4] }
+        assertEquals(shared.map { it.id to "${fallback[3]};column=${it.column}" }.toSet(), partial.toSet())
+        assertEquals(shared.size, partial.size)
+
+        val ordinaryLarge = original.call("g", 4)
+        assertEquals(5, protected.call("small", 4))
+        assertEquals(ordinaryLarge, protected.call("g", 4))
+        for (site in shared) {
+            activeMutant = site.id
+            assertEquals(if (site.operator == "ReplaceArithmetic") 3 else 0, protected.call("small", 4))
+            assertEquals(ordinaryLarge, protected.call("g", 4))
+        }
+    }
+
     /** 상수 풀이 작은 새 클래스에 그대로 쓴 길이가 상한 안인지. 실제 클래스의 `ldc`는 이보다 길 수 있음. */
     private fun encodes(method: MethodNode): Boolean {
         val writer = ClassWriter(0)

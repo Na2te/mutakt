@@ -25,7 +25,7 @@ private const val EXIT_TRAP_PROPERTY = "mutakt.test.exitTrap"
 
 /** `System.exit`을 막는 SecurityManager를 둠. `System.exit`을 부르는 코드를 시험할 때 흔히 쓰는 방법임. */
 @Suppress("DEPRECATION")
-private fun trapExit() = System.setSecurityManager(object : SecurityManager() {
+internal fun trapExit() = System.setSecurityManager(object : SecurityManager() {
     override fun checkPermission(perm: Permission) {}
     override fun checkExit(status: Int) = throw SecurityException("exit($status) trapped by test")
 })
@@ -36,6 +36,7 @@ class LeavesExitTrap {
     @Test
     fun run() {
         trapExit()
+        WaitingHelper.start(File(System.getProperty(EXIT_TRAP_PROPERTY), "helper.pid"))
         Thread { Thread.sleep(Long.MAX_VALUE) }.start()
     }
 }
@@ -46,6 +47,7 @@ class WaitsBehindExitTrap {
     @Test
     fun run() {
         trapExit()
+        WaitingHelper.start(File(System.getProperty(EXIT_TRAP_PROPERTY), "helper.pid"))
         File(System.getProperty(EXIT_TRAP_PROPERTY), "marker").writeText("trapped")
         Thread.sleep(Long.MAX_VALUE)
     }
@@ -59,8 +61,38 @@ object RunnerStandIn {
     }
 }
 
+@EnabledIfSystemProperty(named = EXIT_TRAP_PROPERTY, matches = ".+")
+class RefusesManagerReset {
+    @Test
+    @Suppress("DEPRECATION")
+    fun run() {
+        System.setSecurityManager(object : SecurityManager() {
+            override fun checkPermission(perm: Permission) {
+                if (perm is RuntimePermission && perm.name == "setSecurityManager") {
+                    throw SecurityException("reset refused by fixture")
+                }
+            }
+        })
+    }
+}
+
 @EnabledForJreRange(max = JRE.JAVA_23, disabledReason = "JDK 24 and later cannot install a SecurityManager")
 class TestRunMainTest {
+    @Test
+    fun `a refused reset is diagnosed even when the test still allows exit`(@TempDir dir: File) {
+        val log = File(dir, "output.txt")
+        val child = ProcessBuilder(testRun(dir, RefusesManagerReset::class.java))
+            .redirectErrorStream(true).redirectOutput(log).start()
+        try {
+            assertTrue(child.waitFor(30, TimeUnit.SECONDS))
+            assertEquals(0, child.exitValue(), log.readText())
+            assertEquals("1 0", File(dir, "result.txt").readText())
+            assertTrue(log.readLines().any { "cannot remove the SecurityManager" in it && "reset refused by fixture" in it })
+        } finally {
+            child.destroyForcibly().waitFor()
+        }
+    }
+
     @Test
     fun `a SecurityManager a test leaves does not keep the test JVM running`(@TempDir dir: File) {
         val testJvm = ProcessBuilder(testRun(dir, LeavesExitTrap::class.java))
@@ -70,6 +102,7 @@ class TestRunMainTest {
 
         assertTrue(ended, "the test JVM kept running after writing its result")
         assertEquals("1 0", File(dir, "result.txt").readText())
+        WaitingHelper.assertStopped(File(dir, "helper.pid"))
     }
 
     @Test
@@ -85,7 +118,8 @@ class TestRunMainTest {
             runner.destroyForcibly().waitFor()
         }
 
-        runCatching { CompletableFuture.allOf(*started.map { it.onExit() }.toTypedArray()).get(120, TimeUnit.SECONDS) }
+        // The fixture's helper exits by itself after 60 s. Check before it can hide a missed cleanup.
+        runCatching { CompletableFuture.allOf(*started.map { it.onExit() }.toTypedArray()).get(30, TimeUnit.SECONDS) }
         val left = started.filter { it.isAlive }
         destroyAll(left)
         assertEquals(emptyList<ProcessHandle>(), left, "the test JVM kept running after its runner was killed")
@@ -94,10 +128,10 @@ class TestRunMainTest {
     /** [testClass]를 `TestRunMain`으로 돌리는 명령. 결과 파일은 [dir]의 `result.txt`임. */
     private fun testRun(dir: File, testClass: Class<*>): List<String> {
         val names = File(dir, "names.txt").apply { writeText(testClass.name) }
-        return listOf(
-            java, "-cp", classpath,
+        return listOfNotNull(
+            java, System.getProperty("mutakt.testCoverageAgent"), "-cp", classpath,
             // JDK 18~23은 이 값이 있어야 테스트가 SecurityManager를 둘 수 있음.
-            "-Djava.security.manager=allow", "-D$EXIT_TRAP_PROPERTY=$dir",
+            "-Djava.security.manager=allow".takeIf { Runtime.version().feature() >= 18 }, "-D$EXIT_TRAP_PROPERTY=$dir",
             "dev.mutakt.runner.TestRunMain", "--result", File(dir, "result.txt").path,
             "--test-class-names-file", names.path,
         )

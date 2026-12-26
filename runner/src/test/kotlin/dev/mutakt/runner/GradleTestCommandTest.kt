@@ -1,5 +1,6 @@
 package dev.mutakt.runner
 
+import org.junit.jupiter.api.Assertions.assertDoesNotThrow
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -94,6 +95,8 @@ class GradleTestCommandTest {
             setProperty("projectDir", dir.path)
             setProperty("gradleUserHome", dir.path)
             setProperty("testTask", ":test")
+            setProperty("environment.count", "1")
+            setProperty("environment.0", "CHECK_MODE=strict")
         }.let { properties -> configuration.outputStream().use { properties.store(it, null) } }
         val command = GradleTestCommand(configuration)
 
@@ -102,6 +105,36 @@ class GradleTestCommandTest {
             command.command(File(run, "result.txt"), dir.toPath(), 1, "1", clear)
             val written = Properties().apply { File(run, "test.properties").inputStream().use(::load) }
             assertEquals(clear.toString(), written.getProperty("clearTaskTimeout"))
+            assertEquals(":test", written.getProperty("testTask"))
+            assertEquals("1", written.getProperty("environment.count"))
+            assertEquals("CHECK_MODE=strict", written.getProperty("environment.0"))
         }
+    }
+
+    @Test
+    fun `the nested command selects the Gradle launcher among distribution libraries`(@TempDir dir: File) {
+        val lib = File(dir, "lib").apply { mkdirs() }
+        File(lib, "annotations.jar").createNewFile()
+        val configuration = File(dir, "settings.properties")
+        Properties().apply {
+            setProperty("gradleHome", dir.path)
+            setProperty("gradleJava", "java")
+            setProperty("projectDir", dir.path)
+            setProperty("gradleUserHome", dir.path)
+            setProperty("testTask", ":test")
+        }.let { properties -> configuration.outputStream().use { properties.store(it, null) } }
+        val command = GradleTestCommand(configuration)
+        fun selectedLauncher(name: String): File {
+            val run = File(dir, name).apply { mkdirs() }
+            val args = command.command(File(run, "result"), dir.toPath(), 1, "", false)
+            val expanded = expandJavaArgumentFiles(args.drop(1), dir)
+            assertEquals("-cp", expanded.first())
+            return File(expanded[1])
+        }
+        assertThrows(NoSuchElementException::class.java) { selectedLauncher("unrelated-only") }
+        val legacy = File(lib, "gradle-launcher-8.3.jar").apply { createNewFile() }
+        assertEquals(legacy, assertDoesNotThrow<File> { selectedLauncher("legacy") })
+        val modern = File(lib, "gradle-gradle-cli-main-9.8.2.jar").apply { createNewFile() }
+        assertEquals(modern, selectedLauncher("modern"))
     }
 }

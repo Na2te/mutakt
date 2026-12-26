@@ -38,11 +38,11 @@ private fun registerAndroidVariants(project: Project, register: (String, TaskPro
     if (project.mutantsEnabled && factory == null) {
         throw GradleException("mutakt Android support requires AGP 9 with built-in Kotlin enabled")
     }
-    if (project.mutantsEnabled) checkKotlinVersion((factory as KotlinBasePlugin).pluginVersion)
+    val compilerArtifact = if (project.mutantsEnabled) compilerArtifactFor((factory as KotlinBasePlugin).pluginVersion) else null
     for (test in tests) {
         val suffix = test.name.removePrefix("test").removeSuffix("UnitTest")
         val variant = suffix.replaceFirstChar(Char::lowercaseChar)
-        if (project.mutantsEnabled) createAndroidMutants(project, factory!!, test, suffix, variant)
+        if (compilerArtifact != null) createAndroidMutants(project, factory!!, test, suffix, variant, compilerArtifact)
         val name = "mutate$suffix"
         register(name, project.tasks.named(test.name, Test::class.java), variant)
         aggregate.configure { it.dependsOn(name) }
@@ -52,7 +52,9 @@ private fun registerAndroidVariants(project: Project, register: (String, TaskPro
     }
 }
 
-private fun createAndroidMutants(project: Project, factory: KotlinJvmFactory, test: Test, suffix: String, variant: String) {
+private fun createAndroidMutants(
+    project: Project, factory: KotlinJvmFactory, test: Test, suffix: String, variant: String, compilerArtifact: String,
+) {
     val original = project.tasks.named("compile${suffix}Kotlin", KotlinJvmCompile::class.java)
     val runtime = project.configurations.maybeCreate("mutaktAndroidRuntime").apply {
         isCanBeConsumed = false
@@ -63,7 +65,7 @@ private fun createAndroidMutants(project: Project, factory: KotlinJvmFactory, te
         isCanBeConsumed = false
         resolutionStrategy.deactivateDependencyLocking()
     }
-    if (compiler.dependencies.isEmpty()) project.dependencies.add(compiler.name, "$GROUP:mutakt-compiler-plugin:$VERSION")
+    if (compiler.dependencies.isEmpty()) project.dependencies.add(compiler.name, "$GROUP:$compilerArtifact:$VERSION")
     val catalogDir = project.layout.buildDirectory.dir("mutakt/$variant/catalog")
     val catalog = catalogDir.map { it.file("mutants.tsv") }
     val kotlin = project.extensions.getByName("kotlin") as KotlinTopLevelExtensionConfig

@@ -8,8 +8,11 @@ The [device-test design](#instrumentationdevice-execution-design) describes the 
 
 ## Local unit tests
 
-Use AGP 9 with built-in Kotlin and Kotlin **2.4.21**. The compiler plugin requires this exact Kotlin version.
-AGP supports overriding its Kotlin dependency in the root build:
+Start with your project's AGP 9 version and enable built-in Kotlin.
+**mutakt 0.2.2** accepts Kotlin **2.4.21** and **2.5.0**. Change the Kotlin classpath version below
+to switch between them. mutakt selects the matching compiler plugin automatically. Before 0.2.2 is
+available on Maven Central, use a [local candidate](RELEASING.md#local-candidate-verification) or
+use 0.2.1 with Kotlin 2.4.21. Set AGP's Kotlin dependency in the root build.
 
 ```kotlin
 buildscript {
@@ -17,7 +20,7 @@ buildscript {
 }
 plugins {
     id("com.android.library") version "9.4.1" // or com.android.application
-    id("io.github.na2te.mutakt") version "0.2.1"
+    id("io.github.na2te.mutakt") version "0.2.2"
 }
 ```
 
@@ -62,12 +65,51 @@ own setup/teardown hooks. `mutakt { testExecution.set("gradle") }` forces this p
 
 ## Compatibility verification
 
-The integration suite covers AGP **9.2.1** and **9.4.1**, Kotlin **2.4.21**, Gradle **9.8.2**, SDK platform **36**
-and Java **17 or newer**. The 9.2.1 check explicitly runs with Java 17. It exercises mixed Kotlin/Java input,
-generated BuildConfig access, internal inline functions, KILLED/SURVIVED reports, configuration-cache reuse,
-and unchanged ordinary artifacts/reports. Other AGP or Gradle combinations are not certified by this matrix.
+The [tested combinations](README.md#android-local-unit-tests) list the Gradle versions that passed for
+each AGP release on Windows 11, JDK 21 and SDK 36. Earlier checks of mutakt 0.2.1 also passed with
+AGP 9.2.1 and 9.4.1 on Gradle 9.8.2. To keep Gradle and AGP unchanged when switching Kotlin versions,
+try Gradle 9.6.0 with AGP 9.2.1 or 9.3.1. Both pairs fall within [Kotlin's fully supported range](https://kotlinlang.org/docs/gradle-configure-project.html).
 
-Run the Android checks with an Android SDK containing platform 36:
+Two constraints came up in the checks at the lower end of the range.
+
+- With Kotlin 2.4.21, Gradle 8.14.9 and AGP 8.13.2, mutakt rejected mutation testing because it requires AGP 9 with built-in Kotlin.
+- With Kotlin 2.5.0 and AGP 9.5.3, AGP rejected Gradle 9.3.1 during configuration. Use Gradle 9.6.0 or newer. Check [the minimum for each AGP series](https://developer.android.com/build/releases/about-agp#updating-gradle) and [Gradle's JDK requirements](https://docs.gradle.org/current/userguide/compatibility.html).
+
+The direct check compiles the mixed Kotlin/Java library, activates each of four mutants in a local unit
+test and inspects the ordinary AAR. It passed for 8 combinations on mutakt 0.2.1.
+
+For the local 0.2.2 candidate we ran both the direct check and `mutateDebug bundleDebugAar` on all
+18 Gradle and AGP pairs in the last column of the [compatibility table](README.md#android-local-unit-tests).
+Each pair passed with Kotlin 2.4.21 and 2.5.0. All 36 reports had the same four verdicts.
+
+| Verdict | Operators |
+|---|---|
+| KILLED | `NegateComparison`, `FalseReturn` |
+| SURVIVED | `ConditionalBoundary`, `TrueReturn` |
+
+Both checks verified that the instrumented class contained mutation gates and the class in the ordinary
+AAR did not. These results cover the listed versions and local unit tests. Device tests, release
+shrinking and other patch versions were outside the scope of these checks.
+
+### Reproducing a check
+
+From the repository root, use Node.js 22, a JDK supported by your Gradle version and Android SDK platform 36.
+Set `ANDROID_HOME` and `JAVA_HOME`. Each command uses a fresh example and its own wrapper under `build/compatibility`.
+The checkout's wrapper stays unchanged.
+
+```sh
+node scripts/verify-compatibility.mjs central 0.2.1 2.4.21 9.6.0 9.3.1
+./gradlew publishAllPublicationsToLocalRepository
+node scripts/verify-compatibility.mjs build/repo 0.2.2-SNAPSHOT 2.5.0 9.6.0 9.4.1
+node scripts/verify-compatibility.mjs build/repo 0.2.2-SNAPSHOT 2.5.0 9.6.0 9.4.1 --full
+```
+
+The commands without `--full` run `testDebugUnitTest` with the compiler plugin enabled. They check the original
+result and all four mutations of the inline call at ages 17, 18 and 30, including the Java dependency and
+generated `BuildConfig`. Adding `--full` runs `mutateDebug` with the original example tests and verifies the
+report. Both modes build the ordinary AAR and check that only the separate mutation classes contain mutation calls.
+
+The Android integration suite also exercises cache reuse, application flavors, APK isolation and preservation of ordinary test reports. Run it with SDK platform 36 installed.
 
 ```sh
 ./gradlew :gradle-plugin:test -PandroidTests=true --tests dev.mutakt.gradle.AndroidMutationTest

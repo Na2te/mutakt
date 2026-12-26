@@ -34,6 +34,9 @@ object FakeTestRun {
     fun main(args: Array<String>) {
         val result = File(args.toList().chunked(2).associate { (name, value) -> name to value }.getValue("--result"))
         val mutant = System.getProperty(MUTANT_PROPERTY)
+        if (mutant == NO_MUTANT && java.lang.Boolean.getBoolean("mutakt.test.failBaseline")) {
+            return writeTestResult(result, 0, 1, listOf("baseline failure"))
+        }
         if (mutant.startsWith("capped-crash-") && !File(result.parentFile.parentFile, "finish").isFile) {
             println("x".repeat(100_000) + mutant)
             exitProcess(19)
@@ -43,6 +46,10 @@ object FakeTestRun {
             "noisy-crash" -> {
                 print("x".repeat(100_000))
                 println("diagnostic tail retained")
+                exitProcess(19)
+            }
+            ":example#1", ":example#2", ":example#10" -> {
+                println(if (mutant == ":example#10") "message" else "0message")
                 exitProcess(19)
             }
             "1" -> Thread.sleep(Long.MAX_VALUE)
@@ -60,9 +67,10 @@ object FakeTestRun {
             }
             "2" -> exitProcess(0)
             // 별도 빌드가 태스크 시간 제한으로 스스로 멈춤: 클래스패스 기록과 멈춤 기록을 남기고 결과 없이 끝남.
-            "gradle-task-timeout" -> {
+            "gradle-task-timeout", "gradle-task-timeout-malformed" -> {
                 File(result.parentFile, CLASSPATH_CHECK).writeText("ok")
-                File(result.parentFile, GRADLE_STOP).writeText("task-timeout	5000")
+                val duration = if (mutant == "gradle-task-timeout") "5000" else "bad"
+                File(result.parentFile, GRADLE_STOP).writeText("task-timeout\t$duration")
                 exitProcess(1)
             }
             // 멈춤 기록을 남기고도 JVM이 늦게 끝남: 러너의 제한에 걸려 죽어도 시간 초과가 아니라 Gradle의 멈춤으로 읽어야 함.
@@ -196,6 +204,11 @@ object FakeTestRun {
                 File(result.parentFile, CLASSPATH_CHECK).writeText("ok")
                 result.writeText("1 0")
             }
+            "emit-class" -> {
+                val target = Path.of(System.getProperty("fixture.class.output"))
+                FakeRunIdChild::class.java.getResourceAsStream("FakeRunIdChild.class")!!.use { Files.copy(it, target) }
+                result.writeText("1 0")
+            }
             else -> result.writeText("2 0")
         }
     }
@@ -249,6 +262,7 @@ private fun forkedTests(
     maxParallelForks: Int = 1,
     jvmArgs: List<String> = emptyList(),
     cleanupWaitMillis: Long = 1_000,
+    warn: (String) -> Unit = System.err::println,
 ) = ForkedTests(
     java = File(ProcessHandle.current().info().command().get()),
     jvmArgs = jvmArgs,
@@ -258,6 +272,7 @@ private fun forkedTests(
     maxParallelForks = maxParallelForks,
     mainClass = FakeTestRun::class.java.name,
     cleanupWaitMillis = cleanupWaitMillis,
+    warn = warn,
 )
 
 /** [link]에 [target]을 가리키는 디렉터리 링크를 만듦. Windows는 관리자 권한 없이 되는 junction, 그 밖은 심볼릭 링크. */
@@ -271,14 +286,23 @@ fun createDirectoryLink(link: File, target: File): Boolean =
 class ForkedTestsTest {
     @Test
     fun `parallel crashes share a bounded local budget and newer attempts retire stale tails`(@TempDir dir: File) {
-        val tests = forkedTests(dir, maxParallelForks = 2)
-        val ids = (0 until CRASH_LOG_LIMIT + 2).map { "capped-crash-$it" }
+        val warnings = Collections.synchronizedList(mutableListOf<String>())
+        val tests = forkedTests(dir, maxParallelForks = 2, warn = { warnings.add(it) })
+        val ids = (0 until CRASH_LOG_LIMIT + 3).map { "capped-crash-$it" }
         val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
-        try {
-            ids.map { id -> pool.submit<RunResult> { tests.run(id, 30_000) } }.forEach {
+        fun crash(batch: List<String>) {
+            batch.map { id -> pool.submit<RunResult> { tests.run(id, 30_000) } }.forEach {
                 assertEquals(RunResult.Crashed(19), it.get())
             }
+        }
+        try {
+            crash(ids.take(CRASH_LOG_LIMIT))
+            assertTrue(warnings.none { "further crash output is omitted" in it })
+            crash(listOf(ids[CRASH_LOG_LIMIT]))
+            assertEquals(1, warnings.count { "further crash output is omitted" in it })
+            crash(ids.drop(CRASH_LOG_LIMIT + 1))
         } finally { pool.shutdownNow() }
+        assertEquals(1, warnings.count { "further crash output is omitted" in it })
         val folder = File(dir, "crashes")
         val tails = folder.listFiles().orEmpty()
         assertEquals(CRASH_LOG_LIMIT, tails.size)
@@ -293,6 +317,21 @@ class ForkedTestsTest {
         val keep = File(folder, "my.log").apply { writeText("keep") }
         forkedTests(dir)
         assertEquals(listOf(keep), folder.listFiles().orEmpty().toList())
+    }
+
+    @Test
+    fun `each crashed mutant retains its own output when IDs or output share a prefix`(@TempDir dir: File) {
+        val tests = forkedTests(dir)
+        val expected = mapOf(":example#1" to "0message", ":example#2" to "0message", ":example#10" to "message")
+        for (id in expected.keys) assertEquals(RunResult.Crashed(19), tests.run(id, 30_000), id)
+
+        val logs = File(dir, "crashes").listFiles().orEmpty()
+        assertEquals(expected.size, logs.size)
+        for ((id, output) in expected) {
+            val reference = tests.testsRunningWhenInterrupted(id).single()
+            val log = logs.single { reference.endsWith(it.absolutePath) }
+            assertEquals(output, log.readLines().last(), id)
+        }
     }
 
     @ParameterizedTest
@@ -314,6 +353,19 @@ class ForkedTestsTest {
         assertEquals(65_536L, log.length())
         assertTrue(log.readText().contains("diagnostic tail retained"))
         assertTrue(tests.testsRunningWhenInterrupted("noisy-crash").any { log.absolutePath in it })
+    }
+
+    @Test
+    fun `a failed baseline and a passing mutant do not create an assertion log`(@TempDir dir: File) {
+        val tests = forkedTests(dir, jvmArgs = listOf("-Dmutakt.test.failBaseline=true"))
+        val log = File(dir, "failures.tsv")
+        assertEquals(RunResult.Finished(0, 1, listOf("baseline failure")), tests.run(NO_MUTANT, null))
+        tests.writeFailureLog(log)
+        assertFalse(log.exists())
+
+        assertEquals(RunResult.Finished(2, 0), tests.run("passing", 30_000))
+        tests.writeFailureLog(log)
+        assertFalse(log.exists())
     }
 
     @Test
@@ -403,16 +455,25 @@ class ForkedTestsTest {
             import java.util.Base64;
             import java.nio.charset.StandardCharsets;
             class ArgProbe {
+                static void printValue(String value) {
+                    System.out.println(Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8)));
+                }
                 public static void main(String[] args) {
-                    for (String arg : args) System.out.println(Base64.getEncoder().encodeToString(arg.getBytes(StandardCharsets.UTF_8)));
+                    printValue("-Dmutakt.probe=" + System.getProperty("mutakt.probe"));
+                    for (String arg : args) printValue(arg);
                 }
             }
         """.trimIndent())
         val content = buildString {
+            // Split the first quoted escape across two 4096-byte reads by the launcher.
+            val property = "\"-Dmutakt.probe=first"
+            append(" ".repeat(4095 - property.length))
+            append(property)
+            append("\\nsecond\\rthird\\tfourth\\flast\"\n")
             append("ArgProbe.java\n-Djava.io.tmpdir=scratch#cache\r\n")
             append("\"-Dquoted=scratch#cache\" standalone # comment\n")
             append("prefix'KEPT'unquoted#comment\nNEXT\n\"\" next\n")
-            append(" ".repeat(4092 - length))
+            append(" ".repeat(8192 - 4 - length))
             append("longToken#comment across the read boundary\nnextToken\n")
             append("\"a\\\n   b\" trailing#comment")
         }
@@ -422,7 +483,9 @@ class ForkedTestsTest {
         val output = process.inputStream.bufferedReader().readLines()
         assertEquals(0, process.waitFor(), output.toString())
         val actual = output.map { String(java.util.Base64.getDecoder().decode(it), Charsets.UTF_8) }
-        assertEquals(actual, expandJavaArgumentFiles(listOf("@${file.name}"), dir).drop(1))
+        assertEquals("-Dmutakt.probe=first\nsecond\rthird\tfourth\u000clast", actual.first())
+        val expected = listOf(actual.first(), "ArgProbe.java") + actual.drop(1)
+        assertEquals(expected, expandJavaArgumentFiles(listOf("@${file.name}"), dir))
     }
 
     @Test
@@ -435,6 +498,21 @@ class ForkedTestsTest {
             ),
         )
         assertEquals(listOf("-Dz=0"), expandJavaArgumentFiles(listOf("-Dz=0", "@missing.args"), dir))
+    }
+
+    @Test
+    fun `argument file expansion preserves the last word at end of file`(@TempDir dir: File) {
+        val file = File(dir, "jvm.args")
+        fun expand(text: String): List<String> {
+            file.writeText(text, nativeCharset)
+            return expandJavaArgumentFiles(listOf("@${file.name}"), dir)
+        }
+
+        assertEquals(listOf("-Dprobe=open value"), expand("\"-Dprobe=open value"))
+        assertEquals(0, expand("\"\"").size)
+        assertEquals(listOf(""), expand("\"\" "))
+        assertEquals(emptyList<String>(), expand("first\"quoted\"tail#comment"))
+        assertEquals(emptyList<String>(), expand("\"unfinished\\"))
     }
 
     @Test
@@ -767,6 +845,23 @@ class ForkedTestsTest {
     }
 
     @Test
+    fun `a passing test JVM that changes the classpath invalidates its own result`(@TempDir dir: File) {
+        val classes = File(dir, "classes")
+        val output = File(classes, "dev/mutakt/runner/FakeRunIdChild.class")
+        output.parentFile.mkdirs()
+        val tests = ForkedTests(
+            java = File(ProcessHandle.current().info().command().get()),
+            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::File) + classes,
+            jvmArgs = listOf("-Dfixture.class.output=${output.absolutePath}"),
+            mainClass = FakeTestRun::class.java.name, rootDir = dir, workDir = dir,
+        )
+        assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("classpath-kept", 30_000))
+        val failure = assertThrows(IllegalStateException::class.java) { tests.run("emit-class", 30_000) }
+        assertTrue(output.isFile)
+        assertTrue(output.path in failure.message.orEmpty(), failure.message)
+    }
+
+    @Test
     fun `when the classpath record is required, a result without it is not accepted`(@TempDir dir: File) {
         val tests = ForkedTests(
             java = File(ProcessHandle.current().info().command().get()),
@@ -794,6 +889,7 @@ class ForkedTestsTest {
             workDir = dir, rootDir = dir, mainClass = FakeTestRun::class.java.name, requireClasspathCheck = true,
         )
         assertEquals(RunResult.StoppedByGradle(GradleStop.TASK_TIMEOUT, 5_000), tests.run("gradle-task-timeout", 30_000))
+        assertEquals(RunResult.StoppedByGradle(GradleStop.TASK_TIMEOUT, null), tests.run("gradle-task-timeout-malformed", 30_000))
         assertEquals(RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null), tests.run("gradle-lock-timeout", 30_000))
         // 멈춤 기록 없이 끝난 실행은 테스트 전에 끝난 `Crashed`임.
         assertEquals(RunResult.Crashed(0, beforeTests = true), tests.run("2", 30_000))
@@ -858,7 +954,7 @@ class ForkedTestsTest {
         assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("publish-late", PUBLISH_LATE_LIMIT_MILLIS))
         // 끝내 옮기지 못한 결과는 잠깐 기다린 뒤 틀린 결과임.
         val stuck = tests.run("staged-then-hang", 5_000)
-        assertTrue(stuck is RunResult.InvalidResult, stuck.toString())
+        assertEquals(RunResult.InvalidResult("test result publication did not finish"), stuck)
     }
 
     @Test
@@ -871,7 +967,10 @@ class ForkedTestsTest {
             warn = { warnings += it },
         )
 
-        repeat(2) { assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("timeout-not-cleared", 30_000)) }
+        repeat(2) {
+            assertEquals(RunResult.Finished(succeeded = 1, failed = 0), tests.run("timeout-not-cleared", 30_000))
+            assertEquals(1, warnings.size, "the first affected run should warn and subsequent runs should stay quiet")
+        }
 
         val warning = warnings.single()
         assertTrue("could not remove the timeout of the test task" in warning && "property is final" in warning, warning)
@@ -934,6 +1033,27 @@ class ForkedTestsTest {
         val rest = """server\share\""" + "d".repeat(300) + """\java-0.args"""
 
         assertEquals("""\\?\UNC\$rest""", launcherPath(File("""\\$rest""")))
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `the Java launcher can read argument files at the Windows path length boundary`(@TempDir dir: File) {
+        val parent = dir.toPath().toRealPath()
+        for (length in listOf(259, 260)) {
+            val nameLength = length - parent.toString().length - 1
+            if (nameLength !in 1..255) abort<Unit>("the temporary directory cannot hold an argument file at length $length")
+            val args = parent.resolve("a".repeat(nameLength))
+            Files.writeString(args, "-version\n")
+            val output = File(dir, "launcher-$length.log")
+            val java = ProcessHandle.current().info().command().get()
+            val process = ProcessBuilder(java, "@${launcherPath(args.toFile())}")
+                .redirectErrorStream(true).redirectOutput(output).start()
+            try {
+                assertTrue(process.waitFor(20, TimeUnit.SECONDS))
+                assertEquals(0, process.exitValue(), "Java could not read the $length-character argument file")
+                assertTrue("version" in output.readText(), "Java did not process the argument file")
+            } finally { if (process.isAlive) process.destroyForcibly().waitFor() }
+        }
     }
 
     /** [dir]에서 한 번 돌리고 그 실행이 받은 임시 디렉터리를 돌려줌. 그 디렉터리는 실행이 끝나면 지워져야 함. */

@@ -40,11 +40,11 @@ internal fun readTestResult(file: File): RunResult {
         if (failed == 0L || counts.size != 4 || idCount == null || idCount !in 1..failed ||
             newline < 0 || counts[3] != length.toLong()) return RunResult.InvalidResult("incomplete test failure payload")
         val body = Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes, newline + 1, length)).toString()
-        val ids = body.split('\n')
+        val ids = body.split('\n').map(::unescapeField)
         if (ids.size.toLong() != idCount || ids.any { it.isBlank() } || ids.toSet().size != ids.size) {
             return RunResult.InvalidResult("test failure identifiers do not match the header")
         }
-        RunResult.Finished(succeeded, failed, ids.map(::unescapeField))
+        RunResult.Finished(succeeded, failed, ids)
     } catch (failure: IOException) {
         RunResult.InvalidResult("could not read the UTF-8 test result: ${failure.message}")
     }

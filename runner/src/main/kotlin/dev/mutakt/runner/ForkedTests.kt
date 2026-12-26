@@ -472,7 +472,10 @@ internal fun mutationRunId(runDir: Path): String =
  *
  * `File.deleteRecursively`는 링크를 따라 들어가서, 테스트가 임시 디렉터리에 남긴 링크가 가리키는 바깥 파일까지 지움.
  */
-internal fun deleteWithoutFollowingLinks(path: Path) {
+internal fun deleteWithoutFollowingLinks(
+    path: Path,
+    deleteIgnoringReadOnly: (Path) -> Boolean = WindowsFiles::deleteIgnoringReadOnly,
+) {
     val attributes = runCatching {
         Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
     }.getOrNull() ?: return
@@ -489,15 +492,22 @@ internal fun deleteWithoutFollowingLinks(path: Path) {
             }
         }
         runCatching { Files.newDirectoryStream(path).use { it.toList() } }.getOrDefault(emptyList())
-            .forEach { deleteWithoutFollowingLinks(it) }
+            .forEach { deleteWithoutFollowingLinks(it, deleteIgnoringReadOnly) }
     }
     val deleted = runCatching { Files.delete(path) }
     if (deleted.exceptionOrNull() !is AccessDeniedException || !WindowsFiles.available) return
-    if (WindowsFiles.deleteIgnoringReadOnly(path)) return
+    if (deleteIgnoringReadOnly(path)) return
+    deleteUnsharedReadOnlyEntry(path, attributes)
+}
+
+/** Fallback on Windows file systems without FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE. */
+internal fun deleteUnsharedReadOnlyEntry(path: Path, attributes: BasicFileAttributes) {
     // 링크의 속성은 건드리지 않음. 파일은 하드 링크가 하나뿐임을 확인했을 때만 속성을 풂.
-    if (isLink || !(attributes.isDirectory || WindowsFiles.linkCount(path) == 1)) return
+    if (attributes.isSymbolicLink || attributes.isOther) return
+    if (!attributes.isDirectory && WindowsFiles.linkCount(path) != 1) return
     runCatching {
-        Files.getFileAttributeView(path, DosFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)?.setReadOnly(false)
+        val dos = Files.getFileAttributeView(path, DosFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS) ?: return
+        dos.setReadOnly(false)
         Files.delete(path)
     }
 }

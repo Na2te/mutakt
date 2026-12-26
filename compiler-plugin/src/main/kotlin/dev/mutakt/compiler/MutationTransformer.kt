@@ -6,6 +6,7 @@ import org.jetbrains.kotlin.cli.common.messages.CompilerMessageLocation
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.descriptors.ClassKind
+import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.IrStatement
 import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
@@ -56,6 +57,7 @@ import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetObjectValue
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrRichCallableReference
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrReturn
 import org.jetbrains.kotlin.ir.expressions.IrSetValue
@@ -65,14 +67,11 @@ import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.impl.IrTypeOperatorCallImpl
 import org.jetbrains.kotlin.ir.expressions.IrVararg
 import org.jetbrains.kotlin.ir.expressions.IrWhen
-import org.jetbrains.kotlin.ir.interpreter.IrInterpreter
-import org.jetbrains.kotlin.ir.interpreter.checker.EvaluationMode
-import org.jetbrains.kotlin.ir.interpreter.checker.IrInterpreterCheckerData
-import org.jetbrains.kotlin.ir.interpreter.checker.IrInterpreterCommonChecker
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.types.classifierOrNull
 import org.jetbrains.kotlin.ir.types.getClass
 import org.jetbrains.kotlin.ir.types.isChar
 import org.jetbrains.kotlin.ir.types.isClassWithFqName
@@ -110,11 +109,12 @@ import org.jetbrains.kotlin.resolve.jvm.JAVA_METHOD_HANDLE_FQ_NAME
 import org.jetbrains.kotlin.resolve.jvm.JAVA_VAR_HANDLE_FQ_NAME
 import java.io.File
 
-/** 런타임 모듈의 Java 클래스 `dev.mutakt.runtime.MutantSwitch`. 변이 지점마다 이 클래스의 [IS_MUTANT_ACTIVE]를 부르는 코드를 넣음. */
+/** 런타임 모듈의 Java 클래스 `dev.mutakt.runtime.MutantSwitch`. 변이 지점마다 [GENERATED_GATE_NAME] 호출을 넣음. */
 private val MUTANT_SWITCH = ClassId(FqName("dev.mutakt.runtime"), Name.identifier("MutantSwitch"))
 private val COROUTINE_SUSPENDED = CallableId(FqName("kotlin.coroutines.intrinsics"), Name.identifier("COROUTINE_SUSPENDED"))
 internal const val GENERATED_GATE_NAME = "isGeneratedMutantActive"
-private val IS_MUTANT_ACTIVE = Name.identifier(GENERATED_GATE_NAME)
+private const val SELECT_RESULT = "selectSuspendResult"
+private const val SELECT_KEEPING_MARKER = "selectSuspendResultKeepingMarker"
 
 /** 컴파일러가 상수로 계산해도 된다고 표시한 표준 라이브러리 연산(`Int.plus` 등)에 붙는 애너테이션. */
 private val INTRINSIC_CONST_EVALUATION = FqName("kotlin.internal.IntrinsicConstEvaluation")
@@ -191,9 +191,7 @@ class MutationTransformer(
     // power-assert 등이 같은 소스 비교를 여러 갈래에 복사해도 하나의 변이체로 함께 바꿈.
     private val sourceMutants = mutableMapOf<SourceMutation, Int>()
     private lateinit var file: IrFile
-    private val constantChecker = IrInterpreterCommonChecker()
-    private val constantInterpreter by lazy { IrInterpreter(context.irBuiltIns) }
-    private lateinit var constantData: IrInterpreterCheckerData
+    private lateinit var constants: BackendConstants
     private val constantPlans = mutableMapOf<IrExpression, FoldedExpression?>()
 
     /**
@@ -261,7 +259,7 @@ class MutationTransformer(
         scope.add("source", declaration.fileEntry.name, detail = "included")
         file = declaration
         writtenLogic = SourceLogicalOperators(declaration)
-        constantData = IrInterpreterCheckerData(declaration, EvaluationMode.OnlyIntrinsicConst(), context.irBuiltIns)
+        constants = BackendConstants(declaration, context.irBuiltIns)
         constantPlans.clear()
         suspendReturns.clear()
         originalCode = analyzeOriginalCode(declaration, context.irBuiltIns, ::constantValue)
@@ -276,18 +274,51 @@ class MutationTransformer(
                 super.visitCall(expression)
             }
         })
-        smartCasts = SmartCasts(declaration, context.irBuiltIns)
+        val finder = context.finderForSource(declaration)
+        smartCasts = SmartCasts(declaration, context.irBuiltIns, finder::findClass, originalCode)
         // 함수 심볼은 파일마다 그 파일이 보는 의존성에서 찾아야 함(K2 컴파일러 API의 요구). `findFunctions`는 Java static
         // 메서드를 찾지 못해서, 클래스를 찾아 그 안의 함수에서 고름.
-        val runtime = context.finderForSource(declaration).findClass(MUTANT_SWITCH)
-        isMutantActive = runtime?.functions?.singleOrNull { it.owner.name == IS_MUTANT_ACTIVE }
-            ?: error("mutakt: mutakt-runtime must be on the compile classpath and match the compiler plugin version (missing $GENERATED_GATE_NAME)")
-        selectSuspendResult = runtime.functions.singleOrNull { it.owner.name.asString() == "selectSuspendResult" }
-        selectSuspendResultKeepingMarker = runtime.functions.singleOrNull { it.owner.name.asString() == "selectSuspendResultKeepingMarker" }
+        val methods = finder.findClass(MUTANT_SWITCH)
+            ?.takeIf { it.owner.visibility == DescriptorVisibilities.PUBLIC }
+            ?.functions.orEmpty()
+        fun runtimeMethod(name: String, matches: (IrSimpleFunction) -> Boolean) = methods.singleOrNull {
+            val fn = it.owner
+            fn.name.asString() == name && fn.visibility == DescriptorVisibilities.PUBLIC &&
+                fn.parameters.all { p -> p.kind == IrParameterKind.Regular } && matches(fn)
+        }
+        val gate = runtimeMethod(GENERATED_GATE_NAME) { fn ->
+            fn.typeParameters.isEmpty() && fn.returnType == context.irBuiltIns.booleanType &&
+                fn.parameters.size == 2 && fn.parameters[0].type.makeNotNull().isString() &&
+                fn.parameters[1].type == context.irBuiltIns.intType
+        }
+        if (gate == null) {
+            missingRuntimeMethod(GENERATED_GATE_NAME)
+            return declaration
+        }
+        isMutantActive = gate
+        selectSuspendResult = runtimeMethod(SELECT_RESULT) { it.isResultSelector(keepMarker = false) }
+        selectSuspendResultKeepingMarker = runtimeMethod(SELECT_KEEPING_MARKER) { it.isResultSelector(keepMarker = true) }
         suppressExpressions(declaration)
         skipOversizedInitializers(declaration, declaration.name)
         suspendHolder = SuspendReturnHolder(context, declaration)
         return super.visitFile(declaration).also { suspendHolder.attach() }
+    }
+
+    // The generated call supplies a single type argument T. Both value parameters and the
+    // result must use that unbounded T, otherwise erasure or an inserted cast can change the call.
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun IrSimpleFunction.isResultSelector(keepMarker: Boolean): Boolean {
+        val t = typeParameters.singleOrNull() ?: return false
+        if (parameters.size != (if (keepMarker) 4 else 3)) return false
+        return t.superTypes.all { it.classifierOrNull == context.irBuiltIns.anyClass } &&
+            returnType.classifierOrNull == t.symbol && parameters[0].type.classifierOrNull == t.symbol &&
+            parameters[1].type == context.irBuiltIns.booleanType && parameters[2].type.classifierOrNull == t.symbol &&
+            (!keepMarker || parameters[3].type.classifierOrNull == context.irBuiltIns.anyClass)
+    }
+
+    private fun missingRuntimeMethod(name: String) {
+        messages.report(CompilerMessageSeverity.ERROR,
+            "mutakt: missing or incompatible MutantSwitch.$name. Put mutakt-runtime matching the compiler plugin version on the compile classpath.")
     }
 
     override fun visitClass(declaration: IrClass): IrStatement {
@@ -297,6 +328,14 @@ class MutationTransformer(
         }
         skipOversizedInitializers(declaration, declaration.name.asString())
         return super.visitClass(declaration)
+    }
+
+    // Kotlin 2.5 can mark a reference's generated invoke adapter as LOCAL_FUNCTION_FOR_LAMBDA.
+    // Only the bound expressions, e.g. make(!flag) in make(!flag)::send, come from the caller.
+    override fun visitRichCallableReference(expression: IrRichCallableReference<*>): IrExpression {
+        val bound = expression.boundValues
+        for (i in bound.indices) bound[i] = bound[i].transform(this, null)
+        return expression
     }
 
     override fun visitFunction(declaration: IrFunction): IrStatement {
@@ -400,6 +439,10 @@ class MutationTransformer(
 
             override fun visitClass(declaration: IrClass) {
                 separate += declaration
+            }
+
+            override fun visitRichCallableReference(expression: IrRichCallableReference<*>) {
+                for (value in expression.boundValues) value.acceptVoid(this)
             }
 
             override fun visitFunction(declaration: IrFunction) {
@@ -638,7 +681,7 @@ class MutationTransformer(
             }
 
             override fun visitCall(expression: IrCall) {
-                if (expression in literalCases && expression.startOffset != UNDEFINED_OFFSET && !readsSmartCast(expression)) {
+                if (expression in literalCases && expression.startOffset != UNDEFINED_OFFSET && smartCastOperator(expression) == null) {
                     countSite(expression, 'c')
                 }
                 if (countFolded(expression)) return
@@ -717,7 +760,9 @@ class MutationTransformer(
         markGeneratedComparisons(expression)
         val literal = literalWhens[expression]
         if (literal == null) {
-            val joins = enumGuardJoins.remove(expression).orEmpty().filter { it !in skippedSites && it !in unreachable }
+            val joins = enumGuardJoins.remove(expression).orEmpty().filter {
+                it !in unreachable && logicalOperands(it) != null
+            }
             val owner = owners.lastOrNull()
             if (joins.isEmpty() || owner == null) return transformOrdinaryBlock(expression)
             return DeclarationIrBuilder(context, owner, expression.startOffset, expression.endOffset).irBlock(resultType = expression.type) {
@@ -742,12 +787,12 @@ class MutationTransformer(
         for ((index, branch) in choice.branches.withIndex()) {
             for (case in literal.casesByBranch.getOrNull(index).orEmpty()) {
                 val id = if (case in skippedSites || case.startOffset == UNDEFINED_OFFSET) null
-                    else if (readsSmartCast(case)) null.also { recordSmartCast(case) }
+                    else if (smartCastOperator(case) != null) null.also { recordSmartCast(case, NegateEquality.toString()) }
                     else mutantIndex(case, NegateEquality.toString(), case.symbol).takeUnless { case in unreachable }
                 ids += id
             }
             for (join in literal.joinsByBranch.getOrNull(index).orEmpty()) {
-                if (join !in skippedSites) {
+                if (logicalOperands(join) != null) {
                     val id = mutantIndex(join, ReplaceLogical.toString(), call = null)
                     if (join !in unreachable) joins[join] = id
                 }
@@ -1028,7 +1073,9 @@ class MutationTransformer(
             // 백엔드가 이 `when`을 바꾸지 못하게 막는 호출. `==`면 대상의 상대 쪽, 아니면 조건 전체임.
             val stopper =
                 if (condition.symbol == context.irBuiltIns.eqeqSymbol) condition.otherThan(subject) else condition
-            if (stopper !is IrCall || stopper.isConstant()) continue
+            // Kotlin 2.5 also folds comparisons that lack @IntrinsicConstEvaluation. A folded
+            // guard cannot prevent the eager enum ordinal read in the ordinary build.
+            if (stopper !is IrCall || stopper.isConstant() || constants.folds(stopper)) continue
             if (isCandidatePoint(condition) && !stopper.isPropertyRead()) {
                 sequentialEnumChecks[block] = branch
                 return emptyList()
@@ -1089,10 +1136,10 @@ class MutationTransformer(
         return expression
     }
 
-    /** ConstEvaluationLowering checks calls, concatenations and field reads before their children. */
+    /** Plan edits on the original IR, before a mutation gate changes which expressions Kotlin folds. */
     private fun constantPlan(expression: IrExpression): FoldedExpression? {
         if (!constantPlans.containsKey(expression)) {
-            constantPlans[expression] = if (expression.accept(constantChecker, constantData)) {
+            constantPlans[expression] = if (constants.folds(expression)) {
                 FoldedExpression.collect(expression) { part ->
                     val reachable = part !in unreachable
                     when {
@@ -1112,8 +1159,7 @@ class MutationTransformer(
 
     private fun constantValue(expression: IrExpression): IrConst? {
         if (expression is IrConst) return expression
-        if (!expression.accept(constantChecker, constantData)) return null
-        return constantInterpreter.interpret(expression, file) as? IrConst
+        return constants.value(expression)
     }
 
     private fun foldedMutation(expression: IrExpression): IrExpression? {
@@ -1157,8 +1203,11 @@ class MutationTransformer(
         // 안쪽 호출부터 바꿈. `f(a < b)`라면 `a < b`가 먼저 바뀌고, 그 결과가 `f` 호출의 인자가 됨.
         expression.transformChildrenVoid()
         val owner = owners.lastOrNull() ?: return expression
-        if (isCandidatePoint(expression) && expression !in skippedSites && readsSmartCast(expression)) recordSmartCast(expression)
-        if (!isMutationPoint(expression)) return expression
+        if (!isCandidatePoint(expression) || expression in skippedSites) return expression
+        smartCastOperator(expression)?.let {
+            recordSmartCast(expression, it.toString())
+            return expression
+        }
         val targeting = operators.filter { it.targetsHere(expression) }
         if (expression in unreachable) {
             targeting.forEach { mutantIndex(expression, it.toString(), expression.symbol) }
@@ -1337,8 +1386,11 @@ class MutationTransformer(
             val marker = if (plan.preserveSuspensionMarker) {
                 context.finderForSource(file).findProperties(COROUTINE_SUSPENDED).single().owner.getter!!.symbol
             } else null
-            val select = (if (marker == null) selectSuspendResult else selectSuspendResultKeepingMarker)
-                ?: error("mutakt: mutakt-runtime must match the compiler plugin version (missing suspend result selector)")
+            val select = if (marker == null) selectSuspendResult else selectSuspendResultKeepingMarker
+            if (select == null) {
+                missingRuntimeMethod(if (marker == null) SELECT_RESULT else SELECT_KEEPING_MARKER)
+                return expression
+            }
             expression.value = with(builder) {
                 targeting.fold<ReturnOperator, IrExpression>(value) { current, operator ->
                     val id = mutantIndex(expression, operator.toString(), null, position)
@@ -1414,6 +1466,10 @@ class MutationTransformer(
      */
     private fun logicalOperands(expression: IrWhen): ReplaceLogical.Operands? {
         if (expression.startOffset == UNDEFINED_OFFSET || expression in generatedComparisons || expression in skippedSites) return null
+        if (smartCasts.changesSmartCast(expression)) {
+            recordSmartCast(expression, ReplaceLogical.toString())
+            return null
+        }
         return ReplaceLogical.operands(expression)
     }
 
@@ -1443,22 +1499,9 @@ class MutationTransformer(
      */
     private fun pointPosition(expression: IrExpression, operator: String): Int {
         if (operator !in BINARY_POINT_OPERATORS) return expression.startOffset
-        val operands = when (expression) {
-            is IrWhen -> ReplaceLogical.operands(expression)?.let { it.left to it.right }
-            is IrCall -> binaryOperands(expression)
-            else -> null
-        } ?: return expression.startOffset
+        val operands = binarySourceOperands(expression) ?: return expression.startOffset
         return writtenLogic.operatorOffset(operands.first.endOffset, minOf(operands.second.startOffset, expression.endOffset))
             ?: expression.startOffset
-    }
-
-    /** 이항 연산 호출의 두 피연산자. `compareTo`를 거치는 `a < b`는 `compareTo(a, b) < 0`이라 안쪽 호출의 것임. */
-    private fun binaryOperands(call: IrCall): Pair<IrExpression, IrExpression>? {
-        val left = call.arguments.getOrNull(0) ?: return null
-        val right = call.arguments.getOrNull(1) ?: return null
-        if (call.arguments.size != 2) return null
-        if (left.endOffset in 0..right.startOffset) return left to right
-        return (left as? IrCall)?.let(::binaryOperands)
     }
 
     /** [GENERATED_GATE_NAME] 호출. [OversizedMethodFallback]이 바로 앞의 두 상수로 번호를 읽음. */
@@ -1480,23 +1523,25 @@ class MutationTransformer(
         targets(call, context.irBuiltIns) && !(this == ReplaceArithmetic && call in sameArithmetic)
 
     /** 변이할 호출인지. [isCandidatePoint]이고 크기 상한 때문에 건너뛰기로 하지 않은 것. */
-    private fun isMutationPoint(call: IrCall): Boolean = isCandidatePoint(call) && call !in skippedSites && !readsSmartCast(call)
+    private fun isMutationPoint(call: IrCall): Boolean = isCandidatePoint(call) && call !in skippedSites && smartCastOperator(call) == null
 
-    /**
-     * [call]이 [SmartCasts]가 찾은 값을 읽는 `==`인지. 뒤집으면 널이 아니라고 컴파일한 코드에 `null`이 들어가 손으로 고친
-     * 소스와 다르게 동작할 수 있어 NegateEquality를 만들지 않고 [recordSmartCast]로 남김.
-     */
-    private fun readsSmartCast(call: IrCall): Boolean =
-        ((NegateEquality in operators && NegateEquality.targets(call, context.irBuiltIns)) ||
-            (RemoveBooleanNegation in operators && RemoveBooleanNegation.targets(call, context.irBuiltIns))) &&
-            call.arguments.any { smartCasts.castedAt(it) }
+    /** 손으로 고친 소스에서 이 호출 뒤의 스마트 캐스트나 그에 따른 오버로드 선택이 달라질 수 있는지. */
+    private fun smartCastOperator(call: IrCall): MutationOperator? {
+        val operator = operators.firstOrNull {
+            when (it) {
+                RemoveBooleanNegation, NegateEquality, RemoveUnitCall -> it.targets(call, context.irBuiltIns)
+                else -> false
+            }
+        } ?: return null
+        if (smartCasts.changesSmartCast(call)) return operator
+        return operator.takeIf { it != RemoveUnitCall && call.arguments.any(smartCasts::castedAt) }
+    }
 
-    /** [readsSmartCast]로 뺀 비교를 [scope]에 `smart_cast_skipped`로 남김. 같은 소스 자리는 한 번만. */
-    private fun recordSmartCast(call: IrCall) {
-        if (call.startOffset == UNDEFINED_OFFSET) return
-        val name = if (RemoveBooleanNegation.targets(call, context.irBuiltIns)) RemoveBooleanNegation.toString() else NegateEquality.toString()
-        if (!smartCastRecords.add(SourceMutation(file.fileEntry.name, call.startOffset, call.endOffset, name, call.symbol))) return
-        val position = pointPosition(call, name)
+    /** 소스 위치가 있는 변이 후보만 호출자가 넘김. 복사된 식도 같은 소스 자리에는 한 번만 기록함. */
+    private fun recordSmartCast(expression: IrExpression, name: String) {
+        val point = SourceMutation(file.fileEntry.name, expression.startOffset, expression.endOffset, name, (expression as? IrCall)?.symbol)
+        if (!smartCastRecords.add(point)) return
+        val position = pointPosition(expression, name)
         val column = file.fileEntry.getColumnNumber(position) + 1
         scope.add("smart_cast_skipped", file.fileEntry.name, lineOf(position), name, "column=$column")
     }
@@ -1595,4 +1640,17 @@ class MutationTransformer(
         val owner = parent as? IrClass ?: return false
         return owner.kind == ClassKind.OBJECT && !owner.isCompanion && hasAnnotation(JVM_STATIC)
     }
+}
+
+/** 소스에서 연산자를 찾을 두 피연산자. `a < b`가 `compareTo(a, b) < 0`으로 바뀌면 안쪽 호출을 따라감. */
+internal fun binarySourceOperands(expression: IrExpression): Pair<IrExpression, IrExpression>? {
+    if (expression is IrWhen) return ReplaceLogical.operands(expression)?.let { it.left to it.right }
+    var call = expression as? IrCall ?: return null
+    while (call.arguments.size == 2) {
+        val left = call.arguments[0] ?: return null
+        val right = call.arguments[1] ?: return null
+        if (left.endOffset in 0..right.startOffset) return left to right
+        call = left as? IrCall ?: return null
+    }
+    return null
 }

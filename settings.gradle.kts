@@ -15,5 +15,6 @@ dependencyResolutionManagement {
 
 include(":runtime")
 include(":compiler-plugin")
+include(":compiler-plugin-25")
 include(":runner")
 include(":gradle-plugin")

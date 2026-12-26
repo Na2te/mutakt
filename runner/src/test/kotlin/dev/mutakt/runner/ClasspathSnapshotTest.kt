@@ -1,11 +1,13 @@
 package dev.mutakt.runner
 
+import org.junit.jupiter.api.Assertions.assertDoesNotThrow
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.abort
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
@@ -15,6 +17,8 @@ import java.io.FileInputStream
 import java.io.StringWriter
 import java.math.BigInteger
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.util.Properties
 import java.util.zip.ZipEntry
@@ -24,7 +28,165 @@ import java.util.zip.ZipOutputStream
 /** AGP가 만들고 Robolectric이 읽는 설정의 클래스패스 안 이름. */
 private const val TEST_CONFIG = "com/android/tools/test_config.properties"
 
+private fun File.realPath() = toPath().toRealPath()
+
 class ClasspathSnapshotTest {
+    @Test
+    fun `agent options without a jar path do not become snapshot inputs`() {
+        val args = listOf("-javaagent:", "-javaagent:=orphan", "-javaagent:one.jar=a=b", "-javaagent:two.jar")
+        assertEquals(listOf(File("one.jar"), File("two.jar")), javaAgentJars(args))
+    }
+
+    @Test
+    fun `class checks combine split test roots without counting agents or directory names as tests`(@TempDir dir: File) {
+        val classes = File(dir, "classes").apply {
+            file("p/A.class", "A")
+            file("p/Folder.class/data", "resource")
+        }
+        val pointer = dir.file("pointer.jar", "git-lfs pointer")
+        val tests = jar(File(dir, "tests.jar"), "p/B.class" to "B", "p/C.class" to "C")
+        val tail = jar(File(dir, "tail.jar"), "p/D.class" to "D")
+        val agent = jar(File(dir, "agent.jar"), "p/Agent.class" to "agent")
+        val classpath = listOf(classes, pointer, tests, tail)
+        ClasspathSnapshot.take(classpath, File(dir, "work/cp"), null, javaAgents = listOf(agent)).use { snapshot ->
+            val unrelated = listOf("-javaagent:$tests=x")
+            assertEquals(unrelated, snapshot.mapJavaAgents(unrelated))
+            val present = listOf("p.C", "p.A", "p.B", "p.C")
+            snapshot.requireClasses(present)
+            snapshot.requireClasses(present + "p.D")
+            val missing = assertThrows(SnapshotException::class.java) {
+                snapshot.requireClasses(listOf("p.Folder", "p.D", "p.Agent") + present + "p.Folder")
+            }
+            assertTrue("[p.Folder, p.Agent] are not in" in missing.message!!, missing.message)
+        }
+    }
+    @Test
+    fun `the snapshot follows the JVM view of versioned test classes and ignores class directories`(@TempDir dir: File) {
+        val version = Runtime.version().feature()
+        val jar = jar(
+            File(dir, "tests.jar"),
+            "META-INF/versions/$version/p/Current.class" to "current",
+            "META-INF/versions/${version + 1}/p/Future.class" to "future",
+            "p/Folder.class/" to "",
+            attributes = mapOf("Multi-Release" to "true"),
+        )
+        val plain = jar(File(dir, "plain.jar"), "META-INF/versions/$version/p/Plain.class" to "plain")
+        val classpath = listOf(jar, plain)
+        take(dir, classpath).use { snapshot ->
+            val urls = snapshot.map(classpath).map { it.toURI().toURL() }.toTypedArray()
+            java.net.URLClassLoader(urls, null).use { loader ->
+                assertEquals("current", loader.getResourceAsStream("p/Current.class")?.bufferedReader()?.use { it.readText() })
+                snapshot.requireClasses(listOf("p.Current"))
+                for (name in listOf("Future", "Plain", "Folder")) {
+                    val error = assertThrows(SnapshotException::class.java) { snapshot.requireClasses(listOf("p.$name")) }
+                    assertTrue("p.$name" in error.message!!)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `new and removed empty resource directories trigger a fresh snapshot`(@TempDir dir: File) {
+        val classes = File(dir, "classes").apply { file("Sample.class", "A") }
+        val resource = File(classes, "empty")
+        val destination = File(dir, "work/cp")
+        for (create in listOf(true, false)) {
+            val attempts = mutableListOf<Int>()
+            ClasspathSnapshot.take(listOf(classes), destination, null) { attempt ->
+                attempts += attempt
+                if (attempt == 0) assertTrue(if (create) resource.mkdir() else resource.delete())
+            }.use { snapshot ->
+                val copy = snapshot.map(listOf(classes)).single()
+                assertEquals(create, File(copy, "empty").isDirectory)
+                assertEquals(listOf(0, 1), attempts)
+                snapshot.requireClasses(listOf("Sample"))
+            }
+        }
+        assertFalse(destination.exists())
+    }
+
+    @Test
+    fun `repeated directory changes fail without keeping partial copies`(@TempDir dir: File) {
+        val classes = File(dir, "classes").apply { mkdirs() }
+        val destination = File(dir, "work/cp")
+        val error = assertThrows(SnapshotException::class.java) {
+            ClasspathSnapshot.take(listOf(classes), destination, null) { attempt ->
+                assertTrue(File(classes, "new$attempt").mkdir())
+            }.close()
+        }
+        assertTrue("new1" in error.message!!, error.message)
+        assertFalse(destination.exists())
+    }
+    @Test
+    @EnabledOnOs(OS.LINUX, OS.MAC)
+    fun `device files are rejected before reading the classpath`(@TempDir dir: File) {
+        val device = File("/dev/null")
+        val failure = assertThrows(SnapshotException::class.java) {
+            take(dir, listOf(device)).close()
+        }
+        assertTrue("neither a file nor a directory" in failure.message!!, failure.message)
+        assertFalse(File(dir, "work/cp").exists())
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `cleanup of a locked classpath preserves the original validation error or warns on success`(@TempDir dir: File) {
+        val classes = File(dir, "classes").apply { file("A.class", "original") }
+        val warnings = mutableListOf<String>()
+        for (valid in listOf(false, true)) {
+            val snapshot = take(dir, listOf(classes))
+            FileInputStream(File(snapshot.map(listOf(classes)).single(), "A.class")).use {
+                if (valid) {
+                    snapshot.requireClasses(listOf("A"))
+                    snapshot.closeAfterRun(null, warnings::add)
+                    assertTrue(warnings.single().startsWith("mutakt: could not delete the classpath copy:"))
+                    assertTrue(snapshot.copyRoot.path in warnings.single())
+                } else {
+                    val error = assertThrows(SnapshotException::class.java) { snapshot.requireClasses(listOf("Missing")) }
+                    snapshot.closeAfterRun(error, warnings::add)
+                    assertTrue("Missing" in error.message!!)
+                    assertTrue(error.suppressed.single() is SnapshotException)
+                    assertTrue(snapshot.copyRoot.path in error.suppressed.single().message!!)
+                    assertTrue(warnings.isEmpty())
+                }
+            }
+        }
+        take(dir, listOf(classes)).close()
+        assertFalse(File(dir, "work/cp").exists())
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a locked copy is reported at close and reclaimed on the next run`(@TempDir dir: File) {
+        val classes = File(dir, "classes").apply { file("A.class", "original") }
+        val snapshot = take(dir, listOf(classes))
+        FileInputStream(File(snapshot.map(listOf(classes)).single(), "A.class")).use {
+            val failure = assertThrows(SnapshotException::class.java) { snapshot.close() }
+            assertTrue(snapshot.copyRoot.path in failure.message!!, failure.message)
+        }
+        take(dir, listOf(classes)).use { it.requireClasses(listOf("A")) }
+        assertFalse(File(dir, "work/cp").exists())
+        assertEquals("original", File(classes, "A.class").readText())
+    }
+
+    @Test
+    fun `classpath copies preserve POSIX permissions on standalone and nested files`(@TempDir dir: File) {
+        assumeTrue(Files.getFileStore(dir.toPath()).supportsFileAttributeView(PosixFileAttributeView::class.java))
+        val resources = File(dir, "resources")
+        val nested = resources.file("bin/tool", "script")
+        val archive = jar(File(dir, "tools.jar"), "config" to "value")
+        val nestedPermissions = PosixFilePermissions.fromString("rwxr-x---")
+        val archivePermissions = PosixFilePermissions.fromString("r-x------")
+        Files.setPosixFilePermissions(nested.toPath(), nestedPermissions)
+        Files.setPosixFilePermissions(archive.toPath(), archivePermissions)
+
+        take(dir, listOf(resources, archive)).use { snapshot ->
+            val (resourceCopy, archiveCopy) = snapshot.map(listOf(resources, archive))
+            assertEquals(nestedPermissions, Files.getPosixFilePermissions(File(resourceCopy, "bin/tool").toPath()))
+            assertEquals(archivePermissions, Files.getPosixFilePermissions(archiveCopy.toPath()))
+        }
+    }
+
     @Test
     fun `directories and jars outside the dependency store are copied in classpath order`(@TempDir dir: File) {
         val classes = File(dir, "build/classes").apply { file("a/A.class", "A") }
@@ -34,7 +196,8 @@ class ClasspathSnapshotTest {
 
         val mapped = snapshot.map(listOf(classes, resources, jar))
         assertEquals(3, mapped.size)
-        mapped.forEach { assertTrue(it.startsWith(File(dir, "work/cp")), "$it is not a copy") }
+        val copyRoot = File(dir, "work/cp").realPath()
+        mapped.forEach { assertTrue(it.realPath().startsWith(copyRoot), "$it is not a copy") }
         assertEquals("A", File(mapped[0], "a/A.class").readText())
         assertEquals("x=1", File(mapped[1], "app.properties").readText())
         assertEquals("lib.jar", mapped[2].name)
@@ -53,16 +216,18 @@ class ClasspathSnapshotTest {
                 .let { File(it, "m-1.0.jar") }
         }
         val wrongHash = jar(File(store, "g/m/2.0/${"a".repeat(40)}/m-2.0.jar"), "m/M.class" to "M2")
+        val invalidHash = jar(File(store, "g/m/2.1/not-a-digest/m-2.1.jar"), "m/M.class" to "M21")
         val wrongDepth = jar(File(store, "g/m/3.0/m-3.0.jar"), "m/M.class" to "M3")
         // 변환 결과처럼 같은 캐시 안에 있어도 내용 주소 저장소가 아닌 곳은 복사함.
         val transformed = jar(File(home, "caches/transforms-4/abc/transformed/t.jar"), "t/T.class" to "T")
         val cacheDir = File(home, "caches/9.8.2/kotlin-dsl/classes").apply { file("k/K.class", "K") }
-        val inputs = listOf(verified, wrongHash, wrongDepth, transformed, cacheDir)
+        val inputs = listOf(verified, wrongHash, invalidHash, wrongDepth, transformed, cacheDir)
 
         val mapped = take(dir, inputs, gradleHome = home).map(inputs)
 
-        assertEquals(verified.canonicalFile, mapped[0].canonicalFile, "a verified store artifact was copied")
-        mapped.drop(1).forEach { assertTrue(it.startsWith(File(dir, "work/cp")), "$it was not copied") }
+        assertEquals(verified.realPath(), mapped[0].realPath(), "a verified store artifact was copied")
+        val copyRoot = File(dir, "work/cp").realPath()
+        mapped.drop(1).forEach { assertTrue(it.realPath().startsWith(copyRoot), "$it was not copied") }
     }
 
     @Test
@@ -101,6 +266,27 @@ class ClasspathSnapshotTest {
         assertTrue("more than 150 bytes" in bytes.message!! && "snapshotMaxBytes" in bytes.message!!, bytes.message)
         assertFalse(File(dir, "work/cp").exists())
         assertEquals(3, File(classes, "a").list()!!.size, "the originals were changed")
+
+        assertDoesNotThrow {
+            take(dir, listOf(classes), SnapshotLimits(maxFiles = 3, maxBytes = 300)).use { snapshot ->
+                val copy = snapshot.map(listOf(classes)).single()
+                for (i in 0..2) assertEquals("x".repeat(100), File(copy, "a/A$i.class").readText())
+            }
+        }
+    }
+
+    @Test
+    fun `standalone classpath jars count toward the file limit`(@TempDir dir: File) {
+        val jars = (1..3).map { i -> jar(File(dir, "lib$i.jar"), "entry.txt" to "library $i") }
+        val limit = SnapshotLimits(maxFiles = 2)
+        val allowed = jars.take(2)
+        take(dir, allowed, limit).use { snapshot ->
+            assertEquals(allowed.map { it.name }, snapshot.map(allowed).map { it.name })
+        }
+
+        val failure = assertThrows(SnapshotException::class.java) { take(dir, jars, limit).close() }
+        assertTrue("more than 2 files" in failure.message!! && "lib3.jar" in failure.message!!, failure.message)
+        assertFalse(File(dir, "work/cp").exists())
     }
 
     @Test
@@ -139,6 +325,30 @@ class ClasspathSnapshotTest {
     }
 
     @Test
+    fun `removing a class or replacing a jar with a directory causes a fresh copy`(@TempDir dir: File) {
+        val classes = File(dir, "classes")
+        val obsolete = classes.file("sample/Old.class", "old")
+        val library = jar(File(dir, "lib.jar"), "sample/Library.class" to "library")
+        for ((entry, staleClass) in listOf(classes to "sample.Old", library to "sample.Library")) {
+            val attempts = mutableListOf<Int>()
+            ClasspathSnapshot.take(listOf(entry), File(dir, "work/cp"), null) { attempt ->
+                attempts.add(attempt)
+                if (attempt == 0) {
+                    assertTrue(if (entry == library) library.delete() else obsolete.delete())
+                    entry.file("sample/New.class", "new")
+                }
+            }.use { snapshot ->
+                assertEquals(listOf(0, 1), attempts)
+                snapshot.requireClasses(listOf("sample.New"))
+                val missing = assertThrows(SnapshotException::class.java) {
+                    snapshot.requireClasses(listOf(staleClass))
+                }
+                assertTrue(staleClass in missing.message!!, missing.message)
+            }
+        }
+    }
+
+    @Test
     fun `test classes that are not in the copy stop the run`(@TempDir dir: File) {
         val classes = File(dir, "build/classes").apply { file("a/ATest.class", "A") }
         val jar = jar(File(dir, "lib.jar"), "b/BTest.class" to "B")
@@ -148,6 +358,23 @@ class ClasspathSnapshotTest {
         val failure = assertThrows(SnapshotException::class.java) { snapshot.requireClasses(listOf("a.ATest", "a.Gone")) }
         assertTrue("[a.Gone]" in failure.message!!, failure.message)
         snapshot.close()
+    }
+
+    @Test
+    fun `missing class diagnostics count names beyond the first five`(@TempDir dir: File) {
+        val classes = File(dir, "classes").apply { file("present/Kept.class", "present") }
+        val missing = (1..7).map { "missing.Test$it" }
+        take(dir, listOf(classes)).use { snapshot ->
+            fun diagnostic(names: List<String>): String {
+                val requested = names + "present.Kept" + names.first()
+                val failure = assertThrows(SnapshotException::class.java) { snapshot.requireClasses(requested) }
+                return failure.message!!.substringAfter("mutakt: test classes ").substringBefore(" are not in")
+            }
+
+            val firstFive = missing.take(5)
+            assertEquals(firstFive.toString(), diagnostic(firstFive))
+            assertEquals("$firstFive and 2 more", diagnostic(missing))
+        }
     }
 
     @Test
@@ -174,7 +401,7 @@ class ClasspathSnapshotTest {
             val snapshot = ClasspathSnapshot.take(listOf(classes), File(dir, "work/cp"), null, warn = warnings::add)
 
             val copy = snapshot.map(listOf(classes)).single()
-            assertFalse(copy.startsWith(File(dir, "work/cp/0")), "$copy is in the directory that could not be deleted")
+            assertFalse(copy.realPath().startsWith(File(dir, "work/cp/0").realPath()), "$copy is in the directory that could not be deleted")
             assertEquals("A", File(copy, "a/A.class").readText())
             assertTrue(stale.exists(), "the held file was deleted")
             val path = File(dir, "work/cp/0").absolutePath
@@ -204,7 +431,7 @@ class ClasspathSnapshotTest {
             }
 
             val copy = snapshot.map(listOf(classes)).single()
-            assertFalse(copy.startsWith(File(dir, "work/cp/0")), "$copy is in the directory that could not be deleted")
+            assertFalse(copy.realPath().startsWith(File(dir, "work/cp/0").realPath()), "$copy is in the directory that could not be deleted")
             assertEquals("new", File(copy, "a/A.class").readText())
             held?.close()
             held = null
@@ -292,6 +519,11 @@ class ClasspathSnapshotTest {
         assertTrue("cannot read the manifest" in failure.message!!, failure.message)
         assertFalse(File(dir, "work/cp").exists())
 
+        val args = listOf("-javaagent:$malformed=keep=options")
+        ClasspathSnapshot.take(emptyList(), File(dir, "work/cp"), null, javaAgents = javaAgentJars(args)).use {
+            assertEquals(args, it.mapJavaAgents(args))
+        }
+
         // Git LFS 포인터만 남은 jar처럼 zip이 아닌 파일은 테스트 JVM도 건너뛰어 그대로 복사함.
         val pointer = File(dir, "libs/lfs.jar").apply { writeText("version https://git-lfs.github.com/spec/v1\n") }
         take(dir, listOf(pointer)).close()
@@ -306,7 +538,7 @@ class ClasspathSnapshotTest {
             .let { File(it, "m-1.0.jar") }
 
         take(dir, listOf(stored), gradleHome = home).use { snapshot ->
-            assertEquals(listOf(stored.canonicalFile), snapshot.map(listOf(stored)).map { it.canonicalFile })
+            assertEquals(stored.realPath(), snapshot.map(listOf(stored)).single().realPath())
         }
     }
 
@@ -326,22 +558,39 @@ class ClasspathSnapshotTest {
             "-javaagent:$directory",
             "-javaagent:",
             "-javaagent:=options",
+            "-javaagent:invalid\u0000path.jar=x",
         )
 
         val snapshot = ClasspathSnapshot.take(emptyList(), File(dir, "work/cp"), home, javaAgents = javaAgentJars(args))
         val mapped = snapshot.mapJavaAgents(args)
 
         val copy = File(mapped[1].removePrefix("-javaagent:").substringBefore('='))
-        assertTrue(copy.canonicalFile.startsWith(File(dir, "work/cp").canonicalFile), "${mapped[1]} is not a copy")
+        assertTrue(copy.realPath().startsWith(File(dir, "work/cp").realPath()), "${mapped[1]} is not a copy")
         assertEquals("agent.jar", copy.name)
         assertTrue(copy.readBytes().contentEquals(built.readBytes()))
         assertEquals(args[1].substringAfter('='), mapped[1].substringAfter('='), "the agent options changed")
-        assertEquals(stored.canonicalFile, File(mapped[2].removePrefix("-javaagent:")).canonicalFile, "a store agent was copied")
+        assertEquals(stored.realPath(), File(mapped[2].removePrefix("-javaagent:")).realPath(), "a store agent was copied")
         // 다른 인자와 테스트 JVM이 띄우지 못하는 에이전트(없음·디렉터리·빈 경로)는 그대로 둠. 디렉터리를 복사하지도 않음.
         assertEquals(listOf(args[0]) + args.drop(3), listOf(mapped[0]) + mapped.drop(3))
         assertEquals(listOf("0"), File(dir, "work/cp").listFiles()!!.single().list()!!.toList())
         snapshot.close()
         assertTrue(built.isFile && File(directory, "x/X.class").isFile, "an original was changed")
+    }
+
+    @Test
+    fun `blank manifest paths do not prevent copying and verified store agents stay in place`(@TempDir dir: File) {
+        val home = File(dir, "gradle-home")
+        val paths = mapOf("Class-Path" to "  ", "Boot-Class-Path" to "")
+        val stored = storeJar(home, "g/a/1", "a.jar", "p/A.class" to "A", attributes = paths)
+        val built = jar(File(dir, "local.jar"), "p/B.class" to "B", attributes = paths)
+        val args = listOf("-javaagent:$stored", "-javaagent:$built=keep")
+        ClasspathSnapshot.take(listOf(built), File(dir, "work/cp"), home, javaAgents = javaAgentJars(args)).use { snapshot ->
+            val local = snapshot.map(listOf(built)).single()
+            assertTrue(local.realPath().startsWith(snapshot.copyRoot.realPath()))
+            assertEquals(listOf("-javaagent:${stored.realPath()}", "-javaagent:$local=keep"), snapshot.mapJavaAgents(args))
+            snapshot.requireClasses(listOf("p.B"))
+            assertThrows(SnapshotException::class.java) { snapshot.requireClasses(listOf("p.A")) }
+        }
     }
 
     @Test
@@ -390,8 +639,8 @@ class ClasspathSnapshotTest {
         val copied = Properties().apply { File(snapshot.map(listOf(configDir)).single(), TEST_CONFIG).inputStream().use(::load) }
 
         for (key in listOf("android_merged_manifest", "android_merged_assets", "android_resource_apk")) {
-            val copy = File(copied.getProperty(key)).canonicalFile
-            assertTrue(copy.startsWith(File(dir, "work/cp").canonicalFile), "$key is not a copy: $copy")
+            val copy = File(copied.getProperty(key))
+            assertTrue(copy.realPath().startsWith(File(dir, "work/cp").realPath()), "$key is not a copy: $copy")
         }
         assertEquals("<manifest/>", File(copied.getProperty("android_merged_manifest")).readText())
         assertEquals("asset", File(copied.getProperty("android_merged_assets"), "a.txt").readText())
@@ -425,13 +674,56 @@ class ClasspathSnapshotTest {
             Properties().apply { zip.getInputStream(zip.getEntry(TEST_CONFIG)).use(::load) }
         }
 
-        val apkCopy = File(copied.getProperty("android_resource_apk")).canonicalFile
-        assertTrue(apkCopy.startsWith(File(dir, "work/cp").canonicalFile), "the resource APK is not a copy: $apkCopy")
+        val apkCopy = File(copied.getProperty("android_resource_apk"))
+        assertTrue(apkCopy.realPath().startsWith(File(dir, "work/cp").realPath()), "the resource APK is not a copy: $apkCopy")
         assertEquals("apk", apkCopy.readText())
         // 없는 경로, 상대 경로와 URL은 그대로 둠.
         assertEquals(values - "android_resource_apk", (copied.stringPropertyNames() - "android_resource_apk").associateWith { copied.getProperty(it) })
         assertTrue(before.contentEquals(jar.readBytes()), "the original jar was changed")
         snapshot.close()
+    }
+
+    @Test
+    fun `Android paths are never rewritten inside a cached artifact or an agent outside the classpath`(@TempDir dir: File) {
+        val home = File(dir, "gradle-home")
+        val manifest = dir.file("app/build/AndroidManifest.xml", "<manifest/>")
+        val config = TEST_CONFIG to propertiesText(mapOf("android_merged_manifest" to manifest.absolutePath))
+        val cached = storeJar(home, "g/test/1.0", "test.jar", config, attributes = emptyMap())
+        val agent = jar(File(dir, "agent.jar"), config, attributes = mapOf("Premain-Class" to "sample.Agent"))
+        val cachedBytes = cached.readBytes()
+        val agentBytes = agent.readBytes()
+        ClasspathSnapshot.take(
+            listOf(cached), File(dir, "work/cp"), home, javaAgents = listOf(agent), rootDir = dir,
+        ).use { snapshot ->
+            val agentCopy = File(snapshot.mapJavaAgents(listOf("-javaagent:$agent")).single().removePrefix("-javaagent:"))
+            assertEquals(cached.realPath(), snapshot.map(listOf(cached)).single().realPath())
+            assertNotEquals(agent.realPath(), agentCopy.realPath())
+            assertTrue(cachedBytes.contentEquals(cached.readBytes()))
+            assertTrue(agentBytes.contentEquals(agentCopy.readBytes()))
+        }
+    }
+
+    @Test
+    fun `unreadable and unchanged Android test inputs keep their original bytes`(@TempDir dir: File) {
+        val home = File(dir, "gradle-home")
+        val stored = storeJar(home, "g/res/1.0", "res.jar", "r" to "data", attributes = emptyMap())
+        val unmodified = File(dir, "config").apply {
+            file(TEST_CONFIG, propertiesText(mapOf(
+                "android_merged_manifest" to "relative/AndroidManifest.xml",
+                "android_resource_apk" to stored.absolutePath,
+                "android_merged_assets" to "invalid\u0000path",
+            )) + "# keep this comment\n")
+        }
+        val malformed = jar(File(dir, "config.jar"), TEST_CONFIG to "android_merged_resources=\\u00xz")
+        val pointer = dir.file("pointer.jar", "version https://git-lfs.github.com/spec/v1\n")
+        val entries = listOf(unmodified, malformed, pointer)
+        ClasspathSnapshot.take(entries, File(dir, "work/cp"), home, rootDir = dir).use { snapshot ->
+            for ((original, copy) in entries.zip(snapshot.map(entries))) {
+                assertNotEquals(original.realPath(), copy.realPath())
+                fun bytes(f: File) = (if (f.isDirectory) File(f, TEST_CONFIG) else f).readBytes()
+                assertTrue(bytes(original).contentEquals(bytes(copy)), original.name)
+            }
+        }
     }
 
     @Test
@@ -450,8 +742,8 @@ class ClasspathSnapshotTest {
         val snapshot = ClasspathSnapshot.take(listOf(configDir), File(dir, "work/cp"), null, rootDir = project)
         val copied = Properties().apply { File(snapshot.map(listOf(configDir)).single(), TEST_CONFIG).inputStream().use(::load) }
 
-        val manifest = File(copied.getProperty("android_merged_manifest")).canonicalFile
-        assertTrue(manifest.startsWith(File(dir, "work/cp").canonicalFile), "the manifest is not a copy: $manifest")
+        val manifest = File(copied.getProperty("android_merged_manifest"))
+        assertTrue(manifest.realPath().startsWith(File(dir, "work/cp").realPath()), "the manifest is not a copy: $manifest")
         assertEquals("<manifest/>", manifest.readText())
         snapshot.close()
     }

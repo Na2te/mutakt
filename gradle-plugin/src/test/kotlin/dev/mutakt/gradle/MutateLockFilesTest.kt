@@ -1,5 +1,7 @@
 package dev.mutakt.gradle
 
+import dev.mutakt.testing.checkLockFailures
+import dev.mutakt.testing.checkLockHandoff
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -34,6 +36,14 @@ object MutateLockProbe {
 internal const val PROBE_BUSY = 3
 
 class MutateLockFilesTest {
+    @Test
+    fun `a change of lock owner preserves other byte ranges`(@TempDir dir: File) =
+        checkLockHandoff(dir) { MutateFileLock.acquire(it) }
+
+    @Test
+    fun `failed lock attempts preserve ownership and permit retries`(@TempDir dir: File) =
+        checkLockFailures(dir) { file, tryLock -> MutateFileLock.acquire(file, tryLock) }
+
     @Test
     fun `a held lock stays held for other processes, also after failed attempts in this JVM`(@TempDir dir: File) {
         // POSIX의 잠금은 프로세스에 걸려, 같은 파일의 기술자를 하나라도 닫으면 풀림. 다른 프로세스로 확인함.
@@ -78,8 +88,10 @@ class MutateLockFilesTest {
         val output = File.createTempFile("probe", ".txt", lockFile.parentFile.parentFile)
         try {
             val process = ProcessBuilder(
-                ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path"),
-                MutateLockProbe::class.java.name, lockFile.path,
+                listOfNotNull(
+                    ProcessHandle.current().info().command().get(), System.getProperty("mutakt.testCoverageAgent"),
+                    "-cp", System.getProperty("java.class.path"), MutateLockProbe::class.java.name, lockFile.path,
+                ),
             ).redirectErrorStream(true).redirectOutput(output).start()
             if (!process.waitFor(60, TimeUnit.SECONDS)) {
                 process.destroyForcibly().waitFor()

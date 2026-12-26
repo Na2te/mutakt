@@ -2,7 +2,6 @@ package dev.mutakt.compiler
 
 import org.jetbrains.kotlin.backend.jvm.extensions.ClassGenerator
 import org.jetbrains.kotlin.backend.jvm.extensions.ClassGeneratorExtension
-import org.jetbrains.kotlin.backend.jvm.extensions.descriptorOrigin
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.codegen.optimization.OptimizationClassBuilder
 import org.jetbrains.kotlin.codegen.optimization.OptimizationMethodVisitor
@@ -11,8 +10,6 @@ import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.util.fileOrNull
-import org.jetbrains.kotlin.resolve.jvm.diagnostics.JvmDeclarationOrigin
-import org.jetbrains.kotlin.resolve.jvm.diagnostics.JvmDeclarationOriginKind
 import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.Handle
 import org.jetbrains.org.objectweb.asm.Type
@@ -37,6 +34,7 @@ import org.jetbrains.org.objectweb.asm.tree.JumpInsnNode
 import org.jetbrains.org.objectweb.asm.tree.LookupSwitchInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MultiANewArrayInsnNode
 import org.jetbrains.org.objectweb.asm.tree.TableSwitchInsnNode
+import org.jetbrains.org.objectweb.asm.tree.TryCatchBlockNode
 import org.jetbrains.org.objectweb.asm.tree.TypeInsnNode
 import org.jetbrains.org.objectweb.asm.tree.VarInsnNode
 import java.io.File
@@ -117,16 +115,14 @@ internal class OversizedMethodFallback(
  * 규칙으로 고른 필수 변환 여부로 사본에 돌려 최종 코드가 JVM 상한 안인지 봄. 실제 출력에는 원래 [MethodNode]를 그대로 넘겨
  * Kotlin이 같은 입력을 한 번 더 최적화함.
  *
- * 아래 빌더가 Kotlin 2.4.21의 `GenerationState`가 CLI와 Gradle 컴파일에 만드는 사슬(`ClassGeneratorAdapter` →
+ * 아래 빌더가 Kotlin의 `GenerationState`가 CLI와 Gradle 컴파일에 만드는 사슬(`ClassGeneratorAdapter` →
  * `ClassNameCollectionClassBuilder` → `OptimizationClassBuilder` → `BinaryClassWriter`)일 때만 만듦. 다른 플러그인의 생성기나 모르는 빌더가 끼면 그 단계가 코드를 바꿀 수 있어 null이고, 기존의
  * 최적화 전 상한으로만 판단함. 공개 API가 없는 연결은 리플렉션으로 읽으며, 읽지 못해도 null임.
  */
 internal class EmittedCode private constructor(private val state: GenerationState) {
     /** 판단하지 못하면(최적화나 쓰기가 실패하면) false라 기존처럼 원본으로 되돌림. [method]는 바꾸지 않음. */
     fun fits(method: MethodNode, declaration: IrFunction?): Boolean = try {
-        // ClassGeneratorAdapter가 아래 빌더에 넘기는 origin과 같음. OptimizationClassBuilder는 이것으로 필수 변환만 할지 정함.
-        val origin = declaration?.descriptorOrigin ?: JvmDeclarationOrigin.NO_ORIGIN
-        val mandatoryOnly = origin.originKind == JvmDeclarationOriginKind.INLINE_VERSION_OF_SUSPEND_FUN
+        val mandatoryOnly = mandatoryOptimizationsOnly(declaration, method.name)
         val exceptions = method.exceptions?.toTypedArray()
         val optimized = MethodNode(Opcodes.ASM9, method.access, method.name, method.desc, method.signature, exceptions)
         method.instructions.resetLabels()
@@ -145,8 +141,10 @@ internal class EmittedCode private constructor(private val state: GenerationStat
         private const val CONCRETE = "org.jetbrains.kotlin.codegen.AbstractClassBuilder\$Concrete"
         private const val BINARY_WRITER = "org.jetbrains.kotlin.codegen.ClassBuilderFactories\$BinaryClassWriter"
 
-        fun below(generator: ClassGenerator): EmittedCode? = try {
-            fun field(owner: Any, name: String): Any? = owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)
+        private fun readField(owner: Any, name: String): Any? =
+            owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)
+
+        fun below(generator: ClassGenerator, field: (Any, String) -> Any? = ::readField): EmittedCode? = try {
             var builder = if (generator.javaClass.name == ADAPTER) field(generator, "builder") else null
             if (builder?.javaClass?.name == NAME_COLLECTION) builder = field(builder, "delegate")
             val optimizer = builder as? OptimizationClassBuilder
@@ -193,22 +191,21 @@ internal fun fitsJvmCodeLimit(method: MethodNode): Boolean {
 
 /** 호출 바로 앞의 모듈 문자열과 정수 번호. 라벨/줄 번호를 건너뛰지만 다른 연산을 넘어 추측하지 않음. */
 internal fun mutantIds(method: MethodNode): Set<String> = method.instructions.asSequence().mapNotNull { node ->
-    if (node !is MethodInsnNode || node.owner != "dev/mutakt/runtime/MutantSwitch" || node.name != GENERATED_GATE_NAME)
+    if (node !is MethodInsnNode || node.owner != MUTANT_SWITCH_OWNER || node.name != GENERATED_GATE_NAME)
         return@mapNotNull null
-    fun malformed(): Nothing = error("mutakt: cannot read generated mutation gate in ${method.name}${method.desc}")
-    if (node.opcode != Opcodes.INVOKESTATIC || node.desc != "(Ljava/lang/String;I)Z") malformed()
-    val index = node.previousInstruction() ?: malformed()
-    val module = (index.previousInstruction() as? LdcInsnNode)?.cst as? String ?: malformed()
-    val number = when (index) {
-        is LdcInsnNode -> index.cst as? Int
-        is IntInsnNode -> if (index.opcode == Opcodes.BIPUSH || index.opcode == Opcodes.SIPUSH) index.operand else null
-        else -> if (index.opcode in Opcodes.ICONST_M1..Opcodes.ICONST_5) index.opcode - Opcodes.ICONST_0 else null
-    } ?: malformed()
+    fun malformed() = IllegalStateException("mutakt: cannot read generated mutation gate in ${method.name}${method.desc}")
+    if (!node.hasGateSignature()) throw malformed()
+    val index = node.previousInstruction() ?: throw malformed()
+    val module = (index.previousInstruction() as? LdcInsnNode)?.cst as? String ?: throw malformed()
+    val number = intConstant(index) ?: throw malformed()
     "$module#$number"
 }.toSet()
 
 private fun AbstractInsnNode.previousInstruction(): AbstractInsnNode? =
     generateSequence(previous) { it.previous }.firstOrNull { it.opcode >= 0 }
+
+private fun MethodInsnNode.hasGateSignature(): Boolean =
+    opcode == Opcodes.INVOKESTATIC && desc == "(Ljava/lang/String;I)Z"
 
 /** 상수 풀 인덱스·분기 거리·switch 정렬이 가장 큰 경우. ASM이 나중에 명령을 늘려도 이 상한을 넘지 않음. */
 private fun maximumCodeSize(method: MethodNode): Long = method.instructions.asSequence().sumOf { instruction ->
@@ -271,15 +268,20 @@ private class GeneratedReferenceCheck(private val root: String, private val orig
         if (problem == null) problem = "$what, which $reason"
     }
 
-    private fun isGenerated(name: String): Boolean = original(name)?.let {
-        (it.access and Opcodes.ACC_SYNTHETIC) != 0 || it.outerClass != null || name.endsWith("\$WhenMappings")
-    } == true
+    private val ClassNode.parents get() = listOfNotNull(superName) + interfaces
+
+    private fun checkGeneratedClass(name: String) {
+        val node = original(name) ?: return
+        if ((node.access and Opcodes.ACC_SYNTHETIC) != 0 || node.outerClass != null || name.endsWith("\$WhenMappings")) {
+            checkClass(node)
+        }
+    }
 
     /** [method]가 부르는 멤버와 그 설명자·예외 구간·상수에 나오는 클래스 가운데 컴파일러가 만든 것을 하나씩 확인함. */
     private fun references(current: String, method: MethodNode, skip: String? = null) {
         fun types(type: Type) {
             when (type.sort) {
-                Type.OBJECT -> if (isGenerated(type.internalName)) checkClass(type.internalName)
+                Type.OBJECT -> checkGeneratedClass(type.internalName)
                 Type.ARRAY -> types(type.elementType)
                 Type.METHOD -> { type.argumentTypes.forEach(::types); types(type.returnType) }
             }
@@ -289,7 +291,7 @@ private class GeneratedReferenceCheck(private val root: String, private val orig
             internal(owner)
             types(Type.getType(desc))
             if (owner.startsWith("[") || (owner == current && name + desc == skip)) return
-            if (original(owner) != null && !isGenerated(owner)) checkMember(owner, name, desc, isMethod)
+            checkMember(owner, name, desc, isMethod)
         }
         fun handle(handle: Handle) = member(handle.owner, handle.name, handle.desc, handle.tag >= Opcodes.H_INVOKEVIRTUAL)
         fun constant(constant: Any?) {
@@ -325,39 +327,65 @@ private class GeneratedReferenceCheck(private val root: String, private val orig
         val before = original(owner) ?: return
         if (!visited.add("$owner.$name$desc")) return
         if (isMethod) {
-            val old = before.methods.singleOrNull { it.name == name && it.desc == desc } ?: return
+            val old = before.methods.singleOrNull { it.name == name && it.desc == desc }
+                ?: return checkInherited(before, name, desc, isMethod)
             if ((old.access and Opcodes.ACC_SYNTHETIC) == 0 && '$' !in name) return
             val new = final(owner)?.methods?.singleOrNull { it.name == name && it.desc == desc }
                 ?: return fail("method $owner.$name$desc", "is missing from the mutated class")
             if (sameCode(old, new, "method $owner.$name$desc")) references(owner, old)
             return
         }
-        val field = before.fields.singleOrNull { it.name == name && it.desc == desc } ?: return
+        val field = before.fields.singleOrNull { it.name == name && it.desc == desc }
+            ?: return checkInherited(before, name, desc, isMethod)
         val synthetic = (field.access and Opcodes.ACC_SYNTHETIC) != 0
         if (!synthetic && '$' !in name) return
-        val now = final(owner)?.fields?.singleOrNull { it.name == name && it.desc == desc }
+        val after = final(owner) ?: return fail("class $owner", "is missing from the mutated output")
+        val now = after.fields.singleOrNull { it.name == name && it.desc == desc }
         if (now == null || now.access != field.access || now.value != field.value) {
             return fail("field $owner.$name", "differs in the mutated class")
         }
         if (synthetic && (field.access and Opcodes.ACC_STATIC) != 0) {
             // 정적 합성 필드의 값은 클래스 초기화 코드가 정함.
-            val old = before.methods.singleOrNull { it.name == "<clinit>" } ?: return
-            val new = final(owner)?.methods?.singleOrNull { it.name == "<clinit>" }
-                ?: return fail("initializer of field $owner.$name", "is missing from the mutated class")
-            if (sameCode(old, new, "initializer of field $owner.$name")) references(owner, old)
+            val old = before.methods.singleOrNull { it.name == "<clinit>" }
+            val new = after.methods.singleOrNull { it.name == "<clinit>" }
+            val initializer = "initializer of field $owner.$name"
+            if (old == null) {
+                if (new != null) fail(initializer, "is only present in the mutated class")
+                return
+            }
+            if (new == null) return fail(initializer, "is missing from the mutated class")
+            if (sameCode(old, new, initializer)) references(owner, old)
         }
     }
 
-    private fun checkClass(name: String) {
+    // A symbolic reference can name the receiver class even when a parent declares the member.
+    // A new declaration on the receiver would hide the original implementation.
+    private fun checkInherited(before: ClassNode, name: String, desc: String, isMethod: Boolean) {
+        val owner = before.name
+        val after = final(owner) ?: return fail("class $owner", "is missing from the mutated output")
+        val shadowed = if (isMethod) {
+            after.methods.any { it.name == name && it.desc == desc }
+        } else {
+            after.fields.any { it.name == name && it.desc == desc }
+        }
+        if (shadowed || before.parents != after.parents) {
+            return fail("inherited member $owner.$name$desc", "may resolve differently in the mutated class")
+        }
+        for (parent in before.parents) checkMember(parent, name, desc, isMethod)
+    }
+
+    private fun checkClass(before: ClassNode) {
+        val name = before.name
         if (!visited.add(name)) return
-        val before = original(name) ?: return
         val after = final(name) ?: return fail("class $name", "is missing from the mutated output")
-        val fields = { node: ClassNode -> node.fields.map { "${it.name}:${it.desc}:${it.access}:${it.value}" }.sorted() }
+        // Keep the constant's type and nullability. A missing constant and the string "null" differ.
+        fun fields(node: ClassNode) = node.fields.associate { (it.name to it.desc) to (it.access to it.value) }
         val methods = { node: ClassNode -> node.methods.map { it.name + it.desc }.sorted() }
         if (before.access != after.access || before.superName != after.superName || before.interfaces != after.interfaces ||
             fields(before) != fields(after) || methods(before) != methods(after)) {
             return fail("class $name", "is generated differently in the mutated output")
         }
+        for (parent in before.parents) checkGeneratedClass(parent)
         for (method in before.methods) {
             val counterpart = after.methods.single { it.name == method.name && it.desc == method.desc }
             if (!sameCode(method, counterpart, "class $name method ${method.name}${method.desc}")) return
@@ -407,12 +435,12 @@ internal fun gatesOff(method: MethodNode): MethodNode? {
     method.accept(copy)
     for (node in copy.instructions.toArray()) {
         if (node !is MethodInsnNode || node.owner != MUTANT_SWITCH_OWNER) continue
-        if (node.name != GENERATED_GATE_NAME || node.desc != "(Ljava/lang/String;I)Z") return null
+        if (node.name != GENERATED_GATE_NAME || !node.hasGateSignature()) return null
         // 게이트 네 명령은 사이에 라벨 하나 없이 붙어 있어야 함. 라벨이 있으면 다른 분기나 예외 처리기가 중간으로 들어올 수 있음.
         val number = node.previous ?: return null
         val module = number.previous as? LdcInsnNode ?: return null
         val jump = node.next as? JumpInsnNode ?: return null
-        if (module.cst !is String || !isIntConstant(number)) return null
+        if (module.cst !is String || intConstant(number) == null) return null
         when (jump.opcode) {
             Opcodes.IFEQ -> copy.instructions.insertBefore(module, JumpInsnNode(Opcodes.GOTO, jump.label))
             Opcodes.IFNE -> Unit
@@ -420,7 +448,6 @@ internal fun gatesOff(method: MethodNode): MethodNode? {
         }
         for (gone in listOf(module, number, node, jump)) copy.instructions.remove(gone)
     }
-    if (copy.instructions.any { it is MethodInsnNode && it.owner == MUTANT_SWITCH_OWNER }) return null
     removeUnreachable(copy)
     return copy
 }
@@ -434,6 +461,7 @@ private fun removeUnreachable(method: MethodNode) {
         if (!reachable[index]) { reachable[index] = true; work += index }
     }
     nodes.firstOrNull()?.let(::reach)
+    val liveRegions = mutableSetOf<TryCatchBlockNode>()
     while (true) {
         while (work.isNotEmpty()) {
             val node = nodes[work.removeLast()]
@@ -445,17 +473,21 @@ private fun removeUnreachable(method: MethodNode) {
                 else -> node.next?.let(::reach)
             }
         }
-        var grown = false
+        // Several disjoint regions can share a handler. Reaching that handler through
+        // one region does not keep the other regions (or their empty labels) alive.
         for (block in method.tryCatchBlocks) {
+            if (block in liveRegions) continue
             val start = method.instructions.indexOf(block.start)
             val end = method.instructions.indexOf(block.end)
-            val handler = method.instructions.indexOf(block.handler)
-            if (!reachable[handler] && (start until end).any { reachable[it] }) { reach(block.handler); grown = true }
+            if ((start until end).any { reachable[it] && nodes[it].opcode >= 0 }) {
+                liveRegions += block
+                reach(block.handler)
+            }
         }
-        if (!grown) break
+        if (work.isEmpty()) break
     }
+    method.tryCatchBlocks.retainAll(liveRegions)
     for ((index, node) in nodes.withIndex()) if (!reachable[index] && node !is LabelNode) method.instructions.remove(node)
-    method.tryCatchBlocks.removeAll { !reachable[nodes.indexOf(it.handler)] }
     var changed = true
     while (changed) {
         changed = false
@@ -470,9 +502,9 @@ private fun removeUnreachable(method: MethodNode) {
     }
 }
 
-/** 값이 컴파일할 때 정해진 정수를 하나만 쌓는 명령인지. */
-private fun isIntConstant(node: AbstractInsnNode): Boolean = when (node) {
-    is IntInsnNode -> node.opcode == Opcodes.BIPUSH || node.opcode == Opcodes.SIPUSH
-    is LdcInsnNode -> node.cst is Int
-    else -> node.opcode in Opcodes.ICONST_M1..Opcodes.ICONST_5
+/** 정수 하나만 쌓는 명령의 상수 값. 게이트 번호를 읽을 때와 접을 때 같은 규칙을 씀. */
+private fun intConstant(node: AbstractInsnNode): Int? = when (node) {
+    is IntInsnNode -> if (node.opcode == Opcodes.BIPUSH || node.opcode == Opcodes.SIPUSH) node.operand else null
+    is LdcInsnNode -> node.cst as? Int
+    else -> if (node.opcode in Opcodes.ICONST_M1..Opcodes.ICONST_5) node.opcode - Opcodes.ICONST_0 else null
 }
