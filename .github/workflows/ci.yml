@@ -42,6 +42,7 @@ jobs:
           ./gradlew.bat ${{ env.MUTAKT_SELF_COVERAGE == 'true' && '-I gradle/self-coverage.init.gradle' || '' }}
           :gradle-plugin:test --tests dev.mutakt.gradle.IsolationTest --tests dev.mutakt.gradle.MutateLockFilesTest
           --tests 'dev.mutakt.gradle.MutationOutputsTest.a locked report*'
+          --tests dev.mutakt.gradle.MutationOutputRecoveryTest
           :runner:test --tests dev.mutakt.runner.ForkedTestsTest --tests dev.mutakt.runner.ProcessTreeTest
           --tests dev.mutakt.runner.ClasspathSnapshotTest --tests dev.mutakt.runner.LogTailEncodingTest
           --tests dev.mutakt.runner.RunTempDirectoriesTest --tests dev.mutakt.runner.RunOwnerTest
