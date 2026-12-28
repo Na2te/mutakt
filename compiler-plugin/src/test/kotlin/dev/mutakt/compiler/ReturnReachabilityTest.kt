@@ -11,6 +11,68 @@ class ReturnReachabilityTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
+    fun `the Boolean operand of a reified type check does not determine its return value`(@TempDir dir: File) {
+        val source = """
+            inline fun <reified T> acceptsFlag() = false is T
+            inline fun <reified T> rejectsFlag() = true !is T
+            fun flags() = listOf(acceptsFlag<Boolean>(), acceptsFlag<Int>(), rejectsFlag<Boolean>(), rejectsFlag<Int>())
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val returns = MutantCatalog.read(catalog).filter { it.operator in setOf("TrueReturn", "FalseReturn") }
+        val expected = mapOf(
+            (1 to "TrueReturn") to listOf(true, true, false, true),
+            (1 to "FalseReturn") to listOf(false, false, false, true),
+            (2 to "TrueReturn") to listOf(true, false, true, true),
+            (2 to "FalseReturn") to listOf(true, false, false, false),
+        )
+        assertEquals(expected.keys, returns.map { it.line to it.operator }.toSet())
+        assertEquals(listOf(true, false, false, true), loader.call("flags"))
+        for (mutant in returns) {
+            activeMutant = mutant.id
+            assertEquals(expected.getValue(mutant.line to mutant.operator), loader.call("flags"))
+        }
+    }
+
+    @Test
+    fun `many item codes still require one of the two permissions`(@TempDir dir: File) {
+        val source = """
+            fun price(member: Boolean, guest: Boolean, codes: List<Int>): Int {
+                val a = codes[0]
+                val b = codes[1]
+                val c = codes[2]
+                val d = codes[3]
+                val e = codes[4]
+                val f = codes[5]
+                val g = codes[6]
+                val h = codes[7]
+                val i = codes[8]
+                if ((a == 1 && member) || (b == 1 && guest) || (c == 1 && member) ||
+                    (d == 1 && guest) || (e == 1 && member) || (f == 1 && guest) ||
+                    (g == 1 && member) || (h == 1 && guest) || (i == 1 && member)) {
+                    if (!member && !guest) return 7
+                    return 8
+                }
+                return 9
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val returns = MutantCatalog.read(catalog).filter { it.operator == "ZeroReturn" }.sortedBy { it.line }
+        assertEquals(listOf("return 8", "return 9"), returns.map { source.lines()[it.line - 1].trim() })
+        fun prices() = listOf(
+            loader.call("price", false, false, List(9) { 1 }),
+            loader.call("price", true, false, List(9) { if (it == 8) 1 else 0 }),
+            loader.call("price", false, true, List(9) { if (it == 7) 1 else 0 }),
+        )
+        assertEquals(listOf(9, 8, 8), prices())
+        activeMutant = returns.first().id
+        assertEquals(listOf(9, 0, 0), prices())
+        activeMutant = returns.last().id
+        assertEquals(listOf(0, 8, 8), prices())
+    }
+
+    @Test
     fun `a price assigned under a flag keeps that condition across a finally block`(@TempDir dir: File) {
         val source = """
             var visits = 0
