@@ -3,6 +3,7 @@ package dev.mutakt.runner
 import dev.mutakt.jvm.CRASH_LOG_LIMIT
 import dev.mutakt.runtime.MutantSwitch.MUTANT_PROPERTY
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
+import dev.mutakt.testing.createDirectoryLink
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertThrows
@@ -274,14 +275,6 @@ private fun forkedTests(
     cleanupWaitMillis = cleanupWaitMillis,
     warn = warn,
 )
-
-/** [link]에 [target]을 가리키는 디렉터리 링크를 만듦. Windows는 관리자 권한 없이 되는 junction, 그 밖은 심볼릭 링크. */
-fun createDirectoryLink(link: File, target: File): Boolean =
-    if (System.getProperty("os.name").startsWith("Windows")) {
-        ProcessBuilder("cmd", "/c", "mklink", "/J", link.path, target.path).redirectErrorStream(true).start().waitFor() == 0
-    } else {
-        runCatching { Files.createSymbolicLink(link.toPath(), target.toPath()) }.isSuccess
-    }
 
 class ForkedTestsTest {
     @Test

@@ -29,6 +29,49 @@ class SuspendBoundaryTest {
     }
 
     @Test
+    fun `suspend returns using local types or private calls stay in their original scope`(@TempDir dir: File) {
+        val source = """
+            @Suppress("mutakt") suspend fun read(value: Any) = if (value is Boolean) 11 else 12
+            @Suppress("mutakt") suspend fun <T> count() = 13
+            @Suppress("mutakt") private fun raw(): Any = "ok"
+            @Suppress("mutakt") private suspend fun load(): Any = 14
+            private val cached: Int? = null
+            suspend fun localType(): Int {
+                class Token
+                return count<Token>()
+            }
+            suspend fun localValue(enabled: Boolean): Int {
+                class Token
+                val token = Token()
+                return if (enabled) read(token) else -1
+            }
+            suspend fun typeCheck(create: Boolean): Int {
+                class Token
+                val value: Any = if (create) Token() else "other"
+                return if (value is Token) read(true) else -1
+            }
+            suspend fun castInput(enabled: Boolean): Int = if (enabled) read(raw() as String) else -1
+            suspend fun castResult(): Int = load() as Int
+            suspend fun fallback(): Int = cached ?: read("default")
+            suspend fun ordinary(value: Any): Int = read(value) + 1
+            @Suppress("mutakt") suspend fun observe() =
+                listOf(localType(), localValue(true), typeCheck(true), castInput(true), castResult(), fallback(), ordinary(1))
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog).filter { it.operator == "ZeroReturn" }
+        val lines = source.lines()
+        val ignored = File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("suspend_return\t") }
+        fun line(part: String) = lines.indexOfFirst { part in it } + 1
+        val skipped = listOf("count<Token>", "read(token)", "value is Token", "fun castInput", "fun castResult", "fun fallback")
+        assertEquals(skipped.map(::line), ignored.map { it.split('\t')[2].toInt() }.sorted(), ignored.toString())
+        assertEquals(listOf(line("fun ordinary")), sites.map { it.line })
+        assertEquals(listOf(13, 12, 11, 12, 14, 12, 13), loader.call("observe", Caller))
+        activeMutant = sites.single().id
+        assertEquals(listOf(13, 12, 11, 12, 14, 12, 0), loader.call("observe", Caller))
+    }
+
+    @Test
     fun `an inherited suspend call stays in the caller while an internal delegate can move`(@TempDir dir: File) {
         val source = """
             @Suppress("mutakt") internal suspend fun fetch(value: Int) = value

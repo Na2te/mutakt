@@ -2,6 +2,8 @@ package dev.mutakt.runner
 
 import dev.mutakt.testing.checkLockFailures
 import dev.mutakt.testing.checkLockHandoff
+import dev.mutakt.testing.checkReplacedLockFile
+import dev.mutakt.testing.createDirectoryLink
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
@@ -68,6 +70,10 @@ object LockProbe {
 internal const val PROBE_BUSY = 3
 
 class WorkDirLockTest {
+    @Test
+    fun `a replacement of the same length cannot stand in for the locked file`(@TempDir dir: File) =
+        checkReplacedLockFile(dir) { file, tryLock -> WorkDirLock.acquire(file, tryLock) }
+
     @Test
     fun `a change of lock owner preserves other byte ranges`(@TempDir dir: File) =
         checkLockHandoff(dir) { WorkDirLock.acquire(it) }

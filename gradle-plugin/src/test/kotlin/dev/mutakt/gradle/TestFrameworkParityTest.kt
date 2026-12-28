@@ -17,13 +17,14 @@ import java.util.jar.JarOutputStream
 
 class TestNGClassFileTest {
     @Test
-    fun `an unknown constant or annotation tag keeps the unreadable TestNG candidate`(@TempDir dir: File) {
+    fun `a truncated header or unknown tag keeps the unreadable TestNG candidate`(@TempDir dir: File) {
         val file = File(dir, "Helper.class")
         fun selected(bytes: ByteArray): List<String> {
             file.writeBytes(bytes)
             return gradleTestNGSelection(mapOf("fixture/Helper" to file)) { null }.classes
         }
         assertTrue(selected(annotatedHelper()).isEmpty())
+        assertEquals(listOf("fixture.Helper"), selected(annotatedHelper().copyOf(6))) // Missing the last two version bytes.
         assertEquals(listOf("fixture.Helper"), selected(annotatedHelper(longTag = 0)))
         assertEquals(listOf("fixture.Helper"), selected(annotatedHelper(valueTag = '?')))
     }

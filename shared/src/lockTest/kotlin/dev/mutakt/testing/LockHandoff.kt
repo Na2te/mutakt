@@ -1,7 +1,10 @@
 package dev.mutakt.testing
 
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.io.File
 import java.io.IOException
 import java.nio.channels.ClosedChannelException
@@ -13,6 +16,34 @@ import java.nio.file.StandardOpenOption.WRITE
 import java.util.concurrent.TimeUnit
 
 internal typealias TryLock = (FileChannel, Long, Long, Boolean) -> FileLock?
+
+/** [link]에 [target]을 가리키는 디렉터리 링크를 만듦. Windows는 관리자 권한 없이 되는 junction, 그 밖은 심볼릭 링크. */
+internal fun createDirectoryLink(link: File, target: File): Boolean =
+    if (System.getProperty("os.name").startsWith("Windows")) {
+        ProcessBuilder("cmd", "/c", "mklink", "/J", link.path, target.path).redirectErrorStream(true).start().waitFor() == 0
+    } else {
+        runCatching { Files.createSymbolicLink(link.toPath(), target.toPath()) }.isSuccess
+    }
+
+/** Swap the parent after locking, while the original handle is still open even on Windows. */
+internal fun checkReplacedLockFile(dir: File, acquire: (File, TryLock) -> AutoCloseable?) {
+    val original = File(dir, "original").apply { check(mkdir()) }
+    val alias = File(dir, "active")
+    assumeTrue(createDirectoryLink(alias, original), "cannot create a directory link")
+    val file = File(alias, "run.lock")
+    val replacement = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" // Same length as a UUID, always distinct.
+    val held = acquire(file) { channel, position, size, shared ->
+        checkNotNull(channel.tryLock(position, size, shared)).also {
+            Files.delete(alias.toPath())
+            check(alias.mkdir())
+            file.writeText(replacement)
+        }
+    }
+    held.use { assertNull(it) }
+    assertEquals(replacement, file.readText())
+    assertEquals(file.length(), File(original, file.name).length())
+    checkNotNull(acquire(file, FileChannel::tryLock)).close()
+}
 
 internal fun checkLockFailures(dir: File, acquire: (File, TryLock) -> AutoCloseable?) {
     val file = File(dir, "retry.lock")

@@ -4,6 +4,8 @@ import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
 
 class ComparisonOperatorTest {
     @AfterEach
@@ -81,6 +83,27 @@ class ComparisonOperatorTest {
         assertEquals(false, loader.call("same", "x", "x"))
         activeMutant = "#3"
         assertEquals(false, loader.call("differ", 1, 2))
+    }
+
+    @Test
+    fun `comparison mutants preserve the fractional part of both operands`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(
+            """
+            fun below(a: Double, b: Double) = a < b
+            fun above(a: Float, b: Float) = a > b
+            """.trimIndent(),
+            catalog,
+        )
+        val comparisons = MutantCatalog.read(catalog).filter { it.operator == "NegateComparison" }
+        assertEquals(listOf(1, 2), comparisons.map { it.line })
+        assertEquals(true, loader.call("below", 1.5, 1.6))
+        assertEquals(true, loader.call("above", 0.2f, 0.1f))
+        for (mutant in comparisons) {
+            activeMutant = mutant.id
+            assertEquals(mutant.line != 1, loader.call("below", 1.5, 1.6))
+            assertEquals(mutant.line != 2, loader.call("above", 0.2f, 0.1f))
+        }
     }
 
     @Test

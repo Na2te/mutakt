@@ -79,6 +79,40 @@ class ComparisonReachabilityTest {
     }
 
     @Test
+    fun `overlapping and adjacent branches preserve gaps when their union has sixteen ranges`(@TempDir dir: File) {
+        // The first branch admits 0..1. The second admits start..2 and the fifteen even values 4..32.
+        val source = buildString {
+            for (start in 1..2) {
+                appendLine("fun join$start(first: Boolean, x: Int, marker: Int): Int {")
+                appendLine("    if (first) {")
+                appendLine("        if (x < 0 || x > 1) return -1")
+                appendLine("    } else {")
+                appendLine("        if (x < $start || x > 32) return -1")
+                for (odd in 3..31 step 2) appendLine("        if (x == $odd) return -1")
+                appendLine("    }")
+                appendLine("    if (x == 3) return marker + 11")
+                appendLine("    return marker + 12")
+                appendLine("}")
+            }
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        val additions = MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }.sortedBy { it.line }
+        val reachable = source.lines().mapIndexedNotNull { i, line -> (i + 1).takeIf { "return marker + 12" in line } }
+        assertEquals(reachable, additions.map { it.line })
+        for ((index, mutant) in additions.withIndex()) {
+            val name = "join${index + 1}"
+            activeMutant = NO_MUTANT
+            assertEquals(-1, compiled.call(name, false, 3, 7))
+            assertEquals(19, compiled.call(name, true, 1, 7))
+            assertEquals(19, compiled.call(name, false, 2, 7))
+            activeMutant = mutant.id
+            assertEquals(-1, compiled.call(name, false, 3, 7))
+            assertEquals(-5, compiled.call(name, false, 4, 7))
+        }
+    }
+
+    @Test
     fun `a finally block preserves both single-point and wider range intersections`(@TempDir dir: File) {
         val source = """
             fun meetingAtOne(x: Int, marker: Int): Int {

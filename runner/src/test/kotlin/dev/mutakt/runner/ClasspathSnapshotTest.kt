@@ -1,5 +1,6 @@
 package dev.mutakt.runner
 
+import dev.mutakt.testing.createDirectoryLink
 import org.junit.jupiter.api.Assertions.assertDoesNotThrow
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -92,13 +93,15 @@ class ClasspathSnapshotTest {
         val destination = File(dir, "work/cp")
         for (create in listOf(true, false)) {
             val attempts = mutableListOf<Int>()
-            ClasspathSnapshot.take(listOf(classes), destination, null) { attempt ->
+            val warnings = mutableListOf<String>()
+            ClasspathSnapshot.take(listOf(classes), destination, null, warn = warnings::add) { attempt ->
                 attempts += attempt
                 if (attempt == 0) assertTrue(if (create) resource.mkdir() else resource.delete())
             }.use { snapshot ->
                 val copy = snapshot.map(listOf(classes)).single()
                 assertEquals(create, File(copy, "empty").isDirectory)
                 assertEquals(listOf(0, 1), attempts)
+                assertTrue(warnings.isEmpty(), warnings.toString())
                 snapshot.requireClasses(listOf("Sample"))
             }
         }

@@ -76,6 +76,8 @@ class ReturnMutationTest {
             fun f(x: Float): Float = x
             fun d(x: Double): Double = x
             fun negativeZero(): Double = -0.0
+            fun zeroByte(): Byte = 0
+            fun zeroShort(): Short = 0
             fun zeroInt(): Int = 0
             fun zeroLong(): Long = 0
             fun zeroFloat(): Float = 0f
@@ -93,7 +95,7 @@ class ReturnMutationTest {
             activeMutant = code.id(name, "ZeroReturn")
             assertEquals(zeros.getValue(name), code.call(name, value))
         }
-        for (name in listOf("zeroInt", "zeroLong", "zeroFloat", "zeroDouble", "char", "unsigned", "text")) {
+        for (name in listOf("zeroByte", "zeroShort", "zeroInt", "zeroLong", "zeroFloat", "zeroDouble", "char", "unsigned", "text")) {
             assertEquals(emptyList<Mutant>(), code.returns(name), name)
         }
         // -0.0은 0.0과 `1 / x`의 부호로 구별되어 변이함.
@@ -113,13 +115,14 @@ class ReturnMutationTest {
             fun <T> generic(t: T): T = t
             fun <T : Any> bounded(t: T): T = t
             fun alwaysNull(): String? = null
+            fun nullOnly(x: Nothing?): String? = x
             fun nonNull(): String = "a"
             fun list(): List<Int> = listOf(1)
         """)
         for (name in listOf("text", "boxed", "flag", "nullableGeneric")) {
             assertEquals(listOf("NullReturn"), code.returns(name).map { it.operator }, name)
         }
-        for (name in listOf("generic", "bounded", "alwaysNull", "nonNull", "list")) {
+        for (name in listOf("generic", "bounded", "alwaysNull", "nullOnly", "nonNull", "list")) {
             assertEquals(emptyList<Mutant>(), code.returns(name), name)
         }
         assertEquals(3, code.call("boxed", 3))

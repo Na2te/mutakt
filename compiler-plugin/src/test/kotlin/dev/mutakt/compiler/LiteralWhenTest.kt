@@ -14,6 +14,30 @@ import java.lang.reflect.InvocationTargetException
 
 class LiteralWhenTest {
     @Test
+    fun `a computed key runs once and each when comparison can be flipped separately`(@TempDir dir: File) {
+        val source = """
+            var calls = 0
+            @Suppress("mutakt") fun key(): Int { calls++; return 7 }
+            fun pick(x: Int): String = when (x) {
+                key() -> "computed"
+                2 -> "two"
+                else -> "other"
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val comparisons = MutantCatalog.read(catalog).filter { it.operator == "NegateEquality" }.sortedBy { it.line }
+        assertEquals(listOf(4, 5), comparisons.map { it.line })
+        fun results() = listOf(7, 2, 9).map { loader.call("pick", it) }
+        assertEquals(listOf("computed", "two", "other"), results())
+        activeMutant = comparisons[0].id
+        assertEquals(listOf("other", "computed", "computed"), results())
+        activeMutant = comparisons[1].id
+        assertEquals(listOf("computed", "other", "two"), results())
+        assertEquals(9, loader.loadClass("SourceKt").getMethod("getCalls").invoke(null))
+    }
+
+    @Test
     fun `written joins with repeated keys fit into one JVM method`(@TempDir dir: File) {
         val keys = List(120) { "key$it" }
         val conditions = keys.map { "s == \"$it\"" }

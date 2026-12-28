@@ -2,6 +2,7 @@ package dev.mutakt.gradle
 
 import dev.mutakt.testing.checkLockFailures
 import dev.mutakt.testing.checkLockHandoff
+import dev.mutakt.testing.checkReplacedLockFile
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -36,6 +37,10 @@ object MutateLockProbe {
 internal const val PROBE_BUSY = 3
 
 class MutateLockFilesTest {
+    @Test
+    fun `a replacement of the same length cannot stand in for the locked file`(@TempDir dir: File) =
+        checkReplacedLockFile(dir) { file, tryLock -> MutateFileLock.acquire(file, tryLock) }
+
     @Test
     fun `a change of lock owner preserves other byte ranges`(@TempDir dir: File) =
         checkLockHandoff(dir) { MutateFileLock.acquire(it) }

@@ -14,11 +14,12 @@ import javax.tools.ToolProvider
 
 class JUnit4HierarchyTest {
     @Test
-    fun `an unknown constant or annotation tag keeps the unreadable JUnit candidate`() {
+    fun `a truncated header or unknown tag keeps the unreadable JUnit candidate`() {
         fun selected(bytes: ByteArray) = isGradleJUnit4Test("fixture/Helper") { name ->
             bytes.takeIf { name == "fixture/Helper" }
         }
         assertFalse(selected(annotatedHelper()))
+        assertTrue(selected(annotatedHelper().copyOf(6))) // Missing the last two version bytes.
         assertTrue(selected(annotatedHelper(longTag = 0)))
         assertTrue(selected(annotatedHelper(valueTag = '?')))
     }
