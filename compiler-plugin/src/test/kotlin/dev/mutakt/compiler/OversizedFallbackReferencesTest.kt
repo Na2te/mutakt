@@ -100,16 +100,20 @@ class OversizedFallbackReferencesTest {
 
     @Test
     fun `a restored method with the same lambdas is kept with or without a catalog`(@TempDir dir: File) {
-        val built = build(plain)
+        val source = "\n\n" + plain
+        val built = build(source)
         val expected = built.original.call("big", 2)
         val output = StringBuilder()
-        val withCatalog = mutate(built, plain, File(dir, "same.tsv"), output)
+        val withCatalog = mutate(built, source, File(dir, "same.tsv"), output)
         assertTrue("JVM method SourceKt.big(I)Ljava/lang/String; left unmutated" in output, "$output")
+        val fallback = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.single { it[0] == "bytecode_fallback" }
+        assertEquals("3", fallback[2])
+        assertEquals("SourceKt.big(I)Ljava/lang/String;", fallback[3])
         assertEquals(expected, withCatalog.call("big", 2))
         activeMutant = ":other#1"
         assertEquals(expected, withCatalog.call("big", 2))
         activeMutant = NO_MUTANT
-        assertEquals(expected, mutate(built, plain, null).call("big", 2))
+        assertEquals(expected, mutate(built, source, null).call("big", 2))
     }
 
     @Test

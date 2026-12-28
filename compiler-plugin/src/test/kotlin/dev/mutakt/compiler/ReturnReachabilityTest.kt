@@ -120,6 +120,38 @@ class ReturnReachabilityTest {
     }
 
     @Test
+    fun `a join retains the initial bound and a catch retains the guard on the object call`(@TempDir dir: File) {
+        val source = """
+            @Suppress("mutakt") fun record() {}
+            object Tracker { fun fail() { error("tracked") } }
+            fun price(x: Int, y: Int): Int {
+                if (x <= 0) return 0
+                if (y > 0) record()
+                if (x < 0) return 1
+                return 2
+            }
+            fun tracked(active: Boolean): Int {
+                try { if (!active) return 0; Tracker.fail() }
+                catch (e: Exception) {
+                    if (!active) return 1
+                    return 3
+                }
+                return 0
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val returns = MutantCatalog.read(catalog).filter { it.operator == "ZeroReturn" }.sortedBy { it.line }
+        assertEquals(listOf("return 2", "return 3"), returns.map { source.lines()[it.line - 1].trim() })
+        fun values() = listOf(loader.call("price", 1, -1), loader.call("price", 2, 1), loader.call("tracked", true))
+        assertEquals(listOf(2, 2, 3), values())
+        activeMutant = returns.first().id
+        assertEquals(listOf(0, 0, 3), values())
+        activeMutant = returns.last().id
+        assertEquals(listOf(2, 2, 0), values())
+    }
+
+    @Test
     fun `return candidates respect integer bounds and unordered floating point comparisons`(@TempDir dir: File) {
         val source = """
             fun high(x: Long, y: Long): Int {

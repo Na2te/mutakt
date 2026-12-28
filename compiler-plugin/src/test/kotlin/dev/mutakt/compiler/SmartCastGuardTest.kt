@@ -1,0 +1,157 @@
+package dev.mutakt.compiler
+
+import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+
+class SmartCastGuardTest {
+    @AfterEach fun reset() { activeMutant = NO_MUTANT }
+
+    @Test
+    fun `an independent outer guard leaves the inner alternative editable`(@TempDir dir: File) {
+        val source = """
+            interface Item { fun amount(): Int }
+            interface Ticket: Item
+            class Pass: Ticket { override fun amount() = 6 }
+            private var hits = ""
+            @Suppress("mutakt") fun note(label: String) { hits += label }
+            @Suppress("mutakt") fun consume(value: Int) {}
+            fun early(x: Any?, allow: Boolean) {
+                if (x !is Item) return
+                if (x is Ticket || allow) note("A")
+                consume(x.amount())
+            }
+            fun alternative(x: Any?, allow: Boolean) {
+                if (x is Item) consume(0) else return
+                if (x is Ticket || allow) note("B")
+                consume(x.amount())
+            }
+            fun nullable(x: Item?, allow: Boolean) {
+                if (x != null) {
+                    if (x is Ticket || allow) note("C")
+                    consume(x.amount())
+                }
+            }
+            fun left(x: Any?, on: Boolean, allow: Boolean) {
+                if (x is Item && on) {
+                    if (x is Ticket || allow) note("D")
+                    consume(x.amount())
+                }
+            }
+            fun right(x: Any?, on: Boolean, allow: Boolean) {
+                if (on && x is Item) {
+                    if (x is Ticket || allow) note("E")
+                    consume(x.amount())
+                }
+            }
+            fun unrelated(a: Boolean, b: Boolean, x: Any): Boolean {
+                if (a && b) note("F")
+                return x is Item && x.amount() > 0
+            }
+            class Box(val n: Int?)
+            @Suppress("mutakt") fun make() = Box(null)
+            fun calls(allow: Boolean) {
+                if (make().n != null || allow) note("G")
+                consume(make().n ?: 0)
+            }
+            @Suppress("mutakt") fun observe(): String {
+                hits = ""
+                val pass = Pass()
+                early(pass, false)
+                alternative(pass, false)
+                nullable(pass, false)
+                left(pass, true, false)
+                right(pass, true, false)
+                unrelated(true, false, pass)
+                calls(true)
+                return hits
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val alternatives = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }.sortedBy { it.line }
+        assertEquals("ABCDEG", loader.call("observe"))
+        val expected = listOf("BCDEG", "ACDEG", "ABDEG", "ABCEG", "ABCDG", "ABCDEFG", "ABCDE")
+        assertEquals(expected.size, alternatives.size)
+        for ((i, site) in alternatives.withIndex()) {
+            activeMutant = site.id
+            assertEquals(expected[i], loader.call("observe"), "line ${site.line}")
+        }
+    }
+
+    @Test
+    fun `conditions that supply the required type or null check cannot be flipped`(@TempDir dir: File) {
+        val source = """
+            @Suppress("mutakt") fun ready() = true
+            @Suppress("mutakt") fun visit() {}
+            fun direct(x: Any?) = x is String && x.isNotEmpty()
+            fun nested(x: Any?, enabled: Boolean): Int {
+                if (x != null) { if (x is String && enabled) return x.length }
+                return 0
+            }
+            fun record(x: Any?) {
+                if (x is String && x.isNotEmpty()) visit()
+                if (ready()) visit()
+            }
+            fun valid(s: String?) = !s.isNullOrEmpty() && s.length > 3
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val lines = source.lines().mapIndexedNotNull { i, line -> (i + 1).takeIf { "&&" in line } }
+        assertEquals(emptyList<Int>(), MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }.map { it.line })
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "smart_cast_skipped" && it[3] == "ReplaceLogical" }.map { it[2].toInt() }
+        assertEquals(lines, skipped.sorted())
+        assertEquals(false, loader.call("direct", 42))
+        assertEquals(0, loader.call("nested", 42, true))
+        assertEquals(3, loader.call("nested", "cat", true))
+        loader.call("record", null)
+        assertEquals(false, loader.call("valid", null))
+        assertEquals(true, loader.call("valid", "abcd"))
+    }
+
+    @Test
+    fun `comparisons distinguish a smart cast from a separate type test or a nested safe cast`(@TempDir dir: File) {
+        val source = """
+            var visits = 0
+            @Suppress("mutakt") fun visit(value: Any?) { visits++ }
+            fun check(x: Any?): Boolean {
+                if (x == null) visit("missing")
+                return x is String
+            }
+            fun label(n: Int?) = if (n != null) "count=${'$'}n" else "none"
+            fun valid(s: String?) = if (s.isNullOrEmpty() == false) s.length else 0
+            fun cast(x: Any) = if ((x as? String) != null) x.length else 0
+            fun size(s: String?) = if (s?.length == 3) s.length else 0
+            class Box(val item: Any?, val amount: Int)
+            fun nested(box: Box?): Boolean {
+                if (box != null) visit(box.amount)
+                return (box?.item as? Box)?.amount == 3
+            }
+            @Suppress("mutakt") fun sample() = nested(Box(Box(null, 3), 1))
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val comparisons = MutantCatalog.read(catalog).filter { it.operator == "NegateEquality" }.sortedBy { it.line }
+        assertEquals(listOf(4, 14), comparisons.map { it.line })
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "smart_cast_skipped" && it[3] == "NegateEquality" }.map { it[2].toInt() }
+        assertEquals(listOf(7, 8, 9, 10, 13), skipped.sorted())
+        assertEquals(false, loader.call("check", null))
+        assertEquals(1, loader.call("getVisits"))
+        activeMutant = comparisons.first().id
+        assertEquals(false, loader.call("check", null))
+        assertEquals(1, loader.call("getVisits"))
+        activeMutant = NO_MUTANT
+        assertEquals("none", loader.call("label", null))
+        assertEquals(0, loader.call("valid", null))
+        assertEquals(0, loader.call("cast", 42))
+        assertEquals(0, loader.call("size", null))
+        assertEquals(true, loader.call("sample"))
+        activeMutant = comparisons.last().id
+        assertEquals(false, loader.call("sample"))
+    }
+}

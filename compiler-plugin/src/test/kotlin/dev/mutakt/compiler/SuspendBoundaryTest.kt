@@ -29,6 +29,44 @@ class SuspendBoundaryTest {
     }
 
     @Test
+    fun `suspend return checks keep the enclosing jump and declarations while allowing a nullable default`(@TempDir dir: File) {
+        val source = """
+            @Suppress("mutakt") suspend fun name(): String? = "name"
+            @Suppress("mutakt") suspend fun size(x: Any) = x.toString().length
+            @Suppress("mutakt") suspend fun readId() = 11
+            suspend fun choose(x: Int?) = x ?: readId()
+            suspend fun stop(): Int {
+                while (true) return size(name() ?: break)
+                return 0
+            }
+            suspend fun local(): Any? {
+                class Local
+                suspend fun make() = Local()
+                return make()
+            }
+            suspend fun nested(): Any? {
+                return object { suspend fun id() = readId() }
+            }
+            suspend inline fun read(block: suspend () -> Int): Int = block()
+            @Suppress("mutakt") suspend fun observe() = listOf(choose(null), choose(3), stop(), read { 8 })
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val ignored = File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("suspend_return\t") }
+            .map { it.split('\t') }.associate { it[2].toInt() to it[4] }
+        assertEquals(setOf(6, 12, 15, 17), ignored.keys)
+        assertTrue("jump target" in ignored.getValue(6))
+        assertTrue("local class" in ignored.getValue(12))
+        assertTrue("JVM identity" in ignored.getValue(15))
+        assertTrue("enclosing inline" in ignored.getValue(17))
+        val candidates = MutantCatalog.read(catalog).filter { it.operator == "ZeroReturn" || it.operator == "NullReturn" }
+        assertFalse(candidates.any { it.line in ignored.keys && it.operator == "NullReturn" })
+        assertEquals(listOf(11, 3, 4, 8), loader.call("observe", Caller))
+        activeMutant = candidates.single { it.line == 4 && it.operator == "ZeroReturn" }.id
+        assertEquals(listOf(0, 0, 4, 8), loader.call("observe", Caller))
+    }
+
+    @Test
     fun `suspend returns using local types or private calls stay in their original scope`(@TempDir dir: File) {
         val source = """
             @Suppress("mutakt") suspend fun read(value: Any) = if (value is Boolean) 11 else 12
