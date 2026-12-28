@@ -256,6 +256,7 @@ class WorkDirLockTest {
         val lockFile = File(dir, "a.lock")
         WorkDirLock.acquire(lockFile)!!.use {
             assertThrows(IOException::class.java) { Files.delete(lockFile.toPath()) }
+            assertTrue(WorkDirLock.DELETION_REFUSED, "the lock watcher should know that deletion is blocked")
             assertNull(WorkDirLock.acquire(lockFile))
             assertTrue(it.stillHeld())
         }
@@ -274,6 +275,7 @@ class WorkDirLockTest {
             val alias = Files.createLink(File(dir, "alias.lock").toPath(), lockFile.toPath()).toFile()
             assertTrue(WorkDirLock.stillHeldElsewhere(alias, "not its value"))
             Files.delete(lockFile.toPath())
+            assertFalse(WorkDirLock.DELETION_REFUSED, "the lock watcher must monitor removable lock files")
             assertFalse(held.stillHeld(), "a deleted lock file still counts as held")
             assertFalse(WorkDirLock.stillHeldElsewhere(alias, "not its value"),
                 "a hard link to the old file must not hide the loss of the locked path")

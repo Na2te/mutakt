@@ -154,4 +154,54 @@ class SmartCastGuardTest {
         activeMutant = comparisons.last().id
         assertEquals(false, loader.call("sample"))
     }
+
+    @Test
+    fun `an earlier smart cast affects later comparisons on the same value but not a fresh call`(@TempDir dir: File) {
+        val source = """
+            class Box(val n: Int?)
+            private var calls = 0
+            @Suppress("mutakt") fun make() = Box(null)
+            @Suppress("mutakt") fun visit(value: Any?) { calls++ }
+            fun fresh(allow: Boolean) {
+                if (make().n != null || allow) visit(make().n)
+            }
+            fun length(x: Any, enabled: Boolean): Int {
+                if (x is String && enabled) return x.length
+                return 0
+            }
+            fun valid(s: String?): Boolean {
+                if (s != null) visit(s.length)
+                return s.isNullOrEmpty() == false
+            }
+            fun cast(x: Any): Boolean {
+                if (x is String) visit(x.length)
+                return (x as? String) != null
+            }
+            fun size(s: String?): Boolean {
+                if (s != null) visit(s.length)
+                return s?.length == 3
+            }
+            @Suppress("mutakt") fun observe(): Int {
+                calls = 0
+                fresh(true)
+                return calls
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog)
+        val logical = sites.single { it.operator == "ReplaceLogical" }
+        assertEquals(6, logical.line)
+        assertEquals(listOf(6), sites.filter { it.operator == "NegateEquality" }.map { it.line })
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "smart_cast_skipped" && it[3] == "NegateEquality" }
+        assertEquals(listOf(13, 14, 18, 21, 22), skipped.map { it[2].toInt() }.sorted())
+        assertEquals(3, loader.call("length", "abc", true))
+        assertEquals(true, loader.call("valid", "abc"))
+        assertEquals(false, loader.call("cast", 42))
+        assertEquals(false, loader.call("size", null))
+        assertEquals(1, loader.call("observe"))
+        activeMutant = logical.id
+        assertEquals(0, loader.call("observe"))
+    }
 }

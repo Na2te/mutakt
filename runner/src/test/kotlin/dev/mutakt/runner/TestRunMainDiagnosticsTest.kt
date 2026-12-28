@@ -3,6 +3,7 @@ package dev.mutakt.runner
 import dev.mutakt.runtime.MutantSwitch
 import dev.mutakt.runtime.MutantSwitch.NO_MUTANT
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.DynamicTest
 import org.junit.jupiter.api.Test
@@ -18,6 +19,7 @@ import org.junit.platform.engine.support.descriptor.EngineDescriptor
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
+import java.util.concurrent.TimeUnit
 
 @EnabledIfSystemProperty(named = "mutakt.test.replaceOutput", matches = "true")
 class ReplacesOutputBeforeFailure {
@@ -126,6 +128,30 @@ class TestRunMainDiagnosticsTest {
         assertEquals(RunResult.NoTestsDiscovered, tests.run(NO_MUTANT, 30_000))
         names.writeText(EmptyDiscoveryFactory::class.java.name)
         assertEquals(RunResult.Finished(succeeded = 0, failed = 0), tests.run(NO_MUTANT, 30_000))
+    }
+
+    @Test
+    fun `an ordinary failing baseline reports the test without writing verification details`(@TempDir dir: File) {
+        val testClass = ReplacesOutputBeforeFailure::class.java.name
+        val names = File(dir, "names.txt").apply { writeText(testClass) }
+        val result = File(dir, "result.txt")
+        val log = File(dir, "output.txt")
+        // Inspect the result directory before the usual ForkedTests cleanup.
+        val command = listOf(ProcessHandle.current().info().command().get(), "-cp", System.getProperty("java.class.path")) +
+            fixtureJvmArgs(listOf("-Dmutakt.test.replaceOutput=true", "-D${MutantSwitch.MUTANT_PROPERTY}=$NO_MUTANT")) +
+            listOf(fixtureMainClass, "--result", result.path, "--test-class-names-file", names.path)
+        val child = ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log).start()
+        try {
+            assertTrue(child.waitFor(30, TimeUnit.SECONDS), "baseline did not finish")
+            assertEquals(0, child.exitValue(), log.readText())
+        } finally {
+            child.destroyForcibly().waitFor()
+        }
+        val failed = readTestResult(result) as RunResult.Finished
+        assertEquals(1, failed.failed)
+        assertTrue(testClass in failed.failedTests.single())
+        assertTrue("failure after replacing System.out" in log.readText())
+        assertFalse(File(dir, "assertions.tsv").exists())
     }
 
     @Test

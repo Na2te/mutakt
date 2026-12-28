@@ -8,6 +8,14 @@ import java.net.URLClassLoader
 private const val RUNNER_MAIN = "dev.mutakt.runner.TestRunMain"
 private const val OUTER_MUTANT = "mutakt.runnerUnderTest"
 
+internal val fixtureMainClass: String
+    get() = if (java.lang.Boolean.getBoolean("mutakt.selfRunner")) SelfTestRunnerMain::class.java.name else RUNNER_MAIN
+
+internal fun fixtureJvmArgs(args: List<String>): List<String> {
+    val options = listOfNotNull(System.getProperty("mutakt.testCoverageAgent")) + args
+    return if (fixtureMainClass == RUNNER_MAIN) options else options + "-D$OUTER_MUTANT=${MutantSwitch.getActiveMutant()}"
+}
+
 /** Launch the same production runner with the classpath and JVM options required by each JUnit fixture. */
 internal fun runnerFixtureProcess(
     workDir: File,
@@ -16,13 +24,11 @@ internal fun runnerFixtureProcess(
     extraClasspath: List<File> = emptyList(),
     runtimeClasspath: List<File> = System.getProperty("java.class.path").split(File.pathSeparator).map(::File),
 ): ForkedTests {
-    val selfTest = java.lang.Boolean.getBoolean("mutakt.selfRunner")
-    val testJvmArgs = listOfNotNull(System.getProperty("mutakt.testCoverageAgent")) + jvmArgs
     return ForkedTests(
         java = File(ProcessHandle.current().info().command().get()),
         classpath = runtimeClasspath + extraClasspath,
-        jvmArgs = if (selfTest) testJvmArgs + "-D$OUTER_MUTANT=${MutantSwitch.getActiveMutant()}" else testJvmArgs,
-        mainClass = if (selfTest) SelfTestRunnerMain::class.java.name else RUNNER_MAIN,
+        jvmArgs = fixtureJvmArgs(jvmArgs),
+        mainClass = fixtureMainClass,
         testRunArgs = testRunArgs, workDir = workDir, rootDir = workDir,
     )
 }

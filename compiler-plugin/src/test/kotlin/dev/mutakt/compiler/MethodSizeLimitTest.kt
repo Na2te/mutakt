@@ -8,11 +8,63 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.File
 
 /**
- * 변이 지점이 너무 많은 코드는 변이하지 않는지 봄.
- *
- * 각 소스는 평소에는 컴파일되지만 모두 변이하면 JVM 메서드 하나가 64KB를 넘어 `Method too large`로 실패하는 크기임.
+ * JVM 메서드 크기 제한을 지키면서 변이할 수 있는 지점을 빠뜨리거나 중복 집계하지 않는지 확인함.
  */
 class MethodSizeLimitTest {
+    @Test
+    fun `suppressed comparisons and implicit Elvis checks leave room for the next comparison`(@TempDir dir: File) {
+        val source = buildString {
+            appendLine("class Check(x: Int, y: Int) {")
+            appendLine("    @Suppress(\"mutakt\") val ignored = run {")
+            repeat(501) { appendLine("        x < $it") }
+            appendLine("        x")
+            appendLine("    }")
+            appendLine("    val keep = x < y")
+            appendLine("}")
+            appendLine("fun fallback(x: Int?, y: Int): Boolean {")
+            repeat(501) { appendLine("    x ?: y") }
+            appendLine("    return y > 3")
+            appendLine("}")
+            appendLine("@Suppress(\"mutakt\") fun observe() = listOf(Check(1, 3).keep, fallback(null, 2))")
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog)
+        val expected = listOf("val keep = x < y", "return y > 3")
+        val lines = source.lines()
+        for (op in listOf("NegateComparison", "ConditionalBoundary")) {
+            assertEquals(expected, sites.filter { it.operator == op }.map { lines[it.line - 1].trim() })
+        }
+        assertFalse(File(dir, SCOPE_FILE_NAME).readLines().any { it.startsWith("size_limit\t") })
+        assertEquals(listOf(true, false), loader.call("observe"))
+    }
+
+    @Test
+    fun `folded keys and enum entries each use a single comparison in the method limit`(@TempDir dir: File) {
+        val source = buildString {
+            appendLine("const val K = 2")
+            appendLine("fun choose(x: Int) = when (x) {")
+            repeat(265) { appendLine("    (K + $it) * 2 -> $it") }
+            appendLine("    else -> -1")
+            appendLine("}")
+            appendLine("enum class Choice { " + (0 until 260).joinToString { "C$it" } + " }")
+            appendLine("fun plan(x: Choice) = when (x) {")
+            repeat(260) { appendLine("    Choice.C$it -> $it") }
+            appendLine("}")
+            appendLine("@Suppress(\"mutakt\") fun observe() = listOf(choose(532), plan(Choice.C259))")
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog)
+        val keys = source.lines().mapIndexedNotNull { i, line ->
+            (i + 1).takeIf { "->" in line && "else" !in line }
+        }
+        assertEquals(keys, sites.filter { it.operator == "NegateEquality" }.map { it.line })
+        assertFalse(sites.any { it.operator == "ReplaceArithmetic" })
+        assertFalse(File(dir, SCOPE_FILE_NAME).readLines().any { it.startsWith("size_limit\t") })
+        assertEquals(listOf(264, 259), loader.call("observe"))
+    }
+
     @Test
     fun `the size limit accounts for the number of edits on each return`(@TempDir dir: File) {
         val source = buildString {
