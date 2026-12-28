@@ -21,6 +21,23 @@ import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 class SuspendInlineArgumentTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
+    @Test
+    fun anOrdinaryInlineArgumentDoesNotNeedASuspendHelper(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile("""
+            inline fun via(block: () -> Int): Int = block() + 1
+            @Suppress("mutakt") fun observe(): List<Int> {
+                var calls = 0
+                val result = via { calls++; 5 }
+                return listOf(result, calls)
+            }
+        """.trimIndent(), catalog)
+        val replacement = MutantCatalog.read(catalog).single { it.operator == "ZeroReturn" }
+        assertEquals(listOf(6, 1), loader.call("observe"))
+        activeMutant = replacement.id
+        assertEquals(listOf(0, 1), loader.call("observe"))
+    }
+
     private val library = """
         package other
         import kotlin.coroutines.intrinsics.*

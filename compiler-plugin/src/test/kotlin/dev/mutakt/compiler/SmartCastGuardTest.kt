@@ -11,6 +11,65 @@ class SmartCastGuardTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
+    fun aLiteralTrueInAMultiBranchWhenIsNotAnElseGuard(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile("""
+            interface Item { fun amount(): Int }
+            interface Ticket : Item
+            class Pass : Ticket { override fun amount() = 6 }
+            private var hits = ""
+            @Suppress("mutakt") fun note(label: String) { hits += label }
+            fun multi(x: Any?, allow: Boolean) {
+                when { x !is Item -> return; true -> note("A"); else -> note("B") }
+                if (x is Ticket || allow) note("C")
+                note(x.amount().toString())
+            }
+            fun simple(x: Any?, allow: Boolean) {
+                if (x !is Item) return
+                if (x is Ticket || allow) note("D")
+                note(x.amount().toString())
+            }
+            @Suppress("mutakt") fun observe(): String {
+                hits = ""
+                multi(Pass(), false)
+                simple(Pass(), false)
+                return hits
+            }
+        """.trimIndent(), catalog)
+        val editable = MutantCatalog.read(catalog).single { it.operator == "ReplaceLogical" }
+        assertEquals(13, editable.line)
+        assertEquals("AC6D6", loader.call("observe"))
+        activeMutant = editable.id
+        assertEquals("AC66", loader.call("observe"))
+    }
+
+    @Test
+    fun aContractOnANonNullableValueProtectsTheTypeCheck(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile("""
+            @file:OptIn(kotlin.contracts.ExperimentalContracts::class)
+            import kotlin.contracts.*
+            @Suppress("mutakt") fun text(value: Any): Boolean {
+                contract { returns(true) implies (value is String) }
+                return value is String
+            }
+            fun length(value: Any): Int {
+                if (!text(value)) return 0
+                return value.length
+            }
+            fun other(value: Any) = !text(value)
+        """.trimIndent(), catalog)
+        val negation = MutantCatalog.read(catalog).single { it.operator == "RemoveBooleanNegation" }
+        assertEquals(11, negation.line)
+        assertEquals(3, loader.call("length", "abc"))
+        assertEquals(0, loader.call("length", 1))
+        assertEquals(true, loader.call("other", 1))
+        activeMutant = negation.id
+        assertEquals(false, loader.call("other", 1))
+        assertEquals(0, loader.call("length", 1))
+    }
+
+    @Test
     fun `an independent outer guard leaves the inner alternative editable`(@TempDir dir: File) {
         val source = """
             interface Item { fun amount(): Int }

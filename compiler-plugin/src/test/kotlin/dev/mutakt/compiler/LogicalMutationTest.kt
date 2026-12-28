@@ -16,6 +16,34 @@ class LogicalMutationTest {
     private val booleans = listOf(false, true)
 
     @Test
+    fun aChainedEnumGuardPreservesTheNullSubjectCheck() {
+        val source = """
+            enum class E { A, B, C }
+            @Suppress("UNCHECKED_CAST", "mutakt") fun <T> missing(): T = null as T
+            fun check(allow: Boolean): String = try {
+                when (val e = missing<E>()) {
+                    else if (e == E.A || e == E.B) && allow -> "accepted"
+                    else -> "other"
+                }
+            } catch (e: NullPointerException) { "NPE" }
+        """.trimIndent()
+        val catalog = File(temp, "chain.tsv")
+        val ordinary = compile(source, enabled = false)
+        val loader = compile(source, catalog)
+        val joins = MutantCatalog.read(catalog).filter { it.operator == "ReplaceLogical" }
+        assertEquals(2, joins.size)
+        for (allow in booleans) {
+            assertEquals("NPE", ordinary.call("check", allow))
+            activeMutant = NO_MUTANT
+            assertEquals("NPE", loader.call("check", allow))
+            for (join in joins) {
+                activeMutant = join.id
+                assertEquals("NPE", loader.call("check", allow))
+            }
+        }
+    }
+
+    @Test
     fun `Boolean when expressions with only an else branch preserve their results`() {
         val source = """
             fun subjectless(flag: Boolean): Boolean = when { else -> flag }

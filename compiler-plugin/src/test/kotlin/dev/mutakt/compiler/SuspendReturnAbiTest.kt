@@ -25,6 +25,27 @@ import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 class SuspendReturnAbiTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
+    @Test
+    fun aNestedEarlyReturnEscapesTheSuspendReplacement(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile("""
+            @Suppress("mutakt") suspend fun load(x: Int) = x + 10
+            suspend fun read(x: Int?, fallback: Int?): Int {
+                return if (x != null) load(x)
+                else return fallback ?: return 7
+            }
+        """.trimIndent(), catalog)
+        fun read(x: Int?, fallback: Int?) = loader.call("read", x, fallback, Sink())
+        val outer = MutantCatalog.read(catalog).single { it.operator == "ZeroReturn" && it.line == 3 }
+        assertEquals(11, read(1, null))
+        assertEquals(5, read(null, 5))
+        assertEquals(7, read(null, null))
+        activeMutant = outer.id
+        assertEquals(0, read(1, null))
+        assertEquals(5, read(null, 5))
+        assertEquals(7, read(null, null))
+    }
+
     private val source = """
         import kotlin.coroutines.Continuation
         import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
