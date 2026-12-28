@@ -36,6 +36,17 @@ class SuspendForwarderTest {
     }
 
     @Test
+    fun aZeroArgumentBeforeTheContinuationIsPartOfTheForwardedCall() {
+        val body = MethodNode().apply {
+            visitInsn(Opcodes.ICONST_0)
+            visitVarInsn(Opcodes.ALOAD, 0)
+            visitMethodInsn(Opcodes.INVOKESTATIC, "example/Target", "read", "(I$continuation)Ljava/lang/Object;", false)
+            visitInsn(Opcodes.ARETURN)
+        }
+        assertTrue(body.isSuspendForwarder(0))
+    }
+
+    @Test
     fun aTailCallMayForwardThroughAFunctionParameterOrACompilerMarkerPair() {
         val marked = MethodNode().apply {
             visitVarInsn(Opcodes.ALOAD, 1)

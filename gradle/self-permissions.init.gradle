@@ -1,31 +1,47 @@
 // Use with self-mutation.init.gradle on a POSIX file system. Keep the module's full catalog intact.
 gradle.projectsEvaluated {
     def runner = gradle.rootProject.project(':runner')
-    def source = runner.file('src/main/kotlin/dev/mutakt/runner/ClasspathSnapshot.kt')
+    def snapshot = runner.file('src/main/kotlin/dev/mutakt/runner/ClasspathSnapshot.kt')
+    def lock = runner.file('src/main/kotlin/dev/mutakt/runner/WorkDirLock.kt')
+    // On POSIX a symlink is visited as a file, and a hard link can outlive the locked path.
+    def checks = [
+        RemoveUnitCall: [source: snapshot, token: 'copyPermissions(', count: 2,
+                         test: 'ClasspathSnapshotTest#classpath copies preserve POSIX permissions'],
+        ReplaceLogical: [source: snapshot, token: '|| attributes.isOther) throw linkInside(root, file)', count: 1,
+                         test: 'ClasspathSnapshotTest#a link inside a classpath directory'],
+        TrueReturn: [source: lock, token: 'return it.stillHeld()', count: 1,
+                     test: 'WorkDirLockTest#a held lock sees when its file is deleted or replaced']
+    ]
     def results = runner.layout.buildDirectory.dir('mutakt').get().asFile
     def catalogFile = new File(results, 'catalog/mutants.tsv')
     // A subset does not have the compiler's full scope manifest. Do not copy or modify it.
     def subset = new File(results, 'permissions.tsv')
     def select = runner.tasks.register('selectPermissionMutations') {
         dependsOn runner.tasks.named('mutaktClasses')
-        inputs.files(catalogFile, source)
+        inputs.files(catalogFile, snapshot, lock)
         outputs.file(subset)
         doLast {
-            def lines = source.readLines('UTF-8')
             def catalog = catalogFile.readLines('UTF-8')
-            def selected = catalog.drop(1).findAll { row ->
-                def fields = row.split('\t')
-                fields[1] == 'RemoveUnitCall' && new File(fields[2]).canonicalFile == source.canonicalFile &&
-                    lines[fields[3].toInteger() - 1].substring(fields[4].toInteger() - 1).startsWith('copyPermissions(')
-            }
-            if (selected.size() != 2) {
-                throw new GradleException("Expected permission checks for a nested and a standalone file, got $selected")
+            def selected = []
+            checks.each { operator, check ->
+                def lines = check.source.readLines('UTF-8')
+                def matches = catalog.drop(1).findAll { row ->
+                    def fields = row.split('\t')
+                    fields[1] == operator && new File(fields[2]).canonicalFile == check.source.canonicalFile &&
+                        lines[fields[3].toInteger() - 1].substring(fields[4].toInteger() - 1).startsWith(check.token)
+                }
+                if (matches.size() != check.count) {
+                    throw new GradleException("Expected ${check.count} $operator sites at ${check.token}, got $matches")
+                }
+                selected.addAll(matches)
             }
             subset.setText(([catalog.first()] + selected).join('\n') + '\n', 'UTF-8')
         }
     }
     runner.tasks.named('test').configure {
-        filter.includeTestsMatching('dev.mutakt.runner.ClasspathSnapshotTest.classpath copies preserve POSIX permissions*')
+        checks.values().each { check ->
+            filter.includeTestsMatching('dev.mutakt.runner.' + check.test.replace('#', '.') + '*')
+        }
     }
     runner.tasks.named('mutate').configure {
         dependsOn select
@@ -35,15 +51,15 @@ gradle.projectsEvaluated {
     }
     runner.tasks.register('checkPermissionMutations') {
         group = 'verification'
-        description = 'Verify that dropping either POSIX permission copy fails the runner test'
+        description = 'Verify the POSIX permission, symlink and lock checks with runner mutations'
         dependsOn runner.tasks.named('mutate')
         doLast {
             def expected = subset.readLines('UTF-8').drop(1)
             def actual = new File(results, 'report.tsv').readLines('UTF-8').collect { row ->
                 def fields = row.split('\t')
                 if (fields.size() < 7 || fields[4] != 'KILLED' ||
-                    !fields[6].startsWith('dev.mutakt.runner.ClasspathSnapshotTest#classpath copies preserve POSIX permissions')) {
-                    throw new GradleException("Expected ClasspathSnapshotTest to kill both permission mutations, got $row")
+                    !fields[6].startsWith('dev.mutakt.runner.' + checks[fields[1]]?.test)) {
+                    throw new GradleException("Unexpected POSIX mutation result: $row")
                 }
                 [fields[0], fields[1], fields[2], fields[3], fields[5]].join('\t')
             }

@@ -3,6 +3,7 @@ package dev.mutakt.compiler
 import org.jetbrains.org.objectweb.asm.ClassWriter
 import org.jetbrains.org.objectweb.asm.ConstantDynamic
 import org.jetbrains.org.objectweb.asm.Handle
+import org.jetbrains.org.objectweb.asm.Label
 import org.jetbrains.org.objectweb.asm.Opcodes.*
 import org.jetbrains.org.objectweb.asm.Type
 import org.jetbrains.org.objectweb.asm.tree.MethodNode
@@ -139,6 +140,131 @@ class GeneratedReferenceTest {
         assertNull(problem(owner, owner, ref))
         assertTrue(problem(owner, helper(ACC_PUBLIC), ref).orEmpty().contains("field Helper.text"))
         assertTrue(problem(owner, null, ref).orEmpty().contains("class Helper"))
+    }
+
+    @Test
+    fun referencesThroughMemberTypesAndTypeChecksRequireTheirOwnClass() {
+        val original = helper()
+        val refs = listOf(
+            method {
+                visitMethodInsn(INVOKESTATIC, "Factory", "make", "()LHelper;", false)
+                visitInsn(POP)
+            },
+            method {
+                visitFieldInsn(GETSTATIC, "Factory", "cached", "LHelper;")
+                visitInsn(POP)
+            },
+            method {
+                visitInsn(ACONST_NULL)
+                visitTypeInsn(INSTANCEOF, "Helper")
+                visitInsn(POP)
+            },
+        )
+        for (ref in refs) {
+            assertNull(problem(original, original, ref))
+            assertEquals("class Helper, which is missing from the mutated output", problem(original, null, ref))
+        }
+    }
+
+    @Test
+    fun aVirtualMethodHandleRequiresTheReferencedMethod() {
+        val original = helper(ACC_PUBLIC) {
+            visitMethod(ACC_PUBLIC or ACC_SYNTHETIC, "work", "()V", null, null).apply {
+                visitCode()
+                visitInsn(RETURN)
+                visitMaxs(0, 0)
+                visitEnd()
+            }
+        }
+        val reference = method {
+            visitLdcInsn(Handle(H_INVOKEVIRTUAL, "Helper", "work", "()V", false))
+            visitInsn(POP)
+        }
+        assertNull(problem(original, original, reference))
+        assertTrue(problem(original, helper(ACC_PUBLIC), reference).orEmpty().contains("method Helper.work"))
+    }
+
+    @Test
+    fun anOrdinaryStaticConstantIsIndependentOfUnrelatedInitialization() {
+        val name = "a\$b"
+        fun owner(value: Int, initial: Int) = helper(ACC_PUBLIC) {
+            visitField(fieldAccess, name, "I", null, value).visitEnd()
+            visitField(ACC_STATIC, "other", "I", null, null).visitEnd()
+            visitMethod(ACC_STATIC, "<clinit>", "()V", null, null).apply {
+                visitCode()
+                visitLdcInsn(initial)
+                visitFieldInsn(PUTSTATIC, "Helper", "other", "I")
+                visitInsn(RETURN)
+                visitMaxs(0, 0)
+                visitEnd()
+            }
+        }
+        val reference = method {
+            visitFieldInsn(GETSTATIC, "Helper", name, "I")
+            visitInsn(POP)
+        }
+        val original = owner(1, 2)
+        assertNull(problem(original, owner(1, 3), reference))
+        assertTrue(problem(original, owner(4, 2), reference).orEmpty().contains("field Helper.$name"))
+    }
+
+    @Test
+    fun aFoldableGateStillRequiresTheMethodCalledOnTheOriginalPath() {
+        fun owner(gated: Boolean, nested: Boolean) = helper(ACC_PUBLIC) {
+            visitMethod(ACC_STATIC or ACC_SYNTHETIC, "outer", "()V", null, null).apply {
+                visitCode()
+                if (gated) {
+                    val originalPath = Label()
+                    visitLdcInsn(":app")
+                    visitInsn(ICONST_1)
+                    visitMethodInsn(INVOKESTATIC, "dev/mutakt/runtime/MutantSwitch", GENERATED_GATE_NAME, "(Ljava/lang/String;I)Z", false)
+                    visitJumpInsn(IFEQ, originalPath)
+                    visitInsn(RETURN)
+                    visitLabel(originalPath)
+                }
+                visitMethodInsn(INVOKESTATIC, "Helper", "inner", "()V", false)
+                visitInsn(RETURN)
+                visitMaxs(0, 0)
+                visitEnd()
+            }
+            if (nested) visitMethod(ACC_STATIC or ACC_SYNTHETIC, "inner", "()V", null, null).apply {
+                visitCode()
+                visitInsn(RETURN)
+                visitMaxs(0, 0)
+                visitEnd()
+            }
+        }
+        val call = method { visitMethodInsn(INVOKESTATIC, "Helper", "outer", "()V", false) }
+        val original = owner(gated = false, nested = true)
+        assertNull(problem(original, owner(gated = true, nested = true), call))
+        assertTrue(problem(original, owner(gated = true, nested = false), call).orEmpty().contains("method Helper.inner"))
+    }
+
+    @Test
+    fun comparingReferencedMethodsSupportsBranchesBeyondTheShortJumpLimit() {
+        fun owner(value: Int) = helper(ACC_PUBLIC) {
+            visitMethod(ACC_STATIC or ACC_SYNTHETIC, "wide", "(I)I", null, null).apply {
+                visitCode()
+                val done = Label()
+                visitVarInsn(ILOAD, 0)
+                visitJumpInsn(IFEQ, done)
+                repeat(32_768) { visitInsn(NOP) }
+                visitLabel(done)
+                visitFrame(F_SAME, 0, null, 0, null)
+                visitLdcInsn(value)
+                visitInsn(IRETURN)
+                visitMaxs(0, 0)
+                visitEnd()
+            }
+        }
+        val call = method {
+            visitInsn(ICONST_0)
+            visitMethodInsn(INVOKESTATIC, "Helper", "wide", "(I)I", false)
+            visitInsn(POP)
+        }
+        val original = owner(1)
+        assertNull(problem(original, original, call))
+        assertTrue(problem(original, owner(2), call).orEmpty().contains("different code"))
     }
 
     @Test

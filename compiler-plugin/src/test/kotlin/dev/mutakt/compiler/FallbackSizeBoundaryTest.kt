@@ -132,6 +132,14 @@ class FallbackSizeBoundaryTest {
             visitLabel(next)
             visitFrame(F_SAME, 0, null, 0, null)
         }
+        // A dense switch has one offset per key, including keys sharing the same target.
+        boundary(4 + 16 + 3 * 4) {
+            val next = Label()
+            visitInsn(NOP)
+            visitIntInsn(SIPUSH, 500)
+            visitTableSwitchInsn(499, 501, next, next, next, next)
+            visitLabel(next)
+        }
     }
 
     @Test

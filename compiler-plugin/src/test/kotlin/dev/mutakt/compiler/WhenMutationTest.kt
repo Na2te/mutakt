@@ -12,6 +12,25 @@ class WhenMutationTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
+    fun anUnfoldableConstantKeepsItsSwitchKeysAndException(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val source = """
+            fun pick(x: Int) = when (x) { 1 / 0 -> "first"; 2 -> "second"; else -> "last" }
+            fun observe(x: Int) = try { pick(x) } catch (e: ArithmeticException) { "division" }
+            fun dynamic(x: Int, key: Int) = when (x) { key -> "first"; 2 -> "second"; else -> "last" }
+        """.trimIndent()
+        val loader = compile(source, catalog)
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals("division", loader.call("observe", 2))
+        assertEquals(emptyList<Mutant>(), mutants.filter { it.line == 1 })
+        val keys = mutants.filter { it.line == 3 }
+        assertEquals(listOf("NegateEquality", "NegateEquality"), keys.map { it.operator })
+        assertEquals("second", loader.call("dynamic", 2, 7))
+        activeMutant = keys.first().id
+        assertEquals("first", loader.call("dynamic", 2, 7))
+    }
+
+    @Test
     fun `source keys and guard conditions have individual mutants across JVM dispatch forms`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         compile(

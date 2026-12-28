@@ -225,7 +225,7 @@ jobs:
           ./gradlew -I gradle/self-mutation.init.gradle :self-reports:checkSelfMutations
           -Pmutakt=true -PselfMutaktReportsOnly=true -PselfMutaktVerifyModules=true -PselfMutaktVersion=0.0.0-ci
           "-PselfMutaktRepository=$GITHUB_WORKSPACE/build/release-repository"
-      - name: Verify runner mutations that drop POSIX permissions
+      - name: Verify POSIX permissions, symlinks and locks with runner mutations
         run: >-
           ./gradlew -I gradle/self-mutation.init.gradle -I gradle/self-permissions.init.gradle
           :runner:checkPermissionMutations -Pmutakt=true -PselfMutaktVersion=0.0.0-ci

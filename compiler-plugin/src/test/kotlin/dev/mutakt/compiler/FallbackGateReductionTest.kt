@@ -62,6 +62,27 @@ class FallbackGateReductionTest {
     }
 
     @Test
+    fun aJumpOverALiveNopSurvivesGateReduction() {
+        val otherPath = LabelNode()
+        val end = LabelNode()
+        val body = MethodNode(Opcodes.ASM9, Opcodes.ACC_STATIC, "f", "(I)V", null, null).apply {
+            instructions.add(VarInsnNode(Opcodes.ILOAD, 0))
+            instructions.add(JumpInsnNode(Opcodes.IFEQ, otherPath))
+            instructions.add(LdcInsnNode(":m"))
+            instructions.add(InsnNode(Opcodes.ICONST_1))
+            instructions.add(gateCall())
+            instructions.add(JumpInsnNode(Opcodes.IFEQ, end))
+            instructions.add(otherPath)
+            instructions.add(InsnNode(Opcodes.NOP))
+            instructions.add(end)
+            instructions.add(InsnNode(Opcodes.RETURN))
+        }
+        // Another branch still enters the NOP. Dropping the jump would change the restored method's bytes.
+        val reduced = checkNotNull(gatesOff(body))
+        assertEquals(listOf(Opcodes.ILOAD, Opcodes.IFEQ, Opcodes.GOTO, Opcodes.NOP, Opcodes.RETURN), opcodes(reduced))
+    }
+
+    @Test
     fun aMethodWithoutCodeOrDeclaredExceptionsHasNoGatesToFold() {
         val method = MethodNode(Opcodes.ASM9, Opcodes.ACC_ABSTRACT, "read", "()V", null, null)
         method.exceptions = null

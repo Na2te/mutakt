@@ -12,6 +12,32 @@ class UnitCallMutationTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT; JavaUnitCalls.log.setLength(0) }
 
     @Test
+    fun aGenericResultSubstitutedWithUnitIsNotAnOrdinaryUnitCall() {
+        val catalog = File(temp, "generic-result.tsv")
+        val loader = compile("""
+            val log = StringBuilder()
+            class Outer<T>(val value: T) {
+                inner class Inner {
+                    fun read(): T { log.append("read"); return value }
+                    fun write() { log.append("write") }
+                }
+            }
+            fun observe(): String {
+                log.clear()
+                val inner = Outer(Unit).Inner()
+                inner.read()
+                inner.write()
+                return log.toString()
+            }
+        """.trimIndent(), catalog)
+        val removed = MutantCatalog.read(catalog).filter { it.operator == "RemoveUnitCall" }
+        assertEquals(listOf(12), removed.map { it.line })
+        assertEquals("readwrite", loader.call("observe"))
+        activeMutant = removed.single().id
+        assertEquals("read", loader.call("observe"))
+    }
+
+    @Test
     fun `callable references keep their receivers and only explicit calls can be removed`() {
         val catalog = File(temp, "references.tsv")
         val loader = compile("""

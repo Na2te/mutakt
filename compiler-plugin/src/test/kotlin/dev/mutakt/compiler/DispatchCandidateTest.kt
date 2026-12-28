@@ -11,6 +11,25 @@ class DispatchCandidateTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
+    fun aMemberGuardOnTheSubjectIsNotAnotherEnumKey(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile("""
+            enum class Tag { A, B, C; @Suppress("mutakt") fun ready() = this == B }
+            fun pick(value: Tag, key: Tag) = when (val s = value) {
+                key -> "match"
+                else if s.ready() -> "ready"
+                else -> "other"
+            }
+            @Suppress("mutakt") fun observe() = Tag.entries.map { pick(it, Tag.A) }
+        """.trimIndent(), catalog)
+        val key = MutantCatalog.read(catalog).single { it.operator == "NegateEquality" }
+        assertEquals(3, key.line)
+        assertEquals(listOf("match", "ready", "other"), loader.call("observe"))
+        activeMutant = key.id
+        assertEquals(listOf("other", "match", "match"), loader.call("observe"))
+    }
+
+    @Test
     fun `range and literal keys in either order keep the first matching branch`(@TempDir dir: File) {
         val source = """
             fun first(x: Int) = when (x) { in 1..3, 5 -> "group"; 6 -> "six"; else -> "other" }

@@ -149,6 +149,35 @@ class SuspendBoundaryTest {
     }
 
     @Test
+    fun externalInlineReturnsIgnoreUnrelatedMethodsWithTheSameSignature(@TempDir dir: File) {
+        val library = compile("""
+            package lib
+            import kotlin.coroutines.*
+            suspend inline fun quick(x: Int): Int = x
+            suspend fun slow(x: Int): Int = suspendCoroutine { it.resume(x + 1) }
+            suspend inline fun first(): Int = slow(0)
+        """.trimIndent(), enabled = false) as URLClassLoader
+        val source = """
+            import lib.*
+            suspend fun direct(x: Int) = quick(x)
+            suspend fun forwarded() = first()
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val classpath = listOf(File(library.urLs.single().toURI()))
+        val measured = compile(source, catalog, additionalClasspath = classpath) as URLClassLoader
+        val loader = URLClassLoader(measured.urLs, library)
+        val sites = MutantCatalog.read(catalog).filter { it.operator == "ZeroReturn" }
+        assertEquals(7, loader.call("direct", 7, Caller))
+        assertEquals(1, loader.call("forwarded", Caller))
+        activeMutant = sites.single { it.line == 2 }.id
+        assertEquals(0, loader.call("direct", 7, Caller))
+        assertEquals(1, loader.call("forwarded", Caller))
+        activeMutant = sites.single { it.line == 3 }.id
+        assertEquals(7, loader.call("direct", 7, Caller))
+        assertEquals(0, loader.call("forwarded", Caller))
+    }
+
+    @Test
     fun `an overloaded external inline name cannot prove which suspend body will run`(@TempDir dir: File) {
         val library = compile("""
             package lib

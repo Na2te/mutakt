@@ -11,6 +11,7 @@ import org.jetbrains.org.objectweb.asm.tree.LabelNode
 import org.jetbrains.org.objectweb.asm.tree.LdcInsnNode
 import org.jetbrains.org.objectweb.asm.tree.LookupSwitchInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodNode
+import org.jetbrains.org.objectweb.asm.tree.TableSwitchInsnNode
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -187,6 +188,33 @@ class OptimizedSizeFallbackTest {
         }
 
     private fun MethodNode.nops(count: Int) = repeat(count) { instructions.add(InsnNode(Opcodes.NOP)) }
+
+    @Test
+    fun switchAlignmentCanForceAWideJumpEvenWithAShorterConstantLoad() {
+        fun body(tail: Int) = method {
+            val next = LabelNode()
+            val end = LabelNode()
+            instructions.add(LdcInsnNode("value"))
+            instructions.add(InsnNode(Opcodes.POP))
+            instructions.add(InsnNode(Opcodes.ICONST_0))
+            instructions.add(JumpInsnNode(Opcodes.IFEQ, end))
+            instructions.add(InsnNode(Opcodes.ICONST_0))
+            instructions.add(TableSwitchInsnNode(0, 0, next, next))
+            instructions.add(next)
+            // The switch ends at byte 28 for either ldc width. The jump starts one byte
+            // earlier with ldc, so its distance is 32,768 instead of 32,767 with ldc_w.
+            nops(32_772 - 28)
+            instructions.add(end)
+            nops(tail)
+            instructions.add(InsnNode(Opcodes.RETURN))
+        }
+        val small = body(32_700)
+        assertTrue(encodes(small))
+        assertTrue(fitsJvmCodeLimit(small))
+        val large = body(65_535 - 32_772 - 1)
+        assertFalse(encodes(large))
+        assertFalse(fitsJvmCodeLimit(large))
+    }
 
     @Test
     fun `the code length bound is exact at the limit and never shorter than a real class`() {
