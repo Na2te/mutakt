@@ -410,10 +410,11 @@ private class OriginalReachability(
     }
 
     private fun recordThrow(node: IrStatement, path: PathFacts?) {
-        if (path == null || throwSinks.isEmpty() || !mayThrow(node)) return
+        if (throwSinks.isEmpty() || !mayThrow(node)) return
         for (sink in throwSinks) {
-            sink.facts = joinPaths(sink.facts, path)
+            // An operand that never completes has its own throw sites. The enclosing operation cannot throw again.
             sink.recorded += node
+            sink.facts = joinPaths(sink.facts, path)
         }
     }
 
@@ -478,9 +479,10 @@ private class OriginalReachability(
 
     private fun recordWrite(assignment: IrSetValue, path: PathFacts?) {
         val info = flags[assignment.symbol] ?: return
+        // A failing right-hand side accounts for the assignment without writing the variable.
+        info.seen += assignment
         if (path == null) return
         info.writes = joinPaths(info.writes, path.restrictedTo(info.visible))
-        info.seen += assignment
     }
 
     /** Facts reaching the next statement in the same block. Jumps exit this sequence. */

@@ -5,6 +5,7 @@
 - Kotlin smart casts can change which overload a source edit calls. mutakt records unsafe mutation sites in `scope.tsv` and excludes them from the score. This can change the mutant count and score for the same source.
 - Kotlin 2.5.0 could report extra `RemoveUnitCall` mutants for compiler-generated calls behind references such as `items.forEach(::send)`. mutakt now skips those calls and still checks expressions you write in a bound receiver such as `sink(!flag)::send`.
 - mutakt now skips redundant `NullReturn` mutants for casts of `null` and values of type `Nothing?`, including nested casts. Casts that can return a non-null value still get a mutant.
+- When evaluating an operand exits early, mutakt no longer treats the unfinished operation as a possible write or an additional source of exceptions. This removes unreachable mutants while keeping exceptions raised by the operand itself.
 - mutakt now omits unreachable mutations in exception handlers when the only apparent way to reach them is overflow in built-in integer addition, subtraction or multiplication. It still tracks exceptions from operand evaluation, division, remainder and overloaded operators.
 - When a method exceeds the JVM size limit, mutakt checks inherited synthetic methods and fields before reusing the original bytecode. It stops compilation if the restored code could call a different implementation or read a different generated field.
 - JUnit Vintage failure verification now distinguishes runners that use standard parameter rows from custom runners that change how tests are identified.
