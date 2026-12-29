@@ -1,8 +1,11 @@
 package dev.mutakt.gradle
 
+import org.gradle.api.Task
 import org.gradle.api.internal.TaskInternal
+import org.gradle.api.specs.Spec
 import org.gradle.testfixtures.ProjectBuilder
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -10,6 +13,26 @@ import org.gradle.api.tasks.testing.Test as GradleTest
 
 class TestResultReuseTest {
     @TempDir lateinit var dir: File
+
+    @Test
+    fun `onlyIf detection handles array conditions and treats unknown formats as inconclusive`() {
+        val task = ProjectBuilder.builder().withProjectDir(dir).build().tasks.register("probe").get()
+        fun inspect(specs: Any?): Boolean? {
+            val wrapped = object : Task by task {
+                fun getOnlyIf(): Any = object {
+                    fun getSpecs(): Any? = specs
+                }
+            }
+            return hasOnlyIfConditions(wrapped)
+        }
+        val enabled = Spec<Task> { it.enabled }
+        val extra = Spec<Task> { false }
+        assertEquals(false, inspect(arrayOf(enabled)))
+        assertEquals(true, inspect(arrayOf(enabled, extra)))
+        assertEquals(true, inspect(listOf(enabled, extra)))
+        assertNull(inspect(null))
+        assertNull(inspect("unknown"))
+    }
 
     private fun mutation(mode: String, opaqueInput: Boolean = false): MutateTask {
         val project = ProjectBuilder.builder().withProjectDir(dir).build()

@@ -280,6 +280,20 @@ class FailureIdentityTest {
     }
 
     @Test
+    fun `a Vintage row missing from the plan keeps its original identity`() {
+        val owner = VolatileVintageNames::class.java
+        val engine = EngineDescriptor(UniqueId.forEngine("junit-vintage"), "Vintage")
+        val runner = engine.child("runner", owner.name, TestDescriptor.Type.CONTAINER, ClassSource.from(owner))
+        val known = runner.child("test", "[known]", TestDescriptor.Type.CONTAINER)
+        val identities = vintageIdentities(engine)
+
+        // The failure refers to a row outside the plan captured above.
+        val missing = runner.child("test", "[missing]", TestDescriptor.Type.CONTAINER)
+        assertEquals(missing.uniqueId.toString(), identities.of(TestIdentifier.from(missing)))
+        assertEquals(runner.uniqueId.append("test", "[#0]").toString(), identities.of(TestIdentifier.from(known)))
+    }
+
+    @Test
     fun `a bracketed group keeps its name without a matching Parameterized class source`() {
         val engine = EngineDescriptor(UniqueId.forEngine("junit-vintage"), "Vintage")
         val rows = VolatileVintageNames::class.java

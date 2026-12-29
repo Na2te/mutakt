@@ -8,6 +8,21 @@ import java.io.File
 
 class ClassFingerprintTest {
     @Test
+    fun `an initially missing classpath directory is still watched for new classes`(@TempDir dir: File) {
+        val classes = File(dir, "build/classes/java/main")
+        val fingerprint = ClassFingerprint(listOf(classes), rootDir = dir)
+        fingerprint.checkUnchanged()
+
+        val added = File(classes, "example/Feature.class")
+        added.parentFile.mkdirs()
+        File(classes, "resource.txt").writeText("unrelated")
+        fingerprint.checkUnchanged()
+        added.writeText("new class")
+        val error = assertThrows<IllegalStateException> { fingerprint.checkUnchanged() }
+        assertTrue(added.path in error.message!!, error.message)
+    }
+
+    @Test
     fun `a changed or removed class file and a changed jar of the build stop judging`(@TempDir dir: File) {
         val classes = File(dir, "build/classes").apply { mkdirs() }
         val adult = File(classes, "AdultKt.class").apply { writeText("with mutants") }

@@ -143,6 +143,36 @@ class GeneratedReferenceTest {
     }
 
     @Test
+    fun dynamicCallsRequireBothTheResultTypeAndTheBootstrapMethod() {
+        val signature = "(Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;"
+        fun call(owner: String, result: String) = method {
+            val bootstrap = Handle(H_INVOKESTATIC, owner, "link", signature, false)
+            visitInvokeDynamicInsn("get", "()L$result;", bootstrap)
+            visitInsn(POP)
+        }
+
+        // No bootstrap argument mentions Helper. Each call has exactly one dependency on it.
+        val result = helper()
+        val fromType = call("Bootstrap", "Helper")
+        assertNull(problem(result, result, fromType))
+        assertEquals("class Helper, which is missing from the mutated output", problem(result, null, fromType))
+
+        val bootstrap = helper(ACC_PUBLIC) {
+            visitMethod(ACC_PUBLIC or ACC_STATIC or ACC_SYNTHETIC, "link", signature, null, null).apply {
+                visitCode()
+                visitInsn(ACONST_NULL)
+                visitInsn(ARETURN)
+                visitMaxs(0, 0)
+                visitEnd()
+            }
+        }
+        val fromBootstrap = call("Helper", "java/lang/Object")
+        assertNull(problem(bootstrap, bootstrap, fromBootstrap))
+        assertEquals("method Helper.link$signature, which is missing from the mutated class",
+            problem(bootstrap, helper(ACC_PUBLIC), fromBootstrap))
+    }
+
+    @Test
     fun referencesThroughMemberTypesAndTypeChecksRequireTheirOwnClass() {
         val original = helper()
         val refs = listOf(

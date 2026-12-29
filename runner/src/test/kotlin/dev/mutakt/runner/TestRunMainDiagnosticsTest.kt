@@ -118,6 +118,22 @@ class TestRunMainDiagnosticsTest {
     }
 
     @Test
+    fun `a damaged test class is reported to discovery instead of being silently filtered out`(@TempDir dir: File) {
+        val classes = File(dir, "classes").apply { mkdir() }
+        File(classes, "DamagedTest.class").writeBytes(byteArrayOf(1, 2, 3))
+        val names = File(dir, "names.txt").apply { writeText("DamagedTest") }
+        val tests = runnerFixtureProcess(
+            workDir = dir,
+            extraClasspath = listOf(classes),
+            testRunArgs = listOf("--test-class-names-file", names.path, "--include-engines", "junit-jupiter"),
+        )
+        val outcome = tests.run(NO_MUTANT, 30_000)
+        val diagnostic = File(dir, "baseline.log").readText()
+        assertTrue("DamagedTest" in diagnostic && "ClassFormatError" in diagnostic, diagnostic)
+        assertTrue(outcome is RunResult.Finished && outcome.failed == 1L, outcome.toString())
+    }
+
+    @Test
     fun `a helper class and an empty dynamic factory produce distinct discovery results`(@TempDir dir: File) {
         val names = File(dir, "names.txt")
         val tests = runnerFixtureProcess(
