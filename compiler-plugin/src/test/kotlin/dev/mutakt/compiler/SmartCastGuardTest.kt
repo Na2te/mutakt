@@ -11,6 +11,27 @@ class SmartCastGuardTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
+    fun `only an argument evaluated after a guard can change overload when the guard is edited`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile("""
+            import dev.mutakt.compiler.JavaStrings.enabled
+            fun before(x: Any, flag: Boolean, other: Any?): Boolean {
+                val accepted = enabled(x)
+                return if (flag || x is String) enabled(other) else !accepted
+            }
+            fun inside(x: Any, flag: Boolean) = if (flag || x is String) enabled(x) else true
+        """.trimIndent(), catalog)
+        // Narrowing x cannot affect a prior call or the overload chosen for an unrelated argument.
+        val edit = MutantCatalog.read(catalog).single { it.operator == "ReplaceLogical" }
+        assertEquals(4, edit.line)
+        assertEquals(false, loader.call("before", "ticket", false, "other"))
+        assertEquals(false, loader.call("inside", "ticket", false))
+        activeMutant = edit.id
+        assertEquals(true, loader.call("before", "ticket", false, "other"))
+        assertEquals(false, loader.call("inside", "ticket", false))
+    }
+
+    @Test
     fun aLiteralTrueInAMultiBranchWhenIsNotAnElseGuard(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         val loader = compile("""

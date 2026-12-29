@@ -1,5 +1,6 @@
 package dev.mutakt.runner
 
+import dev.mutakt.testing.FileOperations
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -22,6 +23,21 @@ class RunningTestsTest {
 
     /** [ForkedTests]가 테스트 JVM이 끝난 뒤 읽는 것과 같게 읽음. */
     private fun recorded(file: File) = file.readLines().filter { it.isNotBlank() }.map(::unescapeField)
+
+    @Test
+    fun `short writes preserve every running test and erase stale bytes`(@TempDir dir: File) {
+        val file = File(dir, "running-tests.txt")
+        val running = RunningTests(FileOperations(maxWrite = 7).file(file))
+        val first = test(1, "긴 이름으로 시작한 테스트")
+        val second = test(2)
+        running.executionStarted(first)
+        running.executionStarted(second)
+        assertEquals(listOf("${first.uniqueId} ${first.displayName}", "${second.uniqueId} ${second.displayName}"), recorded(file))
+        running.executionFinished(first, TestExecutionResult.successful())
+        assertEquals(listOf("${second.uniqueId} ${second.displayName}"), recorded(file))
+        running.executionFinished(second, TestExecutionResult.successful())
+        assertTrue(recorded(file).isEmpty())
+    }
 
     @Test
     fun `the checkpoint lists exactly the tests still running`(@TempDir dir: File) {

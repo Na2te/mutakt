@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.abort
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
@@ -272,6 +273,21 @@ class ClasspathSnapshotTest {
         assertTrue("is a link inside the test classpath entry" in failure.message!!, failure.message)
         assertFalse(File(dir, "work/cp").exists(), "the partial copy was left behind")
         assertEquals("keep", File(outside, "secret.txt").readText())
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun `copying and verifying an empty marker makes progress at the exact resource limits`(@TempDir dir: File) {
+        val resources = File(dir, "resources")
+        resources.file("META-INF/marker", "")
+        resources.file("version", "1")
+        take(dir, listOf(resources), SnapshotLimits(maxFiles = 2, maxBytes = 1)).use { snapshot ->
+            val copy = snapshot.map(listOf(resources)).single()
+            val marker = File(copy, "META-INF/marker")
+            assertTrue(marker.isFile)
+            assertEquals(0L, marker.length())
+            assertEquals("1", File(copy, "version").readText())
+        }
     }
 
     @Test

@@ -2,7 +2,11 @@ package dev.mutakt.gradle
 
 import dev.mutakt.testing.checkLockFailures
 import dev.mutakt.testing.checkLockHandoff
+import dev.mutakt.testing.checkLockIO
+import dev.mutakt.testing.checkLockVerificationFailure
+import dev.mutakt.testing.checkReleaseFailure
 import dev.mutakt.testing.checkReplacedLockFile
+import dev.mutakt.testing.checkStalledLockRead
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -54,6 +58,23 @@ class MutateLockFilesTest {
     @Test
     fun `failed lock attempts preserve ownership and permit retries`(@TempDir dir: File) =
         checkLockFailures(dir) { file, tryLock -> MutateFileLock.acquire(file, tryLock) }
+
+    @Test
+    fun `a failed lock release is reported after closing the channel and permits a retry`(@TempDir dir: File) =
+        checkReleaseFailure(dir) { file, tryLock -> MutateFileLock.acquire(file, tryLock) }
+
+    @Test
+    fun `a lock can be read in pieces and a failed flush cannot leave it held`(@TempDir dir: File) =
+        checkLockIO(dir) { MutateFileLock.acquire(it) }
+
+    @Test
+    fun `failure to reopen the lock for verification does not leave it held`(@TempDir dir: File) =
+        checkLockVerificationFailure(dir) { MutateFileLock.acquire(it) }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun `a stalled lock token read returns without claiming the file and permits a retry`(@TempDir dir: File) =
+        checkStalledLockRead(dir) { MutateFileLock.acquire(it) }
 
     @Test
     fun `a held lock stays held for other processes, also after failed attempts in this JVM`(@TempDir dir: File) {

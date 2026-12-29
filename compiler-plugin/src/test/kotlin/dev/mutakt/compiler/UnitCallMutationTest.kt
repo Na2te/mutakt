@@ -344,14 +344,18 @@ class UnitCallMutationTest {
     fun omittingANativeCallStillEvaluatesItsSpreadArgument() {
         val source = """
             import java.util.concurrent.atomic.AtomicReference
+            class Sink { external fun send(vararg values: Any?) }
             external fun emit(vararg values: Any?)
             external fun tag(kind: Int, vararg values: Any?)
             fun use(kind: Int, missing: Boolean): String {
                 val items = AtomicReference<Array<Any?>>()
                 if (!missing) items.set(arrayOf("text"))
                 try {
-                    if (kind == 0) emit(*items.get())
-                    else tag(3, *items.get())
+                    when (kind) {
+                        0 -> emit(*items.get())
+                        1 -> tag(3, *items.get())
+                        else -> Sink().send(*items.get())
+                    }
                 } catch (e: NullPointerException) { return "null" }
                   catch (e: UnsatisfiedLinkError) { return "called" }
                 return "skipped"
@@ -363,7 +367,7 @@ class UnitCallMutationTest {
         val calls = MutantCatalog.read(catalog).filter {
             it.operator == "RemoveUnitCall" && "*items" in source.lines()[it.line - 1]
         }.sortedBy { it.line }
-        assertEquals(2, calls.size)
+        assertEquals(3, calls.size)
         for ((i, site) in calls.withIndex()) {
             activeMutant = NO_MUTANT
             for (build in listOf(original, loader)) {

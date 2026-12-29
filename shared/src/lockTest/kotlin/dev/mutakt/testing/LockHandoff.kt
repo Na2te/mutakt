@@ -1,6 +1,7 @@
 package dev.mutakt.testing
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
@@ -43,6 +44,55 @@ internal fun checkReplacedLockFile(dir: File, empty: Boolean = false, acquire: (
     assertEquals(replacement, file.readText())
     assertEquals(36L, File(original, file.name).length(), "the original must contain a UUID")
     assertEquals(if (empty) 0L else 36L, file.length())
+    checkNotNull(acquire(file, FileChannel::tryLock)).close()
+}
+
+internal fun checkStalledLockRead(dir: File, acquire: (File) -> AutoCloseable?) {
+    val file = File(dir, "stalled.lock")
+    // The channel returns zero without reaching EOF. Never wait indefinitely or claim an unverified name.
+    val stalled = FileOperations(maxRead = 0).file(file)
+    acquire(stalled).use { assertNull(it) }
+    acquire(file).use { assertNotNull(it) }
+}
+
+internal fun checkLockIO(dir: File, acquire: (File) -> AutoCloseable?) {
+    val file = File(dir, "io.lock")
+    val failure = IOException("lock file flush failed")
+    val broken = FileOperations(beforeForce = { throw failure }).file(file)
+    assertSame(failure, assertThrows(IOException::class.java) { acquire(broken)?.close() })
+    val fragmented = FileOperations(maxRead = 5).file(file)
+    acquire(fragmented).use { assertNotNull(it, "a short read is not the end of the lock token") }
+    acquire(file).use { assertNotNull(it) }
+}
+
+internal fun checkLockVerificationFailure(dir: File, acquire: (File) -> AutoCloseable?) {
+    val file = File(dir, "verify.lock")
+    val unreadable = FileOperations(beforeOpen = { options ->
+        if (WRITE !in options) throw IOException("cannot reopen lock for verification")
+    })
+    acquire(unreadable.file(file)).use { assertNull(it) }
+    acquire(file).use { assertNotNull(it) }
+}
+
+internal fun checkReleaseFailure(dir: File, acquire: (File, TryLock) -> AutoCloseable?) {
+    val file = File(dir, "release.lock")
+    val failure = IOException("cannot release lock")
+    val closeFailures = listOf(IOException("cannot close writer"), IOException("cannot close reader"))
+    var closed = 0
+    val broken = FileOperations(afterClose = { throw closeFailures[closed++] }).file(file)
+    lateinit var held: FileLock
+    val lock = checkNotNull(acquire(broken) { channel, position, size, shared ->
+        held = checkNotNull(channel.tryLock(position, size, shared))
+        // Leave the real lock in place. Closing the channel must release it even when release() fails.
+        object : FileLock(channel, position, size, shared) {
+            override fun isValid() = held.isValid
+            override fun release(): Unit = throw failure
+        }
+    })
+    assertSame(failure, assertThrows(IOException::class.java) { lock.close() })
+    assertEquals(closeFailures, failure.suppressed.toList())
+    check(!held.channel().isOpen && !held.isValid)
+    lock.close()
     checkNotNull(acquire(file, FileChannel::tryLock)).close()
 }
 

@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
@@ -146,6 +147,43 @@ class LogTailEncodingTest {
 }
 
 class MainTest {
+    @Test
+    fun `losing the task lock while reporting an invalid catalog still stops the runner`(@TempDir dir: File) {
+        val taskLock = File(dir, "task.lock").apply { writeText("held") }
+        val empty = File(dir, "empty").apply { writeText("") }
+        // Keep the runner in the error handler until the parent has seen the diagnostic.
+        // The invalid ID is larger than the pipe, so the test needs no sleep or polling.
+        val catalog = File(dir, "broken.tsv").apply {
+            writeText("id\toperator\tfile\tline\tcolumn\n" + "x".repeat(2 * 1024 * 1024) + "\tGT\tA.kt\t1\t1\n")
+        }
+        val args = listOf(
+            "--catalog", catalog.path, "--report", File(dir, "report.tsv").path,
+            "--classpath-file", empty.path, "--jvm-args-file", empty.path,
+            "--java", java, "--work-dir", File(dir, "work").path, "--root-dir", dir.path,
+            "--lock-file", File(dir, "runner.lock").path, "--task-lock-file", taskLock.path, "--task-lock-token", "held",
+        )
+        val command = runnerCommand(args).toMutableList()
+        // On Windows exercise the supported fallback for JVMs without the optional NOSHARE_DELETE option.
+        if (WorkDirLock.DELETION_REFUSED) command.add(1, "--limit-modules=java.se,jdk.charsets")
+        val child = ProcessBuilder(command).redirectErrorStream(true).start()
+        try {
+            val output = CompletableFuture.supplyAsync {
+                child.inputStream.use { stream ->
+                    val prefix = stream.readNBytes(4096).toString(Charsets.US_ASCII)
+                    assertTrue("invalid mutant catalog" in prefix, prefix.take(500))
+                    Files.delete(taskLock.toPath())
+                    stream.readBytes().toString(Charsets.US_ASCII).takeLast(2048)
+                }
+            }
+            val tail = output.get(60, TimeUnit.SECONDS)
+            assertTrue(child.waitFor(30, TimeUnit.SECONDS))
+            assertEquals(EXIT_LOCK_LOST, child.exitValue(), tail)
+            assertTrue("was deleted or replaced while this run held it" in tail, tail)
+        } finally {
+            if (child.isAlive) child.destroyForcibly().waitFor()
+        }
+    }
+
     @Test
     fun `a competing CLI leaves the running snapshot and report alone`(@TempDir dir: File) {
         val marker = File(dir, "unexpected-start")
@@ -432,6 +470,16 @@ class MainTest {
         // 힙보다 긴 줄도 버리지 않고 앞부분만 보여 줌.
         assertEquals("AgeTest > adult() FAILED", tail.last())
         assertTrue(tail.size == 2 && tail.first().length < 10_000 && tail.first().endsWith("... (line cut)"), "${tail.size}")
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun `the tail stops at the start of the file with a CRLF split across read buffers`(@TempDir dir: File) {
+        val log = File(dir, "split.log")
+        val lines = List(64) { it.toString().padEnd(1023, '.') }
+        // The final 65,536 bytes begin at the LF. The preceding CR belongs to the first line.
+        log.writeText("first\r\n" + lines.joinToString("\n"))
+        assertEquals(listOf("first") + lines, logTail(log, lines.size + 2))
     }
 
     @Test

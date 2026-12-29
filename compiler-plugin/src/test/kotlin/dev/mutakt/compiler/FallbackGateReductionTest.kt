@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 
 /**
  * 원본으로 되돌린 코드와 견줄 때 변이 게이트를 접는 [gatesOff]가, 컴파일러가 넣는 모양(`ldc 모듈; 정수 상수; 게이트; ifeq/ifne`이
@@ -47,6 +48,8 @@ class FallbackGateReductionTest {
     private fun opcodes(method: MethodNode) = method.instructions.filter { it.opcode >= 0 }.map { it.opcode }
 
     @Test
+    // Removing a jump to the next label must make progress even when the gate is the only branch.
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     fun `a gate with a constant number and no label in it is folded to the off path`() {
         for ((number, value) in listOf(
             IntInsnNode(Opcodes.BIPUSH, 7) to 7, IntInsnNode(Opcodes.SIPUSH, 300) to 300,

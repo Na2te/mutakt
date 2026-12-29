@@ -1,5 +1,6 @@
 package dev.mutakt.runner
 
+import dev.mutakt.testing.FileOperations
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -10,6 +11,7 @@ import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.FileInputStream
+import java.io.IOException
 import java.net.URI
 import java.nio.file.FileSystems
 import java.nio.file.Files
@@ -19,9 +21,32 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.DosFileAttributes
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class RunTempDirectoriesTest {
     @TempDir lateinit var base: Path
+
+    @Test
+    fun `an unreadable run identity after tagging warns and leaves the directory untracked`() {
+        val warnings = mutableListOf<String>()
+        val parent = object : Path by base {
+            override fun resolve(other: String): Path {
+                val child = base.resolve(other)
+                if (!RunTempDirectories.SHORT_NAME.matches(other)) return child
+                return FileOperations(beforeStat = { throw IOException("attributes unavailable") }).path(child)
+            }
+        }
+        val dirs = RunTempDirectories(parent, warn = warnings::add, warned = AtomicBoolean())
+        assertTrue(dirs.tracked)
+        val run = dirs.create()
+        val real = base.resolve(run.fileName)
+        assertTrue(Files.isDirectory(real))
+        assertTrue(RunTempDirectories.readToken(real) != null)
+        assertEquals(1, warnings.size)
+        assertTrue("cannot record run temp folder $real" in warnings.single())
+        val ledger = requireNotNull(RunTempDirectories.ledgerFor(base))
+        assertTrue(Files.newDirectoryStream(ledger).use { it.none() })
+    }
 
     @Test
     fun `a writable private ledger still requires ownership tokens on run directories`() {
