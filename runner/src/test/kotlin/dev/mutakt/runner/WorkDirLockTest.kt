@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.condition.DisabledOnOs
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
 import org.junit.jupiter.api.condition.EnabledOnOs
@@ -73,6 +74,11 @@ class WorkDirLockTest {
     @Test
     fun `a replacement of the same length cannot stand in for the locked file`(@TempDir dir: File) =
         checkReplacedLockFile(dir) { file, tryLock -> WorkDirLock.acquire(file, tryLock) }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun `an empty replacement is rejected at EOF and the lock can be retried`(@TempDir dir: File) =
+        checkReplacedLockFile(dir, empty = true) { file, tryLock -> WorkDirLock.acquire(file, tryLock) }
 
     @Test
     fun `a change of lock owner preserves other byte ranges`(@TempDir dir: File) =

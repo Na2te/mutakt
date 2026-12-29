@@ -26,12 +26,12 @@ internal fun createDirectoryLink(link: File, target: File): Boolean =
     }
 
 /** Swap the parent after locking, while the original handle is still open even on Windows. */
-internal fun checkReplacedLockFile(dir: File, acquire: (File, TryLock) -> AutoCloseable?) {
+internal fun checkReplacedLockFile(dir: File, empty: Boolean = false, acquire: (File, TryLock) -> AutoCloseable?) {
     val original = File(dir, "original").apply { check(mkdir()) }
     val alias = File(dir, "active")
     assumeTrue(createDirectoryLink(alias, original), "cannot create a directory link")
     val file = File(alias, "run.lock")
-    val replacement = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" // Same length as a UUID, always distinct.
+    val replacement = if (empty) "" else "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
     val held = acquire(file) { channel, position, size, shared ->
         checkNotNull(channel.tryLock(position, size, shared)).also {
             Files.delete(alias.toPath())
@@ -41,7 +41,8 @@ internal fun checkReplacedLockFile(dir: File, acquire: (File, TryLock) -> AutoCl
     }
     held.use { assertNull(it) }
     assertEquals(replacement, file.readText())
-    assertEquals(file.length(), File(original, file.name).length())
+    assertEquals(36L, File(original, file.name).length(), "the original must contain a UUID")
+    assertEquals(if (empty) 0L else 36L, file.length())
     checkNotNull(acquire(file, FileChannel::tryLock)).close()
 }
 

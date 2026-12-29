@@ -225,16 +225,17 @@ jobs:
           ./gradlew -I gradle/self-mutation.init.gradle :self-reports:checkSelfMutations
           -Pmutakt=true -PselfMutaktReportsOnly=true -PselfMutaktVerifyModules=true -PselfMutaktVersion=0.0.0-ci
           "-PselfMutaktRepository=$GITHUB_WORKSPACE/build/release-repository"
-      - name: Verify POSIX permissions, symlinks and locks with runner mutations
+      - name: Verify POSIX permissions, symlinks and locks with runner and Gradle plugin mutations
         run: >-
           ./gradlew -I gradle/self-mutation.init.gradle -I gradle/self-permissions.init.gradle
-          :runner:checkPermissionMutations -Pmutakt=true -PselfMutaktVersion=0.0.0-ci
+          :runner:checkPermissionMutations :gradle-plugin:checkPermissionMutations
+          -Pmutakt=true -PselfMutaktVersion=0.0.0-ci
           "-PselfMutaktRepository=$GITHUB_WORKSPACE/build/release-repository"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: self-mutation-permissions
-          path: build/self-mutation/0.0.0-ci/modules/runner/mutakt/*.tsv
+          path: build/self-mutation/0.0.0-ci/modules/*/mutakt/*.tsv
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:

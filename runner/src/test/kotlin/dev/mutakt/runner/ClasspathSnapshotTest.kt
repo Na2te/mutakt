@@ -121,6 +121,23 @@ class ClasspathSnapshotTest {
         assertFalse(destination.exists())
     }
     @Test
+    fun `an unreadable package must not silently disappear from the classpath`(@TempDir dir: File) {
+        assumeTrue(Files.getFileStore(dir.toPath()).supportsFileAttributeView(PosixFileAttributeView::class.java))
+        val classes = File(dir, "classes")
+        val pkg = classes.file("hidden/Test.class", "test").parentFile.realPath()
+        val permissions = Files.getPosixFilePermissions(pkg)
+        try {
+            Files.setPosixFilePermissions(pkg, emptySet())
+            assumeTrue(!Files.isReadable(pkg), "this account can still list the package")
+            val error = assertThrows(SnapshotException::class.java) { take(dir, listOf(classes)).close() }
+            assertTrue("$pkg changed" in error.message!!, error.message)
+            assertFalse(File(dir, "work/cp").exists())
+        } finally {
+            Files.setPosixFilePermissions(pkg, permissions)
+        }
+    }
+
+    @Test
     @EnabledOnOs(OS.LINUX, OS.MAC)
     fun `device files are rejected before reading the classpath`(@TempDir dir: File) {
         val device = File("/dev/null")
@@ -593,6 +610,25 @@ class ClasspathSnapshotTest {
             assertEquals(listOf("-javaagent:${stored.realPath()}", "-javaagent:$local=keep"), snapshot.mapJavaAgents(args))
             snapshot.requireClasses(listOf("p.B"))
             assertThrows(SnapshotException::class.java) { snapshot.requireClasses(listOf("p.A")) }
+        }
+    }
+
+    @Test
+    fun `an agent that gains a relative boot path before copying must still run in place`(@TempDir dir: File) {
+        val agent = jar(File(dir, "agent.jar"), "a/A.class" to "old")
+        // 매니페스트 검사와 복사 사이에 다른 빌드가 jar를 바꾸는 상황을 스레드 타이밍과 무관하게 재현함.
+        val input = object : File(agent.path) {
+            private val rebuilt by lazy {
+                jar(agent, "a/A.class" to "new", attributes = mapOf("Boot-Class-Path" to "boot.jar")).toPath()
+            }
+            override fun toPath() = rebuilt
+        }
+        val args = listOf("-javaagent:$agent=mode=a=b")
+        ClasspathSnapshot.take(emptyList(), File(dir, "work/cp"), null, javaAgents = listOf(input)).use { snapshot ->
+            val copy = snapshot.map(listOf(agent)).single()
+            assertTrue(copy.realPath().startsWith(snapshot.copyRoot.realPath()))
+            assertTrue(copy.readBytes().contentEquals(agent.readBytes()))
+            assertEquals(args, snapshot.mapJavaAgents(args))
         }
     }
 

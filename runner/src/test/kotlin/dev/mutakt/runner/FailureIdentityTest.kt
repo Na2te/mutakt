@@ -298,6 +298,38 @@ class FailureIdentityTest {
     }
 
     @Test
+    fun `bracketed names outside a Vintage runner and test path keep their original identity`() {
+        val owner = VolatileVintageNames::class.java
+        val engine = EngineDescriptor(UniqueId.forEngine("junit-vintage"), "Vintage")
+        val tests = listOf("runner" to "group", "suite" to "test").map { (parent, child) ->
+            engine.child(parent, owner.name, TestDescriptor.Type.CONTAINER, ClassSource.from(owner))
+                .child(child, "[named]", TestDescriptor.Type.CONTAINER)
+                .child("test", "verify[named]", TestDescriptor.Type.TEST)
+        }
+        val identities = vintageIdentities(engine)
+        for (test in tests) assertEquals(test.uniqueId.toString(), identities.of(TestIdentifier.from(test)))
+    }
+
+    @Test
+    fun `a Vintage descriptor with an extra group segment cannot supply a parameter position`() {
+        val owner = VolatileVintageNames::class.java
+        val engine = EngineDescriptor(UniqueId.forEngine("junit-vintage"), "Vintage")
+        val runner = engine.child("runner", owner.name, TestDescriptor.Type.CONTAINER, ClassSource.from(owner))
+        // The leaf looks like a standard row, but its actual parent has its own group ID.
+        val row = runner.uniqueId.append("test", "[named]")
+        val group = object : AbstractTestDescriptor(row.append("group", "custom"), "custom") {
+            override fun getType() = TestDescriptor.Type.CONTAINER
+        }
+        val test = object : AbstractTestDescriptor(row.append("test", "verify[named]"), "verify") {
+            override fun getType() = TestDescriptor.Type.TEST
+        }
+        runner.addChild(group)
+        group.addChild(test)
+        val identities = vintageIdentities(engine)
+        assertEquals(test.uniqueId.toString(), identities.of(TestIdentifier.from(test)))
+    }
+
+    @Test
     fun `only complete brackets identify a Vintage parameter row`() {
         val owner = VolatileVintageNames::class.java
         val engine = EngineDescriptor(UniqueId.forEngine("junit-vintage"), "Vintage")
@@ -420,6 +452,20 @@ class FailureIdentityTest {
             }
             for (test in tests) Thread { identities.executionStarted(test) }.apply { start() }.join()
             for (test in tests) assertEquals(test.uniqueId, identities.of(test))
+        }
+    }
+
+    @Test
+    fun `a TestNG sibling on another thread cannot turn a single invocation into a parallel row`() {
+        val method = UniqueId.forEngine("testng").append("class", "Rows").append("method", "check()")
+        for ((kind, type) in listOf("invoc" to TestDescriptor.Type.CONTAINER, "setup" to TestDescriptor.Type.TEST)) {
+            val parent = TestNgDescriptor(method, "check")
+            val row = TestIdentifier.from(parent.child("invoc", "[0] data", TestDescriptor.Type.TEST))
+            val sibling = TestIdentifier.from(parent.child(kind, "[1] data", type))
+            val identities = FailureIdentities()
+            identities.executionStarted(row)
+            Thread { identities.executionStarted(sibling) }.apply { start() }.join()
+            assertEquals(row.uniqueId, identities.of(row), kind)
         }
     }
 

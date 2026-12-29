@@ -24,6 +24,25 @@ class RunTempDirectoriesTest {
     @TempDir lateinit var base: Path
 
     @Test
+    fun `a writable private ledger still requires ownership tokens on run directories`() {
+        val archive = URI.create("jar:" + base.resolve("ledger.zip").toUri())
+        val options = mapOf("create" to "true", "enablePosixFileAttributes" to "true", "defaultPermissions" to "rwx------")
+        FileSystems.newFileSystem(archive, options).use { fs ->
+            val root = fs.getPath("/")
+            val ledger = requireNotNull(RunTempDirectories.ledgerFor(root))
+            val dirs = RunTempDirectories(root)
+            assertTrue(Files.isDirectory(ledger) && Files.isWritable(ledger))
+            assertFalse(dirs.tracked)
+            val run = dirs.create()
+            assertTrue(Files.isDirectory(run))
+            assertNull(RunTempDirectories.readToken(run))
+            assertTrue(Files.newDirectoryStream(ledger).use { it.none() })
+            dirs.release(run)
+            assertFalse(Files.exists(run))
+        }
+    }
+
+    @Test
     fun `a file system without user attributes cannot prove ownership of a run`() {
         val archive = URI.create("jar:" + base.resolve("runs.zip").toUri())
         FileSystems.newFileSystem(archive, mapOf("create" to "true")).use { fs ->
@@ -201,6 +220,29 @@ class RunTempDirectoriesTest {
         assertEquals("data", Files.readString(differentDirectory))
         assertEquals("data", Files.readString(differentToken))
         assertFalse(Files.exists(reclaim {}))
+    }
+
+    @Test
+    fun `a stale record can never authorize deleting a regular file`() {
+        assumeTrue(ProcessHandle.current().info().startInstant().isPresent)
+        val dirs = RunTempDirectories(base)
+        val run = dirs.create()
+        val ledger = requireNotNull(RunTempDirectories.ledgerFor(base))
+        val record = Files.newDirectoryStream(ledger).use { it.single() }
+        val parts = record.fileName.toString().split('_').toMutableList()
+        // Even if all other ownership checks agree, cleanup is restricted to run directories.
+        Files.delete(run)
+        Files.writeString(run, "keep")
+        assertTrue(RunTempDirectories.writeToken(run, parts[5]))
+        parts[2] = "1"
+        parts[4] = requireNotNull(RunTempDirectories.identity(run))
+        val stale = Files.move(record, record.resolveSibling(parts.joinToString("_")))
+
+        dirs.reclaimAbandoned()
+
+        assertFalse(Files.exists(stale))
+        assertTrue(Files.isRegularFile(run))
+        assertEquals("keep", Files.readString(run))
     }
 
     @Test

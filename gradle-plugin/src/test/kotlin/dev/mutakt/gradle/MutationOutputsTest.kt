@@ -84,6 +84,29 @@ class MutationOutputsTest {
     }
 
     @Test
+    fun `cached metadata from a different set of output roles must be left untouched`(@TempDir dir: File) {
+        val marker = File(dir, "run-metadata.tsv")
+        val outputs = MutationOutputs(":mutate", dir, dir, File(dir, "work"), File(dir, "report.tsv"),
+            File(dir, "reason.txt"), marker, File(dir, "receipt"))
+        // A cached marker can come from a producer with a different number of optional outputs.
+        fun metadata(roles: Int): String {
+            val prefix = "key\tvalue\nschema\t1\ntask\t:mutate\nstatus\tnot_judged\noutput_fingerprints\t" + "- ".repeat(roles)
+            val value = ":mutate\u0000run metadata\u0000${marker.canonicalPath}\u0000$prefix"
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
+            return prefix + java.util.HexFormat.of().formatHex(digest) + "\n"
+        }
+
+        marker.writeText(metadata(3))
+        outputs.checkDestinations(emptyList())
+        for (roles in listOf(2, 4)) {
+            val text = metadata(roles)
+            marker.writeText(text)
+            assertThrows(GradleException::class.java) { outputs.checkDestinations(emptyList()) }
+            assertEquals(text, marker.readText())
+        }
+    }
+
+    @Test
     fun `cached ownership binds the complete generation to task roles locations and contents`(@TempDir dir: File) {
         val project = File(dir, "project")
         val work = File(project, "work").apply { mkdirs() }
