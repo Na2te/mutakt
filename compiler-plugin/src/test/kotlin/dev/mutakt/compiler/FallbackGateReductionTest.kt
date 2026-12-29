@@ -192,6 +192,8 @@ class FallbackGateReductionTest {
     fun malformedOperandsAndUnrelatedCallsDoNotTurnIntoMutationIds() {
         for (mask in listOf(emptyList(), listOf(InsnNode(Opcodes.ICONST_1)),
             listOf(InsnNode(Opcodes.ACONST_NULL), InsnNode(Opcodes.ICONST_1)),
+            // Labels and line numbers may separate operands, but NOP is an intervening instruction.
+            listOf(LdcInsnNode(":test"), InsnNode(Opcodes.NOP), InsnNode(Opcodes.ICONST_1)),
             listOf(LdcInsnNode(10), InsnNode(Opcodes.ICONST_1)))) {
             val body = method({ InsnNode(Opcodes.ICONST_1) })
             val call = body.instructions.filterIsInstance<MethodInsnNode>().single()

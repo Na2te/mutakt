@@ -8,11 +8,98 @@ import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.io.IOException
 import java.util.Properties
 
 class MutationOutputsTest {
+    @Test
+    fun `a report created while staging metadata is not overwritten`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdir() }
+        val report = File(dir, "report.tsv")
+        val marker = object : File(dir, "run-metadata.tsv") {
+            override fun toPath(): Path {
+                // The report path was free when staging began.
+                if (!report.exists()) report.writeText("another writer")
+                return super.toPath()
+            }
+        }
+        val outputs = MutationOutputs(":mutate", dir, dir, work, report, File(dir, "reason"), marker, File(dir, "receipt"))
+        outputs.workingReport.writeText("ours")
+        outputs.workingMetadata.writeText("marker")
+
+        val error = assertThrows(GradleException::class.java) { outputs.publish() }
+        assertTrue("output appeared" in error.message.orEmpty())
+        assertEquals("another writer", report.readText())
+        assertFalse(marker.exists())
+        assertFalse(dir.listFiles().orEmpty().any { it.name.endsWith(".part") })
+    }
+
+    @Test
+    fun `a rollback error preserves the publication failure and cleanup continues`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdir() }
+        val report = File(dir, "report.tsv")
+        val denied = SecurityException("cannot inspect published reason")
+        val reason = object : File(dir, "not-judged.txt") {
+            override fun toPath(): Path = if (isFile) throw denied else super.toPath()
+        }
+        val interrupted = IOException("metadata unavailable")
+        val marker = object : File(dir, "run-metadata.tsv") {
+            override fun toPath(): Path = if (reason.isFile) throw interrupted else super.toPath()
+        }
+        val outputs = MutationOutputs(":mutate", dir, dir, work, report, reason, marker, File(dir, "receipt"))
+        outputs.workingReport.writeText("results")
+        outputs.workingReason.writeText("no tests")
+        outputs.workingMetadata.writeText("marker")
+
+        val failure = assertThrows(IOException::class.java) { outputs.publish() }
+        assertSame(interrupted, failure)
+        assertSame(denied, failure.suppressed.single())
+        assertFalse(report.exists() || marker.exists())
+        assertEquals("no tests", reason.readText())
+        assertFalse(dir.listFiles().orEmpty().any { it.name.endsWith(".part") })
+    }
+
+    @Test
+    fun `failed publication removes only the files still owned by that run`(@TempDir dir: File) {
+        val work = File(dir, "work").apply { mkdir() }
+        val defaults = File(dir, "results")
+        val report = File(defaults, "report.tsv")
+        val reason = File(defaults, "not-judged.txt")
+        val failures = File(defaults, "failures.tsv")
+        val marker = object : File(defaults, "run-metadata.tsv") {
+            override fun toPath(): Path {
+                val path = super.toPath()
+                // Interleave another writer after the artifacts move but before the marker can commit.
+                if (failures.isFile && !Files.exists(path)) {
+                    report.writeText("replacement")
+                    Files.delete(failures.toPath())
+                    Files.createDirectory(failures.toPath())
+                    Files.createDirectory(path)
+                    Files.writeString(path.resolve("keep"), "other output")
+                }
+                return path
+            }
+        }
+        val outputs = MutationOutputs(":mutate", dir, defaults, work, report, reason, marker, File(dir, "receipt"))
+        outputs.workingReport.writeText("original")
+        outputs.workingReason.writeText("no tests")
+        stageFailures(outputs, "diagnostics")
+        outputs.workingMetadata.writeText("marker")
+
+        val failure = assertThrows(GradleException::class.java) { outputs.publish() }
+        assertTrue("output appeared" in failure.message.orEmpty())
+        assertTrue(failure.suppressed.isEmpty())
+        assertFalse(reason.exists())
+        assertTrue(failures.isDirectory)
+        assertTrue(report.isFile, "rollback removed the replacement report")
+        assertEquals("replacement", report.readText())
+        assertEquals("other output", File(marker, "keep").readText())
+        assertFalse(defaults.listFiles().orEmpty().any { it.name.endsWith(".part") })
+    }
+
     private fun stageFailures(outputs: MutationOutputs, text: String) {
         val bytes = text.toByteArray()
         outputs.workingFailures.writeBytes(bytes)

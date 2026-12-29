@@ -16,6 +16,8 @@ import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
+import java.io.RandomAccessFile
 import java.io.StringWriter
 import java.math.BigInteger
 import java.nio.file.Files
@@ -538,6 +540,51 @@ class ClasspathSnapshotTest {
         }
         // 매니페스트가 있어도 Class-Path가 없으면 받음.
         take(dir, listOf(jar(File(dir, "libs/plain.jar"), "a/A.class" to "A", classPath = null, manifest = true))).close()
+    }
+
+    @Test
+    fun `losing the copied jar before manifest inspection discards the partial snapshot`(@TempDir dir: File) {
+        val library = jar(File(dir, "library.jar"), "a/A.class" to "original")
+        val destination = File(dir, "work/cp")
+        // Resolving the next entry happens after the jar copy and before manifest inspection.
+        val next = object : File(dir, "classes") {
+            private val resolved by lazy {
+                val copy = destination.walkTopDown().single { it.name == library.name }
+                Files.delete(copy.toPath())
+                super.toPath()
+            }
+            override fun toPath() = resolved
+        }
+        val failure = assertThrows(SnapshotException::class.java) {
+            ClasspathSnapshot.take(listOf(library, next), destination, null)
+        }
+        assertTrue("cannot open" in failure.message!! && library.name in failure.message!!, failure.message)
+        assertFalse(destination.exists())
+        take(dir, listOf(library)).use { it.requireClasses(listOf("a.A")) }
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a locked input never publishes a partial jar or class directory`(@TempDir dir: File) {
+        val classes = File(dir, "classes")
+        val entry = classes.file("a/A.class", "original")
+        val library = jar(File(dir, "library.jar"), "b/B.class" to "library")
+        val destination = File(dir, "work/cp")
+        // Windows enforces a write lock against reads through a different handle.
+        RandomAccessFile(library, "rw").use { writer ->
+            writer.channel.lock().use {
+                val error = assertThrows(SnapshotException::class.java) { take(dir, listOf(classes, library)) }
+                assertTrue(library.name in error.message!!, error.message)
+                assertFalse(destination.exists())
+            }
+        }
+        RandomAccessFile(entry, "rw").use { writer ->
+            writer.channel.lock().use {
+                assertThrows(IOException::class.java) { take(dir, listOf(library, classes)) }
+                assertFalse(destination.exists())
+            }
+        }
+        take(dir, listOf(classes, library)).use { it.requireClasses(listOf("a.A", "b.B")) }
     }
 
     @Test

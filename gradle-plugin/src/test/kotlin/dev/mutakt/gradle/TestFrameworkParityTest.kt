@@ -110,6 +110,12 @@ class TestFrameworkParityTest {
         assertEquals(listOf("fixture.Child"), fromTest.classes)
         assertEquals(null, fromTest.outsideEngine)
         assertTrue(select(emptyJar).classes.isEmpty())
+
+        // A missing class allows the next entry to win. An unreadable first match still shadows it.
+        val damaged = File(dir, "damaged.jar")
+        damaged.writeBytes(hookJar.readBytes().also { it[0] = 0 }) // Broken local header, intact directory.
+        assertTrue(select(damaged, testClasses).classes.isEmpty())
+        assertEquals(fromTest.classes, select(emptyJar, testClasses).classes)
     }
 
     @Test

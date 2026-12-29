@@ -31,16 +31,17 @@ class DispatchCandidateTest {
 
     @Test
     fun `range and literal keys in either order keep the first matching branch`(@TempDir dir: File) {
+        // The later literals alone qualify for a switch. The mixed group must still take precedence.
         val source = """
-            fun first(x: Int) = when (x) { in 1..3, 5 -> "group"; 6 -> "six"; else -> "other" }
-            fun last(x: Int) = when (x) { 5, in 1..3 -> "group"; 6 -> "six"; else -> "other" }
+            fun first(x: Int) = when (x) { in 1..3, 5 -> "group"; 6 -> "six"; 7 -> "seven"; else -> "other" }
+            fun last(x: Int) = when (x) { 5, in 1..3 -> "group"; 6 -> "six"; 7 -> "seven"; else -> "other" }
         """.trimIndent()
         val catalog = File(dir, "mutants.tsv")
         val loader = compile(source, catalog)
         for (name in listOf("first", "last")) {
-            val inputs = listOf(0, 1, 3, 4, 5, 6)
+            val inputs = listOf(0, 1, 3, 4, 5, 6, 7)
             assertEquals(
-                listOf("other", "group", "group", "other", "group", "six"),
+                listOf("other", "group", "group", "other", "group", "six", "seven"),
                 inputs.map { loader.call(name, it) }, name,
             )
         }

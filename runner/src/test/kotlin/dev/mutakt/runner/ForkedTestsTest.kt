@@ -67,6 +67,12 @@ object FakeTestRun {
                 Thread.sleep(Long.MAX_VALUE)
             }
             "2" -> exitProcess(0)
+            "unknown-gradle-stop" -> {
+                File(result.parentFile, CLASSPATH_CHECK).writeText("ok")
+                File(result.parentFile, GRADLE_STOP).writeText("task-timeout-unknown\t5000")
+                println("nested build failed")
+                exitProcess(19)
+            }
             // 별도 빌드가 태스크 시간 제한으로 스스로 멈춤: 클래스패스 기록과 멈춤 기록을 남기고 결과 없이 끝남.
             "gradle-task-timeout", "gradle-task-timeout-malformed" -> {
                 File(result.parentFile, CLASSPATH_CHECK).writeText("ok")
@@ -325,6 +331,40 @@ class ForkedTestsTest {
             val log = logs.single { reference.endsWith(it.absolutePath) }
             assertEquals(output, log.readLines().last(), id)
         }
+    }
+
+    @Test
+    fun `a regular file at the crash directory is preserved and a later crash can be logged`(@TempDir dir: File) {
+        val warnings = mutableListOf<String>()
+        val tests = forkedTests(dir, warn = warnings::add)
+        val occupied = File(dir, "crashes").apply { writeText("keep") }
+        val id = ":example#1"
+        assertEquals(RunResult.Crashed(19), tests.run(id, 30_000))
+        assertEquals("keep", occupied.readText())
+        assertTrue(tests.testsRunningWhenInterrupted(id).isEmpty())
+        assertTrue(warnings.single().contains("not a local directory"))
+
+        Files.delete(occupied.toPath())
+        assertEquals(RunResult.Crashed(19), tests.run(id, 30_000))
+        val log = occupied.listFiles().orEmpty().single()
+        assertTrue(tests.testsRunningWhenInterrupted(id).single().endsWith(log.absolutePath))
+        assertEquals("0message", log.readLines().last())
+    }
+
+    @Test
+    fun `an existing crash log cannot be overwritten or reported as evidence for another run`(@TempDir dir: File) {
+        val id = ":example#1"
+        assertEquals(RunResult.Crashed(19), forkedTests(dir).run(id, 30_000))
+        val log = File(dir, "crashes").listFiles().orEmpty().single()
+        val warnings = mutableListOf<String>()
+        val next = forkedTests(dir, warn = warnings::add)
+        // Restore an old report after initialization, occupying the name this crash would use.
+        log.parentFile.mkdirs()
+        log.writeText("restored evidence")
+        assertEquals(RunResult.Crashed(19), next.run(id, 30_000))
+        assertEquals("restored evidence", log.readText())
+        assertTrue(warnings.single().contains("could not retain crash output for $id"))
+        assertTrue(next.testsRunningWhenInterrupted(id).isEmpty())
     }
 
     @ParameterizedTest
@@ -884,6 +924,11 @@ class ForkedTestsTest {
         assertEquals(RunResult.StoppedByGradle(GradleStop.TASK_TIMEOUT, 5_000), tests.run("gradle-task-timeout", 30_000))
         assertEquals(RunResult.StoppedByGradle(GradleStop.TASK_TIMEOUT, null), tests.run("gradle-task-timeout-malformed", 30_000))
         assertEquals(RunResult.StoppedByGradle(GradleStop.LOCK_TIMEOUT, null), tests.run("gradle-lock-timeout", 30_000))
+        val unknown = "unknown-gradle-stop"
+        assertEquals(RunResult.Crashed(19), tests.run(unknown, 30_000))
+        val log = File(dir, "crashes").listFiles().orEmpty().single()
+        assertTrue(tests.testsRunningWhenInterrupted(unknown).single().endsWith(log.absolutePath))
+        assertEquals("nested build failed", log.readLines().last())
         // 멈춤 기록 없이 끝난 실행은 테스트 전에 끝난 `Crashed`임.
         assertEquals(RunResult.Crashed(0, beforeTests = true), tests.run("2", 30_000))
     }
