@@ -18,6 +18,24 @@ import java.lang.reflect.InvocationTargetException
 class FloatingWhenTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
+    @Test
+    fun customEqualityKeepsItsIdentityForFloatingKeys(@TempDir dir: File) {
+        val source = """
+            fun classify(x: Double) = when (x) {
+                0.0 -> "zero"
+                else -> "other"
+            }
+        """.trimIndent()
+        // The registrar checks that the catalog contains only the requested custom operator.
+        val plugin = testFilePlugin(dir, CustomEqualityOnly::class.java)
+        val loader = compile(source, enabled = false, precedingPlugin = plugin)
+        assertEquals("zero", loader.call("classify", -0.0))
+        assertEquals("other", loader.call("classify", Double.NaN))
+        activeMutant = "#0"
+        assertEquals("other", loader.call("classify", -0.0))
+        assertEquals("zero", loader.call("classify", Double.NaN))
+    }
+
     /** `when ($subject)`의 [keys]. 키마다 분기 하나이고 본문은 `k<번호>`, else는 `D`를 남김. */
     private class Shape(val name: String, val param: String, val subject: String, val keys: List<String>, val control: Boolean = false) {
         fun source() = "fun $name($param): String = when ($subject) { " +
