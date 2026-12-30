@@ -130,6 +130,53 @@ class FailureLogTest {
     }
 
     @Test
+    fun `an ID that leaves no room for a detail row skips the stack and preserves the remaining bytes`(@TempDir dir: File) {
+        val failure = object : RuntimeException() {
+            override fun getStackTrace(): Array<StackTraceElement> = error("read stack for an oversized detail")
+        }
+        val suffix = "\tunknown\tunknown\n"
+        val last = "1234567\tunknown\tunknown\n"
+        val first = "a".repeat(DIAGNOSTIC_ATTEMPT_BYTES - last.length - suffix.length)
+        FailureDetails().apply {
+            record(first, null, null, null)
+            record("b".repeat(last.length), "Error", failure, "ExampleTest")
+            record("검".repeat(8), "Error", failure, "ExampleTest")
+            record("c".repeat(18), "E", failure, "T")
+            record("검".repeat(6), "E", failure, "T")
+            record("d".repeat(17), "E", failure, "테")
+            record("1234567", null, null, null)
+            write(dir)
+        }
+        assertEquals("$first$suffix$last", File(dir, "assertions.tsv").readText())
+    }
+
+    @Test
+    fun `an exact fit with a short test frame keeps the failure location`(@TempDir dir: File) {
+        val suffix = "\tE\tT:1\n"
+        val id = "x".repeat(DIAGNOSTIC_ATTEMPT_BYTES - suffix.length)
+        val failure = RuntimeException().apply {
+            stackTrace = arrayOf(StackTraceElement("T", "check", "Test.kt", 1))
+        }
+        FailureDetails().apply {
+            record(id, "E", failure, "T")
+            write(dir)
+        }
+        assertEquals(id + suffix, File(dir, "assertions.tsv").readText())
+    }
+
+    @Test
+    fun `a missing frame can fit even when the requested class name cannot`(@TempDir dir: File) {
+        val suffix = "\tE\tunknown\n"
+        val id = "x".repeat(DIAGNOSTIC_ATTEMPT_BYTES - suffix.length)
+        val failure = RuntimeException().apply { stackTrace = emptyArray() }
+        FailureDetails().apply {
+            record(id, "E", failure, "ExampleTest")
+            write(dir)
+        }
+        assertEquals(id + suffix, File(dir, "assertions.tsv").readText())
+    }
+
+    @Test
     fun `foreign failure details require binary class names and positive source lines`(@TempDir dir: File) {
         val supplied = mapOf(
             "valid" to "pkg.Problem\tpkg.Test:9",
