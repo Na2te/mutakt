@@ -14,6 +14,15 @@ import java.util.concurrent.TimeUnit
 
 class CleanupDeadlineTest {
     @Test
+    fun deadlinesExpireAtTheExactTickEvenAcrossClockWraparound() {
+        assertFalse(RunTempDirectories.deadlineReached(9, 10))
+        assertTrue(RunTempDirectories.deadlineReached(10, 10))
+        assertTrue(RunTempDirectories.deadlineReached(11, 10))
+        assertFalse(RunTempDirectories.deadlineReached(Long.MAX_VALUE, Long.MIN_VALUE))
+        assertTrue(RunTempDirectories.deadlineReached(Long.MIN_VALUE, Long.MAX_VALUE))
+    }
+
+    @Test
     fun cleanupBudgetsAreAddedToTheMonotonicClockInNanoseconds() {
         fun checkBudget(nanos: Long, calculate: () -> Long) {
             val before = System.nanoTime()

@@ -242,6 +242,9 @@ internal class RunTempDirectories(
 
         fun deadlineAfterOneSecond() = deadlineAfter(1_000)
 
+        // nanoTime has an arbitrary origin. Only the difference stays ordered across Long.MAX_VALUE.
+        fun deadlineReached(now: Long, deadline: Long): Boolean = now - deadline >= 0
+
         /**
          * [path]를 [deadline]까지 되풀이해 지움. 다 지웠으면 참.
          *
@@ -252,7 +255,7 @@ internal class RunTempDirectories(
             while (true) {
                 deleteWithoutFollowingLinks(path)
                 if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) return true
-                if (Thread.currentThread().isInterrupted || System.nanoTime() >= deadline) return false
+                if (Thread.currentThread().isInterrupted || deadlineReached(System.nanoTime(), deadline)) return false
                 try {
                     Thread.sleep(25)
                 } catch (_: InterruptedException) {

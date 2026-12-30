@@ -153,7 +153,7 @@ Remove-Item Env:MUTAKT_MUTANT
 
 mutakt changes comparisons (`>=` → `>`), equality, Boolean logic, arithmetic and return values, and can remove calls that return `Unit`. To exclude a function, use `@Suppress("mutakt")`. To exclude a whole file, use `@file:Suppress("mutakt")`. Check `build/mutakt/catalog/scope.tsv` in the source module for skipped code (on Android, look under the variant).
 
-A `smart_cast_skipped` entry marks a site where the original condition or call can affect a Kotlin smart cast. The score excludes that site from its denominator.
+A `smart_cast_skipped` entry marks a site where editing a condition or call could affect a Kotlin smart cast. Even an edit that compiles can select a different overload. Mutakt checks conservatively, so a smart cast elsewhere on the same value can also rule out a safe comparison. Mutakt skips these sites and excludes them from the score's denominator.
 
 ### Parallel runs (opt-in)
 

@@ -369,8 +369,10 @@ class ForkedTests(
      * 실행이 끝나면 더 기다리지 않음.
      */
     private fun awaitPublication(result: File, partial: File, process: Process): Boolean {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(publicationWaitMillis)
-        while (!result.exists() && partial.exists() && process.isAlive && System.nanoTime() - deadline < 0) Thread.sleep(10)
+        val deadline = RunTempDirectories.deadlineAfter(publicationWaitMillis)
+        while (!result.exists() && partial.exists() && process.isAlive &&
+            !RunTempDirectories.deadlineReached(System.nanoTime(), deadline)
+        ) Thread.sleep(10)
         return result.exists()
     }
 }
