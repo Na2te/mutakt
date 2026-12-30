@@ -1447,7 +1447,10 @@ class MutationTransformer(
         // 갈래마다 따로 봐서 `if (x > 0) true else error("neg")`처럼 정상으로 끝나면 늘 그 상수인 반환도 뺌.
         // `return x - x` on a stable integer is always zero, so a ZeroReturn there is equivalent. Its ReplaceArithmetic is not.
         val operators = RETURN_OPERATORS.filter { operator ->
-            val same = { value: IrExpression -> operator.alwaysEquals(constantValue(value) ?: value) }
+            // Only reachable alternatives can contribute a value. Keep IDs for wholly unreachable returns.
+            val same = { value: IrExpression ->
+                (value in unreachable && expression !in unreachable) || operator.alwaysEquals(constantValue(value) ?: value)
+            }
             operator.targets(target.returnType) && !same(expression.value) && !completesOnlyWith(expression.value, same) &&
                 !(operator === ZeroReturn && expression in originalCode.zeroReturns)
         }

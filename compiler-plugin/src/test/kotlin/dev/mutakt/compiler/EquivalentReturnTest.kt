@@ -1,11 +1,43 @@
 package dev.mutakt.compiler
 
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 
 /** 정상으로 끝나는 모든 길에서 이미 그 상수를 돌려주는 반환에는 반환 변이체를 만들지 않는지 봄. */
 class EquivalentReturnTest {
+    @Test
+    fun unreachableAlternativesCannotChangeTheOnlyReturnValue(@TempDir dir: File) {
+        val source = """
+            fun always(x: Boolean) = true || x
+            fun never(x: Boolean) = false && x
+            fun folded() = (1 + 2 == 3) || (7 / 0 > 0)
+            fun variable(x: Boolean) = false || x
+            fun live(x: Boolean) = if (x) true else false
+            fun direct(x: Boolean) = if (true) true else x
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val edits = MutantCatalog.read(catalog)
+        fun returns(line: Int) = edits.filter { it.line == line && it.operator.endsWith("Return") }
+            .map { it.operator }.sorted()
+        assertEquals(listOf("FalseReturn"), returns(1))
+        assertEquals(listOf("TrueReturn"), returns(2))
+        assertEquals(listOf("FalseReturn"), returns(3))
+        assertEquals(listOf("FalseReturn", "TrueReturn"), returns(4))
+        assertEquals(listOf("FalseReturn", "TrueReturn"), returns(5))
+        assertEquals(listOf("FalseReturn"), returns(6))
+        assertEquals(true, loader.call("folded"))
+        for (x in listOf(true, false)) {
+            assertEquals(true, loader.call("always", x))
+            assertEquals(false, loader.call("never", x))
+            assertEquals(x, loader.call("variable", x))
+            assertEquals(x, loader.call("live", x))
+            assertEquals(true, loader.call("direct", x))
+        }
+    }
+
     @Test
     fun `casts of null skip NullReturn while casts of unknown values still evaluate and can change`(@TempDir dir: File) {
         val source = """
