@@ -81,10 +81,13 @@ internal object WindowsFiles {
         // FILE_ID_INFO: VolumeSerialNumber(ULONGLONG, 8) · FileId(FILE_ID_128, 16)
         Memory(24).use { info ->
             if (!Kernel32.INSTANCE.GetFileInformationByHandleEx(handle, FILE_ID_INFO, info, DWORD(24))) null
-            else info.getByteArray(0, 24).joinToString("") { "%02x".format(it) }
-                .takeUnless { id -> id.substring(16).all { it == '0' } }
+            else formatFileId(info.getByteArray(0, 24))
         }
     }
+
+    /** FILE_ID_INFO의 앞 8바이트는 볼륨 번호임. 뒤 16바이트의 파일 ID가 전부 0이면 식별에 쓸 수 없음. */
+    internal fun formatFileId(info: ByteArray): String? =
+        info.joinToString("") { "%02x".format(it) }.takeUnless { id -> id.substring(16).all { it == '0' } }
 
     private const val MAX_FILE_SYSTEM_NAME = 261
 
