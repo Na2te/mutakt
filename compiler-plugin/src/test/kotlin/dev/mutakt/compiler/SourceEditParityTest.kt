@@ -12,6 +12,43 @@ class SourceEditParityTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
+    fun `an unrelated assignment and intervening tests keep a guarded string comparison editable`(@TempDir dir: File) {
+        val source = """
+            @Suppress("mutakt") fun describe(s: String) = "string"
+            @Suppress("mutakt") fun describe(s: Any?) = "other"
+            fun scan(input: String?, stop: Boolean): String {
+                var s = input
+                var tag = "initial"
+                if (s != null) {
+                    tag = "changed"
+                    when {
+                        s == "skip" -> return "skipped"
+                        s.isEmpty() -> return "empty"
+                    }
+                    if (stop) return "stopped"
+                    if (s.startsWith("!")) return "prefix"
+                    if (s.length == 1) return "single"
+                    if ("HALT" == s.uppercase()) return "halt"
+                    if (s == "sample") return describe(s) + tag
+                    s = null
+                }
+                return describe(s) + tag
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val actual = compile(source, catalog)
+        val target = MutantCatalog.read(catalog).single { it.line == 16 && it.operator == "NegateEquality" }
+        fun ClassLoader.results() = listOf(null, "", "skip", "!note", "x", "halt", "sample", "long")
+            .flatMap { s -> listOf(false, true).map { stop -> call("scan", s, stop) } }
+        val original = compile(source, enabled = false).results()
+        val edited = compile(source.replace("s == \"sample\"", "s != \"sample\""), enabled = false).results()
+        assertNotEquals(original, edited)
+        assertEquals(original, actual.results())
+        activeMutant = target.id
+        assertEquals(edited, actual.results())
+    }
+
+    @Test
     fun `a loop null guard is independent of later string comparisons`(@TempDir dir: File) {
         val source = """
             fun walk(first: String?): String {
