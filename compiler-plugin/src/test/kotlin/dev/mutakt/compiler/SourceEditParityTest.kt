@@ -12,6 +12,154 @@ class SourceEditParityTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
     @Test
+    fun `a loop null guard is independent of later string comparisons`(@TempDir dir: File) {
+        val source = """
+            fun walk(first: String?): String {
+                var name = first
+                val seen = linkedSetOf<String>()
+                while (name != null && seen.add(name)) {
+                    if (name == "root") return "stop"
+                    if ("next" != name) return "other"
+                    name = name.drop(4).ifEmpty { "root" }
+                }
+                return "done"
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val actual = compile(source, catalog)
+        val edits = listOf("name == \"root\"" to "name != \"root\"", "\"next\" != name" to "\"next\" == name")
+        val reference = compile(buildString {
+            appendLine(source)
+            edits.forEachIndexed { index, (before, after) ->
+                appendLine(source.replace("fun walk", "fun edit$index").replace(before, after))
+            }
+        }, enabled = false)
+        val mutants = MutantCatalog.read(catalog).filter { it.operator == "NegateEquality" }.sortedBy { it.line }
+        assertEquals(listOf(5, 6), mutants.map { it.line })
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "smart_cast_skipped" }
+        assertEquals(setOf("NegateEquality", "ReplaceLogical"), skipped.map { it[3] }.toSet())
+        assertEquals(listOf("4", "4"), skipped.map { it[2] })
+        val inputs = listOf(null, "root", "next", "other")
+        val original = inputs.map { reference.call("walk", it) }
+        assertEquals(original, inputs.map { actual.call("walk", it) })
+        mutants.forEachIndexed { index, mutant ->
+            val expected = inputs.map { reference.call("edit$index", it) }
+            assertNotEquals(original, expected)
+            activeMutant = mutant.id
+            assertEquals(expected, inputs.map { actual.call("walk", it) }, mutant.toString())
+        }
+    }
+
+    @Test
+    fun `only an independent guard on the same unchanged string preserves overloads`(@TempDir dir: File) {
+        val source = """
+            @Suppress("mutakt") fun describe(s: String) = "string"
+            @Suppress("mutakt") fun describe(s: Any?) = "other"
+            fun guarded(s: String?): String {
+                if (null != s) {
+                    if ("hit" == s) return describe(s)
+                }
+                return "skip"
+            }
+            fun either(s: String?, flag: Boolean): String {
+                if (s != null || flag) {
+                    if (s == "hit") return describe(s)
+                }
+                return "skip"
+            }
+            fun replaced(input: String?, other: String?): String {
+                var s = input
+                if (s != null) {
+                    s = other
+                    if (s == "hit") return describe(s)
+                }
+                return "skip"
+            }
+            fun conditional(input: String?, other: String?, flag: Boolean): String {
+                var s = input
+                if (s != null) {
+                    if (flag) s = other
+                    if (s == "hit") return describe(s)
+                }
+                return "skip"
+            }
+            fun separate(s: String?, other: String?): String {
+                while (s != null) {
+                    if (other == "hit") return describe(other)
+                    break
+                }
+                return "skip"
+            }
+            fun twice(input: String?, other: String?, flag: Boolean): String {
+                var s = input
+                if (s != null) {
+                    if (flag) s = other
+                    if (s == "hit") return describe(s)
+                    s = null
+                }
+                return "skip"
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val actual = compile(source, catalog)
+        val edited = compile(source.replace(" == ", " != "), enabled = false)
+        val lines = source.lines().mapIndexedNotNull { i, line -> (i + 1).takeIf { " == " in line } }
+        val comparisons = MutantCatalog.read(catalog).filter { it.operator == "NegateEquality" && it.line in lines }
+        assertEquals(listOf(lines.first()), comparisons.map { it.line })
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+            .filter { it[0] == "smart_cast_skipped" && it[3] == "NegateEquality" }
+            .map { it[2].toInt() }.filter { it in lines }
+        assertEquals(lines.drop(1), skipped.sorted())
+        assertEquals("skip", actual.call("guarded", "miss"))
+        assertEquals("string", edited.call("guarded", "miss"))
+        activeMutant = comparisons.single().id
+        for (s in listOf(null, "hit", "miss")) {
+            assertEquals(edited.call("guarded", s), actual.call("guarded", s))
+        }
+        // Outside the proven guard the edited source selects describe(Any?) even for a non-null string.
+        fun ClassLoader.describeAll(s: String) = listOf(
+            call("either", s, true),
+            call("replaced", "input", s),
+            call("conditional", "input", s, true),
+            call("separate", "input", s),
+            call("twice", "input", s, true),
+        )
+        activeMutant = NO_MUTANT
+        assertEquals(List(5) { "string" }, actual.describeAll("hit"))
+        assertEquals(List(5) { "other" }, edited.describeAll("miss"))
+    }
+
+    @Test
+    fun `a captured variable read after reassignment keeps the nullable overload`(@TempDir dir: File) {
+        val source = """
+            @Suppress("mutakt") fun describe(s: String) = "string"
+            @Suppress("mutakt") fun describe(s: Any?) = "other"
+            fun delayed(input: String?, other: String?): String {
+                var s = input
+                if (s != null) {
+                    fun later(): String {
+                        if (s == "hit") return describe(s)
+                        return "skip"
+                    }
+                    s = other
+                    return later()
+                }
+                return "skip"
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val actual = compile(source, catalog)
+        val edited = compile(source.replace(" == ", " != "), enabled = false)
+        assertEquals("other", actual.call("delayed", "input", "hit"))
+        assertEquals("other", edited.call("delayed", "input", null))
+        activeMutant = MutantCatalog.read(catalog).single { it.operator == "NegateEquality" && it.line == 7 }.id
+        for (s in listOf(null, "hit", "miss")) {
+            assertEquals(edited.call("delayed", "input", s), actual.call("delayed", "input", s))
+        }
+    }
+
+    @Test
     fun `a compilable guard edit can select a different overload`(@TempDir dir: File) {
         val source = """
             @Suppress("mutakt") fun describe(n: Int) = "integer"

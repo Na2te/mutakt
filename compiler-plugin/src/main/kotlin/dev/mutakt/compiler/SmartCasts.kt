@@ -27,6 +27,7 @@ import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.IrWhen
+import org.jetbrains.kotlin.ir.expressions.IrWhileLoop
 import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
 import org.jetbrains.kotlin.ir.symbols.IrFieldSymbol
 import org.jetbrains.kotlin.ir.symbols.IrReturnableBlockSymbol
@@ -39,6 +40,7 @@ import org.jetbrains.kotlin.ir.types.classOrNull
 import org.jetbrains.kotlin.ir.types.getClass
 import org.jetbrains.kotlin.ir.types.isBoolean
 import org.jetbrains.kotlin.ir.types.isNothing
+import org.jetbrains.kotlin.ir.types.isNullableString
 import org.jetbrains.kotlin.ir.types.isPrimitiveType
 import org.jetbrains.kotlin.ir.types.makeNotNull
 import org.jetbrains.kotlin.ir.util.isElseBranch
@@ -89,7 +91,8 @@ internal class BlockResults {
  * 코드로 보내 NPE를 내는데, 같은 비교를 손으로 고친 소스는 스마트 캐스트가 없어 `"count=null"`을 냄. 그래서 이런 값을
  * 읽는 `==`는 [castedAt]으로 가려 NegateEquality를 만들지 않음.
  *
- * 비교가 그 캐스트의 근거인지는 IR에 남지 않아, 같은 값에 캐스트가 하나라도 있으면 뺌(다른 검사로 생긴 캐스트도 셈).
+ * 비교가 그 캐스트의 근거인지는 IR에 남지 않아, 같은 값에 캐스트가 하나라도 있으면 보통 뺌.
+ * [indexGuardedComparisons]는 앞선 널 검사만으로 충분한 문자열 비교를 따로 구분함.
  * 다만 `null`도 그대로 다루는 두 쓰임은 셈하지 않음. 참조 타입으로 캐스트한 값을 `?.`·`?:`의 임시 변수에 담는 것
  * (`s?.length`)과 문자열 템플릿에 넣는 것(`"in:$s"`)임. 기본형·값 클래스로의 캐스트는 언박싱이라 늘 셈.
  */
@@ -103,6 +106,7 @@ internal class SmartCasts(
     private val typeNarrowed = mutableSetOf<StablePath>()
     private val castDependencies = HashMap<IrVariable, Boolean>()
     private val flowDependent = mutableSetOf<IrExpression>()
+    private val guardedStringReads = mutableSetOf<IrExpression>()
     private val blockResults = BlockResults()
 
     /** `val` 별칭마다 한 번 구한 [path]. 앞 값을 여러 번 담는 별칭 사슬도 변수마다 한 번만 따라감. */
@@ -171,8 +175,16 @@ internal class SmartCasts(
 
             override fun visitBlockBody(body: IrBlockBody) = visitStatements(body.statements)
 
+            override fun visitWhileLoop(loop: IrWhileLoop) {
+                loop.body?.let { indexGuardedComparisons(loop.condition, it) }
+                super.visitWhileLoop(loop)
+            }
+
             override fun visitWhen(expression: IrWhen) {
                 if (!expression.isSourceConditional()) return super.visitWhen(expression)
+                if (expression.origin == IrStatementOrigin.IF) {
+                    expression.branches.firstOrNull()?.let { indexGuardedComparisons(it.condition, it.result) }
+                }
                 var preceding: IrExpression? = null
                 for (branch in expression.branches) {
                     branch.condition.acceptVoid(this)
@@ -244,6 +256,50 @@ internal class SmartCasts(
 
     /** Work on the original IR while the operands and the compiler's implicit casts are still intact. */
     fun changesSmartCast(expression: IrExpression): Boolean = expression in flowDependent
+
+    /** In `while (s != null && ...) { if (s == "end") ... }` the outer check already
+     * supplies everything the string comparison can prove. Keep this local to direct
+     * tests in the guarded block. A nested function can run after the guard expires. */
+    private fun indexGuardedComparisons(condition: IrExpression, body: IrExpression) {
+        var first = condition
+        while (first is IrWhen) {
+            val operands = ReplaceLogical.operands(first) ?: return
+            if (operands.isOr) return
+            first = operands.left
+        }
+        val value = negatedEquality(first)?.localComparedWith { it.value == null } ?: return
+        if (!value.type.isNullableString()) return
+        val statements = (body as? IrBlock)?.statements ?: listOf(body)
+        // A single direct assignment ends the proof. Reject all other writes, including
+        // writes in the condition, captured writes and assignments hidden in branches.
+        if (value.symbol in deferredValues) {
+            val write = deferredValues[value.symbol] ?: return
+            if (statements.none { it is IrSetValue && it.symbol == value.symbol && it.value === write }) return
+        }
+        for (statement in statements) {
+            if (statement is IrSetValue && statement.symbol == value.symbol) break
+            if (statement !is IrWhen || statement.origin != IrStatementOrigin.IF) continue
+            val test = statement.branches.firstOrNull()?.condition as? IrCall ?: continue
+            val comparison = if (test.symbol == builtIns.eqeqSymbol) test else negatedEquality(test) ?: continue
+            val read = comparison.localComparedWith { it.value is String } ?: continue
+            if (read.symbol == value.symbol) guardedStringReads += read
+        }
+    }
+
+    private fun IrCall.localComparedWith(matches: (IrConst) -> Boolean): IrGetValue? {
+        val left = arguments[0]
+        val right = arguments[1]
+        return when {
+            left is IrConst && matches(left) -> right as? IrGetValue
+            right is IrConst && matches(right) -> left as? IrGetValue
+            else -> null
+        }
+    }
+
+    private fun negatedEquality(condition: IrExpression): IrCall? {
+        if (condition !is IrCall || condition.symbol != builtIns.booleanNotSymbol) return null
+        return (condition.arguments[0] as? IrCall)?.takeIf { it.symbol == builtIns.eqeqSymbol }
+    }
 
     private data class Guard(val path: ValuePath, val type: IrType, val links: List<IrExpression>)
 
@@ -409,7 +465,7 @@ internal class SmartCasts(
                     val predicate = RemoveBooleanNegation.targets(expression, builtIns) ||
                         NegateEquality.targets(expression, builtIns)
                     if ((predicate || RemoveUnitCall.targets(expression, builtIns)) &&
-                        expression.arguments.any { lastDependentRead(it) > end } &&
+                        expression.arguments.any { it !in guardedStringReads && lastDependentRead(it) > end } &&
                         (predicate || expression.mayHaveContract())) flowDependent += expression
                 }
             }
@@ -426,7 +482,7 @@ internal class SmartCasts(
      */
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     fun castedAt(value: IrExpression?): Boolean {
-        if (value == null || (!value.type.isNullable() && !value.type.isBoolean())) return false
+        if (value == null || value in guardedStringReads || (!value.type.isNullable() && !value.type.isBoolean())) return false
         if (value.type.isNullable() && readsCasted(value, path(value))) return true
         return when {
             value is IrGetValue -> {

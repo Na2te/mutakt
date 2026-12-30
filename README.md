@@ -155,6 +155,8 @@ mutakt changes comparisons (`>=` → `>`), equality, Boolean logic, arithmetic a
 
 A `smart_cast_skipped` entry marks a site where editing a condition or call could affect a Kotlin smart cast. Even an edit that compiles can select a different overload. Mutakt checks conservatively, so a smart cast elsewhere on the same value can also rule out a safe comparison. Mutakt skips these sites and excludes them from the score's denominator.
 
+For example, in `while (name != null && seen.add(name)) { if (name == "root") break }`, the null check protects `seen.add(name)`. Mutakt keeps that check and the `&&` intact. When an `if` or `while` starts with a null check like this, Mutakt can flip a direct inner `if` comparison between the same unchanged local `String?` and a string literal.
+
 ### Parallel runs (opt-in)
 
 The default is one mutant at a time. With `mutakt { maxParallelForks.set(2) }`, two copies of the same suite can run at once. Use separate files, ports and databases for each copy. Keep the default if your tests share them.
