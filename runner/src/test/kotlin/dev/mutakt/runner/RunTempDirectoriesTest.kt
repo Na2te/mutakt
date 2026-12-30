@@ -27,6 +27,27 @@ class RunTempDirectoriesTest {
     @TempDir lateinit var base: Path
 
     @Test
+    fun aNameTakenDuringCreationIsNeverReused() {
+        var occupied: Path? = null
+        val parent = object : Path by base {
+            override fun resolve(other: String): Path {
+                val candidate = base.resolve(other)
+                if (occupied == null) {
+                    occupied = Files.createDirectory(candidate)
+                    Files.writeString(candidate.resolve("owner"), "other run")
+                }
+                return candidate
+            }
+        }
+        val run = RunTempDirectories.createShortTempDirectory(parent)
+        assertTrue(Files.isDirectory(run))
+        val existing = requireNotNull(occupied)
+        assertFalse(Files.isSameFile(existing, run))
+        assertEquals("other run", Files.readString(existing.resolve("owner")))
+        assertTrue(Files.newDirectoryStream(run).use { it.none() })
+    }
+
+    @Test
     fun `an unreadable run identity after tagging warns and leaves the directory untracked`() {
         val warnings = mutableListOf<String>()
         val parent = object : Path by base {

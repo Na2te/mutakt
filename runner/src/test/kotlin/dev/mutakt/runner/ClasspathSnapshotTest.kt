@@ -1,10 +1,12 @@
 package dev.mutakt.runner
 
+import dev.mutakt.testing.FileOperations
 import dev.mutakt.testing.createDirectoryLink
 import org.junit.jupiter.api.Assertions.assertDoesNotThrow
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.abort
@@ -21,6 +23,8 @@ import java.io.RandomAccessFile
 import java.io.StringWriter
 import java.math.BigInteger
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
@@ -35,6 +39,60 @@ private const val TEST_CONFIG = "com/android/tools/test_config.properties"
 private fun File.realPath() = toPath().toRealPath()
 
 class ClasspathSnapshotTest {
+    @Test
+    fun aFileRemovedAfterEnumerationRetriesTheWholeCopy(@TempDir dir: File) {
+        val root = Files.createDirectory(dir.toPath().resolve("classes"))
+        val vanished = Files.writeString(root.resolve("stale.class"), "old")
+        val kept = Files.writeString(root.resolve("live.class"), "initial")
+        val source = object : Path by FileOperations().path(root) {
+            override fun toAbsolutePath() = this
+            override fun normalize() = this
+            override fun toRealPath(vararg options: LinkOption) = this
+            override fun relativize(other: Path): Path {
+                // The walk has already read this entry's attributes but has not opened its contents.
+                if (other == vanished) {
+                    Files.delete(vanished)
+                    Files.writeString(kept, "replacement")
+                }
+                return root.relativize(other)
+            }
+        }
+        val classes = object : File(root.toString()) {
+            override fun toPath(): Path = source
+        }
+        val validated = mutableListOf<Int>()
+        ClasspathSnapshot.take(listOf(classes), File(dir, "copies"), null, beforeValidation = validated::add).use {
+            val copy = it.map(listOf(classes)).single()
+            assertEquals("replacement", File(copy, "live.class").readText())
+            assertFalse(File(copy, "stale.class").exists())
+            assertEquals(listOf(1), validated)
+        }
+        assertFalse(File(dir, "copies").exists())
+    }
+
+    @Test
+    fun cleanupFailureDoesNotHideTheOriginalSnapshotError(@TempDir dir: File) {
+        val root = dir.toPath().resolve("copies")
+        val inaccessible = FileOperations(beforeStat = { throw SecurityException("cannot inspect copy") })
+        val destination = object : File(root.toString()) {
+            override fun toPath(): Path = object : Path by FileOperations().path(root) {
+                override fun toAbsolutePath() = this
+                override fun normalize() = this
+                override fun resolve(other: String) = inaccessible.path(root.resolve(other))
+            }
+        }
+        val warnings = mutableListOf<String>()
+        val failure = IOException("validation failed")
+        val thrown = assertThrows(IOException::class.java) {
+            ClasspathSnapshot.take(emptyList(), destination, null, warn = warnings::add) { throw failure }
+        }
+        assertSame(failure, thrown)
+        val leftover = Files.newDirectoryStream(root).use { it.single() }
+        assertTrue("could not delete $leftover" in warnings.single())
+        ClasspathSnapshot.take(emptyList(), root.toFile(), null).close()
+        assertFalse(Files.exists(root))
+    }
+
     @Test
     fun `agent options without a jar path do not become snapshot inputs`() {
         val args = listOf("-javaagent:", "-javaagent:=orphan", "-javaagent:one.jar=a=b", "-javaagent:two.jar")

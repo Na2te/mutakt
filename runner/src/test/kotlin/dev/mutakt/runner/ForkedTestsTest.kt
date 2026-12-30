@@ -329,7 +329,7 @@ class ForkedTestsTest {
         for ((id, output) in expected) {
             val reference = tests.testsRunningWhenInterrupted(id).single()
             val log = logs.single { reference.endsWith(it.absolutePath) }
-            assertEquals(output, log.readLines().last(), id)
+            assertEquals(output, log.readLines().lastOrNull(), "last crash output for $id")
         }
     }
 
