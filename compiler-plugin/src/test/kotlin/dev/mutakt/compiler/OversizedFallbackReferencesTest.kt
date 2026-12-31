@@ -117,6 +117,30 @@ class OversizedFallbackReferencesTest {
     }
 
     @Test
+    fun `an oversized caller refuses an unsafe local object and can be suppressed on its own`(@TempDir dir: File) {
+        val header = "fun report(x: Int) = x + 1\n"
+        val callback = """
+            val offset = object : (Int) -> Int {
+                override fun invoke(n: Int) = if (n == 3 && n < 5 || n > 7) n + 5 else 2
+            }
+        """.trimIndent()
+        val body = big(callback, "(offset(x) + total).toString()")
+        val source = header + body
+        val built = build(source)
+        val failure = refused(built, source, dir, withCatalog = true)
+        assertTrue("the restored code would not run the same source" in failure, failure)
+
+        val excluded = header + "@Suppress(\"mutakt\")\n" + body
+        val catalog = File(dir, "suppressed.tsv")
+        val loader = mutate(built, excluded, catalog)
+        for (value in listOf(0, 3, 8)) assertEquals(built.original.call("big", value), loader.call("big", value))
+        val edit = MutantCatalog.read(catalog).single { it.line == 1 && it.operator == "ReplaceArithmetic" }
+        activeMutant = edit.id
+        assertEquals(3, loader.call("report", 4))
+        assertEquals(built.original.call("big", 2), loader.call("big", 2))
+    }
+
+    @Test
     fun `a shifted lambda number stops the build with or without a catalog`(@TempDir dir: File) {
         val built = build(plain)
         val shifted = big("""val extra = { "extra" + total }; val first = { "first" + total }; val second = { "second" + total }""",
