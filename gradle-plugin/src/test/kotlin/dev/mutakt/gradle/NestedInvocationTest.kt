@@ -100,11 +100,34 @@ class NestedInvocationTest {
     }
 
     @Test
+    fun `a late invalid exclusion identifies the selector and backing test`(@TempDir dir: File) {
+        val sample = SampleProject(dir, published = true)
+        File(dir, "build.gradle.kts").appendText("\n" + """
+            mutakt { testExecution.set("gradle") }
+            tasks.register("showExclusions") {
+                val settings = tasks.named<dev.mutakt.gradle.MutateTask>("mutate").flatMap { it.gradleTestSettings }
+                val start = gradle.startParameter
+                doLast {
+                    // An outer plugin adds a selector after Gradle validated the task graph.
+                    start.setExcludedTaskNames(setOf(":missingProject:prepare"))
+                    settings.get()
+                }
+            }
+        """.trimIndent())
+        val output = sample.gradle("showExclusions").buildAndFail().output
+        assertTrue("mutakt: cannot resolve excluded task ':missingProject:prepare' for :test" in output, output)
+        assertTrue("use an absolute task path including its build and project names" in output, output)
+    }
+
+    @Test
     fun `an included build receives its own local exclusions`(@TempDir dir: File) {
         File(dir, "settings.gradle.kts").writeText("rootProject.name = \"outside\"\nincludeBuild(\"included\")")
         File(dir, "build.gradle.kts").writeText("tasks.register(\"outerPrepare\")")
         val included = File(dir, "included").apply { mkdir() }
         val sample = SampleProject(included, published = true)
+        File(included, "settings.gradle.kts").appendText("\ninclude(\"childTools\")\n")
+        val child = File(included, "childTools").apply { mkdir() }
+        File(child, "build.gradle.kts").writeText("tasks.register(\"childPrepare\")")
         File(included, "build.gradle.kts").appendText("\n" + """
             tasks.register("probePrepare")
             mutakt { testExecution.set("gradle") }
@@ -114,9 +137,11 @@ class NestedInvocationTest {
             }
         """.trimIndent())
         val output = sample.gradle(":included:showExclusions", "-x", ":included:pP", "-x", ":outerPrepare",
-            "-x", ":included:test").withProjectDir(dir).build().output
+            "-x", ":included:cT:cP", "-x", ":included:test").withProjectDir(dir).build().output
         val local = output.lineSequence().single { it.startsWith("local exclusions ") }
-        assertTrue(":probePrepare" in local && "included:" !in local && "outerPrepare" !in local && ":test," !in local, local)
+        val paths = local.substringAfter('[').substringBeforeLast(']').split(", ")
+        assertTrue(":probePrepare" in paths && ":childTools:childPrepare" in paths, local)
+        assertTrue(":test" !in paths && "included:" !in local && "outerPrepare" !in local, local)
         assertTrue("the outer build excludes :test" in output, output)
     }
 }

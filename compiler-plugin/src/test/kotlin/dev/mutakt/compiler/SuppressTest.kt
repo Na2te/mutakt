@@ -35,6 +35,14 @@ class SuppressTest {
                 9 to "NegateEquality", 9 to "TrueReturn", 9 to "FalseReturn"),
             MutantCatalog.read(catalog).map { it.line to it.operator },
         )
+        val scope = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+        assertEquals(
+            listOf("function table", "function unused", "class Rules"),
+            scope.filter { it[0] == "suppressed" }.map { it[3] },
+        )
+        val classRange = scope.single { it[0] == "skipped_range" && it[3] == "class Rules" }
+        assertEquals("4", classRange[2])
+        assertEquals("reason=suppressed;column=1;end_line=8;end_column=1", classRange[4])
     }
 
     @Test
@@ -211,5 +219,24 @@ class SuppressTest {
         val catalog = File(dir, "mutants.tsv")
         compile("@file:Suppress(\"mutakt\")\nval adult = 18 > 0\nfun isAdult(age: Int) = age >= 18", catalog)
         assertEquals(emptyList<Mutant>(), MutantCatalog.read(catalog))
+    }
+
+    @Test
+    fun explicitArrayArgumentsSuppressOnlyTheNamedDeclarations(@TempDir dir: File) {
+        val source = """
+            const val KEY = "mutakt"
+            @Suppress(*arrayOf("unused", KEY)) fun spread(x: Int) = x + 1
+            @Suppress(names = ["unused", KEY]) fun named(x: Int) = x + 2
+            @Suppress(*arrayOf("unused")) fun kept(x: Int) = x + 3
+            @Suppress("unused", *arrayOf(KEY)) fun mixed(x: Int) = x + 4
+        """.trimIndent()
+        val catalog = File(dir, "spread.tsv")
+        val loader = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog)
+        assertEquals(setOf(4), sites.map { it.line }.toSet(), sites.toString())
+        assertEquals(2, loader.call("spread", 1))
+        assertEquals(3, loader.call("named", 1))
+        assertEquals(4, loader.call("kept", 1))
+        assertEquals(5, loader.call("mixed", 1))
     }
 }

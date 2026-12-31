@@ -67,6 +67,7 @@ import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.isInlineParameter
 import org.jetbrains.kotlin.ir.util.isLocal
 import org.jetbrains.kotlin.ir.util.isNullable
+import org.jetbrains.kotlin.ir.util.isReifiedTypeParameter
 import org.jetbrains.kotlin.ir.util.remapTypes
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
@@ -362,10 +363,14 @@ private fun IrExpression.holderProblem(whole: Boolean): String? {
     return problem
 }
 
+/** Walk explicit type arguments only. A star projection does not refer to a type in the caller. */
+private fun IrType.anySimpleType(matches: (IrSimpleType) -> Boolean): Boolean {
+    if (this !is IrSimpleType) return false
+    return matches(this) || arguments.any { it is IrTypeProjection && it.type.anySimpleType(matches) }
+}
+
 @OptIn(UnsafeDuringIrConstructionAPI::class)
-private fun IrType.mentionsLocalClass(): Boolean =
-    (classifierOrNull?.owner as? IrClass)?.isLocal == true ||
-        (this as? IrSimpleType)?.arguments?.any { (it as? IrTypeProjection)?.type?.mentionsLocalClass() == true } == true
+private fun IrType.mentionsLocalClass() = anySimpleType { (it.classifier.owner as? IrClass)?.isLocal == true }
 
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 private class Operand(value: IrElement, target: IrSimpleFunction) : IrVisitorVoid() {
@@ -438,7 +443,7 @@ private class Operand(value: IrElement, target: IrSimpleFunction) : IrVisitorVoi
     }
 }
 
-private enum class InlineBody { IMMEDIATE, FORWARDER, UNKNOWN }
+internal enum class InlineBody { IMMEDIATE, FORWARDER, UNKNOWN }
 
 private var IrSimpleFunction.cachedBinaryBody: InlineBody? by irAttribute(copyByDefault = false)
 
@@ -488,11 +493,36 @@ private fun IrSimpleFunction.binaryInlineBody(): InlineBody? {
             return MethodNode(Opcodes.ASM9, access, name, desc, generic, exceptions).also(methods::add)
         }
     }, ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
-    if (methods.none { it.name == signature.name }) return null
+    return classifySuspendBody(methods, signature.name, continuationSlot)
+}
+
+/** Both JVM entry points can be used by callers. Only classify them together, using
+ * fresh method nodes because the forwarding check removes compiler stack trace wrappers. */
+internal fun classifySuspendBody(methods: List<MethodNode>, name: String, continuationSlot: Int): InlineBody? {
+    if (methods.none { it.name == name }) return null
     if (methods.any { it.access and Opcodes.ACC_STATIC == 0 || it.instructions.size() == 0 ||
             it.instructions.any { op -> op is MethodInsnNode && "NON_LOCAL_RETURN" in op.owner } }) return null
     if (methods.all { method -> method.instructions.none { it.usesContinuation(continuationSlot) } }) return InlineBody.IMMEDIATE
-    return InlineBody.FORWARDER.takeIf { methods.all { m -> m.tryCatchBlocks.isNullOrEmpty() && m.instructions.all { it.isForwardingInstruction(continuationSlot) } } }
+    return InlineBody.FORWARDER.takeIf { methods.all { it.isSuspendForwarder(continuationSlot) } }
+}
+
+/** Kotlin 2.5 can wrap the continuation for an asynchronous stack trace in the regular method.
+ * Elide only this exact helper between the slot load and a tail delegate in our analysis copy.
+ * The inline template and the remaining instructions must still independently pass all checks. */
+internal fun MethodNode.isSuspendForwarder(slot: Int): Boolean {
+    if (!tryCatchBlocks.isNullOrEmpty()) return false
+    for (op in instructions.toArray()) {
+        if (op !is MethodInsnNode || op.opcode != Opcodes.INVOKESTATIC ||
+            op.owner != "kotlin/coroutines/jvm/internal/TailCallAsyncStackTraceEntryKt" ||
+            op.name != "wrapContinuation" ||
+            op.desc != "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I[Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Lkotlin/coroutines/Continuation;"
+        ) continue
+        // The wrapper must be adjacent on both sides. After removing it, the delegate check
+        // in isForwardingInstruction verifies ALOAD and the exact continuation slot.
+        if (op.previous !is VarInsnNode || !op.next.isSuspendDelegate()) return false
+        instructions.remove(op)
+    }
+    return instructions.all { it.isForwardingInstruction(slot) }
 }
 
 private fun AbstractInsnNode.usesContinuation(slot: Int): Boolean = when (this) {
@@ -534,12 +564,16 @@ private fun AbstractInsnNode.isForwardingInstruction(slot: Int): Boolean {
             }
             owner == "kotlin/jvm/internal/InlineMarker" -> isInlineMarker() && when (previous?.opcode) {
                 Opcodes.ICONST_0 -> next.isSuspendDelegate()
-                Opcodes.ICONST_1 -> previous.previous.isSuspendDelegate() && next?.opcode == Opcodes.ARETURN
+                // The delegate itself checks the return following this marker, even at the end of the template.
+                Opcodes.ICONST_1 -> previous.previous.isSuspendDelegate()
                 else -> false
             }
             owner == "kotlin/jvm/internal/Intrinsics" && name == "reifiedOperationMarker" -> {
-                val kind = previous?.previous?.opcode
-                desc == "(ILjava/lang/String;)V" && (kind == Opcodes.ICONST_3 && next?.opcode == Opcodes.INSTANCEOF ||
+                // The inliner expects an operation id followed by the literal type parameter name.
+                if (opcode != Opcodes.INVOKESTATIC || desc != "(ILjava/lang/String;)V" ||
+                    (previous as? LdcInsnNode)?.cst !is String) return false
+                val kind = previous.previous?.opcode
+                (kind == Opcodes.ICONST_3 && next?.opcode == Opcodes.INSTANCEOF ||
                     kind == Opcodes.ICONST_4 && (next as? LdcInsnNode)?.cst == Type.getType("Ljava/lang/Object;"))
             }
             else -> name != "needClassReification" && name != "getCOROUTINE_SUSPENDED" &&
@@ -564,7 +598,8 @@ private fun AbstractInsnNode?.isSuspendDelegate() = this is MethodInsnNode && (
         opcode == Opcodes.INVOKEINTERFACE && owner == "kotlin/jvm/functions/Function1" && name == "invoke" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;"
 )
 
-private fun AbstractInsnNode?.isInlineMarker() = this is MethodInsnNode && owner == "kotlin/jvm/internal/InlineMarker" && name == "mark" && desc == "(I)V"
+private fun AbstractInsnNode?.isInlineMarker() = this is MethodInsnNode && opcode == Opcodes.INVOKESTATIC &&
+    owner == "kotlin/jvm/internal/InlineMarker" && name == "mark" && desc == "(I)V"
 
 // Kotlin's template can surround the call with ICONST_0/1 and InlineMarker.mark. Keep jump labels visible.
 private fun AbstractInsnNode.followingMarker(constant: Int): AbstractInsnNode? =
@@ -598,6 +633,4 @@ private fun IrFunctionAccessExpression.usesReifiedOperation() =
     symbol.owner.typeParameters.any { it.isReified && typeArguments[it.index]?.usesReifiedType() == true }
 
 @OptIn(UnsafeDuringIrConstructionAPI::class)
-private fun IrType.usesReifiedType(): Boolean =
-    (classifierOrNull?.owner as? IrTypeParameter)?.isReified == true ||
-        (this as? IrSimpleType)?.arguments?.any { (it as? IrTypeProjection)?.type?.usesReifiedType() == true } == true
+internal fun IrType.usesReifiedType() = anySimpleType { it.isReifiedTypeParameter }

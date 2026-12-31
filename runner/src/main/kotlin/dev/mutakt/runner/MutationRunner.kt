@@ -102,9 +102,12 @@ class MutationRunner(
             // Gradle이 스스로 멈춘 것은 System.exit·메모리 부족이 아님. 그 안내를 하면 없는 원인을 찾게 됨.
             throw BaselineFailedException(
                 when (baseline.cause) {
-                    GradleStop.TASK_TIMEOUT -> "mutakt: tests did not finish within " +
-                        "${(baseline.taskTimeoutMillis ?: testTimeoutMillis)?.milliseconds} even without any mutant; a test may hang, " +
-                        "or the machine was busy. The limit is the timeout of the test task"
+                    GradleStop.TASK_TIMEOUT -> {
+                        val limit = baseline.taskTimeoutMillis ?: testTimeoutMillis
+                        val reason = if (limit == null) "the test task timed out" else "tests did not finish within ${limit.milliseconds}"
+                        "mutakt: $reason even without any mutant; a test may hang, " +
+                            "or the machine was busy. The limit is the timeout of the test task"
+                    }
                     GradleStop.LOCK_TIMEOUT -> "mutakt: Gradle timed out waiting for a lock held by another Gradle build, " +
                         "even without any mutant; run it again when the other build has finished"
                 },

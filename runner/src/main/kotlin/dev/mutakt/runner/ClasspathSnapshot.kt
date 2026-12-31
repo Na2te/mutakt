@@ -15,6 +15,7 @@ import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFileAttributeView
 import java.security.MessageDigest
 import java.util.Properties
+import java.util.jar.JarFile
 import java.util.zip.ZipException
 import java.util.zip.ZipFile
 
@@ -121,10 +122,25 @@ internal class ClasspathSnapshot private constructor(
      * 그 클래스는 돌지 않아 판정이 틀려지므로 실패함.
      */
     fun requireClasses(classNames: List<String>) {
-        val missing = classNames.filterTo(LinkedHashSet()) { name ->
-            val relative = name.replace('.', '/') + ".class"
-            entries.none { it.onClasspath && it.contains(relative) }
+        val pending = classNames.associateWithTo(LinkedHashMap()) { it.replace('.', '/') + ".class" }
+        for (entry in entries) {
+            if (pending.isEmpty()) return
+            if (!entry.onClasspath) continue
+            if (entry.isDirectory) {
+                pending.values.removeIf { it in entry.files }
+                continue
+            }
+            // 테스트 JVM과 같은 버전의 멀티 릴리스 jar를 한 번만 열고 남은 이름을 모두 확인함.
+            // Foo.class/ 디렉터리는 클래스가 아님.
+            try {
+                JarFile(entry.copy.toFile(), false, ZipFile.OPEN_READ, JarFile.runtimeVersion()).use { jar ->
+                    pending.values.removeIf { jar.getJarEntry(it)?.isDirectory == false }
+                }
+            } catch (_: IOException) {
+                // 열 수 없는 jar는 테스트 JVM처럼 건너뛰고 다음 항목을 확인함.
+            }
         }
+        val missing = pending.keys
         if (missing.isNotEmpty()) throw SnapshotException(
             "mutakt: test classes ${missing.take(5)}${if (missing.size > 5) " and ${missing.size - 5} more" else ""} " +
                 "are not in the test classpath mutakt copied; another build may have deleted them while mutate started. " +
@@ -150,20 +166,19 @@ internal class ClasspathSnapshot private constructor(
         val source: Path,
         val copy: Path,
         val copied: Boolean,
-        /** 디렉터리면 상대 경로(`/` 구분)마다, 파일이면 빈 이름 하나에 크기와 해시. */
+        /** 디렉터리 안의 상대 경로(하위 디렉터리는 `/`로 끝남)마다, 단일 파일이면 빈 이름 하나에 크기와 해시. */
         val files: Map<String, Record>,
         val isDirectory: Boolean,
         /** 클래스패스 항목인지. 에이전트 jar로만 받았거나 Android 테스트 설정이 가리키기만 하는 항목은 거짓. */
         val onClasspath: Boolean,
-    ) {
-        fun contains(relative: String): Boolean = if (isDirectory) relative in files else runCatching {
-            ZipFile(copy.toFile()).use { it.getEntry(relative) != null }
-        }.getOrDefault(false)
-    }
+    )
 
     private data class Record(val size: Long, val hash: String, val modified: FileTime?)
 
     companion object {
+        // 빈 디렉터리도 ClassLoader.getResource로 보임. 파일과 구별하는 끝의 '/'는 경로 키에만 붙임.
+        private val directory = Record(0, "", null)
+
         /**
          * [classpath]와 [javaAgents]를 [destination] 안의 새 디렉터리 `<n>`에 복사함. [destination]에 있던 항목은 먼저 지우고,
          * 못 지운 것은 [warn]으로 알리고 남김. 원본이 복사 중에 바뀌면 새 디렉터리에 한 번 다시 하고, 그래도 바뀌면
@@ -189,19 +204,18 @@ internal class ClasspathSnapshot private constructor(
             val buildRoots = rootDir?.toPath()?.let { setOfNotNull(it.toAbsolutePath().normalize(), realPath(it)) }.orEmpty()
             var changed: Path? = null
             repeat(2) { attempt ->
-                var target: Path? = null
+                val target = freshDirectory(parent, warn)
                 try {
-                    target = freshDirectory(parent, warn)
                     val snapshot = copy(classpath, javaAgents, parent.toRealPath(), target.toRealPath(), store, buildRoots, limits)
                     snapshot.checkManifestClassPaths()
                     beforeValidation(attempt)
-                    changed = snapshot.firstChange() ?: return snapshot
-                    discard(target, warn)
+                    snapshot.firstChange()?.let { throw ChangedDuringCopy(it) }
+                    return snapshot
                 } catch (e: ChangedDuringCopy) {
                     changed = e.path
-                    target?.let { discard(it, warn) }
+                    discard(target, warn)
                 } catch (e: Throwable) {
-                    target?.let { discard(it, warn) }
+                    discard(target, warn)
                     removeIfEmpty(parent)
                     throw e
                 }
@@ -354,7 +368,7 @@ internal class ClasspathSnapshot private constructor(
          * 못해 복사해도 같으므로 참.
          */
         private fun copyableAgent(jar: Path): Boolean = try {
-            java.util.jar.JarFile(jar.toFile()).use { file ->
+            JarFile(jar.toFile()).use { file ->
                 val attributes = file.manifest?.mainAttributes
                 listOf("Class-Path", "Boot-Class-Path").all { attributes?.getValue(it).isNullOrBlank() }
             }
@@ -379,7 +393,7 @@ internal class ClasspathSnapshot private constructor(
             for (entry in entries) {
                 if (entry.isDirectory || !entry.copied || !entry.onClasspath) continue
                 val jar = try {
-                    java.util.jar.JarFile(entry.copy.toFile())
+                    JarFile(entry.copy.toFile())
                 } catch (_: ZipException) {
                     // zip이 아닌 파일(Git LFS 포인터만 남은 jar 등)은 테스트 JVM도 클래스를 읽지 못하고 건너뜀.
                     continue
@@ -412,7 +426,7 @@ internal class ClasspathSnapshot private constructor(
             if (entry.isDirectory) {
                 val now = LinkedHashMap<String, Record>()
                 val excluded = parent
-                val change = walk(entry.source, excluded) { relative, file, attributes ->
+                val change = walk(entry.source, excluded, onDirectory = { now["$it/"] = directory }) { relative, file, attributes ->
                     now[relative] = record(file, attributes, "SHA-256")
                 }
                 change ?: (entry.files.keys + now.keys).firstOrNull { now[it]?.copy(modified = null) != entry.files[it]?.copy(modified = null) }
@@ -434,7 +448,10 @@ internal class ClasspathSnapshot private constructor(
         private fun copyDirectory(source: Path, copy: Path, excluded: Path, budget: Budget, onClasspath: Boolean): Entry {
             Files.createDirectories(copy)
             val files = LinkedHashMap<String, Record>()
-            val change = walk(source, excluded, onDirectory = { relative -> Files.createDirectories(copy.resolve(relative)) }) { relative, file, attributes ->
+            val change = walk(source, excluded, onDirectory = { relative ->
+                Files.createDirectories(copy.resolve(relative))
+                files["$relative/"] = directory
+            }) { relative, file, attributes ->
                 budget.addFile(file)
                 val written = copy.resolve(relative)
                 files[relative] = streamCopy(file, written, budget)
@@ -465,7 +482,7 @@ internal class ClasspathSnapshot private constructor(
         private fun walk(
             root: Path,
             excluded: Path,
-            onDirectory: (String) -> Unit = {},
+            onDirectory: (String) -> Unit,
             onFile: (String, Path, BasicFileAttributes) -> Unit,
         ): Path? {
             var vanished: Path? = null

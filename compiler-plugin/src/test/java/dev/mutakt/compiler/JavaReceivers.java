@@ -1,6 +1,8 @@
 package dev.mutakt.compiler;
 
-/** 널일 수 있는 값을 플랫폼 타입으로 돌려주는 Java 메서드. 테스트가 컴파일하는 Kotlin 소스가 받는 쪽으로 씀. */
+import org.jetbrains.annotations.NotNull;
+
+/** 테스트가 컴파일하는 Kotlin 소스에서 플랫폼 타입과 널이 아닌 타입의 수신자를 비교함. */
 public final class JavaReceivers {
     public void runWith(String value) {
     }
@@ -15,5 +17,9 @@ public final class JavaReceivers {
 
     public static Boolean flag(boolean missing) {
         return missing ? null : Boolean.TRUE;
+    }
+
+    public static @NotNull Boolean boxedFlag(boolean value) {
+        return value;
     }
 }

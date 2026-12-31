@@ -1,6 +1,5 @@
 package dev.mutakt.gradle
 
-import org.gradle.testkit.runner.GradleRunner
 import org.gradle.testkit.runner.TaskOutcome
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -8,7 +7,7 @@ import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.ValueSource
+import org.junit.jupiter.params.provider.CsvSource
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.Properties
@@ -18,16 +17,20 @@ import java.util.zip.ZipInputStream
 @Tag("android")
 class AndroidMutationTest {
     @ParameterizedTest
-    @ValueSource(strings = ["9.2.1", "9.4.1"])
-    fun `Android inline Kotlin and Java use isolated mutants without changing the AAR`(agp: String, @TempDir dir: File) {
+    @CsvSource("9.2.1, 2.4.21", "9.4.1, 2.4.21", "9.4.1, 2.5.0", "9.5.3, 2.5.0")
+    fun `Android inline Kotlin and Java use isolated mutants without changing the AAR`(
+        agp: String, kotlin: String, @TempDir dir: File,
+    ) {
         prepareExample(dir)
         if (agp == "9.2.1") {
             val jdk17 = System.getProperty("mutakt.jdk17")
             assumeTrue(jdk17 != null, "requires JDK 17 for the minimum-Java Android check")
             File(dir, "gradle.properties").writeText("org.gradle.java.home=${jdk17.replace('\\', '/')}\n")
         }
-        fun gradle(vararg args: String) = androidGradle(dir, agp, *args)
-        gradle("testDebugUnitTest", "bundleDebugAar")
+        fun gradle(vararg args: String) = androidGradle(dir, agp, "-PkotlinVersion=$kotlin", *args)
+        val ordinary = gradle("testDebugUnitTest", "bundleDebugAar")
+        assertNull(ordinary.task(":compileMutaktDebugKotlin"), ordinary.output)
+        assertFalse(File(dir, "build/mutakt/debug/catalog/mutants.tsv").exists())
         val ordinaryReports = ordinaryReportFiles(dir)
         assertTrue(ordinaryReports.isNotEmpty())
         val aar = File(dir, "build/outputs/aar/mutakt-android-example-debug.aar")
@@ -45,6 +48,7 @@ class AndroidMutationTest {
         assertTrue(File(dir, "build/mutakt/debug/classes/example/mutakt/AgeKt.class").readBytes()
             .toString(Charsets.ISO_8859_1).contains("MutantSwitch"))
         val compilerDir = File(dir, "build/mutakt/debug/catalog")
+        assertTrue("kotlin\t-\t-\t$kotlin\t-" in File(compilerDir, "scope.tsv").readLines())
         fun hashes() = listOf("mutants.tsv", "scope.tsv", "scope.sha256").associateWith {
             java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(File(compilerDir, it).readBytes()))
         }
@@ -71,8 +75,11 @@ class AndroidMutationTest {
         assertEquals(summary, summaries(restored.output))
     }
 
-    @Test
-    fun `application flavors keep distinct catalogs and unmodified APKs`(@TempDir dir: File) {
+    @ParameterizedTest
+    @CsvSource("9.4.1, 2.4.21", "9.5.3, 2.5.0")
+    fun `application flavors keep distinct catalogs and unmodified APKs`(
+        agp: String, kotlin: String, @TempDir dir: File,
+    ) {
         prepareExample(dir)
         for (name in listOf("settings.gradle.kts", "build.gradle.kts")) {
             val file = File(dir, name)
@@ -109,17 +116,23 @@ class AndroidMutationTest {
                 assertEquals("configured", System.getenv("MUTAKT_ANDROID_ENV"))
                 assertEquals("ready", System.getProperty("mutakt.android.hook"))
             """))
-        androidGradle(dir, "9.4.1", "testFreeDebugUnitTest", "testPaidDebugUnitTest", "assembleFreeDebug", "assemblePaidDebug")
+        fun gradle(vararg args: String) = androidGradle(dir, agp, "-PkotlinVersion=$kotlin", *args)
+        gradle("testFreeDebugUnitTest", "testPaidDebugUnitTest", "assembleFreeDebug", "assemblePaidDebug")
         val apks = File(dir, "build/outputs/apk").walkTopDown().filter { it.extension == "apk" }.toList()
         assertEquals(2, apks.size)
         val originals = apks.associateWith { it.readBytes() }
-        androidGradle(dir, "9.4.1", "mutateFreeDebug", "mutatePaidDebug", "assembleFreeDebug", "assemblePaidDebug", "-Pmutakt=true")
+        val mutated = gradle("mutateFreeDebug", "mutatePaidDebug", "assembleFreeDebug", "assemblePaidDebug", "-Pmutakt=true")
+        for (variant in listOf("FreeDebug", "PaidDebug")) {
+            assertNotNull(mutated.task(":compileMutakt${variant}Kotlin"), mutated.output)
+        }
         for (flavor in listOf("free", "paid")) {
             val variant = "${flavor}Debug"
             val report = File(dir, "build/mutakt/$variant/report.tsv").readLines()
             assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), report.map { it.split('\t')[4] })
             assertTrue(report.all { it.startsWith("::$variant#") }, report.toString())
-            assertTrue("module\t-\t-\t::$variant\t-" in File(dir, "build/mutakt/$variant/catalog/scope.tsv").readText())
+            val scope = File(dir, "build/mutakt/$variant/catalog/scope.tsv").readLines()
+            assertTrue("module\t-\t-\t::$variant\t-" in scope)
+            assertTrue("kotlin\t-\t-\t$kotlin\t-" in scope)
             assertTrue("compiler_scope\tverified" in File(dir, "build/mutakt/$variant/run-metadata.tsv").readText())
         }
         originals.forEach { (apk, bytes) ->
@@ -191,6 +204,35 @@ class AndroidMutationTest {
         assertFalse(File(dir, "android-test-ran").exists())
     }
 
+    @Test
+    fun `mutate fails when all Android local unit tests are disabled`(@TempDir dir: File) {
+        prepareExample(dir)
+        File(dir, "build.gradle.kts").appendText("""
+
+            androidComponents.beforeVariants { variant ->
+                variant.hostTests.values.forEach { it.enable = false }
+            }
+        """.trimIndent())
+        val result = androidRunner(dir, "9.4.1", "mutate", "-Pmutakt=true").buildAndFail()
+        assertTrue("mutakt: no Android local unit-test variants are enabled" in result.output, result.output)
+        assertFalse(File(dir, "build/mutakt/debug/report.tsv").exists())
+    }
+
+    @Test
+    fun `mutation requires Android built-in Kotlin`(@TempDir dir: File) {
+        prepareExample(dir)
+        val result = androidRunner(dir, "9.2.1", "mutate", "-Pmutakt=true", "-Pandroid.builtInKotlin=false").buildAndFail()
+        assertTrue("mutakt Android support requires AGP 9 with built-in Kotlin enabled" in result.output, result.output)
+    }
+
+    @Test
+    fun `Android consumers cannot select a JVM mutation target`(@TempDir dir: File) {
+        prepareExample(dir)
+        File(dir, "build.gradle.kts").appendText("\nmutakt { targetProject.set(\":core\") }\n")
+        val result = androidRunner(dir, "9.4.1", "mutate", "-Pmutakt=true").buildAndFail()
+        assertTrue("mutakt: targetProject is supported only in Kotlin/JVM consumer projects" in result.output, result.output)
+    }
+
     private fun prepareExample(dir: File) {
         val sdk = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
         assumeTrue(sdk != null && File(sdk, "platforms/android-36/android.jar").isFile, "requires Android SDK platform 36")
@@ -200,11 +242,13 @@ class AndroidMutationTest {
         }
     }
 
-    private fun androidGradle(dir: File, agp: String, vararg args: String) = GradleRunner.create().withProjectDir(dir).withArguments(
+    private fun androidGradle(dir: File, agp: String, vararg args: String) = androidRunner(dir, agp, *args).build()
+
+    private fun androidRunner(dir: File, agp: String, vararg args: String) = testKitRunner().withProjectDir(dir).withArguments(
         *args, "-PmutaktVersion=${Properties().apply { AndroidMutationTest::class.java.getResourceAsStream("/mutakt.properties")!!.use(::load) }.getProperty("version")}",
         "-PmutaktRepository=${File(System.getProperty("mutakt.repo")).toURI()}",
         "-PagpVersion=$agp", "--configuration-cache", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace",
-    ).forwardOutput().build()
+    ).withConsumerCoverage(dir).forwardOutput()
 
     private fun ordinaryReportFiles(dir: File) = listOf("build/reports/tests", "build/test-results").flatMap { relative ->
         File(dir, relative).walkTopDown().filter { it.isFile }.toList()

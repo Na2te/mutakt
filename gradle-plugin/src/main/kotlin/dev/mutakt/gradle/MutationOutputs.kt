@@ -8,6 +8,7 @@ import java.io.File
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
@@ -179,9 +180,20 @@ internal class MutationOutputs(
         val published = publish(nestedInputs)
         if (stillHeld()) return true
         for ((file, sha256) in published.entries.sortedBy { it.key != metadata }) {
-            if (Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) && digest(file) == sha256) Files.deleteIfExists(file.toPath())
+            deleteIfUnchanged(file, sha256)
         }
         return false
+    }
+
+    private fun deleteIfUnchanged(file: File, sha256: String) {
+        val path = file.toPath()
+        if (Files.isRegularFile(path, NOFOLLOW_LINKS) && digest(file) == sha256) Files.deleteIfExists(path)
+    }
+
+    private fun vacantPath(target: File): Path {
+        val path = target.toPath()
+        if (Files.exists(path, NOFOLLOW_LINKS)) throw GradleException("mutakt: output appeared during mutation testing: $target")
+        return path
     }
 
     /** 결과를 내놓고, 내놓은 파일과 그 SHA-256을 돌려줌. 메타데이터를 마지막에 옮김. */
@@ -200,7 +212,7 @@ internal class MutationOutputs(
             for ((role, source) in sources) {
                 val target = destinations.getValue(role)
                 ownership["$role.path"] = target.canonicalPath
-                if (Files.exists(target.toPath(), NOFOLLOW_LINKS)) throw GradleException("mutakt: output appeared during mutation testing: $target")
+                vacantPath(target)
                 if ((role == "not-judged" || role == "failure log") && !Files.exists(source.toPath(), NOFOLLOW_LINKS)) {
                     if (role == "failure log" && Files.exists(workingFailureChecksum.toPath(), NOFOLLOW_LINKS)) {
                         throw GradleException("mutakt: the runner's staged assertion log is missing")
@@ -217,13 +229,18 @@ internal class MutationOutputs(
             }
             saveReceipt(ownership)
             for ((target, partial) in staged) {
-                Files.move(partial.toPath(), target.toPath(), ATOMIC_MOVE)
+                // ATOMIC_MOVE can replace a file that appeared while we staged the other outputs.
+                Files.move(partial.toPath(), vacantPath(target), ATOMIC_MOVE)
                 published += target
             }
             return digests
         } catch (failure: Throwable) {
             for (file in published.asReversed()) {
-                try { Files.deleteIfExists(file.toPath()) } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
+                try {
+                    deleteIfUnchanged(file, digests.getValue(file))
+                } catch (cleanup: Exception) {
+                    failure.addSuppressed(cleanup)
+                }
             }
             throw failure
         } finally {
@@ -263,10 +280,11 @@ internal class MutationOutputs(
     } catch (_: IllegalArgumentException) {
         false
     }
+}
 
-    private fun digest(file: File): String {
-        val hash = MessageDigest.getInstance("SHA-256")
-        DigestInputStream(file.inputStream(), hash).use { it.transferTo(OutputStream.nullOutputStream()) }
-        return HexFormat.of().formatHex(hash.digest())
-    }
+/** 입력과 출력 모두 파일 크기에 관계없이 버퍼 단위로 읽음. */
+internal fun digest(file: File): String {
+    val hash = MessageDigest.getInstance("SHA-256")
+    DigestInputStream(file.inputStream(), hash).use { it.transferTo(OutputStream.nullOutputStream()) }
+    return HexFormat.of().formatHex(hash.digest())
 }

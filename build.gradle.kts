@@ -68,6 +68,8 @@ subprojects {
         extensions.configure<KotlinJvmProjectExtension> {
             if (project.path in setOf(":gradle-plugin", ":runner")) {
                 sourceSets.getByName("main").kotlin.srcDir(rootProject.file("shared/src/main/kotlin"))
+                sourceSets.getByName("test").kotlin.srcDir(rootProject.file("shared/src/lockTest/kotlin"))
+                sourceSets.getByName("test").kotlin.srcDir(rootProject.file("shared/src/jvmTest/kotlin"))
             }
             compilerOptions {
                 jvmTarget.set(JvmTarget.fromTarget("$javaTarget"))
@@ -93,9 +95,11 @@ tasks.register<Zip>("releaseBundle") {
 /** 빌드 디렉터리 안의 Maven 저장소. Gradle 플러그인 테스트가 여기서 mutakt 산출물을 받아 씀. */
 val localRepo = layout.buildDirectory.dir("repo")
 
-// 사용자 빌드가 의존성으로 받아 가는 세 모듈. Gradle 플러그인은 java-gradle-plugin이 publication을 만들어서
+// 사용자가 의존성으로 받아 가는 모듈. Gradle 플러그인은 java-gradle-plugin이 publication을 만들어서
 // gradle-plugin/build.gradle.kts에서 따로 설정함. 여기에 넣으면 같은 jar의 publication이 하나 더 생김.
-listOf(":runtime", ":compiler-plugin", ":runner").forEach { path ->
+val compiler25Artifact = "mutakt-compiler-plugin-kotlin-${libs.versions.kotlin25.get()}"
+extra["compiler25Artifact"] = compiler25Artifact
+listOf(":runtime", ":compiler-plugin", ":compiler-plugin-25", ":runner").forEach { path ->
     project(path) {
         apply(plugin = "maven-publish")
         // 런타임만 Kotlin 플러그인이 없는 Java 모듈임. Kotlin 모듈을 java 플러그인 기준으로 설정하면 Kotlin 플러그인이
@@ -105,7 +109,7 @@ listOf(":runtime", ":compiler-plugin", ":runner").forEach { path ->
             extensions.configure<PublishingExtension> {
                 publications.create<MavenPublication>("maven") {
                     // 모듈 이름만으로는 다른 라이브러리와 겹치기 쉬워 접두어를 붙임.
-                    artifactId = "mutakt-${project.name}"
+                    artifactId = if (path == ":compiler-plugin-25") compiler25Artifact else "mutakt-${project.name}"
                     from(components["java"])
                 }
                 repositories.maven(localRepo) { name = "local" }

@@ -1,0 +1,96 @@
+// Use with self-mutation.init.gradle on a POSIX file system. Keep the full catalogs intact.
+gradle.projectsEvaluated {
+    def runner = gradle.rootProject.project(':runner')
+    def plugin = gradle.rootProject.project(':gradle-plugin')
+    def snapshot = runner.file('src/main/kotlin/dev/mutakt/runner/ClasspathSnapshot.kt')
+    def runnerLock = runner.file('src/main/kotlin/dev/mutakt/runner/WorkDirLock.kt')
+    def taskLock = plugin.file('src/main/kotlin/dev/mutakt/gradle/MutateFileLock.kt')
+
+    // The same lock checks apply on both sides of the task/runner handoff. On POSIX,
+    // closing even the second descriptor releases the lock for other processes.
+    def locks = { source, test, deletionGuard ->
+        [ [op: 'ReplaceLogical', source: source, token: '|| try {', test: test],
+          [op: 'TrueReturn', source: source, token: deletionGuard + ' || try {', test: test],
+          [op: 'RemoveBooleanNegation', source: source, token: '!matches) reader.close()', test: test] ]
+    }
+    def runnerTest = 'dev.mutakt.runner.WorkDirLockTest#a held lock sees when its file is deleted or replaced'
+    def pluginTest = 'dev.mutakt.gradle.MutateLockFilesTest#a held lock sees when its file is deleted or replaced'
+    def snapshotTest = 'dev.mutakt.runner.ClasspathSnapshotTest#'
+    def runnerChecks = locks(runnerLock, runnerTest, 'DELETION_REFUSED') + [
+        [op: 'TrueReturn', source: runnerLock, token: 'return it.stillHeld()', test: runnerTest],
+        [op: 'RemoveUnitCall', source: snapshot, token: 'copyPermissions(', count: 2,
+         test: snapshotTest + 'classpath copies preserve POSIX permissions'],
+        [op: 'ReplaceLogical', source: snapshot, token: '|| attributes.isOther) throw linkInside(root, file)',
+         test: snapshotTest + 'a link inside a classpath directory'],
+        [op: 'NullReturn', source: snapshot, token: 'return vanished',
+         test: snapshotTest + 'an unreadable package must not silently disappear']
+    ]
+
+    def registerChecks = { module, checks ->
+        def results = module.layout.buildDirectory.dir('mutakt').get().asFile
+        def catalogFile = new File(results, 'catalog/mutants.tsv')
+        // A subset does not have the compiler's full scope manifest. Do not copy or modify it.
+        def subset = new File(results, 'permissions.tsv')
+        // Several checks use the same operator. Match the expected failing test to the exact site.
+        def expectedTests = { rows ->
+            def selected = [:]
+            checks.each { check ->
+                def lines = check.source.readLines('UTF-8')
+                def matches = rows.findAll { row ->
+                    def fields = row.split('\t')
+                    fields[1] == check.op && new File(fields[2]).canonicalFile == check.source.canonicalFile &&
+                        lines[fields[3].toInteger() - 1].substring(fields[4].toInteger() - 1).startsWith(check.token)
+                }
+                if (matches.size() != (check.count ?: 1)) {
+                    throw new GradleException("Unexpected ${check.op} sites at ${check.token}: $matches")
+                }
+                matches.each { selected[it] = check.test }
+            }
+            selected
+        }
+        def select = module.tasks.register('selectPermissionMutations') {
+            dependsOn module.tasks.named('mutaktClasses')
+            inputs.files(catalogFile, checks*.source)
+            outputs.file(subset)
+            doLast {
+                def catalog = catalogFile.readLines('UTF-8')
+                def rows = expectedTests(catalog.drop(1)).keySet()
+                subset.setText(([catalog.first()] + rows).join('\n') + '\n', 'UTF-8')
+            }
+        }
+        module.tasks.named('test').configure {
+            checks*.test.unique().each { testName ->
+                filter.includeTestsMatching(testName.replace('#', '.') + '*')
+            }
+        }
+        module.tasks.named('mutate').configure {
+            dependsOn select
+            catalog.fileValue(subset)
+            maxParallelForks.set(1)
+            timeoutFloorMillis.set(90000L)
+        }
+        module.tasks.register('checkPermissionMutations') {
+            group = 'verification'
+            description = 'Verify POSIX behavior with mutations in ' + module.name
+            dependsOn module.tasks.named('mutate')
+            doLast {
+                def expected = expectedTests(subset.readLines('UTF-8').drop(1))
+                new File(results, 'report.tsv').eachLine('UTF-8') { row ->
+                    def fields = row.split('\t')
+                    if (fields.size() < 7 || fields[4] != 'KILLED') {
+                        throw new GradleException("Unexpected POSIX mutation result: $row")
+                    }
+                    def site = [fields[0], fields[1], fields[2], fields[3], fields[5]].join('\t')
+                    def test = expected.remove(site)
+                    if (!test || !fields[6].startsWith(test)) {
+                        throw new GradleException("Unexpected POSIX mutation site or test: $row")
+                    }
+                }
+                if (expected) throw new GradleException("Missing POSIX mutation results: $expected")
+            }
+        }
+    }
+
+    registerChecks(runner, runnerChecks)
+    registerChecks(plugin, locks(taskLock, pluginTest, 'NOSHARE_DELETE != null'))
+}

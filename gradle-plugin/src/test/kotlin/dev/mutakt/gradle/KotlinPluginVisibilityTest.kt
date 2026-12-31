@@ -1,6 +1,5 @@
 package dev.mutakt.gradle
 
-import org.gradle.testkit.runner.GradleRunner
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -11,7 +10,7 @@ import java.util.Properties
 private fun testResource(name: String) =
     Properties().apply { KotlinPluginVisibilityTest::class.java.getResourceAsStream(name)!!.use(::load) }
 
-/** mutakt를 만든 Kotlin 버전. 변이 빌드는 이 버전의 Kotlin 플러그인에서만 돎. */
+/** TestKit에서 기본으로 쓰는 Kotlin 버전. */
 private val KOTLIN = testResource("/mutakt.properties").getProperty("kotlin")
 
 /** mutakt 자신의 클래스·리소스 디렉터리. TestKit 클래스패스에 함께 있는 Kotlin Gradle 플러그인 jar는 뺌. */
@@ -80,5 +79,7 @@ class KotlinPluginVisibilityTest {
     }
 
     private fun gradle(dir: File, vararg args: String) =
-        GradleRunner.create().withProjectDir(dir).withArguments(*args, *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace").forwardOutput()
+        testKitRunner().withProjectDir(dir).withArguments(*args, *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
+            .withConsumerCoverage(dir)
+            .forwardOutput()
 }

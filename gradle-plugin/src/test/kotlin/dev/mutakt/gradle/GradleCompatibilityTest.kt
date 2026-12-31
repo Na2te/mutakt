@@ -84,6 +84,7 @@ class GradleCompatibilityTest {
             .withProjectDir(dir)
             .withGradleVersion(MINIMUM_GRADLE.version)
             .withArguments("mutate", "-Pmutakt=true", *floorArgs(RELAXED_TIMEOUT_FLOOR_MILLIS), "--stacktrace")
+            .withConsumerCoverage(dir)
             .forwardOutput()
             .build()
 

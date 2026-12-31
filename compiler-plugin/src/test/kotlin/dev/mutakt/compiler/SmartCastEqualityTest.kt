@@ -29,6 +29,7 @@ class SmartCastEqualityTest {
             fun orDefault(s: String?): String = if (s == "a") "in:" + (s ?: "dflt") else "out"
             fun template(s: String?): String = if (s != null) "in:${'$'}s" else "out"
             fun edited(count: Int?): String = if (count == null) "count=${'$'}count" else "none"
+            fun length(key: String?): Int = when (key) { "a" -> key.length; "bb" -> key.length; "ccc" -> key.length; else -> 0 }
         """.trimIndent()
         // `pick` 안쪽 `when`의 주제는 이미 `E`라 그 키는 뒤집음.
         val edits = mapOf(
@@ -44,6 +45,7 @@ class SmartCastEqualityTest {
                 """fun template_NegateEquality(s: String?): String = if (s == null) "in:${'$'}s" else "out"""",
             ("edited" to "NegateEquality") to
                 """fun edited_NegateEquality(count: Int?): String = if (count != null) "count=${'$'}count" else "none"""",
+            ("length" to "ZeroReturn") to """fun length_ZeroReturn(key: String?): Int = 0""",
         )
         val strings = listOf(null, "a", "b")
         assertMatchesHandEdits(
@@ -52,14 +54,15 @@ class SmartCastEqualityTest {
                 "label" to listOf(null, 3), "describe" to listOf(null, 404, 200), "pick" to listOf(null, "A", "B", "D"),
                 "member" to strings, "len" to listOf(null, "abc"), "five" to listOf(null, 5, 6, 7),
                 "safeLength" to strings, "orDefault" to strings, "template" to strings, "edited" to listOf(null, 3),
+                "length" to listOf(null, "a", "bb", "ccc", "other"),
             ),
         )
 
-        // 뺀 비교마다 줄과 열이 남음. `five`는 주제 변수가 `x`의 별칭이라 두 키 모두 뺌.
+        // five의 일반 비교 두 개와 서로 다른 해시 세 개로 switch가 되는 length의 비교 세 개를 각각 기록함.
         val skipped = File(dir, SCOPE_FILE_NAME).readLines().drop(1).map { it.split('\t') }
             .filter { it[0] == "smart_cast_skipped" }.map { it[2].toInt() to it[3] }
         assertEquals(
-            listOf(3, 4, 5, 6, 7, 8, 8).map { it to "NegateEquality" },
+            listOf(3, 4, 5, 6, 7, 8, 8, 13, 13, 13).map { it to "NegateEquality" },
             skipped.sortedBy { it.first },
         )
     }

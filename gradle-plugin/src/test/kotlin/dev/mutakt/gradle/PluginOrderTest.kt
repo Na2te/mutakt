@@ -1,21 +1,34 @@
 package dev.mutakt.gradle
 
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 
 /** `plugins {}`에서 사용자 코드를 복사하는 IR 플러그인을 mutakt보다 먼저 적어도 변이체와 판정이 그대로인지 봄. */
 class PluginOrderTest {
-    @Test
-    fun `power assert baseline diagnostics are identical to an ordinary build`(@TempDir dir: File) {
-        val sample = SampleProject(dir)
-        File(dir, "build.gradle.kts").writeText("""
+    // TestKit injects the build's KGP. Resolve the 2.5 plugins together from repositories to
+    // ensure the compiler and every plugin that rewrites IR use the same Kotlin version.
+    private fun project(dir: File, kotlin: String, extra: String, body: String): SampleProject {
+        val published = kotlin != "injected"
+        val kgp = if (published) " version \"$kotlin\"" else ""
+        val mutakt = if (published) " version \"$VERSION\"" else ""
+        val sample = SampleProject(dir, published = published)
+        sample.source("build.gradle.kts", """
             plugins {
-                kotlin("jvm")
-                kotlin("plugin.power-assert")
-                id("io.github.na2te.mutakt")
+                kotlin("jvm")$kgp
+                kotlin("plugin.$extra")$kgp
+                id("io.github.na2te.mutakt")$mutakt
             }
+        """.trimIndent() + "\n" + body.trimIndent())
+        return sample
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["injected", "2.5.0"])
+    fun `power assert baseline diagnostics are identical to an ordinary build`(kotlin: String, @TempDir dir: File) {
+        val sample = project(dir, kotlin, "power-assert", """
             @OptIn(org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class)
             powerAssert {
                 functions.set(listOf("kotlin.require"))
@@ -30,7 +43,7 @@ class PluginOrderTest {
                 useJUnitPlatform()
                 systemProperty("capture", providers.gradleProperty("capture").getOrElse("false"))
             }
-        """.trimIndent())
+        """)
         sample.source("src/main/kotlin/Check.kt", "fun validate(x: Int, y: Int) = require(x > 0 && y == 1 || x < -5)")
         sample.source("src/test/kotlin/CheckTest.kt", """
             import org.junit.jupiter.api.Test
@@ -49,24 +62,17 @@ class PluginOrderTest {
         assertEquals(5, File(dir, "build/mutakt/report.tsv").readLines().size)
     }
 
-    @Test
-    fun `serialization applied before mutakt gives the verdicts of a mutated source`(@TempDir dir: File) {
-        val sample = SampleProject(dir)
-        File(dir, "build.gradle.kts").writeText(
-            """
-            plugins {
-                kotlin("jvm")
-                kotlin("plugin.serialization")
-                id("io.github.na2te.mutakt")
-            }
+    @ParameterizedTest
+    @ValueSource(strings = ["injected", "2.5.0"])
+    fun `serialization applied before mutakt gives the verdicts of a mutated source`(kotlin: String, @TempDir dir: File) {
+        val sample = project(dir, kotlin, "serialization", """
             dependencies {
                 implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.12.0")
                 testImplementation(platform("org.junit:junit-bom:6.1.3"))
                 testImplementation("org.junit.jupiter:junit-jupiter")
             }
             tasks.test { useJUnitPlatform() }
-            """.trimIndent(),
-        )
+        """)
         // serialization은 `init` 블록을 역직렬화 생성자에, 기본값을 직렬화 코드에 복사함.
         sample.source(
             "src/main/kotlin/Model.kt",
@@ -108,23 +114,16 @@ class PluginOrderTest {
         assertEquals(listOf("KILLED", "KILLED", "SURVIVED", "SURVIVED"), statuses)
     }
 
-    @Test
-    fun `power-assert applied before mutakt does not duplicate the mutants of a comparison`(@TempDir dir: File) {
-        val sample = SampleProject(dir)
-        File(dir, "build.gradle.kts").writeText(
-            """
-            plugins {
-                kotlin("jvm")
-                kotlin("plugin.power-assert")
-                id("io.github.na2te.mutakt")
-            }
+    @ParameterizedTest
+    @ValueSource(strings = ["injected", "2.5.0"])
+    fun `power-assert applied before mutakt does not duplicate the mutants of a comparison`(kotlin: String, @TempDir dir: File) {
+        val sample = project(dir, kotlin, "power-assert", """
             @OptIn(org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class)
             powerAssert {
                 functions.set(listOf("kotlin.require"))
                 compilationFilter.set(org.jetbrains.kotlin.powerassert.gradle.PowerAssertCompilationFilter.ALL)
             }
-            """.trimIndent(),
-        )
+        """)
         // power-assert는 `||`의 오른쪽 식을 갈래마다 복사함. 복사본마다 변이하면 `x < -5`의 변이체가 두 벌 생김.
         // `&&`·`||`는 power-assert가 값을 기록하는 식으로 풀어 써서 ReplaceLogical의 대상이 아님.
         sample.source("src/main/kotlin/Check.kt", "fun validate(x: Int, y: Int) = require(x > 0 && y == 1 || x < -5)")

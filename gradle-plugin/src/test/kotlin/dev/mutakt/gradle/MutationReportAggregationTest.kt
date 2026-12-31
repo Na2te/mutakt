@@ -64,6 +64,26 @@ class MutationReportAggregationTest {
         assertThrows(GradleException::class.java) { checkTaskReport(task, catalog?.let(TaskCatalog::parse), report) }.message!!
 
     @Test
+    fun `a catalog accepts index zero and identifies a malformed id at its file line`() {
+        val valid = cat(":core#0")
+        checkTaskReport("t", TaskCatalog.parse(listOf(header, valid)), listOf(row(":core#0")))
+        for (id in listOf("missing-index", ":core#-1", ":core#01", ":core#2147483648")) {
+            assertEquals("mutakt: invalid catalog for t: line 3: invalid mutant id '$id'",
+                failure(catalog = listOf(header, valid, cat(id)), report = emptyList()))
+        }
+    }
+
+    @Test
+    fun `both report readers identify the malformed row after a valid row`() {
+        val rows = listOf(row(), "too\tfew")
+        val reason = "expected at least 6 tab-separated fields"
+        assertEquals("mutakt: malformed mutation report row 2 of task t: $reason",
+            failure(catalog = listOf(header, cat()), report = rows))
+        val aggregate = assertThrows(GradleException::class.java) { aggregateMutationRows(rows) }
+        assertEquals("mutakt: malformed mutation report row 2: $reason", aggregate.message)
+    }
+
+    @Test
     fun `a task report is checked against its own catalog before merging`() {
         // Legitimate: the same ID in two tasks (different suites over one module) each match their own catalog.
         checkTaskReport("a", TaskCatalog.parse(listOf(header, cat())), listOf(row(status = "KILLED")))

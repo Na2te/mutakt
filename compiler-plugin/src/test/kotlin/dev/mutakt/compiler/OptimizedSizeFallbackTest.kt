@@ -11,6 +11,7 @@ import org.jetbrains.org.objectweb.asm.tree.LabelNode
 import org.jetbrains.org.objectweb.asm.tree.LdcInsnNode
 import org.jetbrains.org.objectweb.asm.tree.LookupSwitchInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodNode
+import org.jetbrains.org.objectweb.asm.tree.TableSwitchInsnNode
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -130,6 +131,40 @@ class OptimizedSizeFallbackTest {
         }
     }
 
+    @Test
+    fun restoredCopiesOfSharedInlineMutantsRemainInTheCatalog(@TempDir dir: File) {
+        val source = """
+            @Suppress("NOTHING_TO_INLINE") inline fun adjusted(x: Int): Int = x + 1 // shared
+            fun small(x: Int): Int = adjusted(x)
+        """.trimIndent() + "\n" + source(80).replace(
+            "listOf(1, 2, 3).count(a)", "listOf(1, 2, 3).count(a) + adjusted(x)"
+        )
+        val original = compile(source, enabled = false)
+        val catalog = File(dir, "mutants.tsv")
+        val protected = compile(source, catalog, module = ":app", arguments = protection(original))
+        val records = scope(catalog)
+        val fallback = records.single { it[0] == "bytecode_fallback" }
+        assertEquals("SourceKt.g(I)I", fallback[3])
+        val eliminated = records.filter { it[0] == "eliminated" }.map { it[3] }.toSet()
+        assertTrue(eliminated.isNotEmpty())
+        assertEquals(eliminated.size, fallback[4].substringAfter(";removed=").toInt())
+
+        val shared = MutantCatalog.read(catalog).filter { it.line == lineOf(source, "shared") }
+        assertEquals(setOf("ReplaceArithmetic", "ZeroReturn"), shared.map { it.operator }.toSet())
+        val partial = records.filter { it[0] == "partial" }.map { it[3] to it[4] }
+        assertEquals(shared.map { it.id to "${fallback[3]};column=${it.column}" }.toSet(), partial.toSet())
+        assertEquals(shared.size, partial.size)
+
+        val ordinaryLarge = original.call("g", 4)
+        assertEquals(5, protected.call("small", 4))
+        assertEquals(ordinaryLarge, protected.call("g", 4))
+        for (site in shared) {
+            activeMutant = site.id
+            assertEquals(if (site.operator == "ReplaceArithmetic") 3 else 0, protected.call("small", 4))
+            assertEquals(ordinaryLarge, protected.call("g", 4))
+        }
+    }
+
     /** 상수 풀이 작은 새 클래스에 그대로 쓴 길이가 상한 안인지. 실제 클래스의 `ldc`는 이보다 길 수 있음. */
     private fun encodes(method: MethodNode): Boolean {
         val writer = ClassWriter(0)
@@ -153,6 +188,33 @@ class OptimizedSizeFallbackTest {
         }
 
     private fun MethodNode.nops(count: Int) = repeat(count) { instructions.add(InsnNode(Opcodes.NOP)) }
+
+    @Test
+    fun switchAlignmentCanForceAWideJumpEvenWithAShorterConstantLoad() {
+        fun body(tail: Int) = method {
+            val next = LabelNode()
+            val end = LabelNode()
+            instructions.add(LdcInsnNode("value"))
+            instructions.add(InsnNode(Opcodes.POP))
+            instructions.add(InsnNode(Opcodes.ICONST_0))
+            instructions.add(JumpInsnNode(Opcodes.IFEQ, end))
+            instructions.add(InsnNode(Opcodes.ICONST_0))
+            instructions.add(TableSwitchInsnNode(0, 0, next, next))
+            instructions.add(next)
+            // The switch ends at byte 28 for either ldc width. The jump starts one byte
+            // earlier with ldc, so its distance is 32,768 instead of 32,767 with ldc_w.
+            nops(32_772 - 28)
+            instructions.add(end)
+            nops(tail)
+            instructions.add(InsnNode(Opcodes.RETURN))
+        }
+        val small = body(32_700)
+        assertTrue(encodes(small))
+        assertTrue(fitsJvmCodeLimit(small))
+        val large = body(65_535 - 32_772 - 1)
+        assertFalse(encodes(large))
+        assertFalse(fitsJvmCodeLimit(large))
+    }
 
     @Test
     fun `the code length bound is exact at the limit and never shorter than a real class`() {

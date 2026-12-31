@@ -8,6 +8,8 @@ import static dev.mutakt.runtime.MutantSwitch.isMutantActive;
 import static dev.mutakt.runtime.MutantSwitch.setActiveMutant;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.AfterEach;
@@ -78,5 +80,16 @@ class MutantSwitchTest {
         assertEquals(NO_MUTANT, initialMutant(NO_MUTANT, ":app#3"));
         assertEquals(":app#3", initialMutant(null, ":app#3"));
         assertEquals(NO_MUTANT, initialMutant(null, null));
+    }
+
+    @Test
+    void suspendReturnSelectionPreservesTheOriginalObjectAndTheSuspendedMarker() {
+        Object value = new Object();
+        Object marker = new Object();
+        assertSame(value, MutantSwitch.selectSuspendResult(value, false, null));
+        assertNull(MutantSwitch.selectSuspendResult(value, true, null));
+        assertSame(marker, MutantSwitch.selectSuspendResultKeepingMarker(marker, true, null, marker));
+        assertSame(value, MutantSwitch.selectSuspendResultKeepingMarker(value, false, null, marker));
+        assertNull(MutantSwitch.selectSuspendResultKeepingMarker(value, true, null, marker));
     }
 }

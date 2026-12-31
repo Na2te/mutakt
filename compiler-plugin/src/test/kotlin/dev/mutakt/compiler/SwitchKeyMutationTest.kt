@@ -21,6 +21,23 @@ import java.lang.reflect.InvocationTargetException
 class SwitchKeyMutationTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
+    @Test
+    fun aNullOnlyKeyOnANotNullJavaStringRemainsEditable(@TempDir dir: File) {
+        val source = """
+            fun pick() = when (dev.mutakt.compiler.JavaStrings.lyingNotNull()) {
+                null -> "absent"
+                else -> "present"
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val keys = MutantCatalog.read(catalog)
+        assertEquals(listOf("NegateEquality" to 2), keys.map { it.operator to it.line })
+        assertEquals("absent", loader.call("pick"))
+        activeMutant = keys.single().id
+        assertEquals("present", loader.call("pick"))
+    }
+
     /** `when ($subject)`. 분기마다 쉼표로 묶은 [groups]의 키들과 본문 하나. 본문은 `g<번호>`, else는 `D`를 남김. */
     private class Shape(val name: String, val param: String, val subject: String, val groups: List<List<String>>) {
         val keys get() = groups.flatten()

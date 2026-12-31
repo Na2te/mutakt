@@ -55,10 +55,14 @@ jobs:
       - name: Validate metadata and independent installation
         run: |
           node scripts/verify-release.mjs build/release-repository "$VERSION" --unsigned
-          node scripts/release-smoke.mjs prepare "$RUNNER_TEMP/local-install"
-          "$RUNNER_TEMP/local-install/gradlew" -p "$RUNNER_TEMP/local-install" test jar "-PmutaktVersion=$VERSION" "-PmutaktRepository=file://$GITHUB_WORKSPACE/build/release-repository" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
-          "$RUNNER_TEMP/local-install/gradlew" -p "$RUNNER_TEMP/local-install" mutate jar -Pmutakt=true "-PmutaktVersion=$VERSION" "-PmutaktRepository=file://$GITHUB_WORKSPACE/build/release-repository" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
-          node scripts/release-smoke.mjs verify "$RUNNER_TEMP/local-install"
+          for kotlin in 2.4.21 2.5.0; do
+            dir="$RUNNER_TEMP/local-install-$kotlin"
+            node scripts/release-smoke.mjs prepare "$dir"
+            args=(-p "$dir" "-PkotlinVersion=$kotlin" "-PmutaktVersion=$VERSION" "-PmutaktRepository=file://$GITHUB_WORKSPACE/build/release-repository" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64)
+            "$dir/gradlew" "${args[@]}" test jar
+            "$dir/gradlew" "${args[@]}" mutate jar -Pmutakt=true
+            node scripts/release-smoke.mjs verify "$dir" "$kotlin"
+          done
       - name: Build signed bundle
         if: inputs.publish
         env:
@@ -77,11 +81,15 @@ jobs:
       - name: Install exclusively from public repositories
         if: inputs.publish
         run: |
-          node scripts/release-smoke.mjs prepare "$RUNNER_TEMP/public-install"
           export GRADLE_USER_HOME="$RUNNER_TEMP/public-gradle-home"
-          "$RUNNER_TEMP/public-install/gradlew" -p "$RUNNER_TEMP/public-install" test jar "-PmutaktVersion=$VERSION" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
-          "$RUNNER_TEMP/public-install/gradlew" -p "$RUNNER_TEMP/public-install" mutate jar -Pmutakt=true "-PmutaktVersion=$VERSION" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
-          node scripts/release-smoke.mjs verify "$RUNNER_TEMP/public-install"
+          for kotlin in 2.4.21 2.5.0; do
+            dir="$RUNNER_TEMP/public-install-$kotlin"
+            node scripts/release-smoke.mjs prepare "$dir"
+            args=(-p "$dir" "-PkotlinVersion=$kotlin" "-PmutaktVersion=$VERSION" -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64)
+            "$dir/gradlew" "${args[@]}" test jar
+            "$dir/gradlew" "${args[@]}" mutate jar -Pmutakt=true
+            node scripts/release-smoke.mjs verify "$dir" "$kotlin"
+          done
       - name: Record release
         if: inputs.publish
         env:

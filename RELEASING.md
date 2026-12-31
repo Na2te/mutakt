@@ -1,6 +1,6 @@
 # Releasing mutakt
 
-The publication route is Maven Central for all four artifacts and the Gradle plugin marker. Consumers add
+The publication route is Maven Central for all five artifacts and the Gradle plugin marker. Consumers add
 `mavenCentral()` to `pluginManagement.repositories` as well as dependency repositories. A Plugin Portal account
 is not required for this route. Publishing does not change the GitHub repository's visibility.
 
@@ -8,13 +8,14 @@ is not required for this route. Publishing does not change the GitHub repository
 |---|---|
 | Gradle plugin | `io.github.na2te:mutakt-gradle-plugin` |
 | Plugin marker | `io.github.na2te.mutakt:io.github.na2te.mutakt.gradle.plugin` |
-| Compiler plugin | `io.github.na2te:mutakt-compiler-plugin` |
+| Kotlin 2.4.21 compiler plugin | `io.github.na2te:mutakt-compiler-plugin` |
+| Kotlin 2.5.0 compiler plugin | `io.github.na2te:mutakt-compiler-plugin-kotlin-2.5.0` |
 | Runner | `io.github.na2te:mutakt-runner` |
 | Runtime | `io.github.na2te:mutakt-runtime` |
 
 All artifacts share one version. Releases use `MAJOR.MINOR.PATCH`, optionally with a prerelease suffix such as
 `-rc.1`. The root `gradle.properties` sets the development snapshot. The release workflow overrides it with
-`-PreleaseVersion` for every artifact. The compiler plugin requires Kotlin 2.4.21 exactly.
+`-PreleaseVersion` for every artifact. Each compiler plugin targets one exact Kotlin version.
 Changing Kotlin compatibility requires a new mutakt release and updated examples. Corrections to a published
 version require a new version number.
 
@@ -75,7 +76,10 @@ node scripts/verify-release.mjs build/release-repository 0.0.0-local --unsigned
 node scripts/release-smoke.mjs prepare build/mutakt-install
 ./build/mutakt-install/gradlew -p build/mutakt-install test jar "-PmutaktVersion=0.0.0-local" "-PmutaktRepository=$repoUri"
 ./build/mutakt-install/gradlew -p build/mutakt-install mutate jar -Pmutakt=true "-PmutaktVersion=0.0.0-local" "-PmutaktRepository=$repoUri"
-node scripts/release-smoke.mjs verify build/mutakt-install
+node scripts/release-smoke.mjs verify build/mutakt-install 2.4.21
+./build/mutakt-install/gradlew -p build/mutakt-install test jar -PkotlinVersion=2.5.0 "-PmutaktVersion=0.0.0-local" "-PmutaktRepository=$repoUri"
+./build/mutakt-install/gradlew -p build/mutakt-install mutate jar -Pmutakt=true -PkotlinVersion=2.5.0 "-PmutaktVersion=0.0.0-local" "-PmutaktRepository=$repoUri"
+node scripts/release-smoke.mjs verify build/mutakt-install 2.5.0
 ```
 
 For signing, set `SIGNING_KEY` and `SIGNING_PASSWORD` in the environment, omit `unsignedRelease`, and run the

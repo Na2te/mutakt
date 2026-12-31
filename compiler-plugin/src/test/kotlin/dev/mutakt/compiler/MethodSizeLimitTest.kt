@@ -8,11 +8,94 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.File
 
 /**
- * 변이 지점이 너무 많은 코드는 변이하지 않는지 봄.
- *
- * 각 소스는 평소에는 컴파일되지만 모두 변이하면 JVM 메서드 하나가 64KB를 넘어 `Method too large`로 실패하는 크기임.
+ * JVM 메서드 크기 제한을 지키면서 변이할 수 있는 지점을 빠뜨리거나 중복 집계하지 않는지 확인함.
  */
 class MethodSizeLimitTest {
+    @Test
+    fun `suppressed comparisons and implicit Elvis checks leave room for the next comparison`(@TempDir dir: File) {
+        val source = buildString {
+            appendLine("class Check(x: Int, y: Int) {")
+            appendLine("    @Suppress(\"mutakt\") val ignored = run {")
+            repeat(501) { appendLine("        x < $it") }
+            appendLine("        x")
+            appendLine("    }")
+            appendLine("    val keep = x < y")
+            appendLine("}")
+            appendLine("fun fallback(x: Int?, y: Int): Boolean {")
+            repeat(501) { appendLine("    x ?: y") }
+            appendLine("    return y > 3")
+            appendLine("}")
+            appendLine("@Suppress(\"mutakt\") fun observe() = listOf(Check(1, 3).keep, fallback(null, 2))")
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog)
+        val expected = listOf("val keep = x < y", "return y > 3")
+        val lines = source.lines()
+        for (op in listOf("NegateComparison", "ConditionalBoundary")) {
+            assertEquals(expected, sites.filter { it.operator == op }.map { lines[it.line - 1].trim() })
+        }
+        assertFalse(File(dir, SCOPE_FILE_NAME).readLines().any { it.startsWith("size_limit\t") })
+        assertEquals(listOf(true, false), loader.call("observe"))
+    }
+
+    @Test
+    fun `folded keys and enum entries each use a single comparison in the method limit`(@TempDir dir: File) {
+        val source = buildString {
+            appendLine("const val K = 2")
+            appendLine("fun choose(x: Int) = when (x) {")
+            repeat(265) { appendLine("    (K + $it) * 2 -> $it") }
+            appendLine("    else -> -1")
+            appendLine("}")
+            appendLine("enum class Choice { " + (0 until 260).joinToString { "C$it" } + " }")
+            appendLine("fun plan(x: Choice) = when (x) {")
+            repeat(260) { appendLine("    Choice.C$it -> $it") }
+            appendLine("}")
+            appendLine("@Suppress(\"mutakt\") fun observe() = listOf(choose(532), plan(Choice.C259))")
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog)
+        val keys = source.lines().mapIndexedNotNull { i, line ->
+            (i + 1).takeIf { "->" in line && "else" !in line }
+        }
+        assertEquals(keys, sites.filter { it.operator == "NegateEquality" }.map { it.line })
+        assertFalse(sites.any { it.operator == "ReplaceArithmetic" })
+        assertFalse(File(dir, SCOPE_FILE_NAME).readLines().any { it.startsWith("size_limit\t") })
+        assertEquals(listOf(264, 259), loader.call("observe"))
+    }
+
+    @Test
+    fun `the size limit accounts for the number of edits on each return`(@TempDir dir: File) {
+        val source = buildString {
+            appendLine("class Box(val value: Int)")
+            appendLine("fun opaque(x: Int): Box {")
+            appendLine("    val sink = StringBuilder()")
+            repeat(501) { appendLine("    sink.append(x + 1)") }
+            appendLine("    return Box(x)")
+            appendLine("}")
+            appendLine("fun boolean(x: Int, flag: Boolean): Boolean {")
+            appendLine("    val sink = StringBuilder()")
+            repeat(499) { appendLine("    sink.append(x + 1)") }
+            appendLine("    return flag")
+            appendLine("}")
+        }
+        val catalog = File(dir, "mutants.tsv")
+        val compiled = compile(source, catalog)
+        assertEquals(true, compiled.call("boolean", 1, true))
+        assertEquals(false, compiled.call("boolean", 1, false))
+        val lines = source.lines()
+        val opaqueAddition = lines.indexOfFirst { "return Box(x)" in it } // line before the 1-based return
+        val booleanReturn = lines.indexOfFirst { "return flag" in it } + 1
+        val scope = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }
+        fun rows(kind: String, method: String) = scope.filter { it[0] == kind && it[3] == "function $method" }
+            .map { it[2] to it[4] }
+        assertEquals(listOf(opaqueAddition.toString() to "reason=size_limit;end_line=$opaqueAddition"), rows("skipped_range", "opaque"))
+        assertEquals(listOf(booleanReturn.toString() to "reason=size_limit;end_line=$booleanReturn"), rows("skipped_range", "boolean"))
+        assertEquals(listOf("mutated=499;points=501;first_skipped_line=$booleanReturn"), rows("size_limit", "boolean").map { it.second })
+        assertEquals(emptyList<String>(), MutantCatalog.read(catalog).filter { it.line == booleanReturn }.map { it.operator })
+    }
+
     @Test
     fun `a function over the limit mutates its first points and reports where skipping starts`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
@@ -77,6 +160,26 @@ class MethodSizeLimitTest {
     }
 
     @Test
+    fun `a suppressed local initializer leaves the last comparison within the method budget`(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val source = buildString {
+            appendLine("var sink = 0")
+            appendLine("fun count(x: Int) {")
+            appendLine("    @Suppress(\"mutakt\") val skip = x < -1")
+            appendLine("    if (skip) sink++")
+            repeat(500) { appendLine("    if (x < $it) sink++") }
+            appendLine("}")
+        }
+        compile(source, catalog)
+
+        val sites = MutantCatalog.read(catalog)
+        val last = source.lines().indexOfFirst { "x < 499" in it } + 1
+        assertEquals(listOf("NegateComparison", "ConditionalBoundary"), sites.filter { it.line == last }.map { it.operator })
+        assertEquals(1_000, sites.size)
+        assertFalse(File(dir, SCOPE_FILE_NAME).useLines { lines -> lines.any { it.startsWith("size_limit\t") } })
+    }
+
+    @Test
     fun `initializers that run in one constructor or static initializer are counted together`(@TempDir dir: File) {
         val catalog = File(dir, "mutants.tsv")
         val output = StringBuilder()
@@ -127,7 +230,7 @@ class MethodSizeLimitTest {
         val catalog = File(dir, "mutants.tsv")
         val output = StringBuilder()
         val loader = compile(
-            "inline fun twice(block: (Int) -> Unit) { block(1); block(2) }\n" +
+            "inline fun twice(first: Int = 1, second: Int = 2, block: (Int) -> Unit) { block(first); block(second) }\n" +
                 "fun countAll(): Int {\nvar c = 0\n${numberedLines(300) { "twice { if (it < $it) c++ }" }}\nreturn c\n}",
             catalog,
             output = output,

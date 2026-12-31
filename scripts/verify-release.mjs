@@ -9,11 +9,19 @@ const [repository, version, mode] = process.argv.slice(2);
 assert(repository && version, 'Usage: node scripts/verify-release.mjs REPOSITORY VERSION [--unsigned]');
 assert(!version.endsWith('-SNAPSHOT'), 'Release versions cannot be snapshots');
 const coordinates = [
-  ...['runtime', 'compiler-plugin', 'runner', 'gradle-plugin'].map(name => ['io.github.na2te', `mutakt-${name}`]),
+  ...['runtime', 'compiler-plugin', 'compiler-plugin-kotlin-2.5.0', 'runner', 'gradle-plugin']
+    .map(name => ['io.github.na2te', `mutakt-${name}`]),
   ['io.github.na2te.mutakt', 'io.github.na2te.mutakt.gradle.plugin'],
 ];
 const listed = new Set(fs.readFileSync(new URL('../release-files.txt', import.meta.url), 'utf8')
   .split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#')));
+function jarEntries(file) {
+  const jar = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', process.platform === 'win32' ? 'jar.exe' : 'jar') : 'jar';
+  const result = spawnSync(jar, ['tf', file], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  return new Set(result.stdout.trim().split(/\r?\n/));
+}
+
 for (const [group, artifact] of coordinates) {
   const dir = path.join(repository, ...group.split('.'), artifact, version);
   const stem = `${artifact}-${version}`;
@@ -23,6 +31,17 @@ for (const [group, artifact] of coordinates) {
   }
   assert(pom.includes(`<version>${version}</version>`), `${artifact}: incorrect version`);
   assert(!pom.includes('-SNAPSHOT'), `${artifact}: snapshot dependency`);
+  if (artifact.startsWith('mutakt-compiler-plugin')) {
+    assert(!pom.includes('<artifactId>kotlin-compiler'), `${artifact}: compiler must be compile-only`);
+    const entries = jarEntries(path.join(dir, `${stem}.jar`));
+    for (const service of ['CommandLineProcessor', 'CompilerPluginRegistrar']) {
+      assert(entries.has(`META-INF/services/org.jetbrains.kotlin.compiler.plugin.${service}`), `${artifact}: missing ${service}`);
+    }
+    const sources = jarEntries(path.join(dir, `${stem}-sources.jar`));
+    for (const name of ['CompilerBackend', 'MutationTransformer']) {
+      assert(sources.has(`dev/mutakt/compiler/${name}.kt`), `${artifact}: missing source for ${name}`);
+    }
+  }
   const required = [`${stem}.pom`];
   if (!artifact.endsWith('.gradle.plugin')) required.push(...['', '-sources', '-javadoc'].map(suffix => `${stem}${suffix}.jar`));
   else assert(pom.includes('<artifactId>mutakt-gradle-plugin</artifactId>'), 'Plugin marker must point to the implementation');
@@ -35,10 +54,7 @@ for (const [group, artifact] of coordinates) {
     }
     if (mode !== '--unsigned') assert(fs.readFileSync(path.join(dir, `${file}.asc`), 'utf8').includes('BEGIN PGP SIGNATURE'), `${file}: missing signature`);
     if (file.endsWith('-javadoc.jar')) {
-      const jar = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', process.platform === 'win32' ? 'jar.exe' : 'jar') : 'jar';
-      const result = spawnSync(jar, ['tf', path.join(dir, file)], { encoding: 'utf8' });
-      assert.equal(result.status, 0, result.error?.message ?? result.stderr);
-      const entries = new Set(result.stdout.trim().split(/\r?\n/));
+      const entries = jarEntries(path.join(dir, file));
       for (const name of ['README.md', 'README.ko.md', 'ANDROID.md', 'RELEASING.md', 'RELEASE_NOTES.md', 'LICENSE', 'docs/ARCHITECTURE.ko.md',
         'keys/mutakt-release.asc', 'examples/jvm/build.gradle.kts', 'examples/android/build.gradle.kts', ...listed]) {
         assert(entries.has(name), `${file}: missing public documentation/example ${name}`);

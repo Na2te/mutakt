@@ -2,10 +2,12 @@ package dev.mutakt.runner
 
 import org.junit.platform.engine.TestExecutionResult
 import org.junit.platform.engine.UniqueId
+import org.junit.platform.engine.support.descriptor.ClassSource
 import org.junit.platform.launcher.TestExecutionListener
 import org.junit.platform.launcher.TestIdentifier
 import org.junit.platform.launcher.TestPlan
 import java.io.File
+import java.lang.reflect.Modifier
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption.CREATE
@@ -99,7 +101,7 @@ internal class FailureIdentities : TestExecutionListener {
     @Volatile private var plan: TestPlan? = null
     val hasOnlyEngineRoots: Boolean get() = plan?.let { p -> p.roots.all { p.getChildren(it).isEmpty() } } == true
     // Failure IDs are resolved after execution, when the plan contains all dynamically registered children.
-    private val vintagePositions = HashMap<TestIdentifier, VintageRowPositions>()
+    private val vintagePositions = HashMap<TestIdentifier, VintageRowPositions?>()
 
     /** TestNG 메서드(호출의 부모 unique ID)마다 호출을 시작한 스레드와 행 값의 개수. */
     private val testNgInvocations = ConcurrentHashMap<String, TestNgInvocations>()
@@ -183,11 +185,28 @@ private class VintageRowPositions(siblings: Set<TestIdentifier>) {
     }
 }
 
+/** A runner that inherits Parameterized's implementation still assigns one child per parameter set. */
+private fun Class<*>.usesStandardParameterRows(): Boolean {
+    val parameterized = Class.forName("org.junit.runners.Parameterized", false, classLoader)
+    if (this == parameterized) return true
+    if (!parameterized.isAssignableFrom(this)) return false
+
+    // A subclass can supply its own descriptors or emit different events through a JUnit hook.
+    // Additional helper methods do not override those hooks.
+    val junitMethods = generateSequence(parameterized) { it.superclass }.takeWhile { it != Any::class.java }
+        .flatMap { it.declaredMethods.asSequence() }
+        .filter { !Modifier.isPrivate(it.modifiers) && !Modifier.isStatic(it.modifiers) }
+        .map { it.name to it.parameterTypes.toList() }.toSet()
+    return generateSequence(this) { it.superclass }.takeWhile { it != parameterized }
+        .flatMap { it.declaredMethods.asSequence() }
+        .none { (it.name to it.parameterTypes.toList()) in junitMethods }
+}
+
 /** [test]가 Vintage의 `Parameterized` 묶음 안에 있으면 묶음 이름을 순서로 바꾼 unique ID. 아니면 null. */
 private fun stableVintageId(
     test: TestIdentifier,
     plan: TestPlan,
-    positions: MutableMap<TestIdentifier, VintageRowPositions>,
+    positions: MutableMap<TestIdentifier, VintageRowPositions?>,
 ): String? {
     val segments = UniqueId.parse(test.uniqueId).segments
     if (segments.first().type != "engine" || segments.first().value != "junit-vintage") return null
@@ -204,9 +223,15 @@ private fun stableVintageId(
         val name = segments[k].value
         if (segments[k].type != "test" || segments[k - 1].type !in setOf("runner", "test")) continue
         if (name.length < 2 || !name.startsWith('[') || !name.endsWith(']')) continue
-        // Vintage exposes the row order as a set of siblings. Index a parameterized runner once per plan.
         val parent = chain[k - 1]
-        val rows = positions.getOrPut(parent) { VintageRowPositions(plan.getChildren(parent)) }
+        if (parent !in positions) {
+            // A custom runner can give real test groups bracketed names and reorder them between launches.
+            val source = parent.source.orElse(null) as? ClassSource
+            val parameterized = source != null && source.className == segments[k - 1].value &&
+                source.getJavaClass().junit4Runner()?.usesStandardParameterRows() == true
+            positions[parent] = if (parameterized) VintageRowPositions(plan.getChildren(parent)) else null
+        }
+        val rows = positions[parent] ?: continue
         val index = rows.indexOf(chain[k]) ?: return null
         val stable = "[#$index]"
         values[k] = stable

@@ -46,6 +46,47 @@ class BuildInputsTest {
 
     private fun statuses(buildDir: File) = File(buildDir, "mutakt/report.tsv").readLines().map { it.split('\t')[4] }
 
+    @Test
+    fun onlyTheCurrentDistributionCanSupplyGradleApiResources(@TempDir dir: File) {
+        val lib = File(dir, "lib").apply { mkdir() }
+        val beacon = File(lib, "gradle-installation-beacon-9.0.jar").apply { createNewFile() }
+        val files = listOf(beacon)
+        assertEquals(emptyList<File>(), gradleApiResources(dir, "9.0", files))
+        val resources = File(lib, "gradle-runtime-api-info-9.0.jar").apply { createNewFile() }
+        assertEquals(listOf(resources), gradleApiResources(dir, "9.0", files))
+        assertEquals(emptyList<File>(), gradleApiResources(null, "9.0", files))
+        assertEquals(emptyList<File>(), gradleApiResources(dir, "9.1", files))
+        assertEquals(emptyList<File>(), gradleApiResources(dir, "9.0", listOf(File(dir, beacon.name))))
+    }
+
+    @Test
+    fun projectBuilderCanReadDefaultImportsFromTheIsolatedTestClasspath(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("""
+
+            dependencies { testImplementation(gradleApi()) }
+            tasks.test { jvmArgs("--add-opens=java.base/java.lang=ALL-UNNAMED") }
+            mutakt { testExecution.set("junit") }
+        """.trimIndent())
+        sample.source("src/main/kotlin/Enabled.kt", "fun enabled() = true")
+        sample.source("src/test/kotlin/EnabledTest.kt", """
+            import org.gradle.testfixtures.ProjectBuilder
+            import org.junit.jupiter.api.Assertions.assertEquals
+            import org.junit.jupiter.api.Test
+            class EnabledTest {
+                @Test fun state() {
+                    val project = ProjectBuilder.builder().withName("sample").build()
+                    assertEquals("sample", project.name)
+                    assertEquals(true, enabled())
+                }
+            }
+        """)
+        val args = arrayOf("mutate", "-Pmutakt=true", "--configuration-cache")
+        assertOutcome(TaskOutcome.SUCCESS, sample.gradle(*args).build(), ":mutate")
+        assertEquals(listOf("KILLED"), statuses(File(dir, "build")))
+        assertOutcome(TaskOutcome.UP_TO_DATE, sample.gradle(*args).build(), ":mutate")
+    }
+
     private fun assertOutcome(expected: TaskOutcome, result: BuildResult, task: String) =
         assertEquals(expected, result.task(task)?.outcome, result.output)
 

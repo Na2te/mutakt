@@ -1,7 +1,7 @@
 package dev.mutakt.runner
 
 import dev.mutakt.runtime.MutantSwitch
-import org.junit.jupiter.api.AfterEach
+import dev.mutakt.testing.IsolatedMutantRuntime
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -11,8 +11,6 @@ import java.io.File
 
 class MutantCatalogTest {
     private val header = "id\toperator\tfile\tline\tcolumn"
-
-    @AfterEach fun reset() { MutantSwitch.setActiveMutant(MutantSwitch.NO_MUTANT) }
 
     private fun read(dir: File, vararg lines: String) =
         MutantCatalog.read(File(dir, "mutants.tsv").apply { writeText(lines.joinToString("\n")) })
@@ -59,10 +57,14 @@ class MutantCatalogTest {
     fun `the runner and the runtime agree on which ids are canonical`() {
         val ids = listOf("#0", ":app#3", "a#b#3", ":app#2147483647", ":app#2147483648", ":app#-1", ":app#+3", ":app#03", ":app#00",
             ":app#", ":app", "#", ":app#3 ", ":app#${'٣'}")
-        for (id in ids) {
-            MutantSwitch.setActiveMutant(id)
-            // 런타임이 켜는 번호는 되돌려 읽어도 같은 번호임.
-            assertEquals(isCanonicalMutantId(id), MutantSwitch.getActiveMutant() == id, id)
+        val outer = MutantSwitch.getActiveMutant()
+        IsolatedMutantRuntime(javaClass.classLoader).use { fixture ->
+            for (id in ids) {
+                fixture.active = id
+                // 런타임이 켜는 번호는 되돌려 읽어도 같은 번호임.
+                assertEquals(isCanonicalMutantId(id), fixture.active == id, id)
+                assertEquals(outer, MutantSwitch.getActiveMutant())
+            }
         }
     }
 }

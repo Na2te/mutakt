@@ -12,6 +12,61 @@ class UnitCallMutationTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT; JavaUnitCalls.log.setLength(0) }
 
     @Test
+    fun aGenericResultSubstitutedWithUnitIsNotAnOrdinaryUnitCall() {
+        val catalog = File(temp, "generic-result.tsv")
+        val loader = compile("""
+            val log = StringBuilder()
+            class Outer<T>(val value: T) {
+                inner class Inner {
+                    fun read(): T { log.append("read"); return value }
+                    fun write() { log.append("write") }
+                }
+            }
+            fun observe(): String {
+                log.clear()
+                val inner = Outer(Unit).Inner()
+                inner.read()
+                inner.write()
+                return log.toString()
+            }
+        """.trimIndent(), catalog)
+        val removed = MutantCatalog.read(catalog).filter { it.operator == "RemoveUnitCall" }
+        assertEquals(listOf(12), removed.map { it.line })
+        assertEquals("readwrite", loader.call("observe"))
+        activeMutant = removed.single().id
+        assertEquals("read", loader.call("observe"))
+    }
+
+    @Test
+    fun `callable references keep their receivers and only explicit calls can be removed`() {
+        val catalog = File(temp, "references.tsv")
+        val loader = compile("""
+            val trace = StringBuilder()
+            fun send(x: String) { trace.append(x) }
+            class Sink { fun write(x: String) { trace.append(x) } }
+            fun sink(flag: Boolean): Sink { trace.append(flag); return Sink() }
+            fun observe(flag: Boolean): String {
+                trace.clear()
+                listOf("A").forEach(::send)
+                "B".let(sink(!flag)::write)
+                listOf("C").forEach { send(it) }
+                send("D")
+                return trace.toString()
+            }
+        """.trimIndent(), catalog)
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(
+            listOf(8 to "RemoveBooleanNegation", 9 to "RemoveUnitCall", 10 to "RemoveUnitCall"),
+            mutants.map { it.line to it.operator },
+        )
+        assertEquals("AtrueBCD", loader.call("observe", false))
+        for ((mutant, expected) in mutants.zip(listOf("AfalseBCD", "AtrueBD", "AtrueBC"))) {
+            activeMutant = mutant.id
+            assertEquals(expected, loader.call("observe", false))
+        }
+    }
+
+    @Test
     fun `user Unit calls preserve receiver and argument order while omitting invocation`() {
         val catalog = File(temp, "mutants.tsv")
         val loader = compile("""
@@ -223,5 +278,105 @@ class UnitCallMutationTest {
         """
         compile(source, catalog)
         assertEquals(emptyList<Mutant>(), MutantCatalog.read(catalog))
+    }
+
+    @Test
+    fun onlyTheUserCallCanBeRemovedWhenItDelegatesToTheStandardLibrary() {
+        val catalog = File(temp, "sort.tsv")
+        val loader = compile("""
+            fun arrange(values: IntArray) { values.sort() }
+            fun runSort(values: IntArray) { arrange(values) }
+        """.trimIndent(), catalog)
+
+        val site = MutantCatalog.read(catalog).single()
+        assertEquals("RemoveUnitCall", site.operator)
+        assertEquals(2, site.line)
+        fun sortedBy(name: String) = intArrayOf(2, 1).also { loader.call(name, it) }.toList()
+        assertEquals(listOf(1, 2), sortedBy("runSort"))
+        activeMutant = site.id
+        assertEquals(listOf(2, 1), sortedBy("runSort"))
+        assertEquals(listOf(1, 2), sortedBy("arrange"))
+    }
+
+    @Test
+    fun nativeVarargsAreOrdinaryCallsEvenWithAnAnyArrayParameter() {
+        val sample = """
+            val log = StringBuilder()
+            class Sink {
+                external fun send(vararg values: Any?)
+                external fun ints(vararg values: Int)
+                external fun flush()
+            }
+            external fun sendStatic(tag: Int, vararg values: Any?)
+            fun sink(): Sink { log.append("R"); return Sink() }
+            fun arg(index: Int): Int { log.append(index); return index }
+            fun observe(which: Int): String {
+                log.clear()
+                try {
+                    when (which) {
+                        0 -> sink().send(arg(1), null, arg(2))
+                        1 -> sink().ints(arg(3), arg(4))
+                        2 -> sink().flush()
+                        else -> sendStatic(arg(5), arg(6))
+                    }
+                } catch (e: UnsatisfiedLinkError) {
+                    log.append("!")
+                }
+                return log.toString()
+            }
+        """.trimIndent()
+        val catalog = File(temp, "native.tsv")
+        val original = compile(sample, enabled = false)
+        val instrumented = compile(sample, catalog)
+        val calls = MutantCatalog.read(catalog).filter { it.operator == "RemoveUnitCall" }.sortedBy { it.line }
+        assertEquals(4, calls.size)
+        val traces = listOf("R12", "R34", "R", "56")
+        for ((index, trace) in traces.withIndex()) {
+            activeMutant = NO_MUTANT
+            assertEquals("$trace!", original.call("observe", index))
+            assertEquals("$trace!", instrumented.call("observe", index))
+            activeMutant = calls[index].id
+            assertEquals(trace, instrumented.call("observe", index))
+        }
+    }
+
+    @Test
+    fun omittingANativeCallStillEvaluatesItsSpreadArgument() {
+        val source = """
+            import java.util.concurrent.atomic.AtomicReference
+            class Sink { external fun send(vararg values: Any?) }
+            external fun emit(vararg values: Any?)
+            external fun tag(kind: Int, vararg values: Any?)
+            fun use(kind: Int, missing: Boolean): String {
+                val items = AtomicReference<Array<Any?>>()
+                if (!missing) items.set(arrayOf("text"))
+                try {
+                    when (kind) {
+                        0 -> emit(*items.get())
+                        1 -> tag(3, *items.get())
+                        else -> Sink().send(*items.get())
+                    }
+                } catch (e: NullPointerException) { return "null" }
+                  catch (e: UnsatisfiedLinkError) { return "called" }
+                return "skipped"
+            }
+        """.trimIndent()
+        val catalog = File(temp, "spread.tsv")
+        val original = compile(source, enabled = false)
+        val loader = compile(source, catalog)
+        val calls = MutantCatalog.read(catalog).filter {
+            it.operator == "RemoveUnitCall" && "*items" in source.lines()[it.line - 1]
+        }.sortedBy { it.line }
+        assertEquals(3, calls.size)
+        for ((i, site) in calls.withIndex()) {
+            activeMutant = NO_MUTANT
+            for (build in listOf(original, loader)) {
+                assertEquals("called", build.call("use", i, false))
+                assertEquals("null", build.call("use", i, true))
+            }
+            activeMutant = site.id
+            assertEquals("skipped", loader.call("use", i, false))
+            assertEquals("null", loader.call("use", i, true))
+        }
     }
 }

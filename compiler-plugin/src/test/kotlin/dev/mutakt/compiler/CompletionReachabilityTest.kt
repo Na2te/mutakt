@@ -20,6 +20,32 @@ import java.lang.reflect.InvocationTargetException
 class CompletionReachabilityTest {
     @AfterEach fun reset() { activeMutant = NO_MUTANT }
 
+    @Test
+    fun `a comparison in finally preserves a reachable edit after a separate early return`(@TempDir dir: File) {
+        val source = """
+            fun next(value: Int, minimum: Int): Int {
+                try {
+                    if (value == 0) return 0
+                } finally {
+                    if (value < minimum) return minimum
+                }
+                if (value == 0) return value - 10
+                if (value < minimum) return value * 10
+                return value + 1
+            }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val actual = compile(source, catalog)
+        val arithmetic = MutantCatalog.read(catalog).filter { it.operator == "ReplaceArithmetic" }
+        assertEquals(listOf(9), arithmetic.map { it.line })
+        val inputs = listOf(0 to 2, 0 to -1, 3 to 4, 5 to 5, 7 to 5)
+        fun ClassLoader.results() = inputs.map { (value, minimum) -> call("next", value, minimum) }
+        assertEquals(listOf(2, 0, 4, 6, 8), actual.results())
+        val edited = compile(source.replace("value + 1", "value - 1"), enabled = false)
+        activeMutant = arithmetic.single().id
+        assertEquals(edited.results(), actual.results())
+    }
+
     private val source = """
         @Suppress("mutakt") fun fail(): Nothing = throw IllegalStateException("fail")
         @Suppress("mutakt") fun touch() {}
@@ -70,6 +96,10 @@ class CompletionReachabilityTest {
             try { if (x > y) return "greater" } finally { touch() }
             if (x < y) return if (x == 7) "TAG" else "dead" // @finallyLive
             return "ge"
+        }
+        fun rangeAfterFinally(x: Int, y: Int): String {
+            try { if (x >= y) return "greater or equal" } finally { if (x < 0) return "negative" }
+            return if (x == 7) "TAG" else "other" // @rangeAfterFinally
         }
         fun loopLive(x: Int, y: Int): String {
             while (x > y) return "greater"
@@ -300,7 +330,7 @@ class CompletionReachabilityTest {
     ) + unguarded
     private val guarded = dead - unguarded.toSet()
     private val live = listOf(
-        "nothingLive", "finallyLive", "loopLive", "doWhileLive", "catchLive", "finallyThrowsLive",
+        "nothingLive", "finallyLive", "rangeAfterFinally", "loopLive", "doWhileLive", "catchLive", "finallyThrowsLive",
         "breakLive", "continueLive", "mutableLive", "freshLive", "doContinueLive",
         "normalCleanup", "competingLive", "caughtBreakLive", "mutableFinallyLive", "deferredLive",
         "finallyArgLive", "loopExitLive", "lazyLive", "declLive", "conditionalArgLive", "shortConditionLive",

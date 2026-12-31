@@ -182,16 +182,16 @@ private fun runsOnlyThroughEnclosingClass(name: String, loader: ClassLoader): Bo
  * 이름으로 찾음.
  */
 private fun isInsideEnclosedRunner(testClass: Class<*>, loader: ClassLoader): Boolean {
-    val runWith = try {
-        Class.forName("org.junit.vintage.engine.VintageTestEngine", false, loader)
-        Class.forName("org.junit.runner.RunWith", false, loader)
-    } catch (e: ClassNotFoundException) {
-        return false
-    }
+    Class.forName("org.junit.vintage.engine.VintageTestEngine", false, loader)
     val outermost = generateSequence(testClass) { it.enclosingClass }.last()
-    val annotation = outermost.annotations.firstOrNull(runWith::isInstance) ?: return false
-    val runner = runWith.getMethod("value").invoke(annotation) as Class<*>
-    return runner.name == "org.junit.experimental.runners.Enclosed"
+    return outermost.junit4Runner()?.name == "org.junit.experimental.runners.Enclosed"
+}
+
+/** Read the inherited runner annotation using the test class's own JUnit 4. */
+internal fun Class<*>.junit4Runner(): Class<*>? {
+    val runWith = Class.forName("org.junit.runner.RunWith", false, classLoader).asSubclass(Annotation::class.java)
+    val annotation = getAnnotation(runWith) ?: return null
+    return runWith.getMethod("value").invoke(annotation) as Class<*>
 }
 
 /** [isGradleJUnit4Test]에 넘길 클래스 파일 읽기. `test`가 클래스패스에서 클래스 파일을 찾는 것과 같음. */

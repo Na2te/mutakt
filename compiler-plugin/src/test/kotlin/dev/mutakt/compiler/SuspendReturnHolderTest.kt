@@ -160,7 +160,8 @@ class SuspendReturnHolderTest {
 
     /** [name] 모양을 리플렉션으로 부름. 값 클래스 멤버는 `own-impl` 같은 static 메서드임. */
     private fun invoke(loader: ClassLoader, name: String, xs: List<Any?>, sink: Sink): Any? = when (name) {
-        "top", "guarded", "withLambda" -> loader.loadClass("SourceKt").getMethod(name, List::class.java, Continuation::class.java).invoke(null, xs, sink)
+        "top", "guarded", "withLambda", "defaults", "widened", "generic", "typed", "star" ->
+            loader.loadClass("SourceKt").getMethod(name, List::class.java, Continuation::class.java).invoke(null, xs, sink)
         "load" -> loader.loadClass("Repo").let { it.getMethod(name, List::class.java, Continuation::class.java).invoke(it.getConstructor().newInstance(), xs, sink) }
         "get" -> loader.loadClass("Obj").let { it.getMethod(name, List::class.java, Continuation::class.java).invoke(it.getField("INSTANCE").get(null), xs, sink) }
         "dflt" -> loader.loadClass("Api").getMethod(name, List::class.java, Continuation::class.java)
@@ -216,6 +217,59 @@ class SuspendReturnHolderTest {
     }
 
     @Test
+    fun aRenamedSuspendFacadeAndBothPartsOfAMultifileFacadeResumeIndependently(@TempDir dir: File) {
+        fun source(facade: String, name: String, multifile: Boolean) = buildString {
+            appendLine("@file:JvmName(\"$facade\")")
+            if (multifile) appendLine("@file:JvmMultifileClass")
+            appendLine("package facades")
+            appendLine("import dev.mutakt.compiler.holderLeaf")
+            appendLine("suspend fun $name(xs: List<Int>): Int = holderLeaf(xs)")
+        }
+        val first = source("SharedApi", "first", true)
+        val second = File(dir, "Second.kt").apply { writeText(source("SharedApi", "second", true)) }
+        val single = File(dir, "Standalone.kt").apply { writeText(source("SingleApi", "single", false)) }
+        val sources = listOf(second.path, single.path)
+        val original = compile(first, enabled = false, arguments = sources)
+        val catalog = File(dir, "facades.tsv")
+        val instrumented = compile(first, catalog, arguments = sources)
+        for (facade in listOf("facades.SharedApi", "facades.SingleApi")) {
+            assertEquals(members(original, facade), members(instrumented, facade), facade)
+        }
+        val holders = shape(outputOf(instrumented)).keys.filter { it.endsWith("\$mutakt") }.toSet()
+        assertEquals(setOf("facades/SharedApi__SourceKt\$mutakt", "facades/SharedApi__SecondKt\$mutakt", "facades/SingleApi\$mutakt"), holders)
+
+        fun resume(loader: ClassLoader, facade: String, name: String): Any? {
+            HolderProbe.reset()
+            HolderProbe.mode = 1
+            val sink = Sink()
+            val method = loader.loadClass(facade).getMethod(name, List::class.java, Continuation::class.java)
+            assertSame(COROUTINE_SUSPENDED, method.invoke(null, listOf(11), sink))
+            assertEquals(0, sink.calls)
+            requireNotNull(HolderProbe.seen).resumeWith(Result.success(73))
+            assertEquals(listOf("leaf"), HolderProbe.trace)
+            assertEquals(1, sink.calls)
+            assertEquals(null, sink.error)
+            return sink.value
+        }
+        val functions = listOf(
+            Triple("Source.kt", "facades.SharedApi", "first"),
+            Triple("Second.kt", "facades.SharedApi", "second"),
+            Triple("Standalone.kt", "facades.SingleApi", "single"),
+        )
+        val mutants = MutantCatalog.read(catalog)
+        assertEquals(List(3) { "ZeroReturn" }, mutants.map { it.operator })
+        val ids = mutants.associate { File(it.file).name to it.id }
+        assertEquals(functions.map { it.first }.toSet(), ids.keys)
+        for ((_, facade, name) in functions) assertEquals(73, resume(original, facade, name))
+        for (selected in listOf(NO_MUTANT) + ids.values) {
+            activeMutant = selected
+            for ((file, facade, name) in functions) {
+                assertEquals(if (selected == ids.getValue(file)) 0 else 73, resume(instrumented, facade, name), name)
+            }
+        }
+    }
+
+    @Test
     fun `user classes keep the members, inner classes, class files and lambda names of the plain build`() {
         for (target in listOf("1.8", "17")) for (lambdas in listOf("indy", "class")) {
             val arguments = listOf("-jvm-target", target, "-Xlambdas=$lambdas")
@@ -265,6 +319,33 @@ class SuspendReturnHolderTest {
                 assertEquals(expected, observeAll(instrumented), "$target $name $id")
             }
         }
+    }
+
+    @Test
+    fun aLocalBlockReturnStaysInsideTheSuspendOperandAfterResumption(@TempDir dir: File) {
+        val src = "$header\nsuspend fun top(xs: List<Int>): Int = holderLeaf(holderArg(xs))"
+        val catalog = File(dir, "block.tsv")
+        val plugin = testFilePlugin(dir, WrapSuspendResult::class.java)
+        val plain = compile(src, enabled = false, precedingPlugin = plugin)
+        val edited = compile(src.replace("= holderLeaf(holderArg(xs))", "{ holderLeaf(holderArg(xs)); return 0 }"), enabled = false)
+        val instrumented = compile(src, catalog, precedingPlugin = plugin)
+        val site = MutantCatalog.read(catalog).single()
+        assertEquals("ZeroReturn", site.operator)
+        val failure = IllegalStateException("resume failed")
+        fun results(loader: ClassLoader) = listOf(
+            observe(loader, "top", 9),
+            observe(loader, "top", 9, resume = Result.success(17)),
+            observe(loader, "top", 9, resume = Result.failure(failure)),
+        )
+        val original = results(plain)
+        val selected = results(edited)
+        assertNotEquals(original.take(2), selected.take(2))
+        // Replacing the last expression with a statement and a constant can remove tail delegation.
+        assertTrue(original.last().endsWith("sameError=true"))
+        assertTrue(selected.last().endsWith("sameError=true"))
+        assertEquals(original, results(instrumented))
+        activeMutant = site.id
+        assertEquals(selected, results(instrumented))
     }
 
     @Test
@@ -327,6 +408,44 @@ class SuspendReturnHolderTest {
     }
 
     @Test
+    fun aSuspendOperandKeepsItsLocalClassesCallableReferencesAndFieldAccesses(@TempDir dir: File) {
+        val src = """
+            $header
+            import dev.mutakt.compiler.JavaFieldFixture
+            @Suppress("mutakt") fun value(x: Any): Int = 7
+            suspend fun field(xs: List<Int>): Int = if (xs.isEmpty()) JavaFieldFixture(7).number else holderLeaf(xs)
+            suspend fun klass(xs: List<Int>): Int {
+                class Local
+                return if (xs.isEmpty()) value(Local::class) else holderLeaf(xs)
+            }
+            suspend fun instance(xs: List<Int>): Int = if (xs.isEmpty()) value(object {}) else holderLeaf(xs)
+            suspend fun reference(xs: List<Int>): Int = if (xs.isEmpty()) value(::value) else holderLeaf(xs)
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val original = compile(src, enabled = false)
+        val edited = compile(src, catalog)
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it[0] == "suspend_return" }
+        val expected = linkedMapOf(
+            "field" to "accesses a field", "klass" to "uses a local class",
+            "instance" to "must keep its JVM identity", "reference" to "must keep its JVM identity",
+        )
+        assertEquals(expected.size, skipped.size, skipped.toString())
+        for ((name, reason) in expected) {
+            val line = src.lines().indexOfFirst { if (name == "klass") "value(Local::class)" in it else "fun $name(" in it } + 1
+            val record = skipped.single { it[2].toInt() == line }
+            assertTrue(reason in record[4], record.toString())
+            for (xs in listOf(emptyList(), listOf(13))) {
+                fun read(loader: ClassLoader) = loader.loadClass("SourceKt").getMethod(name, List::class.java, Continuation::class.java)
+                    .invoke(null, xs, Sink())
+                assertEquals(if (xs.isEmpty()) 7 else 13, read(original), name)
+                assertEquals(read(original), read(edited), name)
+            }
+        }
+        assertTrue(MutantCatalog.read(catalog).none { it.operator == "ZeroReturn" })
+        assertEquals(shape(outputOf(original)), shape(outputOf(edited)))
+    }
+
+    @Test
     fun `a public inline function calls its helper from a consumer in another module and package`(@TempDir dir: File) {
         val producer = """
             package lib
@@ -381,6 +500,209 @@ class SuspendReturnHolderTest {
                     }
                 }
             }
+        }
+    }
+
+    @Test
+    fun sharingAndLiftingArgumentsPreserveEvaluationAcrossSuspension(@TempDir dir: File) {
+        val definitions = """
+            $header
+            @Suppress("mutakt") internal suspend fun read(xs: List<Int>, fallback: List<Int> = holderArg(xs)): Int = holderLeaf(fallback)
+            class Box
+            object Token
+            @Suppress("mutakt") suspend fun inspect(xs: List<Int>, a: Any?, b: Any? = null, c: Any? = null, d: Any? = null, e: Any? = null): Int =
+                holderLeaf(xs)
+            class Outer<T>(val xs: List<Int>, val t: T) {
+                inner class Inner<U>(val u: U) {
+                    suspend fun get(): Int = inspect(holderArg(xs), t, u)
+                }
+            }
+            @Suppress("mutakt") suspend fun generic(xs: List<Int>): Int = Outer(xs, 2).Inner("a").get()
+            @Suppress("mutakt") suspend fun typed(xs: List<Int>): Int = lift<Int>(xs)
+        """.trimIndent()
+        val bodies = linkedMapOf(
+            "defaults" to "read(holderArg(xs))",
+            "widened" to "inspect(xs, holderArg(xs), 1, Box(), Token, { 7 })",
+            "star" to "inspect(xs, xs as List<*>)",
+            "lift" to "inspect(xs, xs as List<Map<*, T>>)",
+        )
+        fun source(replace: Boolean) = buildString {
+            appendLine(if (replace) definitions.replace("= inspect(holderArg(xs), t, u)", "{ inspect(holderArg(xs), t, u); return 0 }") else definitions)
+            for ((name, body) in bodies) {
+                val inline = if (name == "lift") "inline fun <reified T>" else "fun"
+                val expression = if (replace) "{ $body; return 0 }" else "= $body"
+                appendLine("suspend $inline $name(xs: List<Int>): Int $expression")
+            }
+        }
+        val catalog = File(dir, "shared.tsv")
+        val original = compile(source(false), enabled = false)
+        val edited = compile(source(true), enabled = false)
+        val instrumented = compile(source(false), catalog)
+        val returns = MutantCatalog.read(catalog).filter { it.operator == "ZeroReturn" }
+        assertEquals(5, returns.size, File(dir, SCOPE_FILE_NAME).readText())
+        val failure = IllegalArgumentException("failure")
+        for ((entry, declaration) in mapOf("defaults" to "defaults", "widened" to "widened",
+            "generic" to "get", "typed" to "lift", "star" to "star")) {
+            val line = source(false).lines().indexOfFirst { " $declaration(" in it && "suspend" in it } + 1
+            val site = returns.single { it.line == line }
+            fun run(loader: ClassLoader) = listOf(
+                observe(loader, entry, 17),
+                observe(loader, entry, 17, resume = Result.success(91)),
+                observe(loader, entry, 17, resume = Result.failure(failure)),
+                observe(loader, entry, 17, failure = failure),
+            )
+            activeMutant = NO_MUTANT
+            val expected = run(original)
+            assertEquals(expected, run(instrumented), entry)
+            val changed = run(edited)
+            assertNotEquals(expected.take(2), changed.take(2), entry)
+            activeMutant = site.id
+            assertEquals(changed, run(instrumented), entry)
+        }
+    }
+
+    @Test
+    fun nestedLocalTypesAndChangingCapturesStayOutOfTheFileHelper(@TempDir dir: File) {
+        val src = """
+            $header
+            @Suppress("mutakt") suspend fun read(xs: List<Int>, token: List<*>): Int = holderLeaf(xs)
+            @Suppress("mutakt") suspend inline fun immediate(n: Int = 19): Int = n
+            suspend fun local(xs: List<Int>): Int {
+                class Local
+                val nested: List<Map<*, List<Local?>>> = emptyList()
+                return read(xs, nested)
+            }
+            suspend fun changing(xs: List<Int>): Int {
+                var result = 1
+                return try { result = holderLeaf(xs); result } finally { result = 0 }
+            }
+            suspend fun omitted(xs: List<Int>): Int = immediate()
+            suspend fun safe(xs: List<Int>): Int {
+                val nested: List<Map<*, List<String?>>> = emptyList()
+                return read(xs, nested)
+            }
+        """.trimIndent()
+        val catalog = File(dir, "local.tsv")
+        val original = compile(src, enabled = false)
+        val measured = compile(src, catalog)
+        val lines = File(dir, SCOPE_FILE_NAME).readLines().map { it.split('\t') }.filter { it[0] == "suspend_return" }
+        for ((text, reason) in mapOf("return read" to "local class", "return try" to "variable", "fun omitted" to "inline expansion")) {
+            val line = src.lines().indexOfFirst { text in it } + 1
+            assertTrue(lines.any { it[2].toInt() == line && reason in it[4] }, lines.toString())
+        }
+        val site = MutantCatalog.read(catalog).single { it.operator == "ZeroReturn" }
+        assertEquals(src.lines().indexOfLast { "return read" in it } + 1, site.line)
+        for (name in listOf("local", "changing", "omitted", "safe")) {
+            fun invoke(loader: ClassLoader) = loader.call(name, listOf(5), Sink())
+            activeMutant = NO_MUTANT
+            val result = invoke(original)
+            assertEquals(result, invoke(measured))
+            activeMutant = site.id
+            assertEquals(if (name == "safe") 0 else result, invoke(measured))
+        }
+    }
+
+    @Test
+    fun immediateResumeFromTheIntrinsicPreservesFailureIdentity(@TempDir dir: File) {
+        val src = """
+            import kotlin.coroutines.*
+            import kotlin.coroutines.intrinsics.*
+            suspend fun dispatch(failure: Throwable?): Int = suspendCoroutineUninterceptedOrReturn { c ->
+                if (failure == null) c.resume(13) else c.resumeWithException(failure)
+                COROUTINE_SUSPENDED
+            }
+        """.trimIndent()
+        val catalog = File(dir, "intrinsic.tsv")
+        val original = compile(src, enabled = false)
+        val measured = compile(src, catalog)
+        val site = MutantCatalog.read(catalog).single { it.operator == "ZeroReturn" }
+        fun checkOutcome(loader: ClassLoader, failure: Throwable?, expected: Int?) {
+            val sink = Sink()
+            assertSame(COROUTINE_SUSPENDED, loader.call("dispatch", failure, sink))
+            assertEquals(1, sink.calls)
+            assertEquals(expected, sink.value)
+            assertSame(failure, sink.error)
+        }
+        val failure = CancellationException("stopped")
+        for (loader in listOf(original, measured)) {
+            checkOutcome(loader, null, 13)
+            checkOutcome(loader, failure, null)
+        }
+        activeMutant = site.id
+        checkOutcome(measured, null, 0)
+        checkOutcome(measured, failure, null)
+    }
+
+    @Test
+    fun nestedClassHelpersCopyOnlyVisibleTypeParameters(@TempDir dir: File) {
+        val source = """
+            @Suppress("mutakt") suspend fun leaf(values: List<*>): Int = values.size
+            class Outer<T> {
+                class Nested<U> {
+                    suspend fun compute(values: List<U>): Int = leaf(values)
+                }
+            }
+            @Suppress("mutakt") suspend fun read() = Outer.Nested<Int>().compute(listOf(3, 5))
+        """.trimIndent()
+        val catalog = File(dir, "nested.tsv")
+        val loader = compile(source, catalog)
+        val helper = loader.loadClass("SourceKt\$mutakt").declaredMethods.single()
+        assertEquals(1, helper.typeParameters.size, helper.toGenericString())
+        val site = MutantCatalog.read(catalog).single()
+        assertEquals("ZeroReturn", site.operator)
+        assertEquals(2, loader.call("read", Sink()))
+        activeMutant = site.id
+        assertEquals(0, loader.call("read", Sink()))
+    }
+
+    @Test
+    fun changingArgumentsKeepValueClassesAndSuspendingConversionsInScope(@TempDir dir: File) {
+        val source = """
+            @JvmInline value class Value(val count: Int)
+            @Suppress("mutakt") suspend fun leaf(arg: Any): Int = 8
+            @Suppress("mutakt") suspend fun convert(x: Int): Int = x
+            @Suppress("mutakt") suspend fun readValue(x: Value): Int = x.count
+            suspend fun byValue(v: Value): Int {
+                var local = v
+                return readValue(local)
+            }
+            suspend fun byCall(n: Int): Int {
+                var local = n
+                return leaf(convert(local))
+            }
+            suspend fun safe(n: Int): Int = convert(n)
+            @Suppress("mutakt") suspend fun read() = listOf(byValue(Value(5)), byCall(7), safe(9))
+        """.trimIndent()
+        val catalog = File(dir, "representation.tsv")
+        val loader = compile(source, catalog)
+        val skipped = File(dir, SCOPE_FILE_NAME).readLines().filter { it.startsWith("suspend_return\t") }
+        assertEquals(2, skipped.count { "variable that can change" in it }, skipped.toString())
+        val site = MutantCatalog.read(catalog).single { it.operator == "ZeroReturn" }
+        assertTrue("fun safe(" in source.lines()[site.line - 1])
+        assertEquals(listOf(5, 8, 9), loader.call("read", Sink()))
+        activeMutant = site.id
+        assertEquals(listOf(5, 8, 0), loader.call("read", Sink()))
+    }
+
+    @Test
+    fun aNestedCastKeepsItsReifiedTypeInTheCaller(@TempDir dir: File) {
+        val source = """
+            @Suppress("mutakt") suspend fun leaf(x: Any?): Int = 7
+            suspend inline fun <reified T> typed(x: Any?): Int =
+                if (x == null) leaf(x) else leaf(x as List<Map<*, T>>)
+            suspend fun ordinary(x: Any?): Int =
+                if (x == null) leaf(x) else leaf(x as List<Map<*, String>>)
+            @Suppress("mutakt") suspend fun read(x: Any?) = listOf(typed<String>(x), ordinary(x))
+        """.trimIndent()
+        val catalog = File(dir, "types.tsv")
+        val loader = compile(source, catalog)
+        val site = MutantCatalog.read(catalog).single { it.operator == "ZeroReturn" }
+        assertTrue("Map<*, String>" in source.lines()[site.line - 1])
+        for (arg in listOf(null, listOf(mapOf(1 to "a")))) {
+            activeMutant = NO_MUTANT
+            assertEquals(listOf(7, 7), loader.call("read", arg, Sink()))
+            activeMutant = site.id
+            assertEquals(listOf(7, 0), loader.call("read", arg, Sink()))
         }
     }
 }

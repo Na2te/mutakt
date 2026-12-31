@@ -12,7 +12,7 @@ import java.io.File
 class ToolchainTest {
     // 러너는 테스트 JVM에서 돌아서 Java 11에서도 돌아야 함. JUnit 6은 Java 17 이상이 필요해 11에서는 JUnit 5를 씀.
     @ParameterizedTest
-    @CsvSource("17, 6.1.3", "11, 5.14.4")
+    @CsvSource("17, 6.1.3", "11, 5.14.5")
     fun `tests run on the JDK of the test task's toolchain`(java: Int, junit: String, @TempDir dir: File) {
         val jdk = System.getProperty("mutakt.jdk$java")
         assumeTrue(jdk != null, "needs a JDK $java on this machine")

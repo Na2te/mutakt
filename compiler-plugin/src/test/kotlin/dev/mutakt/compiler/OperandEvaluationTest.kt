@@ -127,6 +127,39 @@ class OperandEvaluationTest {
     }
 
     @Test
+    fun negatingANonNullJavaBooleanKeepsItsBooleanValue(@TempDir dir: File) {
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile("""
+            import dev.mutakt.compiler.JavaReceivers
+            fun flip(value: Boolean) = !JavaReceivers.boxedFlag(value)
+        """.trimIndent(), catalog)
+        fun results() = listOf(loader.call("flip", true), loader.call("flip", false))
+        assertEquals(listOf(false, true), results())
+        activeMutant = MutantCatalog.read(catalog).single { it.operator == "RemoveBooleanNegation" }.id
+        assertEquals(listOf(true, false), results())
+    }
+
+    @Test
+    fun aDynamicAnyKeyDoesNotForceUnboxingOfAFloatingSubject(@TempDir dir: File) {
+        val source = """
+            import dev.mutakt.compiler.JavaNumbers
+            fun doubleKey(key: Any) = when (JavaNumbers.lyingNotNullDouble()) { key -> "on"; else -> "off" }
+            fun floatKey(key: Any) = when (JavaNumbers.lyingNotNullFloat()) { key -> "on"; else -> "off" }
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val plain = compile(source, enabled = false)
+        val loader = compile(source, catalog)
+        val sites = MutantCatalog.read(catalog).filter { it.operator == "NegateEquality" }
+        for ((name, key) in listOf("doubleKey" to 1.0, "floatKey" to 1f)) {
+            activeMutant = NO_MUTANT
+            assertEquals("off", plain.call(name, key))
+            assertEquals("off", loader.call(name, key))
+            activeMutant = sites.single { "fun $name(" in source.lines()[it.line - 1] }.id
+            assertEquals("on", loader.call(name, key))
+        }
+    }
+
+    @Test
     fun `a null Java @NotNull Double or Float subject of when throws before a branch value runs`() {
         val loader = compile(
             """

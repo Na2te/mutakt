@@ -57,6 +57,20 @@ class RunMetadataTest {
     }
 
     @Test
+    fun emptyAndMalformedReportsCannotBeScoredAgainstAPopulatedCatalog() {
+        val catalog = listOf(":#0")
+        val empty = relation(catalog, emptyList())
+        assertEquals("unavailable", empty["score"])
+        assertEquals("no mutants judged", empty["score_unavailable_reason"])
+        assertEquals("1", empty["unjudged_mutants"])
+
+        val malformed = relation(catalog, listOf(emptyList()))
+        assertEquals("unavailable", malformed["score"])
+        assertEquals("1 report rows are malformed or have an unknown verdict", malformed["score_unavailable_reason"])
+        assertEquals("1", malformed["unjudged_mutants"])
+    }
+
+    @Test
     fun `no mutants is not full coverage and has no score`() {
         val relation = relation(emptyList(), emptyList())
         assertEquals("unavailable", relation["score"])
@@ -147,6 +161,36 @@ class RunMetadataTest {
     }
 
     @Test
+    fun scoringRequiresTheCatalogFileForTheReportedMutant(@TempDir dir: File) {
+        val catalog = dir.resolve("mutants.tsv")
+        val rows = listOf(row(":#0", "KILLED"))
+        fun score(file: File?) = reportRelationship(file.readTaskCatalog(), rows, null).entries.toMap().getValue("score")
+
+        assertEquals("unavailable", score(null))
+        assertEquals("unavailable", score(dir))
+        assertEquals("unavailable", score(catalog))
+        catalog.writeText(catalogFile(listOf(catalogRow(":#0"))).joinToString("\n"))
+        assertEquals("100%", score(catalog))
+        catalog.writeText(catalogFile(listOf(catalogRow(":#1"))).joinToString("\n"))
+        assertEquals("unavailable", score(catalog))
+    }
+
+    @Test
+    fun metadataTruncationPreservesCompleteCharactersAtTheLimit() {
+        val prefix = "가".repeat(METADATA_VALUE_LIMIT - 1)
+        val exact = prefix + "a"
+        val pair = "\uD83E\uDDEA"
+        val exactWithPair = prefix.dropLast(1) + pair
+        fun value(text: String) = renderRunMetadata(listOf("name" to text)).lines()[1].substringAfter('\t')
+
+        assertEquals(exact, value(exact))
+        assertEquals(exactWithPair, value(exactWithPair))
+        assertEquals(exact + "...(truncated)", value(exact + "b"))
+        assertEquals(exactWithPair + "...(truncated)", value(exactWithPair + "b"))
+        assertEquals(prefix + "...(truncated)", value(prefix + pair))
+    }
+
+    @Test
     fun `rendering escapes control characters and bounds long values`() {
         val text = renderRunMetadata(listOf("a" to "x\ty\nz\\", "long" to "q".repeat(METADATA_VALUE_LIMIT + 50)))
         val lines = text.lines().filter { it.isNotEmpty() }
@@ -219,6 +263,65 @@ class RunMetadataTest {
         }
     }
 
+    @Test
+    fun metadataRequiresAnUnambiguousReadableCompilerScope(@TempDir dir: File) {
+        val catalog = dir.resolve("mutants.tsv").apply { writeText(CATALOG_HEADER + "\n") }
+        val (scope, manifest) = scopeFiles(catalog)
+        fun hash(file: File) = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(file.readBytes()))
+        fun metadata(module: String? = ":lib") = CompilerScope.read(catalog, module).entries(emptyMap()).toMap()
+        fun entries(vararg rows: String): Map<String, String> {
+            val header = listOf("kind\tfile\tline\tname\tdetail", "format\t-\t-\t1\t-",
+                "module\t-\t-\t:lib\t-", "catalog_sha256\t-\t-\t${hash(catalog)}\t-")
+            scope.writeText((header + rows).joinToString("\n", postfix = "\n"))
+            manifest.writeText("catalog\t${hash(catalog)}\nscope\t${hash(scope)}\n")
+            return metadata()
+        }
+        val operator = "operator\t-\t-\tTrueReturn\t-"
+        val names = listOf("path\\\\name", "path\\tname", "path\\nname", "path\\rname", "pathname")
+        val verified = entries(operator, *names.map { "source\t$it.kt\t-\t-\tsuppressed" }.toTypedArray())
+        assertEquals("verified", verified["compiler_scope"])
+        assertEquals(names.size.toString(), verified["source_files_suppressed"])
+        assertEquals("unknown: scope module or variant does not match", metadata(null)["compiler_scope"])
+
+        catalog.appendText(":lib#0\tTrueReturn\tApp.kt\t8\t5\n:lib#1\tTrueReturn\tApp.kt\t12\t5\n")
+        val mixed = entries(
+            operator, "source\tApp.kt\t-\t-\tincluded", "source\tOther.kt\t-\t-\texcluded",
+            "source\tHidden.kt\t-\t-\tsuppressed", "suppressed\tHidden.kt\t-\tfile\t-",
+            "suppressed\tApp.kt\t3\ta\t-", "suppressed\tApp.kt\t4\tb\t-",
+            "partial\tApp.kt\t8\t:lib#0\tfirst;column=5", "partial\tApp.kt\t8\t:lib#0\tsecond;column=5",
+            "partial\tApp.kt\t12\t:lib#1\tthird;column=5",
+        )
+        assertEquals("TrueReturn", mixed["operator_contract"])
+        assertEquals("1", mixed["source_files_included"])
+        assertEquals("1", mixed["source_files_excluded"])
+        assertEquals("1", mixed["source_files_suppressed"])
+        assertEquals("2", mixed["suppressed_declarations"])
+        assertEquals("2", mixed["partial_mutants"])
+        val verdicts = CompilerScope.read(catalog, ":lib").entries(mapOf(":lib#0" to "KILLED")).toMap()
+        assertEquals("KILLED=1,NOT_JUDGED=1", verdicts["partial_verdicts"])
+
+        val invalid = listOf(
+            emptyList<String>() to "invalid compiler scope facts",
+            listOf(operator, operator) to "invalid compiler scope facts",
+            listOf(operator, "format\t-\t-\t1\t-") to "legacy or unsupported scope format",
+            listOf(operator, "source\tApp.kt\t-\t-\tother") to "invalid compiler scope facts",
+            listOf(operator, "source\ttruncated") to "invalid scope.tsv row",
+            listOf(operator, "source\tApp\\q.kt\t-\t-\tincluded") to "invalid scope.tsv encoding",
+            listOf(operator, "source\tApp.kt\t-\t-\ttrailing\\") to "invalid scope.tsv encoding",
+        )
+        for ((rows, reason) in invalid) {
+            val invalidEntries = entries(*rows.toTypedArray())
+            assertEquals("unknown: $reason", invalidEntries["compiler_scope"])
+            assertEquals("unknown: $reason", invalidEntries["source_files_included"])
+        }
+        scope.writeText("")
+        assertEquals("unknown: invalid scope.tsv header", metadata()["compiler_scope"])
+        scope.writeBytes(byteArrayOf(0xc3.toByte()))
+        val unreadable = metadata()
+        assertTrue(unreadable.getValue("compiler_scope").startsWith("unknown:"))
+        assertEquals(unreadable["compiler_scope"], unreadable["source_files_included"])
+    }
+
     private fun ageProject(dir: File): SampleProject {
         val sample = SampleProject(dir)
         sample.source("src/main/kotlin/Age.kt", "fun adult(age: Int) = age >= 18")
@@ -238,10 +341,19 @@ class RunMetadataTest {
         .associate { it.substringBefore('\t') to it.substringAfter('\t') }
 
     @Test
-    fun `a summary cannot point users to a surviving mutant from another file`(@TempDir dir: File) {
+    fun `verified scope shows only a known project relative source path`() {
+        val metadata = mapOf("compiler_scope" to "verified", "target_project" to "none")
+        for (file in listOf(null, "unknown", "external", "none")) {
+            val lines = scopeSummaryLines(if (file == null) metadata else metadata + ("scope_file" to file))
+            assertTrue(lines.any { "source project unknown" in it })
+            assertFalse(lines.any { "source details in" in it })
+        }
+        val root = metadata + mapOf("task" to ":mutate", "scope_file" to "build/scope.tsv")
+        assertTrue(scopeSummaryLines(root).any { "source details in build/scope.tsv (relative to source project :)" in it })
+    }
+
+    private fun summaryProject(dir: File): SampleProject {
         val sample = SampleProject(dir)
-        File(dir, "catalog.tsv").writeText("$CATALOG_HEADER\n:#0\tOp\tA.kt\t1\t1\n")
-        File(dir, "report.tsv").writeText(":#0\tOp\tB.kt\t1\tSURVIVED\t1\n")
         File(dir, "build.gradle.kts").appendText("""
 
             tasks.register<dev.mutakt.gradle.MutateSummaryTask>("checkSummary") {
@@ -249,12 +361,34 @@ class RunMetadataTest {
                 report.set(layout.projectDirectory.file("report.tsv"))
                 notJudged.set(layout.projectDirectory.file("reason.txt"))
                 runMetadata.set(layout.projectDirectory.file("metadata.tsv"))
+                failureLog.set(layout.projectDirectory.file("missing.log"))
                 projectDir.set(layout.projectDirectory.asFile)
             }
         """)
+        return sample
+    }
+
+    @Test
+    fun `a summary cannot point users to a surviving mutant from another file`(@TempDir dir: File) {
+        val sample = summaryProject(dir)
+        File(dir, "catalog.tsv").writeText("$CATALOG_HEADER\n:#0\tOp\tA.kt\t1\t1\n")
+        File(dir, "report.tsv").writeText(":#0\tOp\tB.kt\t1\tSURVIVED\t1\n")
         val output = sample.gradle("checkSummary").build().output
         assertTrue("score unavailable" in output && "different source point" in output, output)
         assertFalse("1 survived" in output || "B.kt:1:1" in output, output)
+    }
+
+    @Test
+    fun `a summary of a truncated report never claims a perfect score`(@TempDir dir: File) {
+        val sample = summaryProject(dir)
+        File(dir, "catalog.tsv").writeText("$CATALOG_HEADER\n:#0\tOp\tA.kt\t1\t1\n:#1\tOp\tA.kt\t2\t1\n")
+        File(dir, "report.tsv").writeText("\n:#0\tOp\tA.kt\t1\tKILLED\t1\n\n")
+        File(dir, "metadata.tsv").writeText("key\tvalue\nstatus\tcompleted\nfailure_log\tmissing.log\n")
+
+        val output = sample.gradle("checkSummary").build().output
+
+        assertTrue("score unavailable" in output && "no report row" in output, output)
+        assertFalse("score 100%" in output || "assertion failure log at" in output, output)
     }
 
     @ParameterizedTest(name = "{0}")
@@ -386,6 +520,21 @@ class RunMetadataTest {
         val failed = sample.gradle("mutate", "-Pmutakt=true").buildAndFail()
         assertTrue("invalid catalog" in failed.output && "invalid header" in failed.output, failed.output)
         assertFalse(File(dir, "build/mutakt/report.tsv").exists())
+    }
+
+    @Test
+    fun `a large test suite records its full size and only the first twenty names`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\ntasks.test { enabled = false }\n")
+        sample.source("src/main/kotlin/Feature.kt", "fun feature() = true")
+        val classes = (1..21).map { "Check" + it.toString().padStart(2, '0') }
+        sample.source("src/test/kotlin/Checks.kt", classes.joinToString("\n") { "class $it" })
+
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        val metadata = File(dir, "build/mutakt/run-metadata.tsv")
+        val entries = values(metadata)
+        assertEquals("21", entries["test_class_count"])
+        assertEquals(classes.take(20).joinToString(",") + ",...", entries["test_classes"])
     }
 
     @Test

@@ -1,11 +1,63 @@
 package dev.mutakt.compiler
 
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 
 /** 정상으로 끝나는 모든 길에서 이미 그 상수를 돌려주는 반환에는 반환 변이체를 만들지 않는지 봄. */
 class EquivalentReturnTest {
+    @Test
+    fun unreachableAlternativesCannotChangeTheOnlyReturnValue(@TempDir dir: File) {
+        val source = """
+            fun always(x: Boolean) = true || x
+            fun never(x: Boolean) = false && x
+            fun folded() = (1 + 2 == 3) || (7 / 0 > 0)
+            fun variable(x: Boolean) = false || x
+            fun live(x: Boolean) = if (x) true else false
+            fun direct(x: Boolean) = if (true) true else x
+        """.trimIndent()
+        val catalog = File(dir, "mutants.tsv")
+        val loader = compile(source, catalog)
+        val edits = MutantCatalog.read(catalog)
+        fun returns(line: Int) = edits.filter { it.line == line && it.operator.endsWith("Return") }
+            .map { it.operator }.sorted()
+        assertEquals(listOf("FalseReturn"), returns(1))
+        assertEquals(listOf("TrueReturn"), returns(2))
+        assertEquals(listOf("FalseReturn"), returns(3))
+        assertEquals(listOf("FalseReturn", "TrueReturn"), returns(4))
+        assertEquals(listOf("FalseReturn", "TrueReturn"), returns(5))
+        assertEquals(listOf("FalseReturn"), returns(6))
+        assertEquals(true, loader.call("folded"))
+        for (x in listOf(true, false)) {
+            assertEquals(true, loader.call("always", x))
+            assertEquals(false, loader.call("never", x))
+            assertEquals(x, loader.call("variable", x))
+            assertEquals(x, loader.call("live", x))
+            assertEquals(true, loader.call("direct", x))
+        }
+    }
+
+    @Test
+    fun `casts of null skip NullReturn while casts of unknown values still evaluate and can change`(@TempDir dir: File) {
+        val source = """
+            fun literal(unused: Any?): String? = null as String?
+            fun empty(x: Nothing?): String? = x as? String
+            fun nested(x: Nothing?): String? = (x as Any?) as String?
+            fun checked(x: Any?): String? = x as String?
+            fun safe(x: Any?): String? = x as? String
+        """.trimIndent()
+        val edits = mapOf(
+            ("checked" to "NullReturn") to "fun checked_NullReturn(x: Any?): String? = run { x as String?; null }",
+            ("safe" to "NullReturn") to "fun safe_NullReturn(x: Any?): String? = run { x as? String; null }",
+        )
+        val values = listOf(null, "text", 42)
+        assertMatchesHandEdits(
+            dir, source, edits,
+            mapOf("literal" to values, "empty" to listOf(null), "nested" to listOf(null), "checked" to values, "safe" to values),
+        )
+    }
+
     @Test
     fun `returns that only complete with the constant get no return mutant and the rest match the hand edit`(@TempDir dir: File) {
         // `Nothing`으로 끝나는 갈래(`error`·`throw`·`TODO`·`Nothing` 함수)는 따지지 않음. `both`는 `false`로도 끝나 둘 다 남음.

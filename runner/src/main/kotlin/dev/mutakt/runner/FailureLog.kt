@@ -22,13 +22,18 @@ class FailureDetails {
 
     @Synchronized
     fun record(escapedId: String, exceptionType: String?, exception: Throwable?, testClass: String?) {
-        if (escapedId in rows || escapedId.length > DIAGNOSTIC_ATTEMPT_BYTES - bytes) return
+        val remaining = DIAGNOSTIC_ATTEMPT_BYTES - bytes
+        if (escapedId in rows || escapedId.length > remaining) return
         val type = exceptionType?.takeIf(::binaryName) ?: UNKNOWN
+        val prefix = "$escapedId\t$type\t"
         val testFrame = testClass?.takeIf(::binaryName)?.let { owner ->
+            // getStackTrace can run user code. Even the shortest possible frame must fit with the final LF.
+            val shortest = minOf(UNKNOWN.length, "$owner:1".toByteArray().size)
+            if (prefix.toByteArray().size + shortest + 1 > remaining) return
             exception?.stackTrace?.firstOrNull { it.className == owner && it.lineNumber > 0 }?.let { "$owner:${it.lineNumber}" }
         } ?: UNKNOWN
-        val row = "$escapedId\t$type\t$testFrame\n".toByteArray()
-        if (row.size <= DIAGNOSTIC_ATTEMPT_BYTES - bytes) {
+        val row = "$prefix$testFrame\n".toByteArray()
+        if (row.size <= remaining) {
             rows[escapedId] = row
             bytes += row.size
         }

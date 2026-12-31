@@ -1,5 +1,6 @@
 buildscript {
-    dependencies { classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21") }
+    val kotlinVersion = providers.gradleProperty("kotlinVersion").getOrElse("2.4.21")
+    dependencies { classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlinVersion") }
 }
 plugins {
     id("com.android.library")

@@ -31,8 +31,10 @@ import org.gradle.api.tasks.TaskAction
 import org.gradle.jvm.toolchain.JavaLauncher
 import org.gradle.process.ExecOperations
 import org.gradle.work.DisableCachingByDefault
+import java.io.BufferedReader
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.nio.charset.Charset
 import java.security.MessageDigest
 import java.time.Duration
@@ -48,11 +50,11 @@ private const val NESTED_INIT_SCRIPT = "mutakt-nested.init.gradle"
 private const val NESTED_SELECTION_SCRIPT = "mutakt-selection.init.gradle"
 
 /** 파일 내용의 SHA-256. 없거나 읽지 못하면 그 사실을 적은 글. 읽지 못하던 파일을 읽게 되어도 값이 바뀜. */
-private fun contentHash(file: File): String = when {
+internal fun contentHash(file: File): String = when {
     !file.exists() -> "absent"
     !file.isFile -> "not a file"
     else -> try {
-        HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(file.readBytes()))
+        digest(file)
     } catch (e: IOException) {
         "unreadable"
     }
@@ -89,24 +91,55 @@ private val ANONYMOUS_CLASS = Regex(""".*\$\d+""")
 /** `1 mutant`·`2 mutants`처럼 수에 맞춘 변이체 수. */
 private fun mutants(count: Int) = if (count == 1) "1 mutant" else "$count mutants"
 
+internal class TaskResult(val rows: List<List<String>>, val reason: String?) {
+    val status = if (rows.isEmpty()) "not_judged" else "completed"
+}
+
+/** 정상 종료한 러너도 판정을 다 마쳤거나 빈 보고서와 미판정 사유를 함께 남겨야 함. 변이체가 없으면 사유도 필요 없음. */
+internal fun readTaskResult(task: String, catalog: TaskCatalog?, report: File, notJudged: File): TaskResult {
+    if (!report.isFile) throw GradleException("mutakt: missing mutation report for $task")
+    val rows = checkTaskReport(task, catalog, report.readLines())
+    val reason = notJudged.takeIf { it.isFile }?.readText()
+    val expected = catalog?.points?.size ?: 0
+    if (reason != null) {
+        if (rows.isNotEmpty()) throw GradleException("mutakt: $task has both mutation verdicts and a not-judged reason")
+        if (reason.isBlank()) throw GradleException("mutakt: empty not-judged reason for $task")
+    } else if (rows.size != expected) {
+        throw GradleException("mutakt: the runner judged ${rows.size} of ${mutants(expected)} and stopped")
+    }
+    return TaskResult(rows, reason)
+}
+
 /** JUnit Platform Launcher가 테스트 엔진을 찾는 ServiceLoader 등록 파일. */
 internal const val TEST_ENGINE_SERVICE = "META-INF/services/org.junit.platform.engine.TestEngine"
 
+/** ServiceLoader 등록 파일에서 주석과 빈 줄을 빼고 엔진 이름을 확인함. */
+internal fun InputStream.hasEngineProvider(matches: (String) -> Boolean = String::isNotEmpty): Boolean =
+    BufferedReader(reader()).use { service ->
+        service.lineSequence().any { matches(it.substringBefore('#').trim()) }
+    }
+
 /**
- * 클래스패스 항목 [entry]에 JUnit Platform 테스트 엔진이 등록되어 있는지. [entry]는 디렉터리나 jar임.
+ * 클래스패스 항목 [entry]에 JUnit Platform 테스트 엔진이 등록되어 있는지. JVM처럼 확장자에 관계없이 아카이브를 확인함.
  *
  * Launcher나 엔진 API(`junit-platform-engine`)만 있으면 Launcher가 엔진을 찾지 못해 테스트를 하나도 돌리지 못함.
  * Kotest처럼 JUnit 밖의 엔진도 이 파일로 등록함.
  */
-private fun hasTestEngine(entry: File): Boolean = when {
-    entry.isDirectory -> File(entry, TEST_ENGINE_SERVICE).isFile
-    entry.isFile && entry.extension.equals("jar", ignoreCase = true) -> try {
-        ZipFile(entry).use { it.getEntry(TEST_ENGINE_SERVICE) != null }
-    } catch (e: IOException) {
-        // Git LFS 포인터만 남은 jar처럼 zip이 아닌 jar는 테스트 JVM도 조용히 건너뜀. 엔진이 없는 것과 같음.
-        false
+internal fun hasTestEngine(entry: File): Boolean = try {
+    when {
+        entry.isDirectory -> {
+            val service = File(entry, TEST_ENGINE_SERVICE)
+            service.isFile && service.inputStream().hasEngineProvider()
+        }
+        entry.isFile -> ZipFile(entry).use { archive ->
+            val service = archive.getEntry(TEST_ENGINE_SERVICE)
+            service != null && archive.getInputStream(service).hasEngineProvider()
+        }
+        else -> false
     }
-    else -> false
+} catch (e: IOException) {
+    // Git LFS 포인터처럼 열 수 없는 아카이브는 클래스패스의 다음 항목을 계속 확인함.
+    false
 }
 
 /**
@@ -660,7 +693,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
                 // 실패나 0%로 남기지 않음. 다른 모듈의 테스트로 검증하는 코드일 수 있고, 멀티모듈 전체의 실행을 막게 됨.
                 notJudgedFile.writeText("no test classes found, so $mutantsAre not judged")
             }
-            writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, gradleTest, "not_judged")
+            writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel, requestedParallel, forksPerRun, budget, gradleTest)
             publishHeld(publication, taskLock, emptyMap())
             return
         }
@@ -671,7 +704,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
             // JUnit 6은 Java 17 이상에서만 돎. Gradle도 테스트 의존성을 17보다 낮은 Java용으로 고르면 JUnit 6을 받지 않음.
             // 그래서 테스트 JVM이나 그 Java가 17보다 낮으면 JUnit 5 버전을 적음.
             val testJava = javaLauncher.get().metadata.languageVersion.asInt()
-            val junit = if (minOf(testJava, testTargetJava.getOrElse(testJava)) < 17) "5.14.4" else "6.1.3"
+            val junit = if (minOf(testJava, testTargetJava.getOrElse(testJava)) < 17) "5.14.5" else "6.1.3"
             val problem = frameworkProblem?.let {
                 "direct JUnit execution cannot apply $it configured on ${gradleTestSettings.get().getValue("testTask")}; " +
                     "use testExecution.set(\"auto\") or testExecution.set(\"gradle\")"
@@ -826,17 +859,8 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         requireHeld(taskLock)
         if (result.exitValue == RUNNER_LOCK_LOST) throw lockLost(null)
         if (result.exitValue != 0) throw GradleException("mutakt runner failed with exit code ${result.exitValue}")
-        // 러너가 정상 종료 코드로 끝났는데 판정이 모자라면 러너 JVM이 도중에 끝난 것임.
-        val reportLines = reportFile.takeIf { it.isFile }?.readLines().orEmpty()
-        checkTaskReport(path, taskCatalog, reportLines)
-        val judged = reportLines.count { it.isNotBlank() }
-        if (judged != mutantCount && !(judged == 0 && notJudgedFile.isFile)) {
-            throw GradleException("mutakt: the runner judged $judged of ${mutants(mutantCount)} and stopped")
-        }
-        // 러너가 판정할 수 없다고 알린 경우(테스트 클래스 없음, `test`의 `onlyIf`가 거짓)도 판정한 것이 없음.
-        val status = if (judged == 0 && notJudgedFile.isFile) "not_judged" else "completed"
         writeMetadata(metadataFile, catalogFile, taskCatalog, reportFile, notJudgedFile, classNames, parallel,
-            requestedParallel, forksPerRun, budget, gradleTest, status, if (gradleTest) emptyList() else nativeOnly)
+            requestedParallel, forksPerRun, budget, gradleTest, if (gradleTest) emptyList() else nativeOnly)
         publishHeld(publication, taskLock, if (gradleTest) records.merge() else null)
     }
 
@@ -856,13 +880,13 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         forksPerRun: Int,
         budget: Int?,
         gradleTest: Boolean,
-        status: String,
         unappliedTestSettings: List<String> = emptyList(),
     ) {
         val base = projectDir.orNull
         fun shown(file: File) = projectRelativePath(file, base)
-        val rows = if (reportFile.isFile) reportFile.readLines().filter { it.isNotBlank() }.map { it.split('\t') } else emptyList()
-        val reason = notJudgedFile.takeIf { it.isFile }?.readText()
+        val result = readTaskResult(path, taskCatalog, reportFile, notJudgedFile)
+        val rows = result.rows
+        val reason = result.reason
         val sourceFiles = taskCatalog?.points?.values?.map { it.file }?.distinct()?.size?.toString() ?: METADATA_UNKNOWN
         val sourceBase = sourceProjectDir.orNull ?: base
         val scopeFile = catalogFile.resolveSibling("scope.tsv")
@@ -871,7 +895,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         val entries = listOf(
             "schema" to "1",
             "task" to path,
-            "status" to status,
+            "status" to result.status,
             "execution_mode" to if (gradleTest) "gradle" else "junit",
             "test_task_enabled" to testTaskEnabled.get().toString(),
             "test_dry_run" to testDryRun.get().toString(),
@@ -904,7 +928,7 @@ abstract class MutateTask @Inject constructor(private val exec: ExecOperations) 
         ) + settings.toList() + reportRelationship(taskCatalog, rows, reason).entries + scopeEntries(
             taskCatalog?.points?.values.orEmpty().map { it.operator }, excludedSourceRoots.get().map(::File), sourceBase,
             variant.orNull, targetProjectPath.orNull, System.getProperty("os.name"), System.getProperty("native.encoding"), logCharset.get(),
-            CompilerScope.read(catalogFile, scopeModule.orNull), rows.filter { it.size >= 6 }.associate { it[0] to it[4] },
+            CompilerScope.read(catalogFile, scopeModule.orNull), rows.associate { it[0] to it[4] },
         )
         metadataFile.parentFile.mkdirs()
         metadataFile.writeText(renderRunMetadata(entries))

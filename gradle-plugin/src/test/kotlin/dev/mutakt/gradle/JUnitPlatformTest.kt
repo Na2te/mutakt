@@ -22,6 +22,56 @@ class JUnitPlatformTest {
         """
 
     @Test
+    fun `a Jupiter engine on the test classpath works with a zip extension`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText(
+            """
+
+            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            val archive = tasks.register<Copy>("renameEngine") {
+                from(configurations.testRuntimeClasspath)
+                include("junit-jupiter-engine-*.jar")
+                rename { "engine.zip" }
+                into(layout.buildDirectory.dir("engine"))
+            }
+            tasks.test {
+                classpath = classpath.filter { !it.name.startsWith("junit-jupiter-engine-") } +
+                    files(archive.map { it.destinationDir.resolve("engine.zip") })
+            }
+            mutakt { testExecution.set("junit") }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source("src/test/kotlin/AgeTest.kt", ageTest)
+
+        sample.gradle("test").build()
+        assertTrue(File(dir, "build/test-results/test/TEST-AgeTest.xml").isFile)
+        sample.gradle("mutate", "-Pmutakt=true").build()
+
+        assertEquals(listOf("KILLED", "SURVIVED", "SURVIVED", "KILLED"), statuses(dir))
+    }
+
+    @Test
+    fun `a service descriptor containing only comments still needs an engine`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText(
+            """
+
+            dependencies { testRuntimeOnly("org.junit.platform:junit-platform-launcher") }
+            configurations.testRuntimeClasspath { exclude(group = "org.junit.jupiter", module = "junit-jupiter-engine") }
+            """.trimIndent(),
+        )
+        sample.source("src/main/kotlin/Age.kt", "fun isAdult(age: Int) = age >= 18")
+        sample.source("src/test/kotlin/AgeTest.kt", ageTest)
+        sample.source("src/test/resources/$TEST_ENGINE_SERVICE", "# no providers\n\n  # reserved")
+
+        val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+
+        assertTrue("no JUnit Platform test engine on the test runtime classpath" in output, output)
+        assertTrue("junit-jupiter:" in output, output)
+    }
+
+    @Test
     fun `a launcher pinned below the engine is used as pinned`(@TempDir dir: File) {
         val sample = SampleProject(dir)
         // Launcher만 엔진(6.1.3)보다 낮은 버전으로 고정함.
@@ -120,18 +170,20 @@ class JUnitPlatformTest {
         assertTrue("testRuntimeOnly(\"org.junit.vintage:junit-vintage-engine:" in output, output)
     }
 
-    @Test
-    fun `tests built for Java 11 get a JUnit 5 engine line, which works there`(@TempDir dir: File) {
-        // Android 프로젝트의 JVM 모듈에서 흔한 설정. Gradle은 테스트 의존성도 Java 11에서 도는 것만 받음.
+    @ParameterizedTest
+    @CsvSource("11, 5.14.5", "17, 6.1.3")
+    fun `the suggested JUnit engine runs on the test target`(target: Int, version: String, @TempDir dir: File) {
+        // Gradle은 테스트 의존성도 대상 Java에서 도는 것만 받음. JUnit 6은 Java 17부터 지원함.
         val sample = junit4Sample(
             dir,
             """
-            java { targetCompatibility = JavaVersion.VERSION_11 }
-            kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11) } }
+            java { targetCompatibility = JavaVersion.VERSION_$target }
+            kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_$target) } }
             """,
         )
         val output = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
         val engineLine = output.lines().first { "junit-vintage-engine" in it }.substringAfter(": ")
+        assertEquals("testRuntimeOnly(\"org.junit.vintage:junit-vintage-engine:$version\")", engineLine.trim())
         File(dir, "build.gradle.kts").appendText("\ndependencies { $engineLine }\n")
 
         sample.gradle("mutate", "-Pmutakt=true").build()

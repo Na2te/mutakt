@@ -1,5 +1,6 @@
 package dev.mutakt.gradle
 
+import dev.mutakt.jvm.annotatedHelper
 import org.gradle.testkit.runner.TaskOutcome
 import org.gradle.testfixtures.ProjectBuilder
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -11,9 +12,112 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
+import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 
+class TestNGClassFileTest {
+    @Test
+    fun `a truncated header or unknown tag keeps the unreadable TestNG candidate`(@TempDir dir: File) {
+        val file = File(dir, "Helper.class")
+        fun selected(bytes: ByteArray): List<String> {
+            file.writeBytes(bytes)
+            return gradleTestNGSelection(mapOf("fixture/Helper" to file)) { null }.classes
+        }
+        assertTrue(selected(annotatedHelper()).isEmpty())
+        assertEquals(listOf("fixture.Helper"), selected(annotatedHelper().copyOf(6))) // Missing the last two version bytes.
+        assertEquals(listOf("fixture.Helper"), selected(annotatedHelper(longTag = 0)))
+        assertEquals(listOf("fixture.Helper"), selected(annotatedHelper(valueTag = '?')))
+    }
+}
+
 class TestFrameworkParityTest {
+    @Test
+    fun `TestNG selects concrete tests annotated directly or through an abstract superclass`(@TempDir dir: File) {
+        val annotation = File(dir, "Test.java").apply {
+            writeText("package org.testng.annotations; public @interface Test {}")
+        }
+        val source = File(dir, "Examples.java").apply {
+            writeText("""
+                package fixture;
+                import org.testng.annotations.Test;
+                @Test class Direct { public void check() {} }
+                @Test abstract class Base { public void check() {} }
+                class Child extends Base {}
+                class Helper implements Runnable {
+                    static final int COUNT = 3;
+                    static final float SCALE = 0.5f;
+                    int count;
+                    public void run() { count += COUNT; }
+                    void forward(Runnable action) { action.run(); }
+                }
+            """.trimIndent())
+        }
+        val compiler = javax.tools.ToolProvider.getSystemJavaCompiler()
+        assertEquals(0, compiler.run(null, null, null, "-d", dir.path, annotation.path, source.path))
+        val candidates = listOf("fixture/Direct", "fixture/Base", "fixture/Child", "fixture/Helper")
+            .associateWith { File(dir, "$it.class") }
+        val selected = gradleTestNGSelection(candidates) { null }
+        assertEquals(listOf("fixture.Direct", "fixture.Child"), selected.classes)
+        assertEquals(null, selected.outsideEngine)
+    }
+
+    @Test
+    fun `TestNG inherits hooks from the first matching superclass on its classpath`(@TempDir dir: File) {
+        val compiler = javax.tools.ToolProvider.getSystemJavaCompiler()
+        val src = File(dir, "src")
+        fun source(path: String, code: String) = File(src, path).apply {
+            parentFile.mkdirs()
+            writeText(code)
+        }
+        val hook = source("org/testng/annotations/BeforeSuite.java",
+            "package org.testng.annotations; public @interface BeforeSuite {}")
+        val test = source("org/testng/annotations/Test.java",
+            "package org.testng.annotations; public @interface Test {}")
+        val child = source("fixture/Child.java", "package fixture; public class Child extends Base {}")
+        fun compileParent(name: String, annotation: String): File {
+            val parent = source("fixture/Base.java", """
+                package fixture;
+                @interface Detail { String value(); }
+                @interface Meta { Detail[] value(); java.math.RoundingMode mode(); Class<?> type(); }
+                public class Base {
+                    static final long ID = 0x100000001L;
+                    static final double SCALE = 2.5;
+                    @Meta(value = {@Detail("a"), @Detail("b")}, mode = java.math.RoundingMode.UP, type = String.class)
+                    @org.testng.annotations.$annotation public void check() {}
+                    public Runnable callback() { return this::check; }
+                }
+            """.trimIndent())
+            val classes = File(dir, name).apply { mkdirs() }
+            assertEquals(0, compiler.run(null, null, null, "-d", classes.path, hook.path, test.path, parent.path, child.path))
+            return classes
+        }
+        val hookClasses = compileParent("hooks", "BeforeSuite")
+        val testClasses = compileParent("tests", "Test")
+        val hookJar = File(dir, "hooks.jar")
+        JarOutputStream(hookJar.outputStream()).use { jar ->
+            jar.putNextEntry(JarEntry("fixture/Base.class"))
+            File(hookClasses, "fixture/Base.class").inputStream().use { it.copyTo(jar) }
+            jar.closeEntry()
+        }
+        val emptyJar = File(dir, "empty.jar")
+        JarOutputStream(emptyJar.outputStream()).use { }
+        val candidates = mapOf("fixture/Child" to File(hookClasses, "fixture/Child.class"))
+        fun select(vararg roots: File) = ClassFileLookup(roots.toList()).use { gradleTestNGSelection(candidates, it::read) }
+        val fromHook = select(emptyJar, hookJar, testClasses)
+        assertEquals(listOf("fixture.Child"), fromHook.classes)
+        assertEquals("fixture.Child", fromHook.outsideEngine)
+        val fromTest = select(testClasses, hookJar)
+        assertEquals(listOf("fixture.Child"), fromTest.classes)
+        assertEquals(null, fromTest.outsideEngine)
+        assertTrue(select(emptyJar).classes.isEmpty())
+
+        // A missing class allows the next entry to win. An unreadable first match still shadows it.
+        val damaged = File(dir, "damaged.jar")
+        damaged.writeBytes(hookJar.readBytes().also { it[0] = 0 }) // Broken local header, intact directory.
+        assertTrue(select(damaged, testClasses).classes.isEmpty())
+        assertEquals(fromTest.classes, select(emptyJar, testClasses).classes)
+    }
+
     @Test
     fun `replacing an adapter at the same path reselects the mode with configuration cache`(@TempDir dir: File) {
         val sample = SampleProject(dir, published = true)
@@ -43,7 +147,12 @@ class TestFrameworkParityTest {
     }
 
     @ParameterizedTest
-    @CsvSource("xml,TestNG suite XML", "dsl,TestNG suite XML", "listener,TestNG listeners", "order,TestNG ordering")
+    @CsvSource(
+        "xml,TestNG suite XML", "dsl,TestNG suite XML", "listener,TestNG listeners", "order,TestNG ordering",
+        "parallel,TestNG parallel execution", "threads,TestNG parallel execution",
+        "factory,TestNG thread pool factory", "pool,TestNG suite thread pool",
+        "policy,TestNG suite settings", "suite,TestNG suite settings", "name,TestNG suite settings",
+    )
     fun `native TestNG selection requires the Gradle test task`(option: String, reason: String, @TempDir dir: File) {
         val project = ProjectBuilder.builder().withProjectDir(dir).build()
         val test = project.tasks.create("test", org.gradle.api.tasks.testing.Test::class.java)
@@ -53,6 +162,13 @@ class TestFrameworkParityTest {
                 "dsl" -> options.suiteXmlBuilder()
                 "listener" -> options.listeners.add("example.Listener")
                 "order" -> options.isPreserveOrder = true
+                "parallel" -> options.parallel = "methods"
+                "threads" -> options.threadCount = 2
+                "factory" -> options.threadPoolFactoryClass = "example.Factory"
+                "pool" -> options.suiteThreadPoolSize.set(2)
+                "policy" -> options.configFailurePolicy = "continue"
+                "suite" -> options.suiteName = "custom suite"
+                "name" -> options.testName = "custom test"
             }
         }
         assertEquals(reason, directFrameworkProblem(test))
@@ -140,6 +256,40 @@ class TestFrameworkParityTest {
         assertEquals(TaskOutcome.SUCCESS, mutate("auto", false).task(":mutate")?.outcome)
         assertTrue(marker.isFile)
         assertEquals("KILLED", report.readLines().single().split('\t')[4])
+    }
+
+    @Test
+    fun `direct TestNG discovery respects the test tasks empty selection policy`(@TempDir dir: File) {
+        val sample = SampleProject(dir)
+        File(dir, "build.gradle.kts").appendText("\n" + """
+            dependencies {
+                testImplementation("org.testng:testng:7.10.2")
+                testRuntimeOnly("org.junit.support:testng-engine:1.0.6")
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            tasks.test {
+                useTestNG()
+                failOnNoDiscoveredTests.set(!providers.gradleProperty("allowEmpty").isPresent)
+            }
+            mutakt { testExecution.set("junit") }
+        """.trimIndent())
+        sample.source("src/main/kotlin/Feature.kt", "fun feature() = true")
+        val helper = sample.source("src/test/java/Helper.java", "public class Helper {}")
+        val report = File(dir, "build/mutakt/report.tsv")
+
+        sample.gradle("test", "-PallowEmpty").build()
+        sample.gradle("mutate", "-Pmutakt=true", "-PallowEmpty").build()
+        assertEquals("", report.readText())
+        val ordinary = sample.gradle("test").buildAndFail().output
+        assertTrue("did not discover any tests" in ordinary, ordinary)
+        val strict = sample.gradle("mutate", "-Pmutakt=true").buildAndFail().output
+        assertTrue("no tests were discovered, and the test task requires a match" in strict, strict)
+        assertFalse(report.exists())
+
+        // With no test classes Gradle skips discovery altogether.
+        helper.delete()
+        sample.gradle("mutate", "-Pmutakt=true").build()
+        assertEquals("", report.readText())
     }
 
     @Test

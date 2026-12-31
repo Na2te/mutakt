@@ -7,20 +7,28 @@ import org.jetbrains.kotlin.lexer.KotlinLexer
 import org.jetbrains.kotlin.lexer.KtTokens
 import org.jetbrains.kotlin.text
 
+/** The lexer needs a nonempty half-open range within the enclosing expression or source. */
+internal fun validOperatorRange(start: Int, end: Int, limit: Int): Boolean =
+    start >= 0 && start < end && end <= limit
+
 /** Check the original token between the operands. Commas, guard keywords and comments can share their IR shape. */
-internal class SourceLogicalOperators(file: IrFile) {
-    private val source by lazy(LazyThreadSafetyMode.NONE) {
+internal class SourceLogicalOperators(loadSource: () -> CharSequence?) {
+    constructor(file: IrFile) : this({
         (file.metadata as? FirMetadataSource.File)?.fir?.source?.text
-    }
+    })
+
+    private val source by lazy(LazyThreadSafetyMode.NONE, loadSource)
 
     operator fun contains(expression: IrWhen): Boolean {
         val operands = ReplaceLogical.operands(expression) ?: return false
-        val start = operands.left.endOffset
-        val end = operands.right.startOffset
-        if (start < 0 || start >= end || end > expression.endOffset) return false
+        return hasLogicalOperator(operands.left.endOffset, operands.right.startOffset, expression.endOffset, operands.isOr)
+    }
+
+    fun hasLogicalOperator(start: Int, end: Int, expressionEnd: Int, isOr: Boolean): Boolean {
+        if (!validOperatorRange(start, end, expressionEnd)) return false
         val text = source ?: return false
         if (end > text.length) return false
-        val token = if (operands.isOr) KtTokens.OROR else KtTokens.ANDAND
+        val token = if (isOr) KtTokens.OROR else KtTokens.ANDAND
         val lexer = KotlinLexer()
         lexer.start(text, start, end)
         while (lexer.tokenType != null) {
@@ -36,7 +44,7 @@ internal class SourceLogicalOperators(file: IrFile) {
      */
     fun operatorOffset(start: Int, end: Int): Int? {
         val text = source ?: return null
-        if (start < 0 || start >= end || end > text.length) return null
+        if (!validOperatorRange(start, end, text.length)) return null
         val lexer = KotlinLexer()
         lexer.start(text, start, end)
         var named = false
@@ -46,6 +54,12 @@ internal class SourceLogicalOperators(file: IrFile) {
                 type in KtTokens.WHITE_SPACE_OR_COMMENT_BIT_SET || type == KtTokens.RPAR || type == KtTokens.LPAR -> Unit
                 named -> return lexer.tokenStart.takeIf { type == KtTokens.IDENTIFIER }
                 type == KtTokens.DOT || type == KtTokens.SAFE_ACCESS -> named = true
+                // A safe call can arrive as two tokens when scanning the source between operands.
+                type == KtTokens.QUEST -> {
+                    lexer.advance()
+                    if (lexer.tokenType != KtTokens.DOT) return null
+                    named = true
+                }
                 type in BINARY_OPERATORS -> return lexer.tokenStart
                 else -> return null
             }

@@ -89,7 +89,15 @@ data object ZeroReturn : ReturnOperator {
  */
 data object NullReturn : ReturnOperator {
     override fun targets(type: IrType) = type.isMarkedNullable()
-    override fun alwaysEquals(value: IrExpression) = value.isNullConst() || value.type.isNullableNothing()
+
+    // null을 as 또는 as?로 변환해도 정상적으로 끝났을 때의 값은 여전히 null임.
+    override fun alwaysEquals(value: IrExpression): Boolean = when {
+        value.isNullConst() || value.type.isNullableNothing() -> true
+        value is IrTypeOperatorCall && (value.operator == IrTypeOperator.CAST || value.operator == IrTypeOperator.SAFE_CAST) ->
+            alwaysEquals(value.argument)
+        else -> false
+    }
+
     override fun IrBuilderWithScope.constant(type: IrType): IrExpression = irNull(type)
 }
 

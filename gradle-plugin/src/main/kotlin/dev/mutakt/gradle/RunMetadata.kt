@@ -2,7 +2,7 @@ package dev.mutakt.gradle
 
 import java.io.File
 
-/** Longest value written to the run metadata file. Longer values are cut so the file stays small. */
+/** Maximum UTF-16 code units from a metadata value before escaping and the truncation marker. */
 internal const val METADATA_VALUE_LIMIT = 300
 
 /** Most test class names listed in the run metadata; the total count is always recorded separately. */
@@ -26,13 +26,15 @@ private val UNRESOLVED_VERDICTS = setOf("CRASHED", "UNSTABLE")
  * Per-task run metadata, written beside `report.tsv` as `key<TAB>value` rows under a `key<TAB>value` header.
  *
  * Only bounded facts mutakt itself decided are recorded. Environment variables, system properties, JVM arguments,
- * command lines and test output are never written. Values are cut to [METADATA_VALUE_LIMIT] characters.
+ * command lines and test output are never written. Truncation preserves complete surrogate pairs.
  */
 internal fun renderRunMetadata(entries: List<Pair<String, String>>): String =
     (listOf("key\tvalue") + entries.map { (key, value) -> "$key\t${escapeMetadata(value)}" }).joinToString("\n", postfix = "\n")
 
 private fun escapeMetadata(value: String): String {
-    val cut = if (value.length > METADATA_VALUE_LIMIT) value.take(METADATA_VALUE_LIMIT) + "...(truncated)" else value
+    val cut = if (value.length > METADATA_VALUE_LIMIT) {
+        value.take(METADATA_VALUE_LIMIT).dropLastWhile { it.isHighSurrogate() } + "...(truncated)"
+    } else value
     return cut.replace("\\", "\\\\").replace("\t", "\\t").replace("\r", "\\r").replace("\n", "\\n")
 }
 
